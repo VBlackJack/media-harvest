@@ -15,6 +15,9 @@
  */
 
 import {
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
+  ANIMATED_PRESET_SPECS,
   AUDIO_EXPORT_FORMATS,
   AUDIO_EXTENSIONS,
   BADGE_CONFIG,
@@ -81,6 +84,12 @@ import {
   getDownloadHistory,
   recordDownloadHistory
 } from './download_history.js';
+import {
+  addToStickerPack,
+  clearStickerPack,
+  loadStickerPack,
+  removeFromStickerPack
+} from './sticker_pack_store.js';
 import { createBackgroundBatchQueue } from './batch_queue.js';
 import {
   applyFilenameTemplate,
@@ -918,6 +927,23 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT);
 
+  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
+    ? payload.animatedPreset
+    : '';
+  if (animatedPreset) {
+    return handleExportAnimatedMedia({
+      url: chosen.url,
+      mimeType: chosen.mimeType || 'video/mp4',
+      isStream: Boolean(chosen.isStream),
+      filename: templatedStem,
+      presetId: animatedPreset,
+      referer: pageUrl || chosen.url,
+      saveAs: Boolean(settings.promptSaveAs),
+      requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
+      tabId
+    });
+  }
+
   return handleDownloadMedia({
     url: chosen.url,
     playlistUrl: chosen.url,
@@ -1392,6 +1418,23 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT);
 
+  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
+    ? payload.animatedPreset
+    : '';
+  if (animatedPreset) {
+    return handleExportAnimatedMedia({
+      url: chosen.url,
+      mimeType: chosen.mimeType || 'video/mp4',
+      isStream: Boolean(chosen.isStream),
+      filename: templatedStem,
+      presetId: animatedPreset,
+      referer: pageUrl || chosen.url,
+      saveAs: Boolean(settings.promptSaveAs),
+      requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
+      tabId
+    });
+  }
+
   return handleDownloadMedia({
     url: chosen.url,
     playlistUrl: chosen.url,
@@ -1555,6 +1598,135 @@ async function handleStartTabCapture(payload) {
       originalUrl: tabUrl,
       tabCaptureBitrateMbps: settings.tabCaptureBitrateMbps
     })
+  });
+}
+
+/**
+ * Converts a media URL into GIF, WhatsApp animated WebP sticker, or Signal APNG sticker and downloads it.
+ * Delegates to the local ffmpeg companion when explicitly requested, otherwise runs in offscreen canvas/encoders.
+ * @param {object} payload
+ * @returns {Promise<object>}
+ */
+async function handleExportAnimatedMedia(payload) {
+  if (!payload || typeof payload !== 'object' || typeof payload.url !== 'string' || !payload.url.trim()) {
+    throw new Error('INVALID_URL');
+  }
+  const presetId = typeof payload.presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.presetId)
+    ? payload.presetId
+    : ANIMATED_EXPORT_PRESETS.GIF;
+  const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+  const spec = ANIMATED_PRESET_SPECS[presetId];
+
+  let shouldUseCompanion = Boolean(payload.useCompanion);
+  if (!shouldUseCompanion && payload.autoCompanion && isHttpUrl(payload.url)) {
+    const companionStatus = await checkCompanionStatus().catch(() => ({ available: false, ffmpegAvailable: false }));
+    shouldUseCompanion = Boolean(companionStatus && companionStatus.available && companionStatus.ffmpegAvailable);
+  }
+
+  if (shouldUseCompanion && isHttpUrl(payload.url)) {
+    return downloadWithCompanion({
+      url: payload.url,
+      referer: typeof payload.referer === 'string' ? payload.referer : '',
+      filename: typeof payload.filename === 'string' ? payload.filename : '',
+      animatedPreset: presetId,
+      fitMode,
+      startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : undefined,
+      durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : undefined
+    });
+  }
+
+  const requestId = typeof payload.requestId === 'string' && payload.requestId
+    ? payload.requestId
+    : `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
+  return executeOffscreenBlobDownload({
+    requestId,
+    targetUrl: payload.url,
+    rawStem,
+    fallbackExt: spec.ext,
+    saveAs: Boolean(payload.saveAs),
+    allowFolders: Boolean(payload.allowFolders),
+    tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
+    referer: typeof payload.referer === 'string' ? payload.referer : '',
+    buildOffscreenMessage: () => ({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+      requestId,
+      targetUrl: payload.url,
+      mimeType: typeof payload.mimeType === 'string' ? payload.mimeType : '',
+      isStream: Boolean(payload.isStream),
+      presetId,
+      fitMode,
+      startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : undefined,
+      durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : undefined
+    })
+  });
+}
+
+/**
+ * Converts collected sticker pack items into a unified preset ZIP or .wastickers archive.
+ * @param {object} payload
+ * @returns {Promise<object>}
+ */
+async function handleExportStickerPack(payload) {
+  const providedItems = payload && Array.isArray(payload.items) ? payload.items : null;
+  const items = providedItems && providedItems.length > 0 ? providedItems : await loadStickerPack();
+  if (items.length === 0) {
+    throw new Error('EMPTY_PLAYLIST');
+  }
+  const presetId = payload && typeof payload.presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.presetId)
+    ? payload.presetId
+    : ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER;
+  const fitMode = payload && payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+  const exportWastickers = presetId === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
+    && Boolean(payload && payload.exportWastickers);
+  const packName = (payload && typeof payload.packName === 'string' && payload.packName.trim())
+    ? payload.packName.trim()
+    : `${DEFAULT_FILENAMES.STICKER_PACK_BASE}_${presetId}`;
+  const packAuthor = (payload && typeof payload.packAuthor === 'string' && payload.packAuthor.trim())
+    ? payload.packAuthor.trim()
+    : DEFAULT_FILENAMES.WASTICKERS_DEFAULT_AUTHOR;
+  const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
+    ? payload.requestId
+    : `pack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
+  const targetUrl = (firstHttpItem && firstHttpItem.url) || 'pack://stickers';
+  const rawStem = resolveDownloadStem(packName, targetUrl);
+  return executeOffscreenBlobDownload({
+    requestId,
+    targetUrl,
+    rawStem,
+    fallbackExt: exportWastickers ? DEFAULT_FILENAMES.WASTICKERS_EXT : DEFAULT_FILENAMES.ZIP_EXT,
+    saveAs: Boolean(payload && payload.saveAs),
+    allowFolders: Boolean(payload && payload.allowFolders),
+    tabId: payload && typeof payload.tabId === 'number' ? payload.tabId : -1,
+    referer: (payload && typeof payload.referer === 'string' && payload.referer)
+      || (firstHttpItem && firstHttpItem.referer)
+      || '',
+    buildOffscreenMessage: () => ({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
+      requestId,
+      items,
+      presetId,
+      fitMode,
+      exportWastickers,
+      packName,
+      packAuthor
+    })
+  });
+}
+
+function broadcastStickerPackUpdated(items) {
+  chrome.runtime.sendMessage({
+    type: MESSAGE_TYPES.STICKER_PACK_UPDATED,
+    items
+  }).catch(() => {
+    // Popup may be closed
   });
 }
 
@@ -1856,6 +2028,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === MESSAGE_TYPES.EXPORT_BATCH_ZIP) {
     handleExportBatchZip(message.payload)
       .then((res) => sendResponse({ ok: true, ...res }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA) {
+    handleExportAnimatedMedia(message.payload)
+      .then((res) => sendResponse({ ok: true, ...res }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.EXPORT_STICKER_PACK) {
+    handleExportStickerPack(message.payload)
+      .then((res) => sendResponse({ ok: true, ...res }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.GET_STICKER_PACK) {
+    loadStickerPack()
+      .then((items) => sendResponse({ ok: true, items }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.ADD_TO_STICKER_PACK) {
+    addToStickerPack(message.item || message.payload)
+      .then(({ items, added }) => {
+        broadcastStickerPackUpdated(items);
+        sendResponse({ ok: true, items, added });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.REMOVE_FROM_STICKER_PACK) {
+    removeFromStickerPack(message.url)
+      .then((items) => {
+        broadcastStickerPackUpdated(items);
+        sendResponse({ ok: true, items });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.CLEAR_STICKER_PACK) {
+    clearStickerPack()
+      .then((items) => {
+        broadcastStickerPackUpdated(items);
+        sendResponse({ ok: true, items });
+      })
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }

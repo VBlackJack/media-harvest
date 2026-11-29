@@ -1258,5 +1258,141 @@
   "popup_history_status_error": {
     "message": "Failed",
     "description": "Badge label for a failed download in recent downloads history."
+  },
+  "popup_header_pack_title": {
+    "message": "Sticker & GIF Pack",
+    "description": "Tooltip and accessible label for the cross-tab sticker pack drawer toggle."
+  },
+  "popup_pack_heading": {
+    "message": "Sticker & GIF Pack",
+    "description": "Heading inside the sticker pack drawer."
+  },
+  "popup_pack_clear": {
+    "message": "Clear",
+    "description": "Button to clear all items from the sticker pack."
+  },
+  "popup_pack_preset_label": {
+    "message": "Target pack format",
+    "description": "Accessible label for the sticker pack format selector."
+  },
+  "popup_pack_preset_whatsapp": {
+    "message": "WhatsApp Stickers (WebP 512x512, <= 500 KB)",
+    "description": "Option to export pack as WhatsApp animated WebP stickers with tray icon."
+  },
+  "popup_pack_preset_signal": {
+    "message": "Signal Stickers (APNG 512x512, <= 300 KB, <= 3s)",
+    "description": "Option to export pack as Signal animated APNG stickers."
+  },
+  "popup_pack_preset_gif": {
+    "message": "GIF Pack (.gif)",
+    "description": "Option to export pack as standard animated GIF files."
+  },
+  "popup_pack_export": {
+    "message": "Export ZIP",
+    "description": "Button to convert and export the collected sticker pack as a ZIP archive."
+  },
+  "popup_pack_empty": {
+    "message": "No items in pack yet. Click + Pack on any video or GIF from any site.",
+    "description": "Empty state shown when the sticker pack drawer has no entries."
+  },
+  "popup_pack_remove": {
+    "message": "Remove",
+    "description": "Button to remove one item from the sticker pack."
+  },
+  "popup_pack_status_added": {
+    "message": "Added to Sticker Pack.",
+    "description": "Status banner shown when an item is added to the sticker pack."
+  },
+  "popup_pack_status_exists": {
+    "message": "Already in Sticker Pack.",
+    "description": "Status banner shown when an item is already in the sticker pack."
+  },
+  "popup_pack_status_exporting": {
+    "message": "Converting and building Sticker Pack ZIP...",
+    "description": "Status banner shown while converting and packaging a sticker pack."
+  },
+  "popup_pack_status_exported": {
+    "message": "Sticker Pack ZIP download started.",
+    "description": "Status banner shown once sticker pack ZIP export begins downloading."
+  },
+  "popup_action_export_gif": {
+    "message": "GIF",
+    "description": "Quick card action button to convert a video to an animated GIF."
+  },
+  "popup_action_export_gif_title": {
+    "message": "Convert and download as animated GIF",
+    "description": "Tooltip for the quick GIF conversion button."
+  },
+  "popup_action_add_to_pack": {
+    "message": "+ Pack",
+    "description": "Quick card action button to add a video or image to the cross-tab sticker pack."
+  },
+  "popup_action_in_pack": {
+    "message": "In pack",
+    "description": "Card action label indicating the item is already in the sticker pack."
+  },
+  "popup_action_add_to_pack_title": {
+    "message": "Add to cross-tab WhatsApp / Signal / GIF pack",
+    "description": "Tooltip for the add to sticker pack button."
+  },
+  "popup_status_converting_animated": {
+    "message": "Converting to animated format...",
+    "description": "Status banner shown while converting a media item to GIF, WebP, or APNG."
+  },
+  "overlay_preset_gif": {
+    "message": "Save as GIF",
+    "description": "Overlay dropdown option to download a video as an animated GIF."
+  },
+  "overlay_preset_whatsapp": {
+    "message": "WhatsApp Sticker (.webp)",
+    "description": "Overlay dropdown option to download a video as a WhatsApp animated WebP sticker."
+  },
+  "overlay_preset_signal": {
+    "message": "Signal Sticker (APNG)",
+    "description": "Overlay dropdown option to download a video as a Signal animated APNG sticker."
+  },
+  "popup_pack_name_label": {
+    "message": "Sticker pack name",
+    "description": "Accessible label for the sticker pack name input."
+  },
+  "popup_pack_name_placeholder": {
+    "message": "Pack name (optional)",
+    "description": "Placeholder for the sticker pack name input."
+  },
+  "popup_pack_fit_label": {
+    "message": "Sticker framing mode",
+    "description": "Accessible label for choosing contain padding vs square crop."
+  },
+  "popup_pack_fit_contain": {
+    "message": "Fit (transparent margins)",
+    "description": "Option to fit the full frame inside the sticker canvas with transparent margins."
+  },
+  "popup_pack_fit_cover": {
+    "message": "Crop square (fill)",
+    "description": "Option to center-crop the video or image to fill the square sticker canvas."
+  },
+  "popup_pack_wastickers_label": {
+    "message": "Export as .wastickers",
+    "description": "Checkbox label to package WhatsApp stickers directly as an importable .wastickers archive."
+  },
+  "popup_pack_companion_label": {
+    "message": "Use ffmpeg companion (HQ)",
+    "description": "Checkbox label to prefer local ffmpeg companion for higher quality GIF/sticker encoding."
+  },
+  "popup_pack_trim_start": {
+    "message": "Start (s)",
+    "description": "Placeholder for the clip start time in seconds inside the sticker pack list."
+  },
+  "popup_pack_trim_start_title": {
+    "message": "Clip start offset in seconds",
+    "description": "Tooltip for the clip start time input."
+  },
+  "popup_pack_trim_duration": {
+    "message": "Dur (s)",
+    "description": "Placeholder for the clip duration in seconds inside the sticker pack list."
+  },
+  "popup_pack_trim_duration_title": {
+    "message": "Clip duration in seconds (clamped to preset max)",
+    "description": "Tooltip for the clip duration input."
   }
 }

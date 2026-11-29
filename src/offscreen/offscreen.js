@@ -15,6 +15,8 @@
  */
 
 import {
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
   AUDIO_EXPORT_FORMATS,
   DEFAULT_FILENAMES,
   HLS_SUBTITLE_CONSTANTS,
@@ -79,6 +81,12 @@ import {
   rasterizeImageToBlob,
   resolveSvgSourceText
 } from './image_processor.js';
+import {
+  convertSourceBlobToAnimated,
+  convertUrlToAnimatedBlob,
+  renderWhatsAppTrayIcon,
+  resolvePresetSpec
+} from './animated_processor.js';
 import { createOpfsSpool } from './opfs_spool.js';
 import {
   startTabCaptureRecording as runTabCaptureRecording,
@@ -1638,6 +1646,294 @@ async function convertImageBlob(payload) {
   }
 }
 
+function isStreamTargetUrl(targetUrl, isStreamFlag = false, mimeType = '') {
+  if (isStreamFlag) {
+    return true;
+  }
+  const ext = extractUrlExtension(targetUrl);
+  return ext === 'm3u8' || ext === 'mpd' || isDashDescriptor(targetUrl, mimeType);
+}
+
+/**
+ * Resolves an HLS/DASH stream into an in-memory video Blob for animated conversion, then revokes the temp URL.
+ * @param {string} targetUrl
+ * @param {string} requestId
+ * @returns {Promise<Blob>}
+ */
+async function buildStreamSourceBlobForAnimated(targetUrl, requestId) {
+  const tempReqId = `${requestId}_stream_${Math.random().toString(36).slice(2, 6)}`;
+  const streamResult = await buildHlsBlob({
+    playlistUrl: targetUrl,
+    qualityPreference: QUALITY_PREFERENCES.BEST,
+    concurrency: LIMITS.HLS_FETCH_CONCURRENCY,
+    requestId: tempReqId
+  });
+  try {
+    const res = await fetch(streamResult.blobUrl);
+    return await res.blob();
+  } finally {
+    if (streamResult && streamResult.blobUrl) {
+      URL.revokeObjectURL(streamResult.blobUrl);
+      activeBlobUrls.delete(streamResult.blobUrl);
+      const cleanup = blobCleanupByUrl.get(streamResult.blobUrl);
+      if (typeof cleanup === 'function') {
+        blobCleanupByUrl.delete(streamResult.blobUrl);
+        cleanup().catch(() => {});
+      }
+    }
+  }
+}
+
+/**
+ * Converts a single media URL (video, HLS/DASH stream, GIF, or image) into an animated GIF, WhatsApp WebP sticker, or Signal APNG sticker.
+ * @param {{ targetUrl: string, mimeType?: string, isStream?: boolean, presetId: string, fitMode?: string, startSec?: number, durationSec?: number, requestId: string }} payload
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, underLimit: boolean, presetId: string }>}
+ */
+async function convertAnimatedMediaBlob(payload) {
+  const targetUrl = typeof payload.targetUrl === 'string' ? payload.targetUrl : '';
+  const isDataImg = isRasterImageDataUrl(targetUrl) || isSvgDataUrl(targetUrl);
+  if (!isHttpUrl(targetUrl) && !isDataImg) {
+    throw new Error('INVALID_URL');
+  }
+  const requestId = payload.requestId || `anim_${Date.now()}`;
+  const buildController = new AbortController();
+  activeBuildControllers.set(requestId, buildController);
+  const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+
+  try {
+    let result;
+    if (isDataImg) {
+      const sourceBlob = imageDataUrlToBlob(targetUrl);
+      result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
+        mimeType: sourceBlob.type || payload.mimeType || '',
+        fitMode,
+        startSec: payload.startSec,
+        durationSec: payload.durationSec,
+        cancelSignal: buildController.signal
+      });
+    } else if (isStreamTargetUrl(targetUrl, Boolean(payload.isStream), payload.mimeType || '')) {
+      const sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, requestId);
+      result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
+        mimeType: sourceBlob.type || 'video/mp4',
+        fitMode,
+        startSec: payload.startSec,
+        durationSec: payload.durationSec,
+        cancelSignal: buildController.signal
+      });
+    } else {
+      result = await convertUrlToAnimatedBlob({
+        targetUrl,
+        mimeType: payload.mimeType || '',
+        presetId: payload.presetId,
+        fitMode,
+        startSec: payload.startSec,
+        durationSec: payload.durationSec,
+        cancelSignal: buildController.signal
+      });
+    }
+
+    const blobUrl = URL.createObjectURL(result.blob);
+    activeBlobUrls.add(blobUrl);
+    return {
+      blobUrl,
+      outputExtension: result.ext,
+      byteLength: result.bytes.length,
+      underLimit: result.underLimit,
+      presetId: result.presetId
+    };
+  } finally {
+    activeBuildControllers.delete(requestId);
+  }
+}
+
+/**
+ * Converts a collection of pack items to a unified animated preset and packages them into a ZIP or .wastickers archive.
+ * Adds a 96x96 PNG tray icon when targeting WhatsApp animated sticker packs.
+ * @param {{ items: Array<object>, presetId: string, fitMode?: string, exportWastickers?: boolean, packName?: string, packAuthor?: string, requestId: string }} payload
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, entryCount: number, failedCount: number, overLimitCount: number }>}
+ */
+async function buildStickerPackArchive(payload) {
+  const spec = resolvePresetSpec(payload.presetId);
+  const cap = spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
+    ? LIMITS.WHATSAPP_PACK_MAX_ITEMS
+    : LIMITS.MAX_STICKER_PACK_ITEMS;
+  const items = Array.isArray(payload.items) ? payload.items.slice(0, cap) : [];
+  if (items.length === 0) {
+    throw new Error('EMPTY_PLAYLIST');
+  }
+
+  const requestId = payload.requestId || `pack_${Date.now()}`;
+  const buildController = new AbortController();
+  activeBuildControllers.set(requestId, buildController);
+  const byteTracker = { bytes: 0 };
+  const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+  const useWastickers = spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && Boolean(payload.exportWastickers);
+  const packTitle = (typeof payload.packName === 'string' && payload.packName.trim())
+    ? payload.packName.trim()
+    : DEFAULT_FILENAMES.STICKER_PACK_BASE;
+  const packAuthor = (typeof payload.packAuthor === 'string' && payload.packAuthor.trim())
+    ? payload.packAuthor.trim()
+    : DEFAULT_FILENAMES.WASTICKERS_DEFAULT_AUTHOR;
+
+  notifyProgress(requestId, 'pack', 0, items.length);
+
+  try {
+    const entries = [];
+    const manifestItems = [];
+    let failedCount = 0;
+    let overLimitCount = 0;
+    let trayIconBytes = null;
+
+    for (let index = 0; index < items.length; index += 1) {
+      if (buildController.signal.aborted) {
+        throw new Error(buildController.signal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED');
+      }
+      const item = items[index];
+      const targetUrl = item && typeof item.url === 'string' ? item.url : '';
+      const isDataImg = isRasterImageDataUrl(targetUrl) || isSvgDataUrl(targetUrl);
+      if (!isHttpUrl(targetUrl) && !isDataImg) {
+        failedCount += 1;
+        notifyProgress(requestId, 'pack', index + 1, items.length);
+        continue;
+      }
+
+      const itemStartSec = item && Number.isFinite(Number(item.startSec)) && Number(item.startSec) > 0
+        ? Number(item.startSec)
+        : undefined;
+      const itemDurationSec = item && Number.isFinite(Number(item.durationSec)) && Number(item.durationSec) > 0
+        ? Number(item.durationSec)
+        : undefined;
+
+      try {
+        let converted;
+        let sourceBlob;
+        if (isDataImg) {
+          sourceBlob = imageDataUrlToBlob(targetUrl);
+          converted = await convertSourceBlobToAnimated(sourceBlob, spec.id, {
+            mimeType: sourceBlob.type || (item && item.mimeType) || '',
+            fitMode,
+            startSec: itemStartSec,
+            durationSec: itemDurationSec,
+            cancelSignal: buildController.signal
+          });
+        } else if (isStreamTargetUrl(targetUrl, Boolean(item && item.isStream), (item && item.mimeType) || '')) {
+          sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, `${requestId}_${index}`);
+          converted = await convertSourceBlobToAnimated(sourceBlob, spec.id, {
+            mimeType: sourceBlob.type || 'video/mp4',
+            fitMode,
+            startSec: itemStartSec,
+            durationSec: itemDurationSec,
+            cancelSignal: buildController.signal
+          });
+        } else {
+          converted = await convertUrlToAnimatedBlob({
+            targetUrl,
+            mimeType: (item && item.mimeType) || '',
+            presetId: spec.id,
+            fitMode,
+            startSec: itemStartSec,
+            durationSec: itemDurationSec,
+            cancelSignal: buildController.signal,
+            byteTracker
+          });
+          sourceBlob = converted.sourceBlob;
+        }
+
+        if (!converted.underLimit) {
+          overLimitCount += 1;
+        }
+
+        const entryName = useWastickers
+          ? `${entries.length + 1}.${converted.ext}`
+          : resolveZipEntryFilename(
+              item && item.filename,
+              converted.ext,
+              entries.length,
+              items.length,
+              ZIP_RENAME_MODES.SEQUENTIAL
+            );
+        entries.push({ name: entryName, data: converted.bytes });
+        manifestItems.push({
+          file: entryName,
+          bytes: converted.bytes.length,
+          width: converted.width,
+          height: converted.height,
+          frames: converted.frameCount,
+          underLimit: converted.underLimit
+        });
+
+        if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && !trayIconBytes && sourceBlob) {
+          try {
+            trayIconBytes = await renderWhatsAppTrayIcon(sourceBlob, sourceBlob.type || '');
+          } catch {
+            // Tray icon is best-effort
+          }
+        }
+      } catch (err) {
+        if (err && (err.message === CANCEL_REASON || err.message === 'BUILD_ABORTED')) {
+          throw err;
+        }
+        failedCount += 1;
+      }
+
+      notifyProgress(requestId, 'pack', index + 1, items.length);
+    }
+
+    if (entries.length === 0) {
+      throw new Error('ANIMATED_CONVERT_FAILED');
+    }
+
+    const encoder = new TextEncoder();
+    if (useWastickers) {
+      entries.push({ name: DEFAULT_FILENAMES.WASTICKERS_TITLE_FILE, data: encoder.encode(packTitle) });
+      entries.push({ name: DEFAULT_FILENAMES.WASTICKERS_AUTHOR_FILE, data: encoder.encode(packAuthor) });
+      if (trayIconBytes) {
+        entries.push({ name: DEFAULT_FILENAMES.WASTICKERS_TRAY_ICON, data: trayIconBytes });
+      }
+    } else {
+      if (trayIconBytes) {
+        entries.push({ name: DEFAULT_FILENAMES.WHATSAPP_TRAY_ICON, data: trayIconBytes });
+      }
+      const packInfoJson = JSON.stringify(
+        {
+          name: packTitle,
+          preset: spec.id,
+          fitMode,
+          stickerCount: manifestItems.length,
+          maxBytesPerSticker: spec.maxBytes,
+          maxDurationSec: spec.maxDurationSec,
+          hasTrayIcon: Boolean(trayIconBytes),
+          stickers: manifestItems
+        },
+        null,
+        2
+      );
+      entries.push({
+        name: 'pack_info.json',
+        data: encoder.encode(packInfoJson)
+      });
+    }
+
+    const zipBlob = await buildZipBlobAsync(entries);
+    const blobUrl = URL.createObjectURL(zipBlob);
+    activeBlobUrls.add(blobUrl);
+    return {
+      blobUrl,
+      outputExtension: useWastickers ? DEFAULT_FILENAMES.WASTICKERS_EXT : DEFAULT_FILENAMES.ZIP_EXT,
+      byteLength: zipBlob.size,
+      entryCount: manifestItems.length,
+      failedCount,
+      overLimitCount
+    };
+  } finally {
+    activeBuildControllers.delete(requestId);
+  }
+}
+
 /**
  * Fetches and optionally converts selected image/media items into a downloadable ZIP Blob archive.
  * @param {{ items: Array<object>, requestId: string, concurrency?: number }} payload
@@ -2021,6 +2317,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message || 'DOWNLOAD_FAILED' }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED) {
+    const requestId = message.requestId || `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    convertAnimatedMediaBlob({
+      targetUrl: message.targetUrl,
+      mimeType: message.mimeType || '',
+      isStream: Boolean(message.isStream),
+      presetId: message.presetId || ANIMATED_EXPORT_PRESETS.GIF,
+      fitMode: message.fitMode || ANIMATED_FIT_MODES.CONTAIN,
+      startSec: message.startSec,
+      durationSec: message.durationSec,
+      requestId
+    })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK) {
+    const requestId = message.requestId || `pack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    buildStickerPackArchive({
+      items: message.items,
+      presetId: message.presetId || ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER,
+      fitMode: message.fitMode || ANIMATED_FIT_MODES.CONTAIN,
+      exportWastickers: Boolean(message.exportWastickers),
+      packName: message.packName || DEFAULT_FILENAMES.STICKER_PACK_BASE,
+      packAuthor: message.packAuthor || DEFAULT_FILENAMES.WASTICKERS_DEFAULT_AUTHOR,
+      requestId
+    })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
     return true;
   }
 

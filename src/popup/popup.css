@@ -891,3 +891,83 @@ input:focus-visible {
   font-size: 12px;
   color: var(--muted);
 }
+
+.pack-toggle-btn {
+  position: relative;
+}
+
+.pack-count-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent, #0369a1);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+
+.pack-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pack-controls .sort-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.pack-add-btn.is-active {
+  border-color: var(--accent, #0369a1);
+  color: var(--accent, #0369a1);
+}
+
+.pack-options-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pack-name-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pack-toggles-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.pack-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.pack-trim-inputs {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.pack-trim-input {
+  width: 72px;
+  padding: 2px 5px;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 4px;
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font-size: 11px;
+}

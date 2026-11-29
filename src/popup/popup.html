@@ -56,6 +56,15 @@
           <path d="M14 11v6"/>
         </svg>
       </button>
+      <button id="packToggleBtn" class="icon-btn pack-toggle-btn" type="button" data-i18n-title="popup_header_pack_title" data-i18n-aria="popup_header_pack_title" aria-expanded="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="3" width="18" height="18" rx="4"/>
+          <circle cx="9" cy="10" r="1.2" fill="currentColor"/>
+          <circle cx="15" cy="10" r="1.2" fill="currentColor"/>
+          <path d="M8.5 14.5c1 1.5 2.2 2.2 3.5 2.2s2.5-.7 3.5-2.2"/>
+        </svg>
+        <span id="packCountBadge" class="pack-count-badge hidden">0</span>
+      </button>
       <button id="historyToggleBtn" class="icon-btn" type="button" data-i18n-title="popup_header_history_title" data-i18n-aria="popup_header_history_title" aria-expanded="false">
         <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="9"/>
@@ -165,6 +174,47 @@
       </div>
     </div>
   </div>
+
+  <section id="packDrawer" class="history-drawer pack-drawer hidden" aria-labelledby="packHeading">
+    <div class="history-header">
+      <h2 id="packHeading" class="history-title" data-i18n="popup_pack_heading"></h2>
+      <button id="packClearBtn" class="btn btn-secondary btn-compact" type="button" data-i18n="popup_pack_clear"></button>
+    </div>
+    <div class="pack-controls">
+      <select id="packPresetSelect" class="sort-select" data-i18n-aria="popup_pack_preset_label">
+        <option value="whatsapp_sticker" data-i18n="popup_pack_preset_whatsapp"></option>
+        <option value="signal_sticker" data-i18n="popup_pack_preset_signal"></option>
+        <option value="gif" data-i18n="popup_pack_preset_gif"></option>
+      </select>
+      <button id="packExportBtn" class="btn btn-primary btn-compact" type="button" data-i18n="popup_pack_export" disabled></button>
+    </div>
+    <div class="pack-options-row">
+      <input
+        id="packNameInput"
+        class="search-input pack-name-input"
+        type="text"
+        maxlength="48"
+        data-i18n-placeholder="popup_pack_name_placeholder"
+        data-i18n-aria="popup_pack_name_label"
+      >
+      <select id="packFitSelect" class="sort-select" data-i18n-aria="popup_pack_fit_label">
+        <option value="contain" data-i18n="popup_pack_fit_contain"></option>
+        <option value="cover" data-i18n="popup_pack_fit_cover"></option>
+      </select>
+    </div>
+    <div class="pack-toggles-row">
+      <label id="packWastickersLabel" class="pack-checkbox">
+        <input id="packWastickersCheckbox" type="checkbox" checked>
+        <span data-i18n="popup_pack_wastickers_label"></span>
+      </label>
+      <label id="packUseCompanionLabel" class="pack-checkbox hidden">
+        <input id="packUseCompanionCheckbox" type="checkbox" checked>
+        <span data-i18n="popup_pack_companion_label"></span>
+      </label>
+    </div>
+    <ul id="packList" class="history-list"></ul>
+    <p id="packEmpty" class="history-empty" data-i18n="popup_pack_empty"></p>
+  </section>
 
   <section id="historyDrawer" class="history-drawer hidden" aria-labelledby="historyHeading">
     <div class="history-header">

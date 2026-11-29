@@ -2,6 +2,16 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [1.6.0] - 2026-11-29
+
+### Added
+- Pure-JS animated encoders (`src/shared/animated_encoders.js`) with adaptive median-cut GIF89a quantization and Bayer 2x2 dithering, RIFF animated WebP container assembly (`VP8X`/`ANIM`/`ANMF`), and APNG assembly (`acTL`/`fcTL`/`fdAT` with IEEE CRC-32) without external dependencies or WASM.
+- Offscreen animated conversion engine (`src/offscreen/animated_processor.js`, `OFFSCREEN_CONVERT_ANIMATED`, `OFFSCREEN_BUILD_STICKER_PACK` in `src/offscreen/offscreen.js`) supporting direct videos, HLS/DASH streams, animated GIFs/WebPs, and static images with per-clip start/duration trimming, `contain` vs centered square `cover` framing, and automatic quality/FPS/scale stepping to satisfy WhatsApp (`512x512` WebP <= 500 KB + 96x96 tray icon) and Signal (`512x512` with 16 px margin APNG <= 300 KB, <= 3 s) sticker limits.
+- Cross-tab persistent Sticker & GIF Pack store (`src/background/sticker_pack_store.js`, `STORAGE_KEYS.STICKER_PACK`) and popup pack drawer (`src/popup/pack_controller.js`, `src/popup/popup.html`, `src/popup/popup.js`, `src/popup/popup.css`) with native WhatsApp `.wastickers` export (`title.txt`, `author.txt`, `tray.png`) and ZIP pack export.
+- Quick `GIF` and `+ Pack` card actions (`src/popup/media_card.js`) on videos, HLS/DASH streams, and images, plus `Save as GIF`, `WhatsApp Sticker (.webp)`, and `Signal Sticker (APNG)` options in X/Twitter (`src/content/x_overlay.js`) and site (`src/content/site_overlay.js`) overlay menus.
+- Optional `ffmpeg` companion animated preset transcoding (`gif`, `whatsapp_sticker`, `signal_sticker`) with crop/trim and adaptive size targeting in `companion/media_harvest_host.py` and `src/background/companion_client.js`, with an auto-enabled HQ toggle in the popup pack drawer when `ffmpeg` is detected.
+- Full English and French localization keys (`_locales/en/messages.json`, `_locales/fr/messages.json`) and unit test coverage (`tests/animated_encoders.test.js`, `tests/sticker_pack.test.js`, `tests/companion_host.test.js`, `tests/x_overlay.test.js`, `tests/site_overlay.test.js`; `177/177` passing tests across `93` syntax-checked files).
+
 ## [1.5.1] - 2026-11-21
 
 ### Documentation

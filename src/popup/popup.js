@@ -15,6 +15,7 @@
  */
 
 import {
+  ANIMATED_EXPORT_PRESETS,
   AUDIO_EXPORT_FORMATS,
   DEFAULT_FILENAMES,
   DEFAULT_SETTINGS,
@@ -58,6 +59,7 @@ import {
 import { runBatchDownloads } from './batch_runner.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
+import { createPackController } from './pack_controller.js';
 
 /**
  * Resolves popup DOM element references from the active document.
@@ -112,6 +114,20 @@ export function collectPopupElements(doc) {
     tabCaptureBtn: doc.getElementById('tabCaptureBtn'),
     tabCaptureLabel: doc.getElementById('tabCaptureLabel'),
     clearBtn: doc.getElementById('clearBtn'),
+    packToggleBtn: doc.getElementById('packToggleBtn'),
+    packCountBadge: doc.getElementById('packCountBadge'),
+    packDrawer: doc.getElementById('packDrawer'),
+    packClearBtn: doc.getElementById('packClearBtn'),
+    packPresetSelect: doc.getElementById('packPresetSelect'),
+    packNameInput: doc.getElementById('packNameInput'),
+    packFitSelect: doc.getElementById('packFitSelect'),
+    packWastickersLabel: doc.getElementById('packWastickersLabel'),
+    packWastickersCheckbox: doc.getElementById('packWastickersCheckbox'),
+    packUseCompanionLabel: doc.getElementById('packUseCompanionLabel'),
+    packUseCompanionCheckbox: doc.getElementById('packUseCompanionCheckbox'),
+    packExportBtn: doc.getElementById('packExportBtn'),
+    packList: doc.getElementById('packList'),
+    packEmpty: doc.getElementById('packEmpty'),
     historyToggleBtn: doc.getElementById('historyToggleBtn'),
     historyDrawer: doc.getElementById('historyDrawer'),
     historyClearBtn: doc.getElementById('historyClearBtn'),
@@ -236,6 +252,26 @@ export function createPopupController(deps = {}) {
     sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
     translateFn,
     setStatusBanner
+  });
+  const refreshPackCardButtons = () => {
+    for (const entry of state.cardsByUrl.values()) {
+      if (!entry.packAddBtn) {
+        continue;
+      }
+      const inPack = packCtrl.hasUrl(entry.item.url);
+      entry.packAddBtn.classList.toggle('is-active', inPack);
+      entry.packAddBtn.textContent = translateFn(
+        inPack ? 'popup_action_in_pack' : 'popup_action_add_to_pack'
+      );
+    }
+  };
+  const packCtrl = createPackController({
+    doc,
+    els,
+    sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
+    translateFn,
+    setStatusBanner,
+    onPackChanged: refreshPackCardButtons
   });
   const openLightbox = (entry) => lightbox.openLightbox(entry);
   const closeLightbox = () => lightbox.closeLightbox();
@@ -974,8 +1010,10 @@ export function createPopupController(deps = {}) {
     try {
       const status = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
       state.companionAvailable = Boolean(status && status.ok && status.available);
+      packCtrl.setCompanionAvailable(Boolean(state.companionAvailable && status && status.ffmpegAvailable));
     } catch {
       state.companionAvailable = false;
+      packCtrl.setCompanionAvailable(false);
     }
     if (els.companionPageBtn) {
       els.companionPageBtn.classList.toggle('hidden', !state.companionAvailable);
@@ -985,6 +1023,46 @@ export function createPopupController(deps = {}) {
         entry.companionBtn.classList.toggle('hidden', !state.companionAvailable);
       }
       refreshAudioExtractButton(entry, cardContext);
+    }
+  }
+
+  async function triggerAnimatedExport(entry, presetId = ANIMATED_EXPORT_PRESETS.GIF) {
+    if (!entry || !entry.item || !entry.item.url) {
+      return;
+    }
+    const triggerBtn = entry.gifExportBtn;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
+    const { fitMode, useCompanion } = packCtrl.getExportOptions();
+    setStatusBanner(translateFn('popup_status_converting_animated'));
+    try {
+      const response = await chromeApi.runtime.sendMessage({
+        type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+        payload: {
+          url: entry.item.url,
+          mimeType: entry.item.mimeType || '',
+          isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
+          filename: entry.item.filename || '',
+          presetId,
+          fitMode,
+          useCompanion,
+          referer: entry.item.referer || state.activeTabUrl || '',
+          saveAs: Boolean(state.settings.promptSaveAs),
+          tabId: state.activeTabId
+        }
+      });
+      if (!response || !response.ok) {
+        setStatusBanner(localizeError(response && response.error, translateFn), true);
+        return;
+      }
+      setStatusBanner(translateFn('popup_status_download_started'));
+    } catch (err) {
+      setStatusBanner(localizeError(err && err.message, translateFn), true);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+      }
     }
   }
 
@@ -998,6 +1076,19 @@ export function createPopupController(deps = {}) {
     onExtractAudio: triggerAudioExtraction,
     onSaveLargeStream: triggerOpenStreamSaver,
     onConvertImage: triggerImageConversion,
+    onExportAnimated: triggerAnimatedExport,
+    onAddToPack: (entry) => packCtrl.addItem({
+      url: entry.item.url,
+      filename: entry.item.filename || '',
+      ext: entry.item.ext || '',
+      mimeType: entry.item.mimeType || '',
+      type: entry.item.type || '',
+      isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
+      poster: entry.item.poster || '',
+      referer: entry.item.referer || state.activeTabUrl || '',
+      pageTitle: state.activeTabTitle || ''
+    }),
+    isInPack: (url) => packCtrl.hasUrl(url),
     onOpenLightbox: (entry) => openLightbox(entry),
     isSelected: (url) => state.selectedUrls.has(url),
     onSelectionChange: (entry, checked) => {
@@ -1689,6 +1780,11 @@ export function createPopupController(deps = {}) {
       return;
     }
 
+    if (message.type === MESSAGE_TYPES.STICKER_PACK_UPDATED) {
+      packCtrl.renderPackItems(message.items || []);
+      return;
+    }
+
     if (message.type === MESSAGE_TYPES.DOWNLOAD_FINISHED) {
       if (els.historyDrawer && !els.historyDrawer.classList.contains('hidden')) {
         historyCtrl.refreshHistory();
@@ -2122,6 +2218,19 @@ export function createPopupController(deps = {}) {
       });
     }
     historyCtrl.bindHistoryEvents();
+    if (els.packToggleBtn) {
+      els.packToggleBtn.addEventListener('click', () => packCtrl.toggleDrawer());
+    }
+    if (els.packClearBtn) {
+      els.packClearBtn.addEventListener('click', () => packCtrl.clearPack());
+    }
+    if (els.packExportBtn) {
+      els.packExportBtn.addEventListener('click', () => packCtrl.exportPack());
+    }
+    if (els.packPresetSelect) {
+      els.packPresetSelect.addEventListener('change', () => packCtrl.syncPresetOptionsVisibility());
+    }
+    packCtrl.refreshPack();
 
     if (els.companionPageBtn) {
       els.companionPageBtn.addEventListener('click', () => triggerCompanionDownload(null, state.activeTabUrl));
