@@ -627,7 +627,7 @@ export function createPopupController(deps = {}) {
       return translateFn('popup_status_hls_muxing');
     }
     if (opts.isLiveRecord) {
-      const sizeLabel = formatBytes(opts.bytes || 0) || '0 KB';
+      const sizeLabel = formatBytes(opts.bytes || 0) || translateFn('popup_size_zero_kb');
       return translateFn('popup_status_live_recording', [String(done || 0), sizeLabel]);
     }
     if (total > 0) {
@@ -728,17 +728,18 @@ export function createPopupController(deps = {}) {
 
     let failed = false;
     try {
+      const effectiveUrl = entry.recoloredSvgUrl || item.url;
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
         payload: {
-          url: item.url,
-          playlistUrl: selectedPlaylistUrl || item.url,
+          url: effectiveUrl,
+          playlistUrl: selectedPlaylistUrl || effectiveUrl,
           audioUrl: selectedAudioUrl || '',
           audioOnly: Boolean(options.audioOnly),
           recordLive,
           convertTo,
           rasterSizePx,
-          svgSymbolId: item.svgSymbolId || '',
+          svgSymbolId: entry.recoloredSvgUrl ? '' : (item.svgSymbolId || ''),
           width: item.width || 0,
           height: item.height || 0,
           isStream: Boolean(item.isStream),
@@ -1031,10 +1032,25 @@ export function createPopupController(deps = {}) {
       return;
     }
     const triggerBtn = entry.gifExportBtn;
-    if (triggerBtn) {
-      triggerBtn.disabled = true;
+    if (entry.activeAnimatedRequestId) {
+      const cancelId = entry.activeAnimatedRequestId;
+      chromeApi.runtime.sendMessage({
+        type: entry.activeAnimatedUseCompanion
+          ? MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD
+          : MESSAGE_TYPES.CANCEL_DOWNLOAD,
+        requestId: cancelId,
+        url: entry.item.url
+      }).catch(() => {});
+      return;
     }
+    const requestId = `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const { fitMode, useCompanion } = packCtrl.getExportOptions();
+    entry.activeAnimatedRequestId = requestId;
+    entry.activeAnimatedUseCompanion = Boolean(useCompanion);
+    const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.textContent = translateFn('popup_action_cancel');
+    }
     setStatusBanner(translateFn('popup_status_converting_animated'));
     try {
       const response = await chromeApi.runtime.sendMessage({
@@ -1049,7 +1065,8 @@ export function createPopupController(deps = {}) {
           useCompanion,
           referer: entry.item.referer || state.activeTabUrl || '',
           saveAs: Boolean(state.settings.promptSaveAs),
-          tabId: state.activeTabId
+          tabId: state.activeTabId,
+          requestId
         }
       });
       if (!response || !response.ok) {
@@ -1060,8 +1077,10 @@ export function createPopupController(deps = {}) {
     } catch (err) {
       setStatusBanner(localizeError(err && err.message, translateFn), true);
     } finally {
-      if (triggerBtn) {
-        triggerBtn.disabled = false;
+      entry.activeAnimatedRequestId = '';
+      entry.activeAnimatedUseCompanion = false;
+      if (triggerBtn && prevLabel) {
+        triggerBtn.textContent = prevLabel;
       }
     }
   }
@@ -1611,7 +1630,7 @@ export function createPopupController(deps = {}) {
    */
   function formatTabCaptureStatus(doneSec, bytes) {
     const durationText = formatDuration(doneSec) || '0:00';
-    const sizeText = formatBytes(bytes) || '0 KB';
+    const sizeText = formatBytes(bytes) || translateFn('popup_size_zero_kb');
     return translateFn('popup_status_tab_capture_active', [durationText, sizeText]);
   }
 
@@ -1890,6 +1909,33 @@ export function createPopupController(deps = {}) {
         closeLightbox();
         return;
       }
+      if (els.packDrawer && !els.packDrawer.classList.contains('hidden')) {
+        els.packDrawer.classList.add('hidden');
+        if (els.packToggleBtn) {
+          els.packToggleBtn.setAttribute('aria-expanded', 'false');
+          els.packToggleBtn.classList.remove('is-active');
+        }
+        return;
+      }
+      if (els.historyDrawer && !els.historyDrawer.classList.contains('hidden')) {
+        els.historyDrawer.classList.add('hidden');
+        if (els.historyToggleBtn) {
+          els.historyToggleBtn.setAttribute('aria-expanded', 'false');
+          els.historyToggleBtn.classList.remove('is-active');
+        }
+        if (typeof historyCtrl.resetClearConfirm === 'function') {
+          historyCtrl.resetClearConfirm();
+        }
+        return;
+      }
+      if (state.pendingClearConfirm) {
+        state.pendingClearConfirm = false;
+        if (els.clearBtn) {
+          els.clearBtn.classList.remove('is-active');
+        }
+        setStatusBanner('');
+        return;
+      }
       let hadActivePreview = false;
       for (const entry of state.cardsByUrl.values()) {
         if (entry.previewBox && !entry.previewBox.classList.contains('hidden')) {
@@ -1997,7 +2043,7 @@ export function createPopupController(deps = {}) {
       });
     }
 
-    lightbox.bindLightboxEvents((entry) => triggerDownload(entry, entry.item.url, ''));
+    lightbox.bindLightboxEvents((entry) => triggerDownload(entry, entry.recoloredSvgUrl || entry.item.url, ''));
 
     if (els.searchInput) {
       els.searchInput.addEventListener('input', () => {
@@ -2064,6 +2110,14 @@ export function createPopupController(deps = {}) {
       if (typeof state.activeTabId !== 'number') {
         return;
       }
+      if (!state.pendingClearConfirm) {
+        state.pendingClearConfirm = true;
+        els.clearBtn.classList.add('is-active');
+        setStatusBanner(translateFn('popup_status_confirm_clear'));
+        return;
+      }
+      state.pendingClearConfirm = false;
+      els.clearBtn.classList.remove('is-active');
       try {
         const response = await chromeApi.runtime.sendMessage({
           type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,

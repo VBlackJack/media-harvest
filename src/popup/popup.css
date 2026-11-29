@@ -47,7 +47,7 @@ body {
   font-size: 13px;
 }
 
-@media (min-width: 440px) {
+@media (min-width: 440px), (min-height: 600px) {
   body {
     width: 100%;
     height: 100vh;
@@ -104,8 +104,9 @@ input:focus-visible {
 .topbar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .action-chip {
@@ -630,6 +631,7 @@ input:focus-visible {
 
 .image-filters-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 0 12px 6px;
 }
@@ -639,8 +641,8 @@ input:focus-visible {
 }
 
 .image-filters-bar .sort-select {
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 84px;
+  min-width: 80px;
   font-size: 11px;
 }
 
@@ -904,7 +906,7 @@ input:focus-visible {
   height: 15px;
   padding: 0 3px;
   border-radius: 999px;
-  background: var(--accent, #0369a1);
+  background: var(--accent-strong, #0369a1);
   color: #ffffff;
   font-size: 10px;
   font-weight: 700;

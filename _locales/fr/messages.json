@@ -1376,8 +1376,8 @@
     "description": "Case à cocher pour exporter le pack WhatsApp directement au format .wastickers importable."
   },
   "popup_pack_companion_label": {
-    "message": "Utiliser ffmpeg (HQ)",
-    "description": "Case à cocher pour privilégier le companion ffmpeg local pour un encodage haute qualité."
+    "message": "Utiliser ffmpeg pour exports simples (HQ)",
+    "description": "Case à cocher pour privilégier le companion ffmpeg local lors des exports animés simples."
   },
   "popup_pack_trim_start": {
     "message": "Début (s)",
@@ -1394,5 +1394,45 @@
   "popup_pack_trim_duration_title": {
     "message": "Durée de l'extrait en secondes (plafonnée par le preset)",
     "description": "Infobulle du champ de durée d'extrait."
+  },
+  "popup_lightbox_bg_group": {
+    "message": "Arrière-plan de l'aperçu",
+    "description": "Libellé de groupe accessible pour les boutons de fond de la visionneuse."
+  },
+  "popup_unit_kbps": {
+    "message": "$VALUE$ kb/s",
+    "description": "Affichage du débit en kilobits par seconde.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "2500"
+      }
+    }
+  },
+  "popup_size_zero_kb": {
+    "message": "0 Ko",
+    "description": "Libellé de taille par défaut pour zéro octet."
+  },
+  "options_companion_ok": {
+    "message": "OK",
+    "description": "Libellé de secours quand le companion répond sans numéro de version."
+  },
+  "options_resize_px_value": {
+    "message": "$SIZE$ px",
+    "description": "Libellé d'une largeur maximale en pixels dans les options.",
+    "placeholders": {
+      "size": {
+        "content": "$1",
+        "example": "1024"
+      }
+    }
+  },
+  "popup_confirm_clear_action": {
+    "message": "Confirmer",
+    "description": "Libellé de deuxième clic pour confirmer un vidage."
+  },
+  "popup_status_confirm_clear": {
+    "message": "Cliquer à nouveau pour confirmer le vidage.",
+    "description": "Message affiché au premier clic sur un bouton de vidage."
   }
 }

@@ -153,10 +153,16 @@ export function createPackController({
         startInput.className = 'pack-trim-input';
         startInput.placeholder = translateFn('popup_pack_trim_start');
         startInput.title = translateFn('popup_pack_trim_start_title');
+        startInput.setAttribute('aria-label', translateFn('popup_pack_trim_start_title'));
         startInput.value = item.startSec > 0 ? String(item.startSec) : '';
         startInput.addEventListener('change', () => {
           const val = Number(startInput.value);
           item.startSec = Number.isFinite(val) && val > 0 ? val : 0;
+          sendMessage({
+            type: MESSAGE_TYPES.UPDATE_STICKER_PACK_ITEM,
+            url: item.url,
+            patch: { startSec: item.startSec }
+          }).catch(() => {});
         });
 
         const durInput = doc.createElement('input');
@@ -167,10 +173,16 @@ export function createPackController({
         durInput.className = 'pack-trim-input';
         durInput.placeholder = translateFn('popup_pack_trim_duration');
         durInput.title = translateFn('popup_pack_trim_duration_title');
+        durInput.setAttribute('aria-label', translateFn('popup_pack_trim_duration_title'));
         durInput.value = item.durationSec > 0 ? String(item.durationSec) : '';
         durInput.addEventListener('change', () => {
           const val = Number(durInput.value);
           item.durationSec = Number.isFinite(val) && val > 0 ? val : 0;
+          sendMessage({
+            type: MESSAGE_TYPES.UPDATE_STICKER_PACK_ITEM,
+            url: item.url,
+            patch: { durationSec: item.durationSec }
+          }).catch(() => {});
         });
 
         trimRow.appendChild(startInput);
@@ -233,7 +245,31 @@ export function createPackController({
     }
   }
 
+  let pendingClearConfirm = false;
+  let activeExportRequestId = '';
+
+  function resetClearConfirm() {
+    pendingClearConfirm = false;
+    if (els.packClearBtn) {
+      els.packClearBtn.textContent = translateFn('popup_pack_clear');
+      els.packClearBtn.classList.remove('btn-danger');
+    }
+  }
+
   async function clearPack() {
+    if (packItems.length === 0) {
+      return;
+    }
+    if (!pendingClearConfirm) {
+      pendingClearConfirm = true;
+      if (els.packClearBtn) {
+        els.packClearBtn.textContent = translateFn('popup_confirm_clear_action');
+        els.packClearBtn.classList.add('btn-danger');
+      }
+      setStatusBanner(translateFn('popup_status_confirm_clear'));
+      return;
+    }
+    resetClearConfirm();
     try {
       const response = await sendMessage({ type: MESSAGE_TYPES.CLEAR_STICKER_PACK });
       if (response && response.ok) {
@@ -245,6 +281,13 @@ export function createPackController({
   }
 
   async function exportPack() {
+    if (exporting && activeExportRequestId) {
+      sendMessage({
+        type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
+        requestId: activeExportRequestId
+      }).catch(() => {});
+      return;
+    }
     if (exporting || packItems.length === 0) {
       return;
     }
@@ -256,8 +299,15 @@ export function createPackController({
       : '';
     const exportWastickers = presetId === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
       && Boolean(els.packWastickersCheckbox && els.packWastickersCheckbox.checked);
+    const requestId = `pack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     exporting = true;
+    activeExportRequestId = requestId;
+    const prevExportLabel = els.packExportBtn ? els.packExportBtn.textContent : '';
     updateBadge();
+    if (els.packExportBtn) {
+      els.packExportBtn.disabled = false;
+      els.packExportBtn.textContent = translateFn('popup_action_cancel');
+    }
     setStatusBanner(translateFn('popup_pack_status_exporting'));
     try {
       const response = await sendMessage({
@@ -267,7 +317,8 @@ export function createPackController({
           presetId,
           fitMode,
           packName,
-          exportWastickers
+          exportWastickers,
+          requestId
         }
       });
       if (!response || !response.ok) {
@@ -279,6 +330,10 @@ export function createPackController({
       setStatusBanner(localizeError(err && err.message, translateFn), true);
     } finally {
       exporting = false;
+      activeExportRequestId = '';
+      if (els.packExportBtn && prevExportLabel) {
+        els.packExportBtn.textContent = prevExportLabel;
+      }
       updateBadge();
     }
   }
@@ -293,6 +348,8 @@ export function createPackController({
     els.packToggleBtn.classList.toggle('is-active', willOpen);
     if (willOpen) {
       await refreshPack();
+    } else {
+      resetClearConfirm();
     }
   }
 

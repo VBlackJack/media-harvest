@@ -125,7 +125,8 @@ input:focus-visible {
 }
 
 .field select,
-.field input[type="number"] {
+.field input[type="number"],
+.field input[type="text"] {
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: 6px;

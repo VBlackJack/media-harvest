@@ -206,11 +206,21 @@ export function createOptionsController(deps = {}) {
    * Hides the inline reset confirmation prompt.
    */
   function hideResetConfirm() {
+    const focusWasInBar = Boolean(
+      els.resetConfirmBar
+      && doc
+      && doc.activeElement
+      && typeof els.resetConfirmBar.contains === 'function'
+      && els.resetConfirmBar.contains(doc.activeElement)
+    );
     if (els.resetConfirmBar) {
       els.resetConfirmBar.classList.add('hidden');
     }
     if (els.resetBtn) {
       els.resetBtn.disabled = false;
+      if (focusWasInBar && typeof els.resetBtn.focus === 'function') {
+        els.resetBtn.focus();
+      }
     }
   }
 
@@ -224,6 +234,10 @@ export function createOptionsController(deps = {}) {
     els.resetConfirmBar.classList.remove('hidden');
     if (els.resetBtn) {
       els.resetBtn.disabled = true;
+    }
+    const nextFocus = els.resetCancelBtn || els.resetConfirmBtn;
+    if (nextFocus && typeof nextFocus.focus === 'function') {
+      nextFocus.focus();
     }
     return Promise.resolve();
   }
@@ -320,7 +334,7 @@ export function createOptionsController(deps = {}) {
       const available = Boolean(res && res.ok && res.available);
       els.companionStatus.classList.toggle('is-connected', available);
       if (available) {
-        const version = res.ytDlpVersion || 'ok';
+        const version = res.ytDlpVersion || translateFn('options_companion_ok');
         els.companionStatus.textContent = translateFn('options_companion_connected', [version]);
       } else {
         els.companionStatus.textContent = translateFn('options_companion_not_connected');
@@ -396,6 +410,13 @@ export function createOptionsController(deps = {}) {
     }
     if (doc && typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', handleGlobalKeyDown);
+    }
+    if (els.maxImageResizePx && els.maxImageResizePx.options) {
+      for (const opt of els.maxImageResizePx.options) {
+        if (opt && opt.value && opt.value !== '0') {
+          opt.textContent = translateFn('options_resize_px_value', [opt.value]);
+        }
+      }
     }
     updateCompanionSnippet();
     try {

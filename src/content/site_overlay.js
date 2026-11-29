@@ -312,7 +312,7 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = SITE_OVERLAY_CONFIG.BUTTON_CLASS;
-      btn.setAttribute('aria-label', msg('site_btn_aria_download'));
+      btn.title = msg('site_btn_aria_download');
       const labelEl = document.createElement('span');
       labelEl.textContent = msg('x_btn_download');
       btn.append(createDownloadIcon(), labelEl);
@@ -478,6 +478,9 @@
     isEnabled = false;
     clearTimeout(debounceTimer);
     observer.disconnect();
+    if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
+      OVERLAY_COMMON.closeAllMenus();
+    }
     for (const btn of document.querySelectorAll(`.${SITE_OVERLAY_CONFIG.BUTTON_CLASS}`)) {
       btn.remove();
     }

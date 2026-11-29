@@ -1376,8 +1376,8 @@
     "description": "Checkbox label to package WhatsApp stickers directly as an importable .wastickers archive."
   },
   "popup_pack_companion_label": {
-    "message": "Use ffmpeg companion (HQ)",
-    "description": "Checkbox label to prefer local ffmpeg companion for higher quality GIF/sticker encoding."
+    "message": "Use ffmpeg companion for single exports (HQ)",
+    "description": "Checkbox label to prefer local ffmpeg companion for single-item animated GIF/sticker encoding."
   },
   "popup_pack_trim_start": {
     "message": "Start (s)",
@@ -1394,5 +1394,45 @@
   "popup_pack_trim_duration_title": {
     "message": "Clip duration in seconds (clamped to preset max)",
     "description": "Tooltip for the clip duration input."
+  },
+  "popup_lightbox_bg_group": {
+    "message": "Preview background",
+    "description": "Accessible group label for Lightbox background toggle buttons."
+  },
+  "popup_unit_kbps": {
+    "message": "$VALUE$ kbps",
+    "description": "Bitrate readout in kilobits per second.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "2500"
+      }
+    }
+  },
+  "popup_size_zero_kb": {
+    "message": "0 KB",
+    "description": "Fallback zero-byte size label."
+  },
+  "options_companion_ok": {
+    "message": "OK",
+    "description": "Fallback connected status label when companion version string is omitted."
+  },
+  "options_resize_px_value": {
+    "message": "$SIZE$ px",
+    "description": "Pixel dimension option label in Options.",
+    "placeholders": {
+      "size": {
+        "content": "$1",
+        "example": "1024"
+      }
+    }
+  },
+  "popup_confirm_clear_action": {
+    "message": "Confirm clear",
+    "description": "Second-click confirmation label on destructive clear buttons."
+  },
+  "popup_status_confirm_clear": {
+    "message": "Click again to confirm clearing.",
+    "description": "Status prompt shown on the first click of a destructive clear button."
   }
 }

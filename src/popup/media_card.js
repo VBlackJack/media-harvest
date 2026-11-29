@@ -537,7 +537,7 @@ export function applyStreamMetadata(entry, meta, context = {}) {
       const option = doc.createElement('option');
       option.value = variant.url;
       const bitrateKbps = variant.bandwidth
-        ? `${Math.round(variant.bandwidth / UNIT_CONVERSIONS.BITS_PER_KB)} kbps`
+        ? translate('popup_unit_kbps', [String(Math.round(variant.bandwidth / UNIT_CONVERSIONS.BITS_PER_KB))])
         : '';
       const estSize = variant.estimatedBytes ? `(~${formatBytes(variant.estimatedBytes)})` : '';
       option.textContent = [variant.resolution, bitrateKbps, estSize].filter(Boolean).join(' ')

@@ -27,8 +27,10 @@
       --border: #e2e8f0;
       --text: #0f172a;
       --muted: #475569;
-      --accent: #0284c7;
-      --accent-hover: #0369a1;
+      --accent: #0369a1;
+      --accent-hover: #075985;
+      --btn-primary-bg: #0369a1;
+      --btn-primary-hover: #075985;
       --danger: #dc2626;
       --success: #0f766e;
     }
@@ -41,6 +43,10 @@
         --muted: #94a3b8;
         --accent: #38bdf8;
         --accent-hover: #0ea5e9;
+        --btn-primary-bg: #0369a1;
+        --btn-primary-hover: #0284c7;
+        --danger: #f87171;
+        --success: #34d399;
       }
     }
     * { box-sizing: border-box; }
@@ -97,16 +103,20 @@
       font-size: 14px;
       cursor: pointer;
     }
+    .btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     .btn:disabled {
       opacity: 0.55;
       cursor: not-allowed;
     }
     .btn-primary {
-      background: var(--accent);
+      background: var(--btn-primary-bg);
       color: #ffffff;
     }
     .btn-primary:hover:not(:disabled) {
-      background: var(--accent-hover);
+      background: var(--btn-primary-hover);
     }
     .btn-secondary {
       background: transparent;
@@ -154,7 +164,7 @@
       <button id="startBtn" class="btn btn-primary" type="button" data-i18n="saver_action_pick_file"></button>
       <button id="cancelBtn" class="btn btn-secondary hidden" type="button" data-i18n="saver_action_cancel"></button>
     </div>
-    <div class="progress-track">
+    <div id="progressTrack" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
       <div id="progressBar" class="progress-fill"></div>
     </div>
     <p id="statusText" class="status-text" aria-live="polite" data-i18n="saver_status_ready"></p>

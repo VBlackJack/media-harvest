@@ -154,6 +154,16 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     }
   }
 
+  let pendingClearConfirm = false;
+
+  function resetClearConfirm() {
+    pendingClearConfirm = false;
+    if (els.historyClearBtn) {
+      els.historyClearBtn.textContent = translateFn('popup_history_clear');
+      els.historyClearBtn.classList.remove('btn-danger');
+    }
+  }
+
   /**
    * Binds drawer toggle and clear button events.
    */
@@ -162,19 +172,32 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
       els.historyToggleBtn.addEventListener('click', async () => {
         const isHidden = els.historyDrawer.classList.toggle('hidden');
         els.historyToggleBtn.setAttribute('aria-expanded', String(!isHidden));
-        if (!isHidden) {
+        els.historyToggleBtn.classList.toggle('is-active', !isHidden);
+        if (isHidden) {
+          resetClearConfirm();
+        } else {
           await refreshHistory();
         }
       });
     }
     if (els.historyClearBtn) {
       els.historyClearBtn.addEventListener('click', async () => {
-        try {
-          await sendMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
-        } catch {
-          // Ignore clear failure
+        if (!pendingClearConfirm) {
+          pendingClearConfirm = true;
+          els.historyClearBtn.textContent = translateFn('popup_confirm_clear_action');
+          els.historyClearBtn.classList.add('btn-danger');
+          return;
         }
-        renderHistoryEntries([]);
+        resetClearConfirm();
+        try {
+          const res = await sendMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+          if (res && res.ok === false) {
+            return;
+          }
+          renderHistoryEntries([]);
+        } catch {
+          // Keep existing entries visible on failure
+        }
       });
     }
   }
@@ -182,6 +205,7 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
   return {
     renderHistoryEntries,
     refreshHistory,
-    bindHistoryEvents
+    bindHistoryEvents,
+    resetClearConfirm
   };
 }

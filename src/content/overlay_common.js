@@ -181,6 +181,10 @@
       toggleBtn.setAttribute('aria-expanded', String(isOpen));
       if (isOpen && willOpen) {
         openMenus.add(entry);
+        const items = getMenuItems();
+        if (items[0] && typeof items[0].focus === 'function') {
+          items[0].focus();
+        }
       } else {
         openMenus.delete(entry);
       }

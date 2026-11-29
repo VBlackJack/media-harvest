@@ -376,6 +376,9 @@
     clearTimeout(debounceTimer);
     debounceTimer = null;
     observer.disconnect();
+    if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
+      OVERLAY_COMMON.closeAllMenus();
+    }
     for (const btn of document.querySelectorAll(`.${OVERLAY_CONFIG.BUTTON_CLASS}`)) {
       btn.remove();
     }
@@ -426,7 +429,13 @@
       }
       settingsResolvedFromChange = true;
       const nextSettings = changes[OVERLAY_CONFIG.SETTINGS_KEY].newValue;
-      if (nextSettings && nextSettings.enableXOverlay === false) {
+      const currentHost = typeof window !== 'undefined' && window.location ? window.location.hostname : '';
+      const hostExcluded = Boolean(
+        OVERLAY_COMMON &&
+        typeof OVERLAY_COMMON.isHostDisabledInSettings === 'function' &&
+        OVERLAY_COMMON.isHostDisabledInSettings(currentHost, nextSettings)
+      );
+      if ((nextSettings && nextSettings.enableXOverlay === false) || hostExcluded) {
         disableOverlay();
       } else {
         enableOverlay();
