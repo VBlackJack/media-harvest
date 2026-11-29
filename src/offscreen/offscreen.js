@@ -1766,6 +1766,7 @@ async function convertAnimatedMediaBlob(payload) {
     : ANIMATED_FIT_MODES.CONTAIN;
 
   try {
+    const onProgress = (done, total) => notifyProgress(requestId, targetUrl, done, total);
     let result;
     if (isDataImg) {
       const sourceBlob = imageDataUrlToBlob(targetUrl);
@@ -1774,7 +1775,8 @@ async function convertAnimatedMediaBlob(payload) {
         fitMode,
         startSec: payload.startSec,
         durationSec: payload.durationSec,
-        cancelSignal: buildController.signal
+        cancelSignal: buildController.signal,
+        onProgress
       });
     } else if (isStreamTargetUrl(targetUrl, Boolean(payload.isStream), payload.mimeType || '')) {
       const sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, requestId, buildController.signal);
@@ -1783,7 +1785,8 @@ async function convertAnimatedMediaBlob(payload) {
         fitMode,
         startSec: payload.startSec,
         durationSec: payload.durationSec,
-        cancelSignal: buildController.signal
+        cancelSignal: buildController.signal,
+        onProgress
       });
     } else {
       result = await convertUrlToAnimatedBlob({
@@ -1794,7 +1797,8 @@ async function convertAnimatedMediaBlob(payload) {
         startSec: payload.startSec,
         durationSec: payload.durationSec,
         cancelSignal: buildController.signal,
-        byteTracker
+        byteTracker,
+        onProgress
       });
     }
 

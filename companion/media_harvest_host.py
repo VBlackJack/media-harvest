@@ -247,7 +247,11 @@ def build_ffmpeg_animated_command(
             f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
         )
     )
-    vf = f'fps={target_fps},{scale_filter}'
+    vf = (
+        f'fps={target_fps},{scale_filter},'
+        'split[s0][s1];[s0]palettegen=stats_mode=diff:reserve_transparent=on[p];'
+        '[s1][p]paletteuse=dither=bayer:bayer_scale=3'
+    )
     return [
         ffmpeg_bin, '-y', *seek_args, '-t', dur_str, '-i', str(input_path),
         '-vf', vf, '-f', 'apng', '-plays', '0', '-an', str(output_path),

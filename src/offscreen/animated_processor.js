@@ -24,6 +24,7 @@ import {
 import {
   assembleAnimatedWebp,
   assembleApng,
+  assembleIndexedApng,
   encodeGif
 } from '../shared/animated_encoders.js';
 import { CANCEL_REASON, fetchWithManagedTimeout } from '../shared/fetch_utils.js';
@@ -590,7 +591,18 @@ async function encodeFramesForPreset(frames, width, height, spec, quality, cance
     return assembleAnimatedWebp(webpFrames, width, height, { loopCount: 0 });
   }
 
-  // Signal Sticker (APNG)
+  // Signal Sticker (APNG) - prefer compact 8-bit indexed APNG to reliably fit <= 300 KB
+  if (typeof CompressionStream === 'function') {
+    const rgbaFrames = frames.map(({ canvas, delayMs }) => {
+      throwIfAborted(cancelSignal);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      return {
+        rgba: ctx.getImageData(0, 0, width, height).data,
+        delayMs
+      };
+    });
+    return assembleIndexedApng(rgbaFrames, width, height, { loopCount: 0 });
+  }
   const pngFrames = [];
   for (const { canvas, delayMs } of frames) {
     throwIfAborted(cancelSignal);
@@ -604,11 +616,79 @@ async function encodeFramesForPreset(frames, width, height, spec, quality, cance
 }
 
 /**
+ * Downsamples an already-decoded frame list to a lower target FPS in memory by merging frame delays.
+ * @param {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }} baseDecoded
+ * @param {number} targetFps
+ * @returns {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }}
+ */
+function subsampleDecodedFrames(baseDecoded, targetFps) {
+  if (!baseDecoded || baseDecoded.frames.length <= 1) {
+    return baseDecoded;
+  }
+  const minStepMs = Math.max(20, Math.round(1000 / Math.max(1, targetFps)));
+  const sampled = [];
+  let accumDelayMs = 0;
+  for (let i = 0; i < baseDecoded.frames.length; i += 1) {
+    const frame = baseDecoded.frames[i];
+    if (sampled.length === 0) {
+      sampled.push({ canvas: frame.canvas, delayMs: frame.delayMs });
+      accumDelayMs = 0;
+      continue;
+    }
+    accumDelayMs += frame.delayMs;
+    if (accumDelayMs >= minStepMs || i === baseDecoded.frames.length - 1) {
+      sampled[sampled.length - 1] = {
+        canvas: sampled[sampled.length - 1].canvas,
+        delayMs: sampled[sampled.length - 1].delayMs + (accumDelayMs - frame.delayMs)
+      };
+      sampled.push({ canvas: frame.canvas, delayMs: frame.delayMs });
+      accumDelayMs = 0;
+    }
+  }
+  return {
+    frames: sampled,
+    width: baseDecoded.width,
+    height: baseDecoded.height,
+    durationSec: baseDecoded.durationSec
+  };
+}
+
+/**
+ * Downscales an already-decoded frame list onto a smaller canvas in memory without re-decoding media.
+ * @param {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }} decoded
+ * @param {number} scaleFactor
+ * @returns {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }}
+ */
+function downscaleDecodedFrames(decoded, scaleFactor) {
+  if (!decoded || scaleFactor >= 0.999) {
+    return decoded;
+  }
+  const targetW = Math.max(MIN_CANVAS_PX, Math.round(decoded.width * scaleFactor));
+  const targetH = Math.max(MIN_CANVAS_PX, Math.round(decoded.height * scaleFactor));
+  if (targetW === decoded.width && targetH === decoded.height) {
+    return decoded;
+  }
+  const scaledFrames = decoded.frames.map(({ canvas, delayMs }) => {
+    const out = createCanvas(targetW, targetH);
+    const ctx = out.getContext('2d', { willReadFrequently: true });
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.drawImage(canvas, 0, 0, decoded.width, decoded.height, 0, 0, targetW, targetH);
+    return { canvas: out, delayMs };
+  });
+  return {
+    frames: scaledFrames,
+    width: targetW,
+    height: targetH,
+    durationSec: decoded.durationSec
+  };
+}
+
+/**
  * Converts a media Blob (video, GIF, or image) into an animated GIF, WhatsApp WebP sticker, or Signal APNG sticker.
- * Automatically steps down quality, FPS, and scale (when allowed) to fit the preset byte ceiling.
+ * Decodes source frames once at full resolution/max FPS, then steps down scale, FPS, and quality in memory.
  * @param {Blob} sourceBlob
  * @param {string} presetId
- * @param {{ mimeType?: string, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal }} [options={}]
+ * @param {{ mimeType?: string, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal, onProgress?: (done: number, total: number) => void }} [options={}]
  * @returns {Promise<{ blob: Blob, bytes: Uint8Array, ext: string, mimeType: string, width: number, height: number, frameCount: number, durationSec: number, underLimit: boolean, presetId: string }>}
  */
 export async function convertSourceBlobToAnimated(sourceBlob, presetId, options = {}) {
@@ -616,41 +696,50 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
   const mimeType = (options.mimeType || sourceBlob.type || '').toLowerCase();
   const isVideo = mimeType.startsWith('video/');
   const isAnimatedImage = mimeType === 'image/gif' || mimeType === 'image/webp' || mimeType === 'image/apng';
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+
+  throwIfAborted(options.cancelSignal);
+  let treatedAsStatic = !isVideo && !isAnimatedImage;
+  let baseDecoded = null;
+  if (isVideo) {
+    baseDecoded = await decodeVideoFrames(sourceBlob, spec, {
+      fps: spec.fpsLadder[0],
+      scaleFactor: spec.scaleLadder[0],
+      fitMode: options.fitMode,
+      startSec: options.startSec,
+      durationSec: options.durationSec,
+      cancelSignal: options.cancelSignal
+    });
+  } else if (isAnimatedImage) {
+    baseDecoded = await decodeAnimatedImageFrames(
+      sourceBlob,
+      mimeType,
+      spec,
+      spec.fpsLadder[0],
+      spec.scaleLadder[0],
+      options.fitMode,
+      options.cancelSignal
+    );
+    if (!baseDecoded) {
+      treatedAsStatic = true;
+      baseDecoded = await decodeStaticImageFrame(sourceBlob, spec, spec.scaleLadder[0], options.fitMode, options.cancelSignal);
+    }
+  } else {
+    baseDecoded = await decodeStaticImageFrame(sourceBlob, spec, spec.scaleLadder[0], options.fitMode, options.cancelSignal);
+  }
 
   let bestResult = null;
-  let treatedAsStatic = !isVideo && !isAnimatedImage;
+  const fpsCandidates = treatedAsStatic ? [spec.fpsLadder[0]] : spec.fpsLadder;
+  const totalSteps = spec.scaleLadder.length * fpsCandidates.length * spec.qualityLadder.length;
+  let completedSteps = 0;
 
   for (const scaleFactor of spec.scaleLadder) {
-    const fpsCandidates = treatedAsStatic ? [spec.fpsLadder[0]] : spec.fpsLadder;
+    const scaledBase = downscaleDecodedFrames(baseDecoded, scaleFactor / spec.scaleLadder[0]);
     for (const fps of fpsCandidates) {
       throwIfAborted(options.cancelSignal);
-      let decoded = null;
-      if (isVideo) {
-        decoded = await decodeVideoFrames(sourceBlob, spec, {
-          fps,
-          scaleFactor,
-          fitMode: options.fitMode,
-          startSec: options.startSec,
-          durationSec: options.durationSec,
-          cancelSignal: options.cancelSignal
-        });
-      } else if (isAnimatedImage && !treatedAsStatic) {
-        decoded = await decodeAnimatedImageFrames(
-          sourceBlob,
-          mimeType,
-          spec,
-          fps,
-          scaleFactor,
-          options.fitMode,
-          options.cancelSignal
-        );
-        if (!decoded) {
-          treatedAsStatic = true;
-          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode, options.cancelSignal);
-        }
-      } else {
-        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode, options.cancelSignal);
-      }
+      const decoded = fps < spec.fpsLadder[0]
+        ? subsampleDecodedFrames(scaledBase, fps)
+        : scaledBase;
 
       for (const quality of spec.qualityLadder) {
         throwIfAborted(options.cancelSignal);
@@ -662,6 +751,10 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
           quality,
           options.cancelSignal
         );
+        completedSteps += 1;
+        if (onProgress) {
+          onProgress(completedSteps, totalSteps);
+        }
         const candidate = {
           blob: new Blob([bytes], { type: spec.mimeType }),
           bytes,
@@ -680,9 +773,6 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
         if (candidate.underLimit) {
           return candidate;
         }
-      }
-      if (treatedAsStatic) {
-        break;
       }
     }
   }
@@ -744,7 +834,8 @@ export async function convertUrlToAnimatedBlob(options) {
     fitMode: options.fitMode,
     startSec: options.startSec,
     durationSec: options.durationSec,
-    cancelSignal: options.cancelSignal
+    cancelSignal: options.cancelSignal,
+    onProgress: options.onProgress
   });
   return { ...result, sourceBlob };
 }

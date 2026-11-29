@@ -23,6 +23,7 @@ import {
 import {
   assembleAnimatedWebp,
   assembleApng,
+  assembleIndexedApng,
   buildAdaptiveGifPalette,
   computeCrc32,
   encodeGif
@@ -220,4 +221,37 @@ test('buildAdaptiveGifPalette extracts dominant colors via median-cut quantizati
   const { palette, colorCount } = buildAdaptiveGifPalette([{ rgba }], 16);
   assert.equal(palette.length, 256 * 3);
   assert.ok(colorCount >= 2);
+});
+
+test('assembleIndexedApng builds compact 8-bit indexed APNG with PLTE, tRNS, acTL, fcTL, IDAT, and fdAT', async () => {
+  const frame1 = new Uint8Array(4 * 4 * 4);
+  const frame2 = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < 16; i += 1) {
+    frame1[i * 4] = i < 8 ? 220 : 0;
+    frame1[i * 4 + 1] = i < 8 ? 50 : 0;
+    frame1[i * 4 + 2] = i < 8 ? 30 : 0;
+    frame1[i * 4 + 3] = i < 8 ? 255 : 0;
+    frame2[i * 4] = 30;
+    frame2[i * 4 + 1] = 180;
+    frame2[i * 4 + 2] = 240;
+    frame2[i * 4 + 3] = 255;
+  }
+  const apng = await assembleIndexedApng(
+    [{ rgba: frame1, delayMs: 100 }, { rgba: frame2, delayMs: 100 }],
+    4,
+    4,
+    { loopCount: 0 }
+  );
+  assert.equal(apng[0], 0x89);
+  assert.equal(apng[1], 0x50);
+  const view = new DataView(apng.buffer, apng.byteOffset, apng.byteLength);
+  const chunkTypes = [];
+  let offset = 8;
+  while (offset + 12 <= apng.length) {
+    const len = view.getUint32(offset, false);
+    const type = String.fromCharCode(apng[offset + 4], apng[offset + 5], apng[offset + 6], apng[offset + 7]);
+    chunkTypes.push(type);
+    offset += 12 + len;
+  }
+  assert.deepEqual(chunkTypes, ['IHDR', 'PLTE', 'tRNS', 'acTL', 'fcTL', 'IDAT', 'fcTL', 'fdAT', 'IEND']);
 });

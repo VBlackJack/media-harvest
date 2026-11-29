@@ -352,9 +352,9 @@ export const ANIMATED_PRESET_SPECS = Object.freeze({
     maxDurationSec: 3,
     maxBytes: 300 * 1024,
     defaultFps: 12,
-    fpsLadder: Object.freeze([12, 10, 8, 6, 4]),
+    fpsLadder: Object.freeze([12, 8, 6, 4]),
     qualityLadder: Object.freeze([1]),
-    scaleLadder: Object.freeze([1, 0.75, 0.5625, 0.42])
+    scaleLadder: Object.freeze([1, 0.75, 0.5625, 0.42, 0.32])
   })
 });
 
