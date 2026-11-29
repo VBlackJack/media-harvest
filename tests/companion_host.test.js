@@ -94,6 +94,18 @@ mod.write_native_message({'ok': True, 'hostVersion': mod.HOST_VERSION}, buf)
 buf.seek(0)
 decoded = mod.read_native_message(buf)
 assert decoded == {'ok': True, 'hostVersion': mod.HOST_VERSION}
+
+ff_gif = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.gif', 'gif')
+assert 'palettegen=stats_mode=diff' in ' '.join(ff_gif)
+ff_wa = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.webp', 'whatsapp_sticker', fps=12, quality=55)
+assert 'libwebp' in ff_wa and '512:512' in ' '.join(ff_wa) and '55' in ff_wa
+ff_sig = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.png', 'signal_sticker', fps=10, inner_size=480)
+assert 'apng' in ff_sig and '-t' in ff_sig and '3' in ff_sig and '480:480' in ' '.join(ff_sig)
+try:
+    mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.bin', 'bad_preset')
+    raise AssertionError('Expected ValueError')
+except ValueError as exc:
+    assert str(exc) == 'INVALID_PRESET'
 print('PY_COMPANION_OK')
 `;
 

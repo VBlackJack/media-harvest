@@ -25,11 +25,12 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlparse
 
-HOST_VERSION = '1.1.0'
+HOST_VERSION = '1.2.0'
 HOST_NAME = 'com.mediaharvest.companion'
 MAX_MESSAGE_BYTES = 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 600
@@ -41,6 +42,32 @@ DEFAULT_TITLE_MAX_BYTES = 100
 DOWNLOAD_SUBFOLDER = 'MediaHarvest'
 ALLOWED_COOKIE_BROWSERS = frozenset({'chrome', 'edge', 'firefox'})
 ALLOWED_AUDIO_FORMATS = frozenset({'mp3', 'm4a', 'opus', 'wav'})
+ALLOWED_ANIMATED_PRESETS = frozenset({'gif', 'whatsapp_sticker', 'signal_sticker'})
+ANIMATED_PRESET_CONFIG = {
+    'gif': {
+        'ext': 'gif',
+        'max_bytes': 8 * 1024 * 1024,
+        'max_duration': 10,
+        'fps': (12, 10, 8),
+        'size': 480,
+    },
+    'whatsapp_sticker': {
+        'ext': 'webp',
+        'max_bytes': 500 * 1024,
+        'max_duration': 10,
+        'fps': (15, 12, 10, 8),
+        'qualities': (75, 55, 38, 25, 15),
+        'size': 512,
+    },
+    'signal_sticker': {
+        'ext': 'png',
+        'max_bytes': 300 * 1024,
+        'max_duration': 3,
+        'fps': (15, 12, 10, 8, 6),
+        'scales': (480, 384, 288, 224),
+        'size': 512,
+    },
+}
 WINDOWS_RESERVED_STEMS = frozenset({
     'CON', 'PRN', 'AUX', 'NUL',
     *(f'COM{i}' for i in range(1, 10)),
@@ -133,6 +160,109 @@ def build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, output_dir):
     return args
 
 
+def build_ffmpeg_animated_command(ffmpeg_bin, input_path, output_path, preset, fps=None, quality=None, inner_size=None):
+    """Builds an argv list for ffmpeg to transcode media into GIF, WhatsApp WebP sticker, or Signal APNG sticker."""
+    if preset not in ALLOWED_ANIMATED_PRESETS:
+        raise ValueError('INVALID_PRESET')
+    cfg = ANIMATED_PRESET_CONFIG[preset]
+    target_fps = int(fps or cfg['fps'][0])
+    max_dur = str(cfg['max_duration'])
+
+    if preset == 'gif':
+        size = int(inner_size or cfg['size'])
+        vf = (
+            f'fps={target_fps},scale={size}:-1:flags=lanczos,'
+            'split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3'
+        )
+        return [
+            ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+            '-vf', vf, '-loop', '0', '-an', str(output_path),
+        ]
+
+    if preset == 'whatsapp_sticker':
+        size = cfg['size']
+        q_val = int(quality or cfg['qualities'][0])
+        vf = (
+            f'fps={target_fps},scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos,'
+            f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+        )
+        return [
+            ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+            '-vf', vf, '-vcodec', 'libwebp', '-lossless', '0', '-compression_level', '6',
+            '-q:v', str(q_val), '-loop', '0', '-an', '-vsync', '0', str(output_path),
+        ]
+
+    # signal_sticker (APNG 512x512 with transparent margin, <= 3s, <= 300 KB)
+    size = cfg['size']
+    inner = int(inner_size or cfg['scales'][0])
+    vf = (
+        f'fps={target_fps},scale={inner}:{inner}:force_original_aspect_ratio=decrease:flags=lanczos,'
+        f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+    )
+    return [
+        ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+        '-vf', vf, '-f', 'apng', '-plays', '0', '-an', str(output_path),
+    ]
+
+
+def convert_file_to_animated_preset(ffmpeg_bin, input_path, output_dir, preset, stem_hint=''):
+    """Runs ffmpeg adaptively until output fits the preset byte ceiling, returning (output_path, under_limit)."""
+    cfg = ANIMATED_PRESET_CONFIG[preset]
+    ext = cfg['ext']
+    max_bytes = cfg['max_bytes']
+    safe_stem = sanitize_output_stem(stem_hint) or sanitize_output_stem(Path(input_path).stem) or 'sticker'
+    final_path = Path(output_dir) / f'{safe_stem}.{ext}'
+    counter = 1
+    while final_path.exists():
+        final_path = Path(output_dir) / f'{safe_stem}_{counter}.{ext}'
+        counter += 1
+
+    best_tmp = None
+    best_size = None
+
+    with tempfile.TemporaryDirectory(prefix='mh_anim_') as tmp_dir:
+        attempts = []
+        if preset == 'whatsapp_sticker':
+            for fps in cfg['fps']:
+                for q in cfg['qualities']:
+                    attempts.append((fps, q, None))
+        elif preset == 'signal_sticker':
+            for inner in cfg['scales']:
+                for fps in cfg['fps']:
+                    attempts.append((fps, None, inner))
+        else:
+            for fps in cfg['fps']:
+                attempts.append((fps, None, cfg['size']))
+
+        for idx, (fps, quality, inner) in enumerate(attempts):
+            candidate = Path(tmp_dir) / f'attempt_{idx}.{ext}'
+            cmd = build_ffmpeg_animated_command(
+                ffmpeg_bin, input_path, candidate, preset, fps=fps, quality=quality, inner_size=inner
+            )
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode != 0 or not candidate.exists():
+                continue
+            size = candidate.stat().st_size
+            if best_size is None or size < best_size:
+                best_size = size
+                best_tmp = candidate
+            if size <= max_bytes:
+                shutil.move(str(candidate), str(final_path))
+                return final_path, True
+
+        if best_tmp is None or not best_tmp.exists():
+            raise RuntimeError('ANIMATED_CONVERT_FAILED')
+        shutil.move(str(best_tmp), str(final_path))
+        return final_path, bool(best_size is not None and best_size <= max_bytes)
+
+
 def query_ytdlp_version(ytdlp_bin):
     """Reads installed yt-dlp version string or returns empty string."""
     if not ytdlp_bin:
@@ -173,9 +303,19 @@ def handle_message(payload):
     if action == 'download':
         if not ytdlp_bin:
             return {'ok': False, 'error': 'YTDLP_NOT_FOUND'}
+        animated_preset = str(payload.get('animatedPreset', '') or '').strip().lower()
+        if animated_preset and animated_preset not in ALLOWED_ANIMATED_PRESETS:
+            return {'ok': False, 'error': 'INVALID_PRESET'}
+        if animated_preset and not ffmpeg_bin:
+            return {'ok': False, 'error': 'FFMPEG_NOT_FOUND'}
+        staging_dir = None
         try:
             out_dir = resolve_output_dir()
-            cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, out_dir)
+            target_dir = out_dir
+            if animated_preset:
+                staging_dir = tempfile.mkdtemp(prefix='mh_stage_')
+                target_dir = Path(staging_dir)
+            cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, target_dir)
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -184,14 +324,33 @@ def handle_message(payload):
                 timeout=DOWNLOAD_TIMEOUT_SECONDS,
                 check=False,
             )
+            if proc.returncode != 0:
+                return {'ok': False, 'error': 'COMPANION_FAILED'}
+            if animated_preset:
+                downloaded = sorted(
+                    (p for p in Path(staging_dir).iterdir() if p.is_file()),
+                    key=lambda p: p.stat().st_size,
+                    reverse=True,
+                )
+                if not downloaded:
+                    return {'ok': False, 'error': 'COMPANION_FAILED'}
+                final_path, under_limit = convert_file_to_animated_preset(
+                    ffmpeg_bin, downloaded[0], out_dir, animated_preset, payload.get('filename', '')
+                )
+                return {
+                    'ok': True,
+                    'outputDir': str(out_dir),
+                    'outputFile': str(final_path),
+                    'underLimit': under_limit,
+                }
+            return {'ok': True, 'outputDir': str(out_dir)}
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, subprocess.SubprocessError):
             return {'ok': False, 'error': 'COMPANION_FAILED'}
-
-        if proc.returncode != 0:
-            return {'ok': False, 'error': 'COMPANION_FAILED'}
-        return {'ok': True, 'outputDir': str(out_dir)}
+        finally:
+            if staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     return {'ok': False, 'error': 'UNKNOWN_ACTION'}
 
@@ -273,6 +432,13 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
     if not ytdlp_bin:
         safe_write_native_message({'event': 'done', 'ok': False, 'error': 'YTDLP_NOT_FOUND'}, stream)
         return
+    animated_preset = str(payload.get('animatedPreset', '') or '').strip().lower()
+    if animated_preset and animated_preset not in ALLOWED_ANIMATED_PRESETS:
+        safe_write_native_message({'event': 'done', 'ok': False, 'error': 'INVALID_PRESET'}, stream)
+        return
+    if animated_preset and not ffmpeg_bin:
+        safe_write_native_message({'event': 'done', 'ok': False, 'error': 'FFMPEG_NOT_FOUND'}, stream)
+        return
 
     popen_kwargs = {
         'stdout': subprocess.PIPE,
@@ -285,14 +451,23 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
     else:
         popen_kwargs['start_new_session'] = True
 
+    staging_dir = None
     try:
         out_dir = resolve_output_dir()
-        cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, out_dir)
+        target_dir = out_dir
+        if animated_preset:
+            staging_dir = tempfile.mkdtemp(prefix='mh_stage_')
+            target_dir = Path(staging_dir)
+        cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, target_dir)
         proc = subprocess.Popen(cmd, **popen_kwargs)
     except ValueError as exc:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
         safe_write_native_message({'event': 'done', 'ok': False, 'error': str(exc)}, stream)
         return
     except OSError:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
         safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
         return
 
@@ -386,11 +561,40 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
         if code != 0:
             safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
             return
+        if animated_preset and staging_dir:
+            downloaded = sorted(
+                (p for p in Path(staging_dir).iterdir() if p.is_file()),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )
+            if not downloaded:
+                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
+                return
+            try:
+                final_path, under_limit = convert_file_to_animated_preset(
+                    ffmpeg_bin, downloaded[0], out_dir, animated_preset, payload.get('filename', '')
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'ANIMATED_CONVERT_FAILED'}, stream)
+                return
+            safe_write_native_message(
+                {
+                    'event': 'done',
+                    'ok': True,
+                    'outputDir': str(out_dir),
+                    'outputFile': str(final_path),
+                    'underLimit': under_limit,
+                },
+                stream,
+            )
+            return
         safe_write_native_message({'event': 'done', 'ok': True, 'outputDir': str(out_dir)}, stream)
     finally:
         done_event.set()
         if proc.poll() is None:
             terminate_process_tree(proc)
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def main():

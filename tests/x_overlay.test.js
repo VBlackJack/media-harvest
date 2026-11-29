@@ -335,7 +335,7 @@ test('x_overlay quick quality/audio menu forwards qualityPreference and audioOnl
   const toggle = harness.body.querySelectorAll('.mh-x-quality-toggle')[0];
   const options = harness.body.querySelectorAll('.mh-x-quality-option');
   assert.ok(wrap && toggle);
-  assert.equal(options.length, 3);
+  assert.equal(options.length, 6);
 
   await toggle.trigger('click');
   assert.equal(wrap.classList.contains('mh-is-open'), true);
@@ -347,6 +347,15 @@ test('x_overlay quick quality/audio menu forwards qualityPreference and audioOnl
 
   await options[2].trigger('click');
   assert.equal(harness.sentMessages.at(-1).payload.audioOnly, true);
+
+  await options[3].trigger('click');
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'gif');
+
+  await options[4].trigger('click');
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'whatsapp_sticker');
+
+  await options[5].trigger('click');
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'signal_sticker');
 
   harness.storageListeners[0](
     { user_settings: { newValue: { enableXOverlay: false } } },

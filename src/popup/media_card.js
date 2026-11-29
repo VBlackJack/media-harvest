@@ -15,6 +15,7 @@
  */
 
 import {
+  ANIMATED_EXPORT_PRESETS,
   AUDIO_EXPORT_FORMATS,
   DEFAULT_FILENAMES,
   IMAGE_CONVERT_FORMATS,
@@ -947,6 +948,35 @@ export function createMediaCard(item, context = {}) {
       controls.appendChild(toJpgBtn);
       entry.convertJpgBtn = toJpgBtn;
     }
+  }
+
+  const isAnimatedPackEligible = !item.isMse && !item.isStream && (
+    item.type === MEDIA_TYPES.VIDEO || item.type === MEDIA_TYPES.IMAGE
+  );
+  if (isAnimatedPackEligible && item.type === MEDIA_TYPES.VIDEO && typeof context.onExportAnimated === 'function') {
+    const gifBtn = doc.createElement('button');
+    gifBtn.type = 'button';
+    gifBtn.className = 'action-chip gif-export-btn';
+    gifBtn.textContent = translate('popup_action_export_gif');
+    gifBtn.title = translate('popup_action_export_gif_title');
+    gifBtn.addEventListener('click', () => {
+      context.onExportAnimated(entry, ANIMATED_EXPORT_PRESETS.GIF);
+    });
+    controls.appendChild(gifBtn);
+    entry.gifExportBtn = gifBtn;
+  }
+  if (isAnimatedPackEligible && typeof context.onAddToPack === 'function') {
+    const inPack = typeof context.isInPack === 'function' && context.isInPack(item.url);
+    const packBtn = doc.createElement('button');
+    packBtn.type = 'button';
+    packBtn.className = `action-chip pack-add-btn${inPack ? ' is-active' : ''}`;
+    packBtn.textContent = translate(inPack ? 'popup_action_in_pack' : 'popup_action_add_to_pack');
+    packBtn.title = translate('popup_action_add_to_pack_title');
+    packBtn.addEventListener('click', () => {
+      context.onAddToPack(entry);
+    });
+    controls.appendChild(packBtn);
+    entry.packAddBtn = packBtn;
   }
 
   const isCompanionEligible = !item.isMse && (

@@ -891,3 +891,40 @@ input:focus-visible {
   font-size: 12px;
   color: var(--muted);
 }
+
+.pack-toggle-btn {
+  position: relative;
+}
+
+.pack-count-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent, #0369a1);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+
+.pack-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pack-controls .sort-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.pack-add-btn.is-active {
+  border-color: var(--accent, #0369a1);
+  color: var(--accent, #0369a1);
+}

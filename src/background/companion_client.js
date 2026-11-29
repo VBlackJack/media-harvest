@@ -90,6 +90,7 @@ export async function downloadWithCompanion(payload) {
     quality: typeof payload.quality === 'string' ? payload.quality : 'best',
     audioOnly: Boolean(payload.audioOnly),
     audioFormat: typeof payload.audioFormat === 'string' ? payload.audioFormat : 'mp3',
+    animatedPreset: typeof payload.animatedPreset === 'string' ? payload.animatedPreset : '',
     cookiesBrowser: settings && settings.enableCompanionCookies ? detectedCookieBrowser : ''
   };
 

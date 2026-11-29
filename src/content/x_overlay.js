@@ -251,6 +251,9 @@
           if (options.audioOnly) {
             payload.audioOnly = true;
           }
+          if (typeof options.animatedPreset === 'string' && options.animatedPreset) {
+            payload.animatedPreset = options.animatedPreset;
+          }
           const response = await chrome.runtime.sendMessage({
             type: OVERLAY_CONFIG.MESSAGE_TYPE,
             payload
@@ -294,9 +297,12 @@
       menu.setAttribute('role', 'menu');
 
       const presets = [
-        { key: 'overlay_quality_best', qualityPreference: 'highest', audioOnly: false },
-        { key: 'overlay_quality_lowest', qualityPreference: 'lowest', audioOnly: false },
-        { key: 'overlay_quality_audio', qualityPreference: '', audioOnly: true }
+        { key: 'overlay_quality_best', qualityPreference: 'highest', audioOnly: false, animatedPreset: '' },
+        { key: 'overlay_quality_lowest', qualityPreference: 'lowest', audioOnly: false, animatedPreset: '' },
+        { key: 'overlay_quality_audio', qualityPreference: '', audioOnly: true, animatedPreset: '' },
+        { key: 'overlay_preset_gif', qualityPreference: '', audioOnly: false, animatedPreset: 'gif' },
+        { key: 'overlay_preset_whatsapp', qualityPreference: '', audioOnly: false, animatedPreset: 'whatsapp_sticker' },
+        { key: 'overlay_preset_signal', qualityPreference: '', audioOnly: false, animatedPreset: 'signal_sticker' }
       ];
       for (const preset of presets) {
         const optionBtn = document.createElement('button');
@@ -305,6 +311,9 @@
         optionBtn.setAttribute('role', 'menuitem');
         optionBtn.setAttribute('data-quality', preset.qualityPreference);
         optionBtn.setAttribute('data-audio-only', String(preset.audioOnly));
+        if (preset.animatedPreset) {
+          optionBtn.setAttribute('data-animated-preset', preset.animatedPreset);
+        }
         optionBtn.textContent = msg(preset.key);
         optionBtn.addEventListener('click', (event) => {
           event.preventDefault();
@@ -313,7 +322,8 @@
           toggleBtn.setAttribute('aria-expanded', 'false');
           return triggerDownload({
             qualityPreference: preset.qualityPreference,
-            audioOnly: preset.audioOnly
+            audioOnly: preset.audioOnly,
+            animatedPreset: preset.animatedPreset
           });
         });
         menu.appendChild(optionBtn);

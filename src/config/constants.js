@@ -218,7 +218,11 @@ export const LIMITS = Object.freeze({
   DNR_MAX_RULE_OFFSET: 4000,
   OFFSCREEN_QUERY_TIMEOUT_MS: 1500,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
-  MAX_DOWNLOAD_HISTORY: 15
+  MAX_DOWNLOAD_HISTORY: 15,
+  MAX_STICKER_PACK_ITEMS: 200,
+  WHATSAPP_PACK_MAX_ITEMS: 30,
+  WHATSAPP_TRAY_ICON_PX: 96,
+  WHATSAPP_TRAY_ICON_MAX_BYTES: 50 * 1024
 });
 
 export const STORAGE_KEYS = Object.freeze({
@@ -232,7 +236,8 @@ export const STORAGE_KEYS = Object.freeze({
   STREAM_SAVER_JOB_PREFIX: 'stream_saver_job_',
   USER_SETTINGS: 'user_settings',
   POPUP_UI_STATE: 'popup_ui_state',
-  DOWNLOAD_HISTORY: 'download_history'
+  DOWNLOAD_HISTORY: 'download_history',
+  STICKER_PACK: 'sticker_pack_items'
 });
 
 export const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
@@ -281,7 +286,70 @@ export const MESSAGE_TYPES = Object.freeze({
   START_BATCH_QUEUE: 'START_BATCH_QUEUE',
   CANCEL_BATCH_QUEUE: 'CANCEL_BATCH_QUEUE',
   GET_BATCH_QUEUE_STATE: 'GET_BATCH_QUEUE_STATE',
-  BATCH_QUEUE_PROGRESS: 'BATCH_QUEUE_PROGRESS'
+  BATCH_QUEUE_PROGRESS: 'BATCH_QUEUE_PROGRESS',
+  EXPORT_ANIMATED_MEDIA: 'EXPORT_ANIMATED_MEDIA',
+  OFFSCREEN_CONVERT_ANIMATED: 'OFFSCREEN_CONVERT_ANIMATED',
+  EXPORT_STICKER_PACK: 'EXPORT_STICKER_PACK',
+  OFFSCREEN_BUILD_STICKER_PACK: 'OFFSCREEN_BUILD_STICKER_PACK',
+  GET_STICKER_PACK: 'GET_STICKER_PACK',
+  ADD_TO_STICKER_PACK: 'ADD_TO_STICKER_PACK',
+  REMOVE_FROM_STICKER_PACK: 'REMOVE_FROM_STICKER_PACK',
+  CLEAR_STICKER_PACK: 'CLEAR_STICKER_PACK',
+  STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED'
+});
+
+export const ANIMATED_EXPORT_PRESETS = Object.freeze({
+  GIF: 'gif',
+  WHATSAPP_STICKER: 'whatsapp_sticker',
+  SIGNAL_STICKER: 'signal_sticker'
+});
+
+export const ANIMATED_PRESET_SPECS = Object.freeze({
+  [ANIMATED_EXPORT_PRESETS.GIF]: Object.freeze({
+    id: ANIMATED_EXPORT_PRESETS.GIF,
+    ext: 'gif',
+    mimeType: 'image/gif',
+    maxWidthPx: 480,
+    maxHeightPx: 480,
+    exactSquare: false,
+    paddingPx: 0,
+    maxDurationSec: 10,
+    maxBytes: 8 * 1024 * 1024,
+    defaultFps: 12,
+    fpsLadder: Object.freeze([12, 10, 8]),
+    qualityLadder: Object.freeze([0.85]),
+    scaleLadder: Object.freeze([1, 0.75, 0.6])
+  }),
+  [ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER]: Object.freeze({
+    id: ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER,
+    ext: 'webp',
+    mimeType: 'image/webp',
+    maxWidthPx: 512,
+    maxHeightPx: 512,
+    exactSquare: true,
+    paddingPx: 0,
+    maxDurationSec: 10,
+    maxBytes: 500 * 1024,
+    defaultFps: 12,
+    fpsLadder: Object.freeze([12, 10, 8, 6]),
+    qualityLadder: Object.freeze([0.8, 0.65, 0.5, 0.35, 0.22, 0.14]),
+    scaleLadder: Object.freeze([1])
+  }),
+  [ANIMATED_EXPORT_PRESETS.SIGNAL_STICKER]: Object.freeze({
+    id: ANIMATED_EXPORT_PRESETS.SIGNAL_STICKER,
+    ext: 'png',
+    mimeType: 'image/apng',
+    maxWidthPx: 512,
+    maxHeightPx: 512,
+    exactSquare: true,
+    paddingPx: 16,
+    maxDurationSec: 3,
+    maxBytes: 300 * 1024,
+    defaultFps: 12,
+    fpsLadder: Object.freeze([12, 10, 8, 6, 4]),
+    qualityLadder: Object.freeze([1]),
+    scaleLadder: Object.freeze([1, 0.75, 0.5625, 0.42])
+  })
 });
 
 export const QUALITY_PREFERENCES = Object.freeze({
@@ -391,7 +459,12 @@ export const DEFAULT_FILENAMES = Object.freeze({
   SUBTITLE_EXT: 'vtt',
   SVG_EXT: 'svg',
   ZIP_EXT: 'zip',
-  WEBM_EXT: 'webm'
+  WEBM_EXT: 'webm',
+  GIF_EXT: 'gif',
+  WEBP_EXT: 'webp',
+  PNG_EXT: 'png',
+  STICKER_PACK_BASE: 'sticker-pack',
+  WHATSAPP_TRAY_ICON: 'tray_icon.png'
 });
 
 export const ZIP_COMPRESSIBLE_EXTENSIONS = Object.freeze([

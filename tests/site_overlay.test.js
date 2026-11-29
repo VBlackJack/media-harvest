@@ -286,7 +286,7 @@ test('site_overlay quick quality/audio menu sends lowest quality or audioOnly an
   const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
   assert.ok(wrap);
   const [toggle, menu] = wrap.children;
-  assert.equal(menu.children.length, 3);
+  assert.equal(menu.children.length, 6);
 
   await toggle.dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(wrap.classList.contains('mh-is-open'), true);
@@ -297,6 +297,15 @@ test('site_overlay quick quality/audio menu sends lowest quality or audioOnly an
 
   await menu.children[2].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.audioOnly, true);
+
+  await menu.children[3].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'gif');
+
+  await menu.children[4].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'whatsapp_sticker');
+
+  await menu.children[5].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'signal_sticker');
 
   for (const fn of harness.storageListeners) {
     fn({ user_settings: { newValue: { enableSocialOverlay: false } } }, 'sync');

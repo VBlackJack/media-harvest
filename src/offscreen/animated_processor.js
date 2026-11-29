@@ -1,0 +1,571 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import {
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_PRESET_SPECS,
+  LIMITS,
+  MIME_EXTENSION_MAP
+} from '../config/constants.js';
+import {
+  assembleAnimatedWebp,
+  assembleApng,
+  encodeGif
+} from '../shared/animated_encoders.js';
+import { fetchWithManagedTimeout } from '../shared/fetch_utils.js';
+import { extractUrlExtension } from '../shared/media_classifier.js';
+
+const EXT_TO_MIME_MAP = Object.freeze(
+  Object.entries(MIME_EXTENSION_MAP).reduce((acc, [mime, ext]) => {
+    if (!acc[ext]) {
+      acc[ext] = mime;
+    }
+    return acc;
+  }, {})
+);
+
+function inferMimeTypeFromUrl(url, fallbackMime = '') {
+  if (typeof fallbackMime === 'string' && fallbackMime.trim()) {
+    return fallbackMime.split(';')[0].trim().toLowerCase();
+  }
+  const ext = extractUrlExtension(url);
+  if (ext && Object.hasOwn(EXT_TO_MIME_MAP, ext)) {
+    return EXT_TO_MIME_MAP[ext];
+  }
+  return 'video/mp4';
+}
+
+const CANCEL_REASON = 'DOWNLOAD_CANCELLED';
+const VIDEO_SEEK_TIMEOUT_MS = 4000;
+const MIN_CANVAS_PX = 16;
+const DEFAULT_SINGLE_FRAME_DELAY_MS = 100;
+const MAX_EXTRACTED_FRAMES = 120;
+
+/**
+ * Resolves a preset specification object from a preset identifier, defaulting to GIF.
+ * @param {string} presetId
+ * @returns {object}
+ */
+export function resolvePresetSpec(presetId) {
+  if (typeof presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, presetId)) {
+    return ANIMATED_PRESET_SPECS[presetId];
+  }
+  return ANIMATED_PRESET_SPECS[ANIMATED_EXPORT_PRESETS.GIF];
+}
+
+/**
+ * Computes target canvas dimensions and centered contain-fit draw rectangle for a given preset.
+ * @param {number} srcWidth
+ * @param {number} srcHeight
+ * @param {object} spec
+ * @param {number} [scaleFactor=1]
+ * @returns {{ canvasWidth: number, canvasHeight: number, drawX: number, drawY: number, drawW: number, drawH: number }}
+ */
+export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1) {
+  const safeSrcW = Math.max(1, Math.round(Number(srcWidth) || spec.maxWidthPx));
+  const safeSrcH = Math.max(1, Math.round(Number(srcHeight) || spec.maxHeightPx));
+  const clampedScale = Math.max(0.25, Math.min(1, Number(scaleFactor) || 1));
+
+  if (spec.exactSquare) {
+    const canvasSize = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
+    const pad = Math.round((spec.paddingPx || 0) * clampedScale);
+    const innerSize = Math.max(MIN_CANVAS_PX, canvasSize - pad * 2);
+    const ratio = Math.min(innerSize / safeSrcW, innerSize / safeSrcH);
+    const drawW = Math.max(1, Math.round(safeSrcW * ratio));
+    const drawH = Math.max(1, Math.round(safeSrcH * ratio));
+    const drawX = Math.floor((canvasSize - drawW) / 2);
+    const drawY = Math.floor((canvasSize - drawH) / 2);
+    return {
+      canvasWidth: canvasSize,
+      canvasHeight: canvasSize,
+      drawX,
+      drawY,
+      drawW,
+      drawH
+    };
+  }
+
+  const maxW = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
+  const maxH = Math.max(MIN_CANVAS_PX, Math.round(spec.maxHeightPx * clampedScale));
+  const ratio = Math.min(1, maxW / safeSrcW, maxH / safeSrcH);
+  const canvasWidth = Math.max(2, Math.round((safeSrcW * ratio) / 2) * 2);
+  const canvasHeight = Math.max(2, Math.round((safeSrcH * ratio) / 2) * 2);
+  return {
+    canvasWidth,
+    canvasHeight,
+    drawX: 0,
+    drawY: 0,
+    drawW: canvasWidth,
+    drawH: canvasHeight
+  };
+}
+
+function throwIfAborted(cancelSignal) {
+  if (cancelSignal && cancelSignal.aborted) {
+    throw new Error(CANCEL_REASON);
+  }
+}
+
+function createCanvas(width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function canvasToBytes(canvas, mimeType, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error('ANIMATED_CONVERT_FAILED'));
+          return;
+        }
+        blob.arrayBuffer()
+          .then((buf) => resolve(new Uint8Array(buf)))
+          .catch(() => reject(new Error('ANIMATED_CONVERT_FAILED')));
+      },
+      mimeType,
+      quality
+    );
+  });
+}
+
+function seekVideoElement(video, targetTime) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    }, VIDEO_SEEK_TIMEOUT_MS);
+
+    const onSeeked = () => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    };
+    const onError = () => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('ANIMATED_CONVERT_FAILED'));
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+    };
+
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    try {
+      video.currentTime = targetTime;
+    } catch {
+      cleanup();
+      resolve();
+    }
+  });
+}
+
+function loadVideoFromBlob(blob) {
+  const objectUrl = URL.createObjectURL(blob);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+
+  return new Promise((resolve, reject) => {
+    const cleanupEvents = () => {
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('error', onError);
+    };
+    const onReady = () => {
+      cleanupEvents();
+      resolve({
+        video,
+        dispose: () => {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          URL.revokeObjectURL(objectUrl);
+        }
+      });
+    };
+    const onError = () => {
+      cleanupEvents();
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('ANIMATED_CONVERT_FAILED'));
+    };
+    video.addEventListener('loadeddata', onReady, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    video.src = objectUrl;
+  });
+}
+
+function loadImageFromBlob(blob) {
+  const objectUrl = URL.createObjectURL(blob);
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('ANIMATED_CONVERT_FAILED'));
+    };
+    img.src = objectUrl;
+  });
+}
+
+/**
+ * Decodes frames from an animated image (GIF/WebP/APNG) via WebCodecs ImageDecoder when available.
+ * @param {Blob} blob
+ * @param {string} mimeType
+ * @param {object} spec
+ * @param {number} fps
+ * @param {number} scaleFactor
+ * @param {AbortSignal | null} cancelSignal
+ * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number } | null>}
+ */
+async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor, cancelSignal) {
+  if (typeof ImageDecoder !== 'function') {
+    return null;
+  }
+  const type = mimeType || blob.type || 'image/gif';
+  try {
+    const supported = await ImageDecoder.isTypeSupported(type);
+    if (!supported) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const buffer = await blob.arrayBuffer();
+  const decoder = new ImageDecoder({ data: buffer, type });
+  try {
+    await decoder.tracks.ready;
+    const track = decoder.tracks.selectedTrack;
+    const totalFrames = track ? Math.max(1, track.frameCount) : 1;
+    const maxDurationMs = spec.maxDurationSec * 1000;
+    const minStepMs = Math.max(10, Math.round(1000 / Math.max(1, fps)));
+    const captured = [];
+    let elapsedMs = 0;
+    let accumDelayMs = 0;
+    let layout = null;
+
+    for (let i = 0; i < totalFrames && captured.length < MAX_EXTRACTED_FRAMES; i += 1) {
+      throwIfAborted(cancelSignal);
+      const result = await decoder.decode({ frameIndex: i });
+      const videoFrame = result.image;
+      const frameDurationMs = Math.max(20, Math.round((videoFrame.duration || 80000) / 1000));
+
+      if (!layout) {
+        layout = computeCanvasLayout(
+          videoFrame.displayWidth || videoFrame.codedWidth,
+          videoFrame.displayHeight || videoFrame.codedHeight,
+          spec,
+          scaleFactor
+        );
+      }
+
+      if (elapsedMs >= maxDurationMs && captured.length > 0) {
+        videoFrame.close();
+        break;
+      }
+
+      accumDelayMs += frameDurationMs;
+      const shouldKeep = captured.length === 0 || accumDelayMs >= minStepMs || i === totalFrames - 1;
+      if (shouldKeep) {
+        const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
+        ctx.drawImage(videoFrame, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+        captured.push({ canvas, delayMs: Math.max(20, accumDelayMs) });
+        accumDelayMs = 0;
+      }
+      elapsedMs += frameDurationMs;
+      videoFrame.close();
+    }
+
+    if (captured.length === 0 || !layout) {
+      return null;
+    }
+    return {
+      frames: captured,
+      width: layout.canvasWidth,
+      height: layout.canvasHeight,
+      durationSec: Math.min(spec.maxDurationSec, elapsedMs / 1000)
+    };
+  } finally {
+    try {
+      decoder.close();
+    } catch {
+      // Ignore close failure
+    }
+  }
+}
+
+/**
+ * Samples frames from a video Blob onto preset-sized canvases.
+ * @param {Blob} blob
+ * @param {object} spec
+ * @param {{ fps: number, scaleFactor: number, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal }} options
+ * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
+ */
+async function decodeVideoFrames(blob, spec, options) {
+  const { video, dispose } = await loadVideoFromBlob(blob);
+  try {
+    const rawDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : spec.maxDurationSec;
+    const startSec = Math.max(0, Math.min(rawDuration - 0.1, Number(options.startSec) || 0));
+    const requestedDur = Number(options.durationSec) > 0 ? Number(options.durationSec) : rawDuration - startSec;
+    const effectiveDur = Math.max(0.1, Math.min(spec.maxDurationSec, requestedDur, rawDuration - startSec));
+    const fps = Math.max(1, options.fps || spec.defaultFps);
+    const frameCount = Math.max(1, Math.min(MAX_EXTRACTED_FRAMES, Math.round(effectiveDur * fps)));
+    const delayMs = Math.max(20, Math.round((effectiveDur * 1000) / frameCount));
+    const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor);
+
+    const frames = [];
+    for (let i = 0; i < frameCount; i += 1) {
+      throwIfAborted(options.cancelSignal);
+      const t = startSec + (frameCount === 1 ? 0 : (i * effectiveDur) / frameCount);
+      await seekVideoElement(video, Math.min(rawDuration - 0.01, Math.max(0, t)));
+      const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
+      ctx.drawImage(video, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+      frames.push({ canvas, delayMs });
+    }
+
+    return {
+      frames,
+      width: layout.canvasWidth,
+      height: layout.canvasHeight,
+      durationSec: effectiveDur
+    };
+  } finally {
+    dispose();
+  }
+}
+
+/**
+ * Decodes a static image Blob into a single preset-sized canvas frame.
+ * @param {Blob} blob
+ * @param {object} spec
+ * @param {number} scaleFactor
+ * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
+ */
+async function decodeStaticImageFrame(blob, spec, scaleFactor) {
+  const img = await loadImageFromBlob(blob);
+  const layout = computeCanvasLayout(img.naturalWidth || img.width, img.naturalHeight || img.height, spec, scaleFactor);
+  const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
+  ctx.drawImage(img, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+  return {
+    frames: [{ canvas, delayMs: DEFAULT_SINGLE_FRAME_DELAY_MS }],
+    width: layout.canvasWidth,
+    height: layout.canvasHeight,
+    durationSec: DEFAULT_SINGLE_FRAME_DELAY_MS / 1000
+  };
+}
+
+/**
+ * Encodes sampled canvas frames according to the target preset format.
+ * @param {Array<{ canvas: HTMLCanvasElement, delayMs: number }>} frames
+ * @param {number} width
+ * @param {number} height
+ * @param {object} spec
+ * @param {number} quality
+ * @param {AbortSignal | null} cancelSignal
+ * @returns {Promise<Uint8Array>}
+ */
+async function encodeFramesForPreset(frames, width, height, spec, quality, cancelSignal) {
+  if (spec.id === ANIMATED_EXPORT_PRESETS.GIF) {
+    const rgbaFrames = frames.map(({ canvas, delayMs }) => {
+      throwIfAborted(cancelSignal);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      return {
+        rgba: ctx.getImageData(0, 0, width, height).data,
+        delayMs
+      };
+    });
+    return encodeGif(rgbaFrames, width, height, { loopCount: 0 });
+  }
+
+  if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER) {
+    const webpFrames = [];
+    for (const { canvas, delayMs } of frames) {
+      throwIfAborted(cancelSignal);
+      const webpBytes = await canvasToBytes(canvas, 'image/webp', quality);
+      webpFrames.push({ webpBytes, delayMs });
+    }
+    if (webpFrames.length === 1) {
+      return webpFrames[0].webpBytes;
+    }
+    return assembleAnimatedWebp(webpFrames, width, height, { loopCount: 0 });
+  }
+
+  // Signal Sticker (APNG)
+  const pngFrames = [];
+  for (const { canvas, delayMs } of frames) {
+    throwIfAborted(cancelSignal);
+    const pngBytes = await canvasToBytes(canvas, 'image/png');
+    pngFrames.push({ pngBytes, delayMs });
+  }
+  if (pngFrames.length === 1) {
+    return pngFrames[0].pngBytes;
+  }
+  return assembleApng(pngFrames, width, height, { loopCount: 0 });
+}
+
+/**
+ * Converts a media Blob (video, GIF, or image) into an animated GIF, WhatsApp WebP sticker, or Signal APNG sticker.
+ * Automatically steps down quality, FPS, and scale (when allowed) to fit the preset byte ceiling.
+ * @param {Blob} sourceBlob
+ * @param {string} presetId
+ * @param {{ mimeType?: string, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal }} [options={}]
+ * @returns {Promise<{ blob: Blob, bytes: Uint8Array, ext: string, mimeType: string, width: number, height: number, frameCount: number, durationSec: number, underLimit: boolean, presetId: string }>}
+ */
+export async function convertSourceBlobToAnimated(sourceBlob, presetId, options = {}) {
+  const spec = resolvePresetSpec(presetId);
+  const mimeType = (options.mimeType || sourceBlob.type || '').toLowerCase();
+  const isVideo = mimeType.startsWith('video/');
+  const isAnimatedImage = mimeType === 'image/gif' || mimeType === 'image/webp' || mimeType === 'image/apng';
+
+  let bestResult = null;
+
+  for (const scaleFactor of spec.scaleLadder) {
+    for (const fps of spec.fpsLadder) {
+      throwIfAborted(options.cancelSignal);
+      let decoded = null;
+      if (isVideo) {
+        decoded = await decodeVideoFrames(sourceBlob, spec, {
+          fps,
+          scaleFactor,
+          startSec: options.startSec,
+          durationSec: options.durationSec,
+          cancelSignal: options.cancelSignal
+        });
+      } else if (isAnimatedImage) {
+        decoded = await decodeAnimatedImageFrames(sourceBlob, mimeType, spec, fps, scaleFactor, options.cancelSignal);
+        if (!decoded) {
+          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor);
+        }
+      } else {
+        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor);
+      }
+
+      for (const quality of spec.qualityLadder) {
+        throwIfAborted(options.cancelSignal);
+        const bytes = await encodeFramesForPreset(
+          decoded.frames,
+          decoded.width,
+          decoded.height,
+          spec,
+          quality,
+          options.cancelSignal
+        );
+        const candidate = {
+          blob: new Blob([bytes], { type: spec.mimeType }),
+          bytes,
+          ext: spec.ext,
+          mimeType: spec.mimeType,
+          width: decoded.width,
+          height: decoded.height,
+          frameCount: decoded.frames.length,
+          durationSec: decoded.durationSec,
+          underLimit: bytes.length <= spec.maxBytes,
+          presetId: spec.id
+        };
+        if (!bestResult || candidate.bytes.length < bestResult.bytes.length) {
+          bestResult = candidate;
+        }
+        if (candidate.underLimit) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return bestResult;
+}
+
+/**
+ * Generates a 96x96 PNG tray icon for WhatsApp sticker packs from a media Blob.
+ * @param {Blob} sourceBlob
+ * @param {string} [mimeType='']
+ * @returns {Promise<Uint8Array>}
+ */
+export async function renderWhatsAppTrayIcon(sourceBlob, mimeType = '') {
+  const size = LIMITS.WHATSAPP_TRAY_ICON_PX;
+  const resolvedMime = (mimeType || sourceBlob.type || '').toLowerCase();
+  const canvas = createCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, size, size);
+
+  if (resolvedMime.startsWith('video/')) {
+    const { video, dispose } = await loadVideoFromBlob(sourceBlob);
+    try {
+      const ratio = Math.min(size / Math.max(1, video.videoWidth), size / Math.max(1, video.videoHeight));
+      const drawW = Math.max(1, Math.round(video.videoWidth * ratio));
+      const drawH = Math.max(1, Math.round(video.videoHeight * ratio));
+      ctx.drawImage(video, Math.floor((size - drawW) / 2), Math.floor((size - drawH) / 2), drawW, drawH);
+    } finally {
+      dispose();
+    }
+  } else {
+    const img = await loadImageFromBlob(sourceBlob);
+    const natW = Math.max(1, img.naturalWidth || img.width);
+    const natH = Math.max(1, img.naturalHeight || img.height);
+    const ratio = Math.min(size / natW, size / natH);
+    const drawW = Math.max(1, Math.round(natW * ratio));
+    const drawH = Math.max(1, Math.round(natH * ratio));
+    ctx.drawImage(img, Math.floor((size - drawW) / 2), Math.floor((size - drawH) / 2), drawW, drawH);
+  }
+
+  return canvasToBytes(canvas, 'image/png');
+}
+
+/**
+ * Fetches a media URL and converts it using the requested animated export preset.
+ * @param {{ targetUrl: string, presetId: string, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal }} options
+ * @returns {Promise<{ blob: Blob, bytes: Uint8Array, ext: string, mimeType: string, width: number, height: number, frameCount: number, durationSec: number, underLimit: boolean, presetId: string, sourceBlob: Blob }>}
+ */
+export async function convertUrlToAnimatedBlob(options) {
+  const buffer = await fetchWithManagedTimeout(options.targetUrl, {
+    responseMode: 'buffer',
+    cancelSignal: options.cancelSignal,
+    byteTracker: options.byteTracker
+  });
+  const mimeType = inferMimeTypeFromUrl(options.targetUrl, options.mimeType);
+  const sourceBlob = new Blob([buffer], { type: mimeType });
+  const result = await convertSourceBlobToAnimated(sourceBlob, options.presetId, {
+    mimeType,
+    startSec: options.startSec,
+    durationSec: options.durationSec,
+    cancelSignal: options.cancelSignal
+  });
+  return { ...result, sourceBlob };
+}
