@@ -91,6 +91,9 @@ export async function downloadWithCompanion(payload) {
     audioOnly: Boolean(payload.audioOnly),
     audioFormat: typeof payload.audioFormat === 'string' ? payload.audioFormat : 'mp3',
     animatedPreset: typeof payload.animatedPreset === 'string' ? payload.animatedPreset : '',
+    fitMode: typeof payload.fitMode === 'string' ? payload.fitMode : 'contain',
+    startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : null,
+    durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : null,
     cookiesBrowser: settings && settings.enableCompanionCookies ? detectedCookieBrowser : ''
   };
 

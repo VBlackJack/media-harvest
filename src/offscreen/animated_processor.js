@@ -16,6 +16,7 @@
 
 import {
   ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
   ANIMATED_PRESET_SPECS,
   LIMITS,
   MIME_EXTENSION_MAP
@@ -67,22 +68,43 @@ export function resolvePresetSpec(presetId) {
 }
 
 /**
- * Computes target canvas dimensions and centered contain-fit draw rectangle for a given preset.
+ * Computes target canvas dimensions and source/destination draw rectangles for contain or cover fit.
  * @param {number} srcWidth
  * @param {number} srcHeight
  * @param {object} spec
  * @param {number} [scaleFactor=1]
- * @returns {{ canvasWidth: number, canvasHeight: number, drawX: number, drawY: number, drawW: number, drawH: number }}
+ * @param {string} [fitMode='contain']
+ * @returns {{ canvasWidth: number, canvasHeight: number, srcX: number, srcY: number, srcW: number, srcH: number, drawX: number, drawY: number, drawW: number, drawH: number }}
  */
-export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1) {
+export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1, fitMode = ANIMATED_FIT_MODES.CONTAIN) {
   const safeSrcW = Math.max(1, Math.round(Number(srcWidth) || spec.maxWidthPx));
   const safeSrcH = Math.max(1, Math.round(Number(srcHeight) || spec.maxHeightPx));
   const clampedScale = Math.max(0.25, Math.min(1, Number(scaleFactor) || 1));
+  const isCover = fitMode === ANIMATED_FIT_MODES.COVER;
 
   if (spec.exactSquare) {
     const canvasSize = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
     const pad = Math.round((spec.paddingPx || 0) * clampedScale);
     const innerSize = Math.max(MIN_CANVAS_PX, canvasSize - pad * 2);
+
+    if (isCover) {
+      const cropSide = Math.min(safeSrcW, safeSrcH);
+      const srcX = Math.floor((safeSrcW - cropSide) / 2);
+      const srcY = Math.floor((safeSrcH - cropSide) / 2);
+      return {
+        canvasWidth: canvasSize,
+        canvasHeight: canvasSize,
+        srcX,
+        srcY,
+        srcW: cropSide,
+        srcH: cropSide,
+        drawX: pad,
+        drawY: pad,
+        drawW: innerSize,
+        drawH: innerSize
+      };
+    }
+
     const ratio = Math.min(innerSize / safeSrcW, innerSize / safeSrcH);
     const drawW = Math.max(1, Math.round(safeSrcW * ratio));
     const drawH = Math.max(1, Math.round(safeSrcH * ratio));
@@ -91,6 +113,10 @@ export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1) 
     return {
       canvasWidth: canvasSize,
       canvasHeight: canvasSize,
+      srcX: 0,
+      srcY: 0,
+      srcW: safeSrcW,
+      srcH: safeSrcH,
       drawX,
       drawY,
       drawW,
@@ -100,12 +126,33 @@ export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1) 
 
   const maxW = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
   const maxH = Math.max(MIN_CANVAS_PX, Math.round(spec.maxHeightPx * clampedScale));
+  if (isCover) {
+    const side = Math.max(2, Math.round(Math.min(maxW, maxH) / 2) * 2);
+    const cropSide = Math.min(safeSrcW, safeSrcH);
+    return {
+      canvasWidth: side,
+      canvasHeight: side,
+      srcX: Math.floor((safeSrcW - cropSide) / 2),
+      srcY: Math.floor((safeSrcH - cropSide) / 2),
+      srcW: cropSide,
+      srcH: cropSide,
+      drawX: 0,
+      drawY: 0,
+      drawW: side,
+      drawH: side
+    };
+  }
+
   const ratio = Math.min(1, maxW / safeSrcW, maxH / safeSrcH);
   const canvasWidth = Math.max(2, Math.round((safeSrcW * ratio) / 2) * 2);
   const canvasHeight = Math.max(2, Math.round((safeSrcH * ratio) / 2) * 2);
   return {
     canvasWidth,
     canvasHeight,
+    srcX: 0,
+    srcY: 0,
+    srcW: safeSrcW,
+    srcH: safeSrcH,
     drawX: 0,
     drawY: 0,
     drawW: canvasWidth,
@@ -248,7 +295,7 @@ function loadImageFromBlob(blob) {
  * @param {AbortSignal | null} cancelSignal
  * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number } | null>}
  */
-async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor, cancelSignal) {
+async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor, fitMode, cancelSignal) {
   if (typeof ImageDecoder !== 'function') {
     return null;
   }
@@ -286,7 +333,8 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
           videoFrame.displayWidth || videoFrame.codedWidth,
           videoFrame.displayHeight || videoFrame.codedHeight,
           spec,
-          scaleFactor
+          scaleFactor,
+          fitMode
         );
       }
 
@@ -301,7 +349,17 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
         const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
-        ctx.drawImage(videoFrame, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+        ctx.drawImage(
+          videoFrame,
+          layout.srcX,
+          layout.srcY,
+          layout.srcW,
+          layout.srcH,
+          layout.drawX,
+          layout.drawY,
+          layout.drawW,
+          layout.drawH
+        );
         captured.push({ canvas, delayMs: Math.max(20, accumDelayMs) });
         accumDelayMs = 0;
       }
@@ -344,17 +402,27 @@ async function decodeVideoFrames(blob, spec, options) {
     const fps = Math.max(1, options.fps || spec.defaultFps);
     const frameCount = Math.max(1, Math.min(MAX_EXTRACTED_FRAMES, Math.round(effectiveDur * fps)));
     const delayMs = Math.max(20, Math.round((effectiveDur * 1000) / frameCount));
-    const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor);
+    const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor, options.fitMode);
 
     const frames = [];
     for (let i = 0; i < frameCount; i += 1) {
       throwIfAborted(options.cancelSignal);
       const t = startSec + (frameCount === 1 ? 0 : (i * effectiveDur) / frameCount);
-      await seekVideoElement(video, Math.min(rawDuration - 0.01, Math.max(0, t)));
+      await seekVideoElement(video, Math.min(Math.max(0, rawDuration - 0.01), Math.max(0, t)));
       const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
-      ctx.drawImage(video, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+      ctx.drawImage(
+        video,
+        layout.srcX,
+        layout.srcY,
+        layout.srcW,
+        layout.srcH,
+        layout.drawX,
+        layout.drawY,
+        layout.drawW,
+        layout.drawH
+      );
       frames.push({ canvas, delayMs });
     }
 
@@ -376,13 +444,29 @@ async function decodeVideoFrames(blob, spec, options) {
  * @param {number} scaleFactor
  * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
  */
-async function decodeStaticImageFrame(blob, spec, scaleFactor) {
+async function decodeStaticImageFrame(blob, spec, scaleFactor, fitMode) {
   const img = await loadImageFromBlob(blob);
-  const layout = computeCanvasLayout(img.naturalWidth || img.width, img.naturalHeight || img.height, spec, scaleFactor);
+  const layout = computeCanvasLayout(
+    img.naturalWidth || img.width,
+    img.naturalHeight || img.height,
+    spec,
+    scaleFactor,
+    fitMode
+  );
   const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
-  ctx.drawImage(img, layout.drawX, layout.drawY, layout.drawW, layout.drawH);
+  ctx.drawImage(
+    img,
+    layout.srcX,
+    layout.srcY,
+    layout.srcW,
+    layout.srcH,
+    layout.drawX,
+    layout.drawY,
+    layout.drawW,
+    layout.drawH
+  );
   return {
     frames: [{ canvas, delayMs: DEFAULT_SINGLE_FRAME_DELAY_MS }],
     width: layout.canvasWidth,
@@ -464,17 +548,26 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
         decoded = await decodeVideoFrames(sourceBlob, spec, {
           fps,
           scaleFactor,
+          fitMode: options.fitMode,
           startSec: options.startSec,
           durationSec: options.durationSec,
           cancelSignal: options.cancelSignal
         });
       } else if (isAnimatedImage) {
-        decoded = await decodeAnimatedImageFrames(sourceBlob, mimeType, spec, fps, scaleFactor, options.cancelSignal);
+        decoded = await decodeAnimatedImageFrames(
+          sourceBlob,
+          mimeType,
+          spec,
+          fps,
+          scaleFactor,
+          options.fitMode,
+          options.cancelSignal
+        );
         if (!decoded) {
-          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor);
+          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode);
         }
       } else {
-        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor);
+        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode);
       }
 
       for (const quality of spec.qualityLadder) {
@@ -563,6 +656,7 @@ export async function convertUrlToAnimatedBlob(options) {
   const sourceBlob = new Blob([buffer], { type: mimeType });
   const result = await convertSourceBlobToAnimated(sourceBlob, options.presetId, {
     mimeType,
+    fitMode: options.fitMode,
     startSec: options.startSec,
     durationSec: options.durationSec,
     cancelSignal: options.cancelSignal

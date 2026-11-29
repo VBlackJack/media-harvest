@@ -67,10 +67,15 @@ test('sticker_pack_store persists, deduplicates, removes, and clears items clean
     url: 'https://media.giphy.com/media/xyz/giphy.gif',
     filename: 'dance.gif',
     ext: 'gif',
-    type: 'image'
+    type: 'image',
+    isStream: false,
+    startSec: 1.5,
+    durationSec: 2.5
   });
   assert.equal(second.added, true);
   assert.equal(second.items.length, 2);
+  assert.equal(second.items[1].startSec, 1.5);
+  assert.equal(second.items[1].durationSec, 2.5);
 
   const afterRemove = await removeFromStickerPack('https://video.twimg.com/tweet_video/abc123.mp4');
   assert.equal(afterRemove.length, 1);

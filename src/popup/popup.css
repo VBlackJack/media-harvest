@@ -928,3 +928,46 @@ input:focus-visible {
   border-color: var(--accent, #0369a1);
   color: var(--accent, #0369a1);
 }
+
+.pack-options-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pack-name-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pack-toggles-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.pack-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.pack-trim-inputs {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.pack-trim-input {
+  width: 72px;
+  padding: 2px 5px;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 4px;
+  background: var(--surface, #ffffff);
+  color: inherit;
+  font-size: 11px;
+}

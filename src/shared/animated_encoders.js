@@ -172,6 +172,171 @@ function buildUniformGifPalette() {
 
 const UNIFORM_GIF_PALETTE = buildUniformGifPalette();
 
+const BAYER_2X2 = Object.freeze([
+  [-6, 6],
+  [2, -2]
+]);
+const ADAPTIVE_PALETTE_MAX_COLORS = 255;
+const ADAPTIVE_SAMPLE_BUDGET = 24000;
+
+/**
+ * Builds an adaptive 256-entry GIF palette via median-cut quantization across sampled opaque pixels
+ * (entries 0..254) with index 255 reserved for transparency.
+ * @param {Array<{ rgba: Uint8Array | Uint8ClampedArray }>} frames
+ * @param {number} pixelCount
+ * @returns {{ palette: Uint8Array, colorCount: number }}
+ */
+export function buildAdaptiveGifPalette(frames, pixelCount) {
+  const totalPixels = frames.length * pixelCount;
+  const stride = Math.max(1, Math.floor(totalPixels / ADAPTIVE_SAMPLE_BUDGET));
+  const samples = [];
+
+  let globalCursor = 0;
+  for (const frame of frames) {
+    const rgba = frame.rgba;
+    for (let i = 0; i < pixelCount; i += 1) {
+      if (globalCursor % stride === 0) {
+        const p = i * 4;
+        if (rgba[p + 3] >= GIF_ALPHA_THRESHOLD) {
+          samples.push((rgba[p] << 16) | (rgba[p + 1] << 8) | rgba[p + 2]);
+        }
+      }
+      globalCursor += 1;
+    }
+  }
+
+  if (samples.length === 0) {
+    return { palette: UNIFORM_GIF_PALETTE, colorCount: ADAPTIVE_PALETTE_MAX_COLORS };
+  }
+
+  const makeBox = (arr) => {
+    let rMin = 255;
+    let rMax = 0;
+    let gMin = 255;
+    let gMax = 0;
+    let bMin = 255;
+    let bMax = 0;
+    for (let i = 0; i < arr.length; i += 1) {
+      const c = arr[i];
+      const r = (c >>> 16) & 0xff;
+      const g = (c >>> 8) & 0xff;
+      const b = c & 0xff;
+      if (r < rMin) rMin = r;
+      if (r > rMax) rMax = r;
+      if (g < gMin) gMin = g;
+      if (g > gMax) gMax = g;
+      if (b < bMin) bMin = b;
+      if (b > bMax) bMax = b;
+    }
+    const rRange = rMax - rMin;
+    const gRange = gMax - gMin;
+    const bRange = bMax - bMin;
+    const maxRange = Math.max(rRange, gRange, bRange);
+    const channel = maxRange === gRange ? 1 : (maxRange === rRange ? 0 : 2);
+    return { arr, maxRange, channel };
+  };
+
+  const boxes = [makeBox(samples)];
+  while (boxes.length < ADAPTIVE_PALETTE_MAX_COLORS) {
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (let i = 0; i < boxes.length; i += 1) {
+      const b = boxes[i];
+      if (b.arr.length < 2 || b.maxRange === 0) {
+        continue;
+      }
+      const score = b.maxRange * b.arr.length;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const box = boxes[bestIdx];
+    const shift = box.channel === 0 ? 16 : (box.channel === 1 ? 8 : 0);
+    box.arr.sort((a, b) => ((a >>> shift) & 0xff) - ((b >>> shift) & 0xff));
+    const mid = box.arr.length >>> 1;
+    boxes.splice(bestIdx, 1, makeBox(box.arr.slice(0, mid)), makeBox(box.arr.slice(mid)));
+  }
+
+  const palette = new Uint8Array(256 * 3);
+  const colorCount = Math.min(ADAPTIVE_PALETTE_MAX_COLORS, boxes.length);
+  for (let i = 0; i < colorCount; i += 1) {
+    const arr = boxes[i].arr;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    for (let j = 0; j < arr.length; j += 1) {
+      const c = arr[j];
+      rSum += (c >>> 16) & 0xff;
+      gSum += (c >>> 8) & 0xff;
+      bSum += c & 0xff;
+    }
+    palette[i * 3] = Math.round(rSum / arr.length);
+    palette[i * 3 + 1] = Math.round(gSum / arr.length);
+    palette[i * 3 + 2] = Math.round(bSum / arr.length);
+  }
+  return { palette, colorCount };
+}
+
+/**
+ * Maps an RGBA frame onto an adaptive palette using a lazy 5-5-5 RGB LUT and light ordered Bayer 2x2 dithering.
+ * @param {Uint8Array | Uint8ClampedArray} rgba
+ * @param {number} width
+ * @param {number} height
+ * @param {Uint8Array} palette
+ * @param {number} colorCount
+ * @param {Int16Array} lutCache
+ * @returns {{ indices: Uint8Array, hasTransparency: boolean }}
+ */
+function quantizeRgbaToAdaptivePalette(rgba, width, height, palette, colorCount, lutCache) {
+  const pixelCount = width * height;
+  const indices = new Uint8Array(pixelCount);
+  let hasTransparency = false;
+
+  for (let y = 0; y < height; y += 1) {
+    const bayerRow = BAYER_2X2[y & 1];
+    const rowOffset = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const i = rowOffset + x;
+      const p = i * 4;
+      if (rgba[p + 3] < GIF_ALPHA_THRESHOLD) {
+        indices[i] = GIF_TRANSPARENT_INDEX;
+        hasTransparency = true;
+        continue;
+      }
+      const dither = bayerRow[x & 1];
+      const r = Math.max(0, Math.min(255, rgba[p] + dither));
+      const g = Math.max(0, Math.min(255, rgba[p + 1] + dither));
+      const b = Math.max(0, Math.min(255, rgba[p + 2] + dither));
+      const lutKey = ((r >>> 3) << 10) | ((g >>> 3) << 5) | (b >>> 3);
+      let bestIdx = lutCache[lutKey];
+      if (bestIdx < 0) {
+        let bestDist = Infinity;
+        bestIdx = 0;
+        for (let c = 0; c < colorCount; c += 1) {
+          const dr = r - palette[c * 3];
+          const dg = g - palette[c * 3 + 1];
+          const db = b - palette[c * 3 + 2];
+          const dist = dr * dr + dg * dg + db * db;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = c;
+            if (dist === 0) {
+              break;
+            }
+          }
+        }
+        lutCache[lutKey] = bestIdx;
+      }
+      indices[i] = bestIdx;
+    }
+  }
+  return { indices, hasTransparency };
+}
+
 /**
  * Maps an RGBA pixel array onto the 6x7x6 uniform palette with index 255 for transparent pixels.
  * @param {Uint8Array | Uint8ClampedArray} rgba
@@ -299,6 +464,18 @@ export function encodeGif(frames, width, height, options = {}) {
   const h = Math.max(1, Math.round(height));
   const expectedRgbaLen = w * h * 4;
   const loopCount = Number.isInteger(options.loopCount) && options.loopCount >= 0 ? options.loopCount : 0;
+  const useAdaptive = options.adaptivePalette !== false;
+
+  for (const frame of frames) {
+    if (!frame || !frame.rgba || frame.rgba.length < expectedRgbaLen) {
+      throw new Error('INVALID_FRAME_BUFFER');
+    }
+  }
+
+  const { palette, colorCount } = useAdaptive
+    ? buildAdaptiveGifPalette(frames, w * h)
+    : { palette: UNIFORM_GIF_PALETTE, colorCount: ADAPTIVE_PALETTE_MAX_COLORS };
+  const lutCache = useAdaptive ? new Int16Array(32768).fill(-1) : null;
 
   const parts = [];
 
@@ -311,7 +488,7 @@ export function encodeGif(frames, width, height, options = {}) {
   header[11] = GIF_TRANSPARENT_INDEX;
   header[12] = 0;
   parts.push(header);
-  parts.push(UNIFORM_GIF_PALETTE);
+  parts.push(palette);
 
   // NETSCAPE2.0 looping extension when animated
   if (frames.length > 1) {
@@ -325,10 +502,9 @@ export function encodeGif(frames, width, height, options = {}) {
   }
 
   for (const frame of frames) {
-    if (!frame || !frame.rgba || frame.rgba.length < expectedRgbaLen) {
-      throw new Error('INVALID_FRAME_BUFFER');
-    }
-    const { indices, hasTransparency } = quantizeRgbaToUniformPalette(frame.rgba, w * h);
+    const { indices, hasTransparency } = useAdaptive
+      ? quantizeRgbaToAdaptivePalette(frame.rgba, w, h, palette, colorCount, lutCache)
+      : quantizeRgbaToUniformPalette(frame.rgba, w * h);
     const delayCs = Math.max(GIF_MIN_DELAY_CS, Math.round((Number(frame.delayMs) || 80) / 10));
 
     // Graphic Control Extension (8 bytes)

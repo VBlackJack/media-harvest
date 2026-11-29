@@ -1350,5 +1350,49 @@
   "overlay_preset_signal": {
     "message": "Sticker Signal (APNG)",
     "description": "Option du menu overlay pour télécharger une vidéo en sticker APNG Signal."
+  },
+  "popup_pack_name_label": {
+    "message": "Nom du pack de stickers",
+    "description": "Libellé accessible du champ de nom du pack."
+  },
+  "popup_pack_name_placeholder": {
+    "message": "Nom du pack (optionnel)",
+    "description": "Indication du champ de nom du pack."
+  },
+  "popup_pack_fit_label": {
+    "message": "Cadrage du sticker",
+    "description": "Libellé accessible du choix entre marges transparentes et recadrage carré."
+  },
+  "popup_pack_fit_contain": {
+    "message": "Ajuster (marges transparentes)",
+    "description": "Option pour conserver l'image entière avec marges transparentes."
+  },
+  "popup_pack_fit_cover": {
+    "message": "Recadrer carré (remplir)",
+    "description": "Option pour recadrer au centre afin de remplir tout le carré du sticker."
+  },
+  "popup_pack_wastickers_label": {
+    "message": "Exporter en .wastickers",
+    "description": "Case à cocher pour exporter le pack WhatsApp directement au format .wastickers importable."
+  },
+  "popup_pack_companion_label": {
+    "message": "Utiliser ffmpeg (HQ)",
+    "description": "Case à cocher pour privilégier le companion ffmpeg local pour un encodage haute qualité."
+  },
+  "popup_pack_trim_start": {
+    "message": "Début (s)",
+    "description": "Indication du champ de début d'extrait en secondes."
+  },
+  "popup_pack_trim_start_title": {
+    "message": "Décalage de début de l'extrait en secondes",
+    "description": "Infobulle du champ de début d'extrait."
+  },
+  "popup_pack_trim_duration": {
+    "message": "Durée (s)",
+    "description": "Indication du champ de durée d'extrait en secondes."
+  },
+  "popup_pack_trim_duration_title": {
+    "message": "Durée de l'extrait en secondes (plafonnée par le preset)",
+    "description": "Infobulle du champ de durée d'extrait."
   }
 }

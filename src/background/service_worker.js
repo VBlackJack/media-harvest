@@ -16,6 +16,7 @@
 
 import {
   ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
   ANIMATED_PRESET_SPECS,
   AUDIO_EXPORT_FORMATS,
   AUDIO_EXTENSIONS,
@@ -929,10 +930,11 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
   const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
     ? payload.animatedPreset
     : '';
-  if (animatedPreset && !chosen.isStream) {
+  if (animatedPreset) {
     return handleExportAnimatedMedia({
       url: chosen.url,
       mimeType: chosen.mimeType || 'video/mp4',
+      isStream: Boolean(chosen.isStream),
       filename: templatedStem,
       presetId: animatedPreset,
       referer: pageUrl || chosen.url,
@@ -1419,10 +1421,11 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
     ? payload.animatedPreset
     : '';
-  if (animatedPreset && !chosen.isStream) {
+  if (animatedPreset) {
     return handleExportAnimatedMedia({
       url: chosen.url,
       mimeType: chosen.mimeType || 'video/mp4',
+      isStream: Boolean(chosen.isStream),
       filename: templatedStem,
       presetId: animatedPreset,
       referer: pageUrl || chosen.url,
@@ -1611,14 +1614,26 @@ async function handleExportAnimatedMedia(payload) {
   const presetId = typeof payload.presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.presetId)
     ? payload.presetId
     : ANIMATED_EXPORT_PRESETS.GIF;
+  const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
   const spec = ANIMATED_PRESET_SPECS[presetId];
 
-  if (payload.useCompanion && isHttpUrl(payload.url)) {
+  let shouldUseCompanion = Boolean(payload.useCompanion);
+  if (!shouldUseCompanion && payload.autoCompanion && isHttpUrl(payload.url)) {
+    const companionStatus = await checkCompanionStatus().catch(() => ({ available: false, ffmpegAvailable: false }));
+    shouldUseCompanion = Boolean(companionStatus && companionStatus.available && companionStatus.ffmpegAvailable);
+  }
+
+  if (shouldUseCompanion && isHttpUrl(payload.url)) {
     return downloadWithCompanion({
       url: payload.url,
       referer: typeof payload.referer === 'string' ? payload.referer : '',
       filename: typeof payload.filename === 'string' ? payload.filename : '',
-      animatedPreset: presetId
+      animatedPreset: presetId,
+      fitMode,
+      startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : undefined,
+      durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : undefined
     });
   }
 
@@ -1641,15 +1656,17 @@ async function handleExportAnimatedMedia(payload) {
       requestId,
       targetUrl: payload.url,
       mimeType: typeof payload.mimeType === 'string' ? payload.mimeType : '',
+      isStream: Boolean(payload.isStream),
       presetId,
-      startSec: Number.isFinite(payload.startSec) ? payload.startSec : undefined,
-      durationSec: Number.isFinite(payload.durationSec) ? payload.durationSec : undefined
+      fitMode,
+      startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : undefined,
+      durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : undefined
     })
   });
 }
 
 /**
- * Converts collected sticker pack items into a unified preset ZIP archive (with WhatsApp tray icon when applicable).
+ * Converts collected sticker pack items into a unified preset ZIP or .wastickers archive.
  * @param {object} payload
  * @returns {Promise<object>}
  */
@@ -1662,9 +1679,17 @@ async function handleExportStickerPack(payload) {
   const presetId = payload && typeof payload.presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.presetId)
     ? payload.presetId
     : ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER;
+  const fitMode = payload && payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+  const exportWastickers = presetId === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
+    && Boolean(payload && payload.exportWastickers);
   const packName = (payload && typeof payload.packName === 'string' && payload.packName.trim())
     ? payload.packName.trim()
     : `${DEFAULT_FILENAMES.STICKER_PACK_BASE}_${presetId}`;
+  const packAuthor = (payload && typeof payload.packAuthor === 'string' && payload.packAuthor.trim())
+    ? payload.packAuthor.trim()
+    : DEFAULT_FILENAMES.WASTICKERS_DEFAULT_AUTHOR;
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
     : `pack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1675,7 +1700,7 @@ async function handleExportStickerPack(payload) {
     requestId,
     targetUrl,
     rawStem,
-    fallbackExt: DEFAULT_FILENAMES.ZIP_EXT,
+    fallbackExt: exportWastickers ? DEFAULT_FILENAMES.WASTICKERS_EXT : DEFAULT_FILENAMES.ZIP_EXT,
     saveAs: Boolean(payload && payload.saveAs),
     allowFolders: Boolean(payload && payload.allowFolders),
     tabId: payload && typeof payload.tabId === 'number' ? payload.tabId : -1,
@@ -1688,7 +1713,10 @@ async function handleExportStickerPack(payload) {
       requestId,
       items,
       presetId,
-      packName
+      fitMode,
+      exportWastickers,
+      packName,
+      packAuthor
     })
   });
 }

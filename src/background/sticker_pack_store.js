@@ -31,9 +31,12 @@ export function normalizeStickerPackItem(raw) {
     ext: typeof raw.ext === 'string' ? raw.ext.toLowerCase() : '',
     mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : '',
     type: typeof raw.type === 'string' ? raw.type : '',
+    isStream: Boolean(raw.isStream),
     poster: typeof raw.poster === 'string' ? raw.poster : '',
     referer: typeof raw.referer === 'string' ? raw.referer : '',
     pageTitle: typeof raw.pageTitle === 'string' ? raw.pageTitle : '',
+    startSec: Number.isFinite(Number(raw.startSec)) && Number(raw.startSec) > 0 ? Number(raw.startSec) : 0,
+    durationSec: Number.isFinite(Number(raw.durationSec)) && Number(raw.durationSec) > 0 ? Number(raw.durationSec) : 0,
     addedAt: Number.isFinite(raw.addedAt) ? raw.addedAt : Date.now()
   };
 }

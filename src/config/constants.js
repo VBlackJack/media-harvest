@@ -304,6 +304,11 @@ export const ANIMATED_EXPORT_PRESETS = Object.freeze({
   SIGNAL_STICKER: 'signal_sticker'
 });
 
+export const ANIMATED_FIT_MODES = Object.freeze({
+  CONTAIN: 'contain',
+  COVER: 'cover'
+});
+
 export const ANIMATED_PRESET_SPECS = Object.freeze({
   [ANIMATED_EXPORT_PRESETS.GIF]: Object.freeze({
     id: ANIMATED_EXPORT_PRESETS.GIF,
@@ -463,8 +468,13 @@ export const DEFAULT_FILENAMES = Object.freeze({
   GIF_EXT: 'gif',
   WEBP_EXT: 'webp',
   PNG_EXT: 'png',
+  WASTICKERS_EXT: 'wastickers',
   STICKER_PACK_BASE: 'sticker-pack',
-  WHATSAPP_TRAY_ICON: 'tray_icon.png'
+  WHATSAPP_TRAY_ICON: 'tray_icon.png',
+  WASTICKERS_TRAY_ICON: 'tray.png',
+  WASTICKERS_TITLE_FILE: 'title.txt',
+  WASTICKERS_AUTHOR_FILE: 'author.txt',
+  WASTICKERS_DEFAULT_AUTHOR: 'MediaHarvest'
 });
 
 export const ZIP_COMPRESSIBLE_EXTENSIONS = Object.freeze([

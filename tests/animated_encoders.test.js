@@ -17,11 +17,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ANIMATED_EXPORT_PRESETS
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES
 } from '../src/config/constants.js';
 import {
   assembleAnimatedWebp,
   assembleApng,
+  buildAdaptiveGifPalette,
   computeCrc32,
   encodeGif
 } from '../src/shared/animated_encoders.js';
@@ -183,4 +185,39 @@ test('computeCanvasLayout enforces WhatsApp 512x512 exact square, Signal 16px pa
   const gifLayout = computeCanvasLayout(1280, 720, gifSpec, 1);
   assert.equal(gifLayout.canvasWidth, 480);
   assert.equal(gifLayout.canvasHeight, 270);
+
+  const waCover = computeCanvasLayout(1920, 1080, waSpec, 1, ANIMATED_FIT_MODES.COVER);
+  assert.equal(waCover.canvasWidth, 512);
+  assert.equal(waCover.canvasHeight, 512);
+  assert.equal(waCover.srcW, 1080);
+  assert.equal(waCover.srcH, 1080);
+  assert.equal(waCover.srcX, 420);
+  assert.equal(waCover.drawW, 512);
+  assert.equal(waCover.drawH, 512);
+
+  const sigCover = computeCanvasLayout(1920, 1080, sigSpec, 1, ANIMATED_FIT_MODES.COVER);
+  assert.equal(sigCover.canvasWidth, 512);
+  assert.equal(sigCover.drawX, 16);
+  assert.equal(sigCover.drawY, 16);
+  assert.equal(sigCover.drawW, 480);
+  assert.equal(sigCover.drawH, 480);
+});
+
+test('buildAdaptiveGifPalette extracts dominant colors via median-cut quantization', () => {
+  const rgba = new Uint8Array(16 * 4);
+  for (let i = 0; i < 8; i += 1) {
+    rgba[i * 4] = 220;
+    rgba[i * 4 + 1] = 40;
+    rgba[i * 4 + 2] = 20;
+    rgba[i * 4 + 3] = 255;
+  }
+  for (let i = 8; i < 16; i += 1) {
+    rgba[i * 4] = 10;
+    rgba[i * 4 + 1] = 180;
+    rgba[i * 4 + 2] = 240;
+    rgba[i * 4 + 3] = 255;
+  }
+  const { palette, colorCount } = buildAdaptiveGifPalette([{ rgba }], 16);
+  assert.equal(palette.length, 256 * 3);
+  assert.ok(colorCount >= 2);
 });

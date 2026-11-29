@@ -950,10 +950,16 @@ export function createMediaCard(item, context = {}) {
     }
   }
 
-  const isAnimatedPackEligible = !item.isMse && !item.isStream && (
-    item.type === MEDIA_TYPES.VIDEO || item.type === MEDIA_TYPES.IMAGE
+  const isAnimatedPackEligible = !item.isMse && (
+    item.type === MEDIA_TYPES.VIDEO ||
+    item.type === MEDIA_TYPES.STREAM ||
+    item.type === MEDIA_TYPES.IMAGE
   );
-  if (isAnimatedPackEligible && item.type === MEDIA_TYPES.VIDEO && typeof context.onExportAnimated === 'function') {
+  const isGifButtonEligible = !item.isMse && (
+    item.type === MEDIA_TYPES.VIDEO ||
+    item.type === MEDIA_TYPES.STREAM
+  );
+  if (isGifButtonEligible && typeof context.onExportAnimated === 'function') {
     const gifBtn = doc.createElement('button');
     gifBtn.type = 'button';
     gifBtn.className = 'action-chip gif-export-btn';

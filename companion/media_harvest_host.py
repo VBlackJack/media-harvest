@@ -160,34 +160,75 @@ def build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, output_dir):
     return args
 
 
-def build_ffmpeg_animated_command(ffmpeg_bin, input_path, output_path, preset, fps=None, quality=None, inner_size=None):
+def build_ffmpeg_animated_command(
+    ffmpeg_bin,
+    input_path,
+    output_path,
+    preset,
+    fps=None,
+    quality=None,
+    inner_size=None,
+    fit_mode='contain',
+    start_sec=None,
+    duration_sec=None,
+):
     """Builds an argv list for ffmpeg to transcode media into GIF, WhatsApp WebP sticker, or Signal APNG sticker."""
     if preset not in ALLOWED_ANIMATED_PRESETS:
         raise ValueError('INVALID_PRESET')
     cfg = ANIMATED_PRESET_CONFIG[preset]
     target_fps = int(fps or cfg['fps'][0])
-    max_dur = str(cfg['max_duration'])
+    is_cover = str(fit_mode or 'contain').strip().lower() == 'cover'
+
+    effective_dur = cfg['max_duration']
+    if duration_sec is not None:
+        try:
+            req_dur = float(duration_sec)
+            if req_dur > 0:
+                effective_dur = min(cfg['max_duration'], req_dur)
+        except (TypeError, ValueError):
+            pass
+
+    seek_args = []
+    if start_sec is not None:
+        try:
+            req_start = float(start_sec)
+            if req_start > 0:
+                seek_args = ['-ss', f'{req_start:.3f}'.rstrip('0').rstrip('.')]
+        except (TypeError, ValueError):
+            pass
+
+    dur_str = f'{effective_dur:.3f}'.rstrip('0').rstrip('.')
 
     if preset == 'gif':
         size = int(inner_size or cfg['size'])
+        scale_filter = (
+            f'scale={size}:{size}:force_original_aspect_ratio=increase:flags=lanczos,crop={size}:{size}'
+            if is_cover
+            else f'scale={size}:-1:flags=lanczos'
+        )
         vf = (
-            f'fps={target_fps},scale={size}:-1:flags=lanczos,'
+            f'fps={target_fps},{scale_filter},'
             'split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3'
         )
         return [
-            ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+            ffmpeg_bin, '-y', *seek_args, '-t', dur_str, '-i', str(input_path),
             '-vf', vf, '-loop', '0', '-an', str(output_path),
         ]
 
     if preset == 'whatsapp_sticker':
         size = cfg['size']
         q_val = int(quality or cfg['qualities'][0])
-        vf = (
-            f'fps={target_fps},scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos,'
-            f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+        scale_filter = (
+            f'scale={size}:{size}:force_original_aspect_ratio=increase:flags=lanczos,crop={size}:{size}'
+            if is_cover
+            else (
+                f'scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos,'
+                f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+            )
         )
+        vf = f'fps={target_fps},{scale_filter}'
         return [
-            ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+            ffmpeg_bin, '-y', *seek_args, '-t', dur_str, '-i', str(input_path),
             '-vf', vf, '-vcodec', 'libwebp', '-lossless', '0', '-compression_level', '6',
             '-q:v', str(q_val), '-loop', '0', '-an', '-vsync', '0', str(output_path),
         ]
@@ -195,17 +236,32 @@ def build_ffmpeg_animated_command(ffmpeg_bin, input_path, output_path, preset, f
     # signal_sticker (APNG 512x512 with transparent margin, <= 3s, <= 300 KB)
     size = cfg['size']
     inner = int(inner_size or cfg['scales'][0])
-    vf = (
-        f'fps={target_fps},scale={inner}:{inner}:force_original_aspect_ratio=decrease:flags=lanczos,'
-        f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+    scale_filter = (
+        f'scale={inner}:{inner}:force_original_aspect_ratio=increase:flags=lanczos,'
+        f'crop={inner}:{inner},pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+        if is_cover
+        else (
+            f'scale={inner}:{inner}:force_original_aspect_ratio=decrease:flags=lanczos,'
+            f'pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+        )
     )
+    vf = f'fps={target_fps},{scale_filter}'
     return [
-        ffmpeg_bin, '-y', '-t', max_dur, '-i', str(input_path),
+        ffmpeg_bin, '-y', *seek_args, '-t', dur_str, '-i', str(input_path),
         '-vf', vf, '-f', 'apng', '-plays', '0', '-an', str(output_path),
     ]
 
 
-def convert_file_to_animated_preset(ffmpeg_bin, input_path, output_dir, preset, stem_hint=''):
+def convert_file_to_animated_preset(
+    ffmpeg_bin,
+    input_path,
+    output_dir,
+    preset,
+    stem_hint='',
+    fit_mode='contain',
+    start_sec=None,
+    duration_sec=None,
+):
     """Runs ffmpeg adaptively until output fits the preset byte ceiling, returning (output_path, under_limit)."""
     cfg = ANIMATED_PRESET_CONFIG[preset]
     ext = cfg['ext']
@@ -237,7 +293,16 @@ def convert_file_to_animated_preset(ffmpeg_bin, input_path, output_dir, preset, 
         for idx, (fps, quality, inner) in enumerate(attempts):
             candidate = Path(tmp_dir) / f'attempt_{idx}.{ext}'
             cmd = build_ffmpeg_animated_command(
-                ffmpeg_bin, input_path, candidate, preset, fps=fps, quality=quality, inner_size=inner
+                ffmpeg_bin,
+                input_path,
+                candidate,
+                preset,
+                fps=fps,
+                quality=quality,
+                inner_size=inner,
+                fit_mode=fit_mode,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
             )
             proc = subprocess.run(
                 cmd,
@@ -335,7 +400,14 @@ def handle_message(payload):
                 if not downloaded:
                     return {'ok': False, 'error': 'COMPANION_FAILED'}
                 final_path, under_limit = convert_file_to_animated_preset(
-                    ffmpeg_bin, downloaded[0], out_dir, animated_preset, payload.get('filename', '')
+                    ffmpeg_bin,
+                    downloaded[0],
+                    out_dir,
+                    animated_preset,
+                    payload.get('filename', ''),
+                    fit_mode=payload.get('fitMode', 'contain'),
+                    start_sec=payload.get('startSec'),
+                    duration_sec=payload.get('durationSec'),
                 )
                 return {
                     'ok': True,
@@ -572,7 +644,14 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
                 return
             try:
                 final_path, under_limit = convert_file_to_animated_preset(
-                    ffmpeg_bin, downloaded[0], out_dir, animated_preset, payload.get('filename', '')
+                    ffmpeg_bin,
+                    downloaded[0],
+                    out_dir,
+                    animated_preset,
+                    payload.get('filename', ''),
+                    fit_mode=payload.get('fitMode', 'contain'),
+                    start_sec=payload.get('startSec'),
+                    duration_sec=payload.get('durationSec'),
                 )
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 safe_write_native_message({'event': 'done', 'ok': False, 'error': 'ANIMATED_CONVERT_FAILED'}, stream)

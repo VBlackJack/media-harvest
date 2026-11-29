@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { ANIMATED_EXPORT_PRESETS, MESSAGE_TYPES } from '../config/constants.js';
+import { ANIMATED_EXPORT_PRESETS, ANIMATED_FIT_MODES, MEDIA_TYPES, MESSAGE_TYPES } from '../config/constants.js';
 import { localizeError } from './popup_helpers.js';
 
 function formatPackItemLabel(item) {
@@ -73,9 +73,40 @@ export function createPackController({
     }
   }
 
+  function syncPresetOptionsVisibility() {
+    if (!els.packWastickersLabel || !els.packPresetSelect) {
+      return;
+    }
+    const isWhatsApp = els.packPresetSelect.value === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER;
+    els.packWastickersLabel.classList.toggle('hidden', !isWhatsApp);
+  }
+
+  function setCompanionAvailable(available) {
+    if (els.packUseCompanionLabel) {
+      els.packUseCompanionLabel.classList.toggle('hidden', !available);
+    }
+    if (els.packUseCompanionCheckbox) {
+      els.packUseCompanionCheckbox.checked = Boolean(available);
+    }
+  }
+
+  function getExportOptions() {
+    const fitMode = (els.packFitSelect && els.packFitSelect.value === ANIMATED_FIT_MODES.COVER)
+      ? ANIMATED_FIT_MODES.COVER
+      : ANIMATED_FIT_MODES.CONTAIN;
+    const useCompanion = Boolean(
+      els.packUseCompanionLabel
+      && !els.packUseCompanionLabel.classList.contains('hidden')
+      && els.packUseCompanionCheckbox
+      && els.packUseCompanionCheckbox.checked
+    );
+    return { fitMode, useCompanion };
+  }
+
   function renderPackItems(items) {
     packItems = Array.isArray(items) ? items : [];
     updateBadge();
+    syncPresetOptionsVisibility();
     if (typeof onPackChanged === 'function') {
       onPackChanged(packItems);
     }
@@ -109,6 +140,44 @@ export function createPackController({
 
       info.appendChild(nameEl);
       info.appendChild(metaEl);
+
+      const isVideoLike = item.isStream || item.type === MEDIA_TYPES.VIDEO || item.type === MEDIA_TYPES.STREAM;
+      if (isVideoLike) {
+        const trimRow = doc.createElement('div');
+        trimRow.className = 'pack-trim-inputs';
+
+        const startInput = doc.createElement('input');
+        startInput.type = 'number';
+        startInput.min = '0';
+        startInput.step = '0.5';
+        startInput.className = 'pack-trim-input';
+        startInput.placeholder = translateFn('popup_pack_trim_start');
+        startInput.title = translateFn('popup_pack_trim_start_title');
+        startInput.value = item.startSec > 0 ? String(item.startSec) : '';
+        startInput.addEventListener('change', () => {
+          const val = Number(startInput.value);
+          item.startSec = Number.isFinite(val) && val > 0 ? val : 0;
+        });
+
+        const durInput = doc.createElement('input');
+        durInput.type = 'number';
+        durInput.min = '0.5';
+        durInput.max = '10';
+        durInput.step = '0.5';
+        durInput.className = 'pack-trim-input';
+        durInput.placeholder = translateFn('popup_pack_trim_duration');
+        durInput.title = translateFn('popup_pack_trim_duration_title');
+        durInput.value = item.durationSec > 0 ? String(item.durationSec) : '';
+        durInput.addEventListener('change', () => {
+          const val = Number(durInput.value);
+          item.durationSec = Number.isFinite(val) && val > 0 ? val : 0;
+        });
+
+        trimRow.appendChild(startInput);
+        trimRow.appendChild(durInput);
+        info.appendChild(trimRow);
+      }
+
       li.appendChild(info);
 
       const removeBtn = doc.createElement('button');
@@ -181,6 +250,12 @@ export function createPackController({
     }
     const presetId = (els.packPresetSelect && els.packPresetSelect.value)
       || ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER;
+    const { fitMode } = getExportOptions();
+    const packName = els.packNameInput && typeof els.packNameInput.value === 'string'
+      ? els.packNameInput.value.trim()
+      : '';
+    const exportWastickers = presetId === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
+      && Boolean(els.packWastickersCheckbox && els.packWastickersCheckbox.checked);
     exporting = true;
     updateBadge();
     setStatusBanner(translateFn('popup_pack_status_exporting'));
@@ -189,7 +264,10 @@ export function createPackController({
         type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
         payload: {
           items: packItems,
-          presetId
+          presetId,
+          fitMode,
+          packName,
+          exportWastickers
         }
       });
       if (!response || !response.ok) {
@@ -234,6 +312,9 @@ export function createPackController({
     clearPack,
     exportPack,
     toggleDrawer,
+    syncPresetOptionsVisibility,
+    setCompanionAvailable,
+    getExportOptions,
     hasUrl,
     getItems
   };

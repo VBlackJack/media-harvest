@@ -188,6 +188,30 @@
       </select>
       <button id="packExportBtn" class="btn btn-primary btn-compact" type="button" data-i18n="popup_pack_export" disabled></button>
     </div>
+    <div class="pack-options-row">
+      <input
+        id="packNameInput"
+        class="search-input pack-name-input"
+        type="text"
+        maxlength="48"
+        data-i18n-placeholder="popup_pack_name_placeholder"
+        data-i18n-aria="popup_pack_name_label"
+      >
+      <select id="packFitSelect" class="sort-select" data-i18n-aria="popup_pack_fit_label">
+        <option value="contain" data-i18n="popup_pack_fit_contain"></option>
+        <option value="cover" data-i18n="popup_pack_fit_cover"></option>
+      </select>
+    </div>
+    <div class="pack-toggles-row">
+      <label id="packWastickersLabel" class="pack-checkbox">
+        <input id="packWastickersCheckbox" type="checkbox" checked>
+        <span data-i18n="popup_pack_wastickers_label"></span>
+      </label>
+      <label id="packUseCompanionLabel" class="pack-checkbox hidden">
+        <input id="packUseCompanionCheckbox" type="checkbox" checked>
+        <span data-i18n="popup_pack_companion_label"></span>
+      </label>
+    </div>
     <ul id="packList" class="history-list"></ul>
     <p id="packEmpty" class="history-empty" data-i18n="popup_pack_empty"></p>
   </section>

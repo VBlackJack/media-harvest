@@ -119,6 +119,12 @@ export function collectPopupElements(doc) {
     packDrawer: doc.getElementById('packDrawer'),
     packClearBtn: doc.getElementById('packClearBtn'),
     packPresetSelect: doc.getElementById('packPresetSelect'),
+    packNameInput: doc.getElementById('packNameInput'),
+    packFitSelect: doc.getElementById('packFitSelect'),
+    packWastickersLabel: doc.getElementById('packWastickersLabel'),
+    packWastickersCheckbox: doc.getElementById('packWastickersCheckbox'),
+    packUseCompanionLabel: doc.getElementById('packUseCompanionLabel'),
+    packUseCompanionCheckbox: doc.getElementById('packUseCompanionCheckbox'),
     packExportBtn: doc.getElementById('packExportBtn'),
     packList: doc.getElementById('packList'),
     packEmpty: doc.getElementById('packEmpty'),
@@ -1004,8 +1010,10 @@ export function createPopupController(deps = {}) {
     try {
       const status = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
       state.companionAvailable = Boolean(status && status.ok && status.available);
+      packCtrl.setCompanionAvailable(Boolean(state.companionAvailable && status && status.ffmpegAvailable));
     } catch {
       state.companionAvailable = false;
+      packCtrl.setCompanionAvailable(false);
     }
     if (els.companionPageBtn) {
       els.companionPageBtn.classList.toggle('hidden', !state.companionAvailable);
@@ -1026,6 +1034,7 @@ export function createPopupController(deps = {}) {
     if (triggerBtn) {
       triggerBtn.disabled = true;
     }
+    const { fitMode, useCompanion } = packCtrl.getExportOptions();
     setStatusBanner(translateFn('popup_status_converting_animated'));
     try {
       const response = await chromeApi.runtime.sendMessage({
@@ -1033,8 +1042,11 @@ export function createPopupController(deps = {}) {
         payload: {
           url: entry.item.url,
           mimeType: entry.item.mimeType || '',
+          isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
           filename: entry.item.filename || '',
           presetId,
+          fitMode,
+          useCompanion,
           referer: entry.item.referer || state.activeTabUrl || '',
           saveAs: Boolean(state.settings.promptSaveAs),
           tabId: state.activeTabId
@@ -1071,6 +1083,7 @@ export function createPopupController(deps = {}) {
       ext: entry.item.ext || '',
       mimeType: entry.item.mimeType || '',
       type: entry.item.type || '',
+      isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
       poster: entry.item.poster || '',
       referer: entry.item.referer || state.activeTabUrl || '',
       pageTitle: state.activeTabTitle || ''
@@ -2213,6 +2226,9 @@ export function createPopupController(deps = {}) {
     }
     if (els.packExportBtn) {
       els.packExportBtn.addEventListener('click', () => packCtrl.exportPack());
+    }
+    if (els.packPresetSelect) {
+      els.packPresetSelect.addEventListener('change', () => packCtrl.syncPresetOptionsVisibility());
     }
     packCtrl.refreshPack();
 

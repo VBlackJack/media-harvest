@@ -1350,5 +1350,49 @@
   "overlay_preset_signal": {
     "message": "Signal Sticker (APNG)",
     "description": "Overlay dropdown option to download a video as a Signal animated APNG sticker."
+  },
+  "popup_pack_name_label": {
+    "message": "Sticker pack name",
+    "description": "Accessible label for the sticker pack name input."
+  },
+  "popup_pack_name_placeholder": {
+    "message": "Pack name (optional)",
+    "description": "Placeholder for the sticker pack name input."
+  },
+  "popup_pack_fit_label": {
+    "message": "Sticker framing mode",
+    "description": "Accessible label for choosing contain padding vs square crop."
+  },
+  "popup_pack_fit_contain": {
+    "message": "Fit (transparent margins)",
+    "description": "Option to fit the full frame inside the sticker canvas with transparent margins."
+  },
+  "popup_pack_fit_cover": {
+    "message": "Crop square (fill)",
+    "description": "Option to center-crop the video or image to fill the square sticker canvas."
+  },
+  "popup_pack_wastickers_label": {
+    "message": "Export as .wastickers",
+    "description": "Checkbox label to package WhatsApp stickers directly as an importable .wastickers archive."
+  },
+  "popup_pack_companion_label": {
+    "message": "Use ffmpeg companion (HQ)",
+    "description": "Checkbox label to prefer local ffmpeg companion for higher quality GIF/sticker encoding."
+  },
+  "popup_pack_trim_start": {
+    "message": "Start (s)",
+    "description": "Placeholder for the clip start time in seconds inside the sticker pack list."
+  },
+  "popup_pack_trim_start_title": {
+    "message": "Clip start offset in seconds",
+    "description": "Tooltip for the clip start time input."
+  },
+  "popup_pack_trim_duration": {
+    "message": "Dur (s)",
+    "description": "Placeholder for the clip duration in seconds inside the sticker pack list."
+  },
+  "popup_pack_trim_duration_title": {
+    "message": "Clip duration in seconds (clamped to preset max)",
+    "description": "Tooltip for the clip duration input."
   }
 }

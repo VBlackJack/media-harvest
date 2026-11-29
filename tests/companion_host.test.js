@@ -101,6 +101,10 @@ ff_wa = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.webp', 'whats
 assert 'libwebp' in ff_wa and '512:512' in ' '.join(ff_wa) and '55' in ff_wa
 ff_sig = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.png', 'signal_sticker', fps=10, inner_size=480)
 assert 'apng' in ff_sig and '-t' in ff_sig and '3' in ff_sig and '480:480' in ' '.join(ff_sig)
+ff_cover = mod.build_ffmpeg_animated_command(
+    'ffmpeg', 'in.mp4', 'out.webp', 'whatsapp_sticker', fit_mode='cover', start_sec=4.5, duration_sec=2.5
+)
+assert '-ss' in ff_cover and '4.5' in ff_cover and '2.5' in ff_cover and 'crop=512:512' in ' '.join(ff_cover)
 try:
     mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.bin', 'bad_preset')
     raise AssertionError('Expected ValueError')
