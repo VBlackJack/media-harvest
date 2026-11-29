@@ -291,7 +291,15 @@ async function executeSingleFetchAttempt(url, options) {
     }
 
     if (responseMode === 'text') {
-      return await response.text();
+      if (response.body || typeof response.arrayBuffer === 'function') {
+        const textBuf = await readBoundedBuffer(response, byteTracker, maxBytes);
+        return new TextDecoder('utf-8').decode(textBuf);
+      }
+      const text = await response.text();
+      if (typeof text === 'string' && text.length > maxBytes) {
+        throw new Error('STREAM_TOO_LARGE');
+      }
+      return text;
     }
 
     const buffer = await readBoundedBuffer(response, byteTracker, maxBytes);

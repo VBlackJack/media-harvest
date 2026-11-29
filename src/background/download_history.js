@@ -35,11 +35,18 @@ export async function getDownloadHistory() {
  * Clears all entries in recent download history storage.
  * @returns {Promise<void>}
  */
-export async function clearDownloadHistory() {
+export function clearDownloadHistory() {
   if (!chrome.storage || !chrome.storage.local || typeof chrome.storage.local.remove !== 'function') {
-    return;
+    return Promise.resolve();
   }
-  await chrome.storage.local.remove(STORAGE_KEYS.DOWNLOAD_HISTORY);
+  historyWriteChain = historyWriteChain.then(async () => {
+    try {
+      await chrome.storage.local.remove(STORAGE_KEYS.DOWNLOAD_HISTORY);
+    } catch {
+      // Ignore transient storage remove errors
+    }
+  });
+  return historyWriteChain;
 }
 
 /**

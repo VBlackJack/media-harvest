@@ -26,7 +26,7 @@ import {
   assembleApng,
   encodeGif
 } from '../shared/animated_encoders.js';
-import { fetchWithManagedTimeout } from '../shared/fetch_utils.js';
+import { CANCEL_REASON, fetchWithManagedTimeout } from '../shared/fetch_utils.js';
 import { extractUrlExtension } from '../shared/media_classifier.js';
 
 const EXT_TO_MIME_MAP = Object.freeze(
@@ -49,7 +49,6 @@ function inferMimeTypeFromUrl(url, fallbackMime = '') {
   return 'video/mp4';
 }
 
-const CANCEL_REASON = 'DOWNLOAD_CANCELLED';
 const VIDEO_SEEK_TIMEOUT_MS = 4000;
 const MIN_CANVAS_PX = 16;
 const DEFAULT_SINGLE_FRAME_DELAY_MS = 100;
@@ -192,6 +191,9 @@ function canvasToBytes(canvas, mimeType, quality) {
 }
 
 function seekVideoElement(video, targetTime) {
+  if (typeof video.currentTime === 'number' && Math.abs(video.currentTime - targetTime) < 0.001) {
+    return Promise.resolve();
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -233,7 +235,7 @@ function seekVideoElement(video, targetTime) {
   });
 }
 
-function loadVideoFromBlob(blob) {
+function loadVideoFromBlob(blob, cancelSignal = null) {
   const objectUrl = URL.createObjectURL(blob);
   const video = document.createElement('video');
   video.muted = true;
@@ -242,42 +244,117 @@ function loadVideoFromBlob(blob) {
   video.crossOrigin = 'anonymous';
 
   return new Promise((resolve, reject) => {
+    let settled = false;
     const cleanupEvents = () => {
+      clearTimeout(timer);
       video.removeEventListener('loadeddata', onReady);
       video.removeEventListener('error', onError);
+      if (cancelSignal) {
+        cancelSignal.removeEventListener('abort', onAbort);
+      }
+    };
+    const disposeNow = () => {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
     };
     const onReady = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       cleanupEvents();
       resolve({
         video,
-        dispose: () => {
-          video.pause();
-          video.removeAttribute('src');
-          video.load();
-          URL.revokeObjectURL(objectUrl);
-        }
+        dispose: disposeNow
       });
     };
     const onError = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       cleanupEvents();
-      URL.revokeObjectURL(objectUrl);
+      disposeNow();
       reject(new Error('ANIMATED_CONVERT_FAILED'));
     };
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanupEvents();
+      disposeNow();
+      reject(new Error(cancelSignal && cancelSignal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED'));
+    };
+    const timer = setTimeout(onError, LIMITS.FETCH_TIMEOUT_MS);
+    if (cancelSignal) {
+      if (cancelSignal.aborted) {
+        onAbort();
+        return;
+      }
+      cancelSignal.addEventListener('abort', onAbort, { once: true });
+    }
     video.addEventListener('loadeddata', onReady, { once: true });
     video.addEventListener('error', onError, { once: true });
     video.src = objectUrl;
   });
 }
 
-function loadImageFromBlob(blob) {
+function loadImageFromBlob(blob, cancelSignal = null) {
   const objectUrl = URL.createObjectURL(blob);
   return new Promise((resolve, reject) => {
+    let settled = false;
     const img = new Image();
+    const cleanup = () => {
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      if (cancelSignal) {
+        cancelSignal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error(cancelSignal && cancelSignal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('ANIMATED_CONVERT_FAILED'));
+    }, LIMITS.FETCH_TIMEOUT_MS);
+    if (cancelSignal) {
+      if (cancelSignal.aborted) {
+        onAbort();
+        return;
+      }
+      cancelSignal.addEventListener('abort', onAbort, { once: true });
+    }
     img.onload = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
       URL.revokeObjectURL(objectUrl);
       resolve(img);
     };
     img.onerror = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
       URL.revokeObjectURL(objectUrl);
       reject(new Error('ANIMATED_CONVERT_FAILED'));
     };
@@ -326,45 +403,47 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
       throwIfAborted(cancelSignal);
       const result = await decoder.decode({ frameIndex: i });
       const videoFrame = result.image;
-      const frameDurationMs = Math.max(20, Math.round((videoFrame.duration || 80000) / 1000));
+      try {
+        const frameDurationMs = Math.max(20, Math.round((videoFrame.duration || 80000) / 1000));
 
-      if (!layout) {
-        layout = computeCanvasLayout(
-          videoFrame.displayWidth || videoFrame.codedWidth,
-          videoFrame.displayHeight || videoFrame.codedHeight,
-          spec,
-          scaleFactor,
-          fitMode
-        );
-      }
+        if (!layout) {
+          layout = computeCanvasLayout(
+            videoFrame.displayWidth || videoFrame.codedWidth,
+            videoFrame.displayHeight || videoFrame.codedHeight,
+            spec,
+            scaleFactor,
+            fitMode
+          );
+        }
 
-      if (elapsedMs >= maxDurationMs && captured.length > 0) {
+        if (elapsedMs >= maxDurationMs && captured.length > 0) {
+          break;
+        }
+
+        accumDelayMs += frameDurationMs;
+        const shouldKeep = captured.length === 0 || accumDelayMs >= minStepMs || i === totalFrames - 1;
+        if (shouldKeep) {
+          const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
+          ctx.drawImage(
+            videoFrame,
+            layout.srcX,
+            layout.srcY,
+            layout.srcW,
+            layout.srcH,
+            layout.drawX,
+            layout.drawY,
+            layout.drawW,
+            layout.drawH
+          );
+          captured.push({ canvas, delayMs: Math.max(20, accumDelayMs) });
+          accumDelayMs = 0;
+        }
+        elapsedMs += frameDurationMs;
+      } finally {
         videoFrame.close();
-        break;
       }
-
-      accumDelayMs += frameDurationMs;
-      const shouldKeep = captured.length === 0 || accumDelayMs >= minStepMs || i === totalFrames - 1;
-      if (shouldKeep) {
-        const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
-        ctx.drawImage(
-          videoFrame,
-          layout.srcX,
-          layout.srcY,
-          layout.srcW,
-          layout.srcH,
-          layout.drawX,
-          layout.drawY,
-          layout.drawW,
-          layout.drawH
-        );
-        captured.push({ canvas, delayMs: Math.max(20, accumDelayMs) });
-        accumDelayMs = 0;
-      }
-      elapsedMs += frameDurationMs;
-      videoFrame.close();
     }
 
     if (captured.length === 0 || !layout) {
@@ -393,7 +472,7 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
  * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
  */
 async function decodeVideoFrames(blob, spec, options) {
-  const { video, dispose } = await loadVideoFromBlob(blob);
+  const { video, dispose } = await loadVideoFromBlob(blob, options.cancelSignal || null);
   try {
     const rawDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : spec.maxDurationSec;
     const startSec = Math.max(0, Math.min(rawDuration - 0.1, Number(options.startSec) || 0));
@@ -444,8 +523,8 @@ async function decodeVideoFrames(blob, spec, options) {
  * @param {number} scaleFactor
  * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
  */
-async function decodeStaticImageFrame(blob, spec, scaleFactor, fitMode) {
-  const img = await loadImageFromBlob(blob);
+async function decodeStaticImageFrame(blob, spec, scaleFactor, fitMode, cancelSignal = null) {
+  const img = await loadImageFromBlob(blob, cancelSignal);
   const layout = computeCanvasLayout(
     img.naturalWidth || img.width,
     img.naturalHeight || img.height,
@@ -539,9 +618,11 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
   const isAnimatedImage = mimeType === 'image/gif' || mimeType === 'image/webp' || mimeType === 'image/apng';
 
   let bestResult = null;
+  let treatedAsStatic = !isVideo && !isAnimatedImage;
 
   for (const scaleFactor of spec.scaleLadder) {
-    for (const fps of spec.fpsLadder) {
+    const fpsCandidates = treatedAsStatic ? [spec.fpsLadder[0]] : spec.fpsLadder;
+    for (const fps of fpsCandidates) {
       throwIfAborted(options.cancelSignal);
       let decoded = null;
       if (isVideo) {
@@ -553,7 +634,7 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
           durationSec: options.durationSec,
           cancelSignal: options.cancelSignal
         });
-      } else if (isAnimatedImage) {
+      } else if (isAnimatedImage && !treatedAsStatic) {
         decoded = await decodeAnimatedImageFrames(
           sourceBlob,
           mimeType,
@@ -564,10 +645,11 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
           options.cancelSignal
         );
         if (!decoded) {
-          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode);
+          treatedAsStatic = true;
+          decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode, options.cancelSignal);
         }
       } else {
-        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode);
+        decoded = await decodeStaticImageFrame(sourceBlob, spec, scaleFactor, options.fitMode, options.cancelSignal);
       }
 
       for (const quality of spec.qualityLadder) {
@@ -598,6 +680,9 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
         if (candidate.underLimit) {
           return candidate;
         }
+      }
+      if (treatedAsStatic) {
+        break;
       }
     }
   }

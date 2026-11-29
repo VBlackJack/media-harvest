@@ -158,12 +158,19 @@ export function createLightboxController({
     const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(updatedSvg)}`;
     state.lightboxEntry.item.svgMarkup = updatedSvg;
     state.lightboxEntry.item.svgSymbolId = '';
-    state.lightboxEntry.item.url = dataUrl;
+    state.lightboxEntry.recoloredSvgUrl = dataUrl;
     if (els.lightboxImg) {
       els.lightboxImg.src = dataUrl;
     }
     if (state.lightboxEntry.thumbEl) {
-      state.lightboxEntry.thumbEl.src = dataUrl;
+      const thumbImg = state.lightboxEntry.thumbEl.tagName === 'IMG'
+        ? state.lightboxEntry.thumbEl
+        : (typeof state.lightboxEntry.thumbEl.querySelector === 'function'
+          ? state.lightboxEntry.thumbEl.querySelector('img')
+          : null);
+      if (thumbImg) {
+        thumbImg.src = dataUrl;
+      }
     }
     renderLightboxPalette(updatedSvg);
     updateResetColorsButton();
@@ -175,14 +182,22 @@ export function createLightboxController({
       return;
     }
     entry.item.svgMarkup = entry._originalSvgMarkup;
-    entry.item.url = entry._originalUrl || entry.item.url;
     entry.item.svgSymbolId = entry._originalSvgSymbolId || '';
+    entry.recoloredSvgUrl = '';
+    const originalUrl = entry._originalUrl || entry.item.url || '';
     state.lightboxSvgMarkup = entry._originalSvgMarkup;
     if (els.lightboxImg) {
-      els.lightboxImg.src = entry.item.url || '';
+      els.lightboxImg.src = originalUrl;
     }
     if (entry.thumbEl) {
-      entry.thumbEl.src = entry.item.url || '';
+      const thumbImg = entry.thumbEl.tagName === 'IMG'
+        ? entry.thumbEl
+        : (typeof entry.thumbEl.querySelector === 'function'
+          ? entry.thumbEl.querySelector('img')
+          : null);
+      if (thumbImg) {
+        thumbImg.src = originalUrl;
+      }
     }
     renderLightboxPalette(entry._originalSvgMarkup);
     updateResetColorsButton();
@@ -228,7 +243,7 @@ export function createLightboxController({
     const { item } = entry;
     state.lightboxEntry = entry;
     state.lightboxSvgMarkup = '';
-    els.lightboxImg.src = item.url || '';
+    els.lightboxImg.src = entry.recoloredSvgUrl || item.url || '';
     els.lightboxImg.alt = item.suggestedFilename || '';
     if (els.lightboxTitle) {
       els.lightboxTitle.textContent = item.suggestedFilename || item.url || '';

@@ -17,6 +17,33 @@
 const OPFS_SPOOL_DIR = 'media-harvest-spool';
 
 /**
+ * Removes leftover OPFS spool files from prior offscreen crashes or forced teardowns.
+ * @returns {Promise<void>}
+ */
+export async function pruneOrphanedOpfsSpools() {
+  if (
+    typeof navigator === 'undefined'
+    || !navigator.storage
+    || typeof navigator.storage.getDirectory !== 'function'
+  ) {
+    return;
+  }
+  try {
+    const root = await navigator.storage.getDirectory();
+    const spoolDir = await root.getDirectoryHandle(OPFS_SPOOL_DIR);
+    if (typeof spoolDir.keys === 'function') {
+      for await (const name of spoolDir.keys()) {
+        if (typeof name === 'string' && name.endsWith('.bin')) {
+          await spoolDir.removeEntry(name).catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Directory may not exist yet or OPFS may be unavailable
+  }
+}
+
+/**
  * Creates a streaming chunk spool backed by the Origin Private File System (OPFS)
  * when available, falling back transparently to in-memory chunk accumulation.
  * Keeps long Tab Capture and Live DVR recordings off the JS heap.
@@ -108,28 +135,34 @@ export async function createOpfsSpool(requestId, mimeType = 'video/webm', option
         cleanup: async () => {}
       };
     }
-    await writeChain;
-    closed = true;
-    if (isDiskBacked && writable && fileHandle) {
-      await writable.close();
-      writable = null;
-      const diskFile = await fileHandle.getFile();
-      const typedBlob = diskFile.type === mimeType
-        ? diskFile
-        : diskFile.slice(0, diskFile.size, mimeType);
+    try {
+      await writeChain;
+      closed = true;
+      if (isDiskBacked && writable && fileHandle) {
+        await writable.close();
+        writable = null;
+        const diskFile = await fileHandle.getFile();
+        const typedBlob = diskFile.type === mimeType
+          ? diskFile
+          : diskFile.slice(0, diskFile.size, mimeType);
+        return {
+          blob: typedBlob,
+          byteLength: typedBlob.size,
+          cleanup: removeTempFile
+        };
+      }
+      const blob = new Blob(memoryChunks, { type: mimeType });
+      memoryChunks.length = 0;
       return {
-        blob: typedBlob,
-        byteLength: typedBlob.size,
-        cleanup: removeTempFile
+        blob,
+        byteLength: blob.size,
+        cleanup: async () => {}
       };
+    } catch (err) {
+      closed = false;
+      await abort();
+      throw err;
     }
-    const blob = new Blob(memoryChunks, { type: mimeType });
-    memoryChunks.length = 0;
-    return {
-      blob,
-      byteLength: blob.size,
-      cleanup: async () => {}
-    };
   }
 
   async function abort() {

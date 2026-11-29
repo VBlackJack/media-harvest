@@ -20,9 +20,7 @@ import {
   QUALITY_PREFERENCES,
   STORAGE_KEYS
 } from '../config/constants.js';
-import { formatBytes } from '../popup/popup_helpers.js';
-import { parseDashManifest } from '../shared/dash_parser.js';
-import { isDashDescriptor, looksLikeDashXml } from '../shared/fetch_utils.js';
+import { formatBytes, localizeError } from '../popup/popup_helpers.js';
 import {
   decodeBase64DataUri,
   decryptAes128Segment,
@@ -491,6 +489,9 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
     }
   };
 
+  let convertedAudioInit = null;
+  let audioDecodeTimeTicks = 0;
+  let audioSeqNum = 1;
   const pairCount = Math.max(videoSegReqs.length, audioSegReqs.length);
   const stepWindow = Math.max(1, Math.floor(concurrency / 2));
   for (let start = 0; start < pairCount; start += stepWindow) {
@@ -511,9 +512,6 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
       const [vBuf, aBuf] = pairBuffers[i];
       let vFrags = [];
       let aFrags = [];
-      let convertedAudioInit = null;
-  let audioDecodeTimeTicks = 0;
-  let audioSeqNum = 1;
 
       if (vBuf) {
         if (hasVideoInit) {
@@ -807,6 +805,7 @@ export function createStreamSaverController(deps = {}) {
     sourceUrl: doc.getElementById('sourceUrl'),
     startBtn: doc.getElementById('startBtn'),
     cancelBtn: doc.getElementById('cancelBtn'),
+    progressTrack: doc.getElementById('progressTrack'),
     progressBar: doc.getElementById('progressBar'),
     statusText: doc.getElementById('statusText')
   };
@@ -839,6 +838,9 @@ export function createStreamSaverController(deps = {}) {
     }
     const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
     els.progressBar.style.width = `${pct}%`;
+    if (els.progressTrack && typeof els.progressTrack.setAttribute === 'function') {
+      els.progressTrack.setAttribute('aria-valuenow', String(pct));
+    }
   }
 
   /**
@@ -864,7 +866,7 @@ export function createStreamSaverController(deps = {}) {
         setStatus(translateFn('saver_status_cancelled'));
         return;
       }
-      setStatus(translateFn('saver_error_failed', [(err && err.message) || 'PICKER_FAILED']), 'error');
+      setStatus(translateFn('saver_error_failed', [localizeError((err && err.message) || 'PICKER_FAILED', translateFn)]), 'error');
       return;
     }
 
@@ -904,7 +906,7 @@ export function createStreamSaverController(deps = {}) {
       if (err && (err.name === 'AbortError' || err.message === 'DOWNLOAD_CANCELLED')) {
         setStatus(translateFn('saver_status_cancelled'));
       } else {
-        setStatus(translateFn('saver_error_failed', [(err && err.message) || 'STREAM_ERROR']), 'error');
+        setStatus(translateFn('saver_error_failed', [localizeError((err && err.message) || 'STREAM_ERROR', translateFn)]), 'error');
       }
     } finally {
       activeAbortController = null;
@@ -957,7 +959,12 @@ export function createStreamSaverController(deps = {}) {
     }
 
     const key = `${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}${jobId}`;
-    const stored = await sessionApi.get(key);
+    let stored = null;
+    try {
+      stored = await sessionApi.get(key);
+    } catch {
+      stored = null;
+    }
     activeJob = (stored && stored[key]) || null;
     if (!activeJob) {
       if (els.startBtn) {

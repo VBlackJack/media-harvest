@@ -88,7 +88,8 @@ import {
   addToStickerPack,
   clearStickerPack,
   loadStickerPack,
-  removeFromStickerPack
+  removeFromStickerPack,
+  updateStickerPackItem
 } from './sticker_pack_store.js';
 import { createBackgroundBatchQueue } from './batch_queue.js';
 import {
@@ -1168,13 +1169,10 @@ async function executeOffscreenBlobDownload({
       throw new Error('DOWNLOAD_FAILED');
     }
 
-    let storedBlobKey = '';
     await chrome.storage.session.set({ [downloadBlobKey(downloadId)]: blobUrl });
-    storedBlobKey = downloadBlobKey(downloadId);
     const [dlItem] = await chrome.downloads.search({ id: downloadId });
     if (dlItem && dlItem.state !== 'in_progress') {
       await cleanupDownloadBlob(downloadId, blobUrl);
-      storedBlobKey = '';
     }
     notifyStreamFinished(requestId, targetUrl, true);
     return { downloadId, requestId };
@@ -1323,6 +1321,7 @@ async function handleDownloadHlsSubtitle(payload) {
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl: payload.subtitleUrl,
+    referer: typeof payload.referer === 'string' ? payload.referer : '',
     rawStem,
     fallbackExt: payload.subtitleFormat === 'srt' ? 'srt' : DEFAULT_FILENAMES.SUBTITLE_EXT,
     saveAs: Boolean(payload.saveAs),
@@ -1812,7 +1811,16 @@ async function handleOpenStreamSaver(payload) {
       }).catch(() => null)
     : null;
   if (saverTabId >= 0) {
-    await attachSaverTabDnrRule(saverTabId, refererRuleId, jobId);
+    let tabStillOpen = true;
+    if (chrome.tabs && typeof chrome.tabs.get === 'function') {
+      tabStillOpen = await chrome.tabs.get(saverTabId).then(() => true, () => false);
+    }
+    if (tabStillOpen) {
+      await attachSaverTabDnrRule(saverTabId, refererRuleId, jobId);
+    } else {
+      await removeTemporaryRefererRule(refererRuleId);
+      await chrome.storage.session.remove(`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}${jobId}`).catch(() => {});
+    }
   }
   return { jobId, tabId: saverTabId };
 }
@@ -2058,6 +2066,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(({ items, added }) => {
         broadcastStickerPackUpdated(items);
         sendResponse({ ok: true, items, added });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.UPDATE_STICKER_PACK_ITEM) {
+    updateStickerPackItem(message.url, message.patch || {})
+      .then((items) => {
+        broadcastStickerPackUpdated(items);
+        sendResponse({ ok: true, items });
       })
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

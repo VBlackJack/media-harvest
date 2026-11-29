@@ -15,6 +15,21 @@
  */
 
 import { LIMITS, STORAGE_KEYS } from '../config/constants.js';
+import { isHttpUrl, isRasterImageDataUrl, isSvgDataUrl } from '../shared/media_classifier.js';
+
+let packWriteChain = Promise.resolve();
+
+/**
+ * Serializes read-modify-write operations on the persisted sticker pack storage key.
+ * @template T
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function enqueuePackWrite(task) {
+  const next = packWriteChain.then(task, task);
+  packWriteChain = next.catch(() => {});
+  return next;
+}
 
 /**
  * Normalizes a single sticker pack item before persisting to chrome.storage.local.
@@ -25,8 +40,12 @@ export function normalizeStickerPackItem(raw) {
   if (!raw || typeof raw.url !== 'string' || !raw.url.trim()) {
     return null;
   }
+  const url = raw.url.trim();
+  if (!isHttpUrl(url) && !isRasterImageDataUrl(url) && !isSvgDataUrl(url)) {
+    return null;
+  }
   return {
-    url: raw.url.trim(),
+    url,
     filename: typeof raw.filename === 'string' ? raw.filename : '',
     ext: typeof raw.ext === 'string' ? raw.ext.toLowerCase() : '',
     mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : '',
@@ -62,18 +81,54 @@ export async function loadStickerPack() {
  * @param {object} rawItem
  * @returns {Promise<{ items: Array<object>, added: boolean }>}
  */
-export async function addToStickerPack(rawItem) {
+export function addToStickerPack(rawItem) {
   const normalized = normalizeStickerPackItem(rawItem);
   if (!normalized) {
-    throw new Error('INVALID_URL');
+    return Promise.reject(new Error('INVALID_URL'));
   }
-  const existing = await loadStickerPack();
-  if (existing.some((entry) => entry.url === normalized.url)) {
-    return { items: existing, added: false };
-  }
-  const updated = [...existing, normalized].slice(-LIMITS.MAX_STICKER_PACK_ITEMS);
-  await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: updated });
-  return { items: updated, added: true };
+  return enqueuePackWrite(async () => {
+    const existing = await loadStickerPack();
+    if (existing.some((entry) => entry.url === normalized.url)) {
+      return { items: existing, added: false };
+    }
+    const updated = [...existing, normalized].slice(-LIMITS.MAX_STICKER_PACK_ITEMS);
+    await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: updated });
+    return { items: updated, added: true };
+  });
+}
+
+/**
+ * Updates trim fields (startSec, durationSec) on a persisted sticker pack item by URL.
+ * @param {string} url
+ * @param {{ startSec?: number, durationSec?: number }} patch
+ * @returns {Promise<Array<object>>}
+ */
+export function updateStickerPackItem(url, patch) {
+  const target = typeof url === 'string' ? url.trim() : '';
+  return enqueuePackWrite(async () => {
+    const existing = await loadStickerPack();
+    if (!target || !patch || typeof patch !== 'object') {
+      return existing;
+    }
+    let changed = false;
+    const updated = existing.map((entry) => {
+      if (entry.url !== target) {
+        return entry;
+      }
+      changed = true;
+      const nextStart = Object.hasOwn(patch, 'startSec')
+        ? (Number.isFinite(Number(patch.startSec)) && Number(patch.startSec) > 0 ? Number(patch.startSec) : 0)
+        : entry.startSec;
+      const nextDur = Object.hasOwn(patch, 'durationSec')
+        ? (Number.isFinite(Number(patch.durationSec)) && Number(patch.durationSec) > 0 ? Number(patch.durationSec) : 0)
+        : entry.durationSec;
+      return { ...entry, startSec: nextStart, durationSec: nextDur };
+    });
+    if (changed) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: updated });
+    }
+    return updated;
+  });
 }
 
 /**
@@ -81,19 +136,23 @@ export async function addToStickerPack(rawItem) {
  * @param {string} url
  * @returns {Promise<Array<object>>}
  */
-export async function removeFromStickerPack(url) {
+export function removeFromStickerPack(url) {
   const target = typeof url === 'string' ? url.trim() : '';
-  const existing = await loadStickerPack();
-  const updated = existing.filter((entry) => entry.url !== target);
-  await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: updated });
-  return updated;
+  return enqueuePackWrite(async () => {
+    const existing = await loadStickerPack();
+    const updated = existing.filter((entry) => entry.url !== target);
+    await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: updated });
+    return updated;
+  });
 }
 
 /**
  * Clears all items from the persistent sticker pack.
  * @returns {Promise<Array<object>>}
  */
-export async function clearStickerPack() {
-  await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: [] });
-  return [];
+export function clearStickerPack() {
+  return enqueuePackWrite(async () => {
+    await chrome.storage.local.set({ [STORAGE_KEYS.STICKER_PACK]: [] });
+    return [];
+  });
 }

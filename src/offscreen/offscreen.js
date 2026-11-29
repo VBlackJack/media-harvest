@@ -62,6 +62,7 @@ import { mergeWebmVideoAndAudioParts } from '../shared/webm_muxer.js';
 import { parseHlsPlaylist } from '../shared/hls_parser.js';
 import {
   isBlockedPlaylistEncryption,
+  pickStreamVariant,
   resolveDashAudioTrack,
   resolveStreamPlan as resolveSharedStreamPlan
 } from '../shared/stream_planner.js';
@@ -87,7 +88,7 @@ import {
   renderWhatsAppTrayIcon,
   resolvePresetSpec
 } from './animated_processor.js';
-import { createOpfsSpool } from './opfs_spool.js';
+import { createOpfsSpool, pruneOrphanedOpfsSpools } from './opfs_spool.js';
 import {
   startTabCaptureRecording as runTabCaptureRecording,
   stopTabCaptureSessions as runStopTabCaptureSessions
@@ -101,6 +102,8 @@ const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
 const activeMseAssemblies = new Map();
+
+pruneOrphanedOpfsSpools().catch(() => {});
 
 /**
  * Fetches a segment URL with optional HTTP Range support, enforcing the memory cap.
@@ -171,6 +174,7 @@ async function fetchSegmentBuffer(url, byteRange, cancelSignal, rangeCacheByUrl,
     responseMode: 'bufferWithStatus',
     cancelSignal,
     headers,
+    retries: LIMITS.SEGMENT_FETCH_RETRIES,
     byteTracker
   });
   if (status === 200) {
@@ -1075,7 +1079,7 @@ async function recordLiveHlsBlob(payload) {
           const matchedVariant = (
             initialPlan.selectedVariantId
             && dashParsed.variants.find((v) => v.id === initialPlan.selectedVariantId)
-          ) || pickVariant(dashParsed.variants, playlistUrl, qualityPreference);
+          ) || pickStreamVariant(dashParsed.variants, playlistUrl, qualityPreference);
           if (!matchedVariant || matchedVariant.segments.length === 0) {
             throw new Error('EMPTY_PLAYLIST');
           }
@@ -1191,16 +1195,23 @@ async function recordLiveHlsBlob(payload) {
     );
 
     const spool = await createOpfsSpool(requestId, mimeType);
-    for (const part of outputParts) {
-      await spool.append(part);
+    let finalized;
+    try {
+      for (const part of outputParts) {
+        await spool.append(part);
+      }
+      videoBuffers.length = 0;
+      audioBuffers.length = 0;
+      outputParts.length = 0;
+      fullBodyCache.clear();
+      keyCacheByUrl.clear();
+      finalized = await spool.finalize();
+    } catch (spoolErr) {
+      await spool.abort().catch(() => {});
+      throw spoolErr;
     }
-    videoBuffers.length = 0;
-    audioBuffers.length = 0;
-    outputParts.length = 0;
-    fullBodyCache.clear();
-    keyCacheByUrl.clear();
 
-    const { blob, byteLength, cleanup } = await spool.finalize();
+    const { blob, byteLength, cleanup } = finalized;
     const blobUrl = URL.createObjectURL(blob);
     activeBlobUrls.add(blobUrl);
     if (typeof cleanup === 'function') {
@@ -1379,26 +1390,52 @@ function pruneStaleMseAssemblies() {
   }
 }
 
-function handleMseBlobMessage(message) {
+const MAX_CONCURRENT_MSE_ASSEMBLIES = 8;
+
+function getTotalActiveMseBytes() {
+  let total = 0;
+  for (const session of activeMseAssemblies.values()) {
+    if (session && typeof session.totalBytes === 'number') {
+      total += session.totalBytes;
+    }
+  }
+  return total;
+}
+
+function handleMseBlobMessage(message, sender = null) {
   pruneStaleMseAssemblies();
   const requestId = message.requestId;
   if (!requestId) {
     return { ok: false, error: 'INVALID_REQUEST' };
   }
+  const senderTabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
 
   if (message.action === 'abort') {
+    const existing = activeMseAssemblies.get(requestId);
+    if (existing && existing.ownerTabId !== senderTabId) {
+      return { ok: false, error: 'FORBIDDEN_SENDER' };
+    }
     activeMseAssemblies.delete(requestId);
     return { ok: true };
   }
 
   if (message.action === 'append') {
     let session = activeMseAssemblies.get(requestId);
+    if (session && session.ownerTabId !== senderTabId) {
+      return { ok: false, error: 'FORBIDDEN_SENDER' };
+    }
     if (!session) {
-      session = { videoChunks: [], audioChunks: [], totalBytes: 0, updatedAt: Date.now() };
+      if (activeMseAssemblies.size >= MAX_CONCURRENT_MSE_ASSEMBLIES) {
+        return { ok: false, error: 'STREAM_TOO_LARGE' };
+      }
+      session = { videoChunks: [], audioChunks: [], totalBytes: 0, ownerTabId: senderTabId, updatedAt: Date.now() };
       activeMseAssemblies.set(requestId, session);
     }
     const bytes = decodeBase64ToBytes(message.chunkBase64);
-    if (session.totalBytes + bytes.byteLength > LIMITS.MAX_HLS_BUFFER_BYTES) {
+    if (
+      session.totalBytes + bytes.byteLength > LIMITS.MAX_HLS_BUFFER_BYTES
+      || getTotalActiveMseBytes() + bytes.byteLength > LIMITS.MAX_HLS_BUFFER_BYTES
+    ) {
       activeMseAssemblies.delete(requestId);
       return { ok: false, error: 'STREAM_TOO_LARGE' };
     }
@@ -1414,6 +1451,9 @@ function handleMseBlobMessage(message) {
 
   if (message.action === 'finalize') {
     const session = activeMseAssemblies.get(requestId);
+    if (session && session.ownerTabId !== senderTabId) {
+      return { ok: false, error: 'FORBIDDEN_SENDER' };
+    }
     activeMseAssemblies.delete(requestId);
     if (!session || (session.videoChunks.length === 0 && session.audioChunks.length === 0)) {
       return { ok: false, error: 'MSE_NOT_FOUND' };
@@ -1658,16 +1698,38 @@ function isStreamTargetUrl(targetUrl, isStreamFlag = false, mimeType = '') {
  * Resolves an HLS/DASH stream into an in-memory video Blob for animated conversion, then revokes the temp URL.
  * @param {string} targetUrl
  * @param {string} requestId
+ * @param {AbortSignal} [parentSignal]
  * @returns {Promise<Blob>}
  */
-async function buildStreamSourceBlobForAnimated(targetUrl, requestId) {
+async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSignal) {
   const tempReqId = `${requestId}_stream_${Math.random().toString(36).slice(2, 6)}`;
-  const streamResult = await buildHlsBlob({
-    playlistUrl: targetUrl,
-    qualityPreference: QUALITY_PREFERENCES.BEST,
-    concurrency: LIMITS.HLS_FETCH_CONCURRENCY,
-    requestId: tempReqId
-  });
+  const onParentAbort = () => {
+    const childController = activeBuildControllers.get(tempReqId);
+    if (childController) {
+      childController.abort(parentSignal ? parentSignal.reason : CANCEL_REASON);
+    }
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      throw new Error(parentSignal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED');
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let streamResult;
+  try {
+    streamResult = await buildStreamBlob({
+      playlistUrl: targetUrl,
+      originalUrl: targetUrl,
+      qualityPreference: QUALITY_PREFERENCES.BEST,
+      concurrency: LIMITS.HLS_FETCH_CONCURRENCY,
+      requestId: tempReqId
+    });
+  } finally {
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
   try {
     const res = await fetch(streamResult.blobUrl);
     return await res.blob();
@@ -1698,6 +1760,7 @@ async function convertAnimatedMediaBlob(payload) {
   const requestId = payload.requestId || `anim_${Date.now()}`;
   const buildController = new AbortController();
   activeBuildControllers.set(requestId, buildController);
+  const byteTracker = { bytes: 0 };
   const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
     ? ANIMATED_FIT_MODES.COVER
     : ANIMATED_FIT_MODES.CONTAIN;
@@ -1714,7 +1777,7 @@ async function convertAnimatedMediaBlob(payload) {
         cancelSignal: buildController.signal
       });
     } else if (isStreamTargetUrl(targetUrl, Boolean(payload.isStream), payload.mimeType || '')) {
-      const sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, requestId);
+      const sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, requestId, buildController.signal);
       result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
         mimeType: sourceBlob.type || 'video/mp4',
         fitMode,
@@ -1730,7 +1793,8 @@ async function convertAnimatedMediaBlob(payload) {
         fitMode,
         startSec: payload.startSec,
         durationSec: payload.durationSec,
-        cancelSignal: buildController.signal
+        cancelSignal: buildController.signal,
+        byteTracker
       });
     }
 
@@ -1821,7 +1885,7 @@ async function buildStickerPackArchive(payload) {
             cancelSignal: buildController.signal
           });
         } else if (isStreamTargetUrl(targetUrl, Boolean(item && item.isStream), (item && item.mimeType) || '')) {
-          sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, `${requestId}_${index}`);
+          sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, `${requestId}_${index}`, buildController.signal);
           converted = await convertSourceBlobToAnimated(sourceBlob, spec.id, {
             mimeType: sourceBlob.type || 'video/mp4',
             fitMode,
@@ -2087,13 +2151,6 @@ async function buildZipBlobArchive(payload) {
   }
 }
 
-const TAB_CAPTURE_MIME_CANDIDATES = Object.freeze([
-  'video/webm;codecs=vp9,opus',
-  'video/webm;codecs=vp8,opus',
-  'video/webm',
-  'video/mp4'
-]);
-
 function startTabCaptureRecording(payload) {
   return runTabCaptureRecording(payload, {
     activeTabCaptures,
@@ -2147,10 +2204,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     for (const requestId of activeTabCaptures.keys()) {
       builds.push({ requestId, url: '', done: 0, total: 0, isLiveRecord: false, isTabCapture: true, bytes: 0 });
     }
-    const activeCount = activeBuildControllers.size
-      + activeLiveRecorders.size
-      + activeTabCaptures.size
-      + activeMseAssemblies.size;
+    const uniqueActiveIds = new Set([
+      ...activeBuildControllers.keys(),
+      ...activeLiveRecorders.keys(),
+      ...activeTabCaptures.keys()
+    ]);
+    const activeCount = uniqueActiveIds.size + activeMseAssemblies.size;
     sendResponse({
       ok: true,
       activeCount,
@@ -2219,6 +2278,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const requestId = message.requestId || `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     buildSubtitleBlob({
       subtitleUrl: message.subtitleUrl,
+      subtitleFormat: message.subtitleFormat,
       requestId,
       concurrency: message.concurrency
     })
@@ -2228,7 +2288,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB) {
-    const mseResult = handleMseBlobMessage(message);
+    const mseResult = handleMseBlobMessage(message, sender);
     if (
       mseResult
       && mseResult.ok
