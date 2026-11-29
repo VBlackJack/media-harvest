@@ -1,0 +1,163 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { MESSAGE_TYPES } from '../src/config/constants.js';
+import { createPackController } from '../src/popup/pack_controller.js';
+
+function createFakeElement(tag) {
+  const classes = new Set();
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: '',
+    textContent: '',
+    value: '',
+    checked: false,
+    disabled: false,
+    title: '',
+    placeholder: '',
+    children: [],
+    classList: {
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      toggle: (name, force) => {
+        if (force === undefined) {
+          if (classes.has(name)) {
+            classes.delete(name);
+            return false;
+          }
+          classes.add(name);
+          return true;
+        }
+        if (force) {
+          classes.add(name);
+          return true;
+        }
+        classes.delete(name);
+        return false;
+      },
+      contains: (name) => classes.has(name)
+    },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    appendChild: (child) => {
+      el.children.push(child);
+      return child;
+    },
+    replaceChildren: (...nodes) => {
+      el.children = [...nodes];
+    },
+    addEventListener: (ev, fn) => {
+      if (!listeners.has(ev)) {
+        listeners.set(ev, []);
+      }
+      listeners.get(ev).push(fn);
+    },
+    dispatchEvent: async (event) => {
+      for (const fn of listeners.get(event.type) || []) {
+        await fn(event);
+      }
+    }
+  };
+  return el;
+}
+
+test('createPackController persists trim inputs, confirms clear, and supports cancellable export', async () => {
+  const sent = [];
+  let resolveExport;
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packDrawer: createFakeElement('section'),
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select'),
+    packNameInput: createFakeElement('input'),
+    packFitSelect: createFakeElement('select'),
+    packWastickersCheckbox: createFakeElement('input'),
+    packWastickersLabel: createFakeElement('label'),
+    packUseCompanionCheckbox: createFakeElement('input'),
+    packUseCompanionLabel: createFakeElement('label')
+  };
+  els.packDrawer.classList.add('hidden');
+  els.packPresetSelect.value = 'whatsapp_sticker';
+  els.packFitSelect.value = 'contain';
+  els.packExportBtn.textContent = 'Export';
+  els.packClearBtn.textContent = 'Clear';
+
+  const banners = [];
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k) => k,
+    sendMessage: (msg) => {
+      sent.push(msg);
+      if (msg.type === MESSAGE_TYPES.EXPORT_STICKER_PACK) {
+        return new Promise((resolve) => {
+          resolveExport = resolve;
+        });
+      }
+      if (msg.type === MESSAGE_TYPES.CLEAR_STICKER_PACK) {
+        return Promise.resolve({ ok: true, items: [] });
+      }
+      return Promise.resolve({ ok: true, items: [] });
+    },
+    setStatusBanner: (text, isErr) => banners.push({ text, isErr: Boolean(isErr) })
+  });
+
+  ctrl.renderPackItems([
+    { url: 'https://cdn.example.com/clip.mp4', filename: 'clip.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+  ]);
+  assert.equal(els.packList.children.length, 1);
+
+  // Trim inputs have accessible aria-label and persist via UPDATE_STICKER_PACK_ITEM
+  const infoDiv = els.packList.children[0].children[0];
+  const trimRow = infoDiv.children[2];
+  const startInput = trimRow.children[0];
+  assert.equal(startInput.getAttribute('aria-label'), 'popup_pack_trim_start_title');
+  startInput.value = '1.5';
+  await startInput.dispatchEvent({ type: 'change' });
+  const updateMsg = sent.find((m) => m.type === MESSAGE_TYPES.UPDATE_STICKER_PACK_ITEM);
+  assert.ok(updateMsg);
+  assert.equal(updateMsg.patch.startSec, 1.5);
+
+  // Export sends requestId and second click cancels via CANCEL_DOWNLOAD
+  const exportPromise = ctrl.exportPack();
+  const exportMsg = sent.find((m) => m.type === MESSAGE_TYPES.EXPORT_STICKER_PACK);
+  assert.ok(exportMsg && exportMsg.payload.requestId);
+  assert.equal(els.packExportBtn.textContent, 'popup_action_cancel');
+
+  await ctrl.exportPack();
+  const cancelMsg = sent.find((m) => m.type === MESSAGE_TYPES.CANCEL_DOWNLOAD);
+  assert.ok(cancelMsg);
+  assert.equal(cancelMsg.requestId, exportMsg.payload.requestId);
+
+  resolveExport({ ok: false, error: 'DOWNLOAD_CANCELLED' });
+  await exportPromise;
+
+  // Clear requires two clicks
+  await ctrl.clearPack();
+  assert.equal(ctrl.getItems().length, 1);
+  assert.equal(els.packClearBtn.textContent, 'popup_confirm_clear_action');
+  await ctrl.clearPack();
+  assert.equal(ctrl.getItems().length, 0);
+});

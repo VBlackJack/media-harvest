@@ -100,7 +100,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`171` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`178` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
 
 ```powershell
 npm run check

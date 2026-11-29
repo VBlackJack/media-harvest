@@ -1,6 +1,6 @@
 [English version](../CHROME_WEB_STORE.md)
 
-# Guide de publication Chrome Web Store (`v1.3.1`)
+# Guide de publication Chrome Web Store (`v1.6.0`)
 
 ## Construction du paquet
 
@@ -11,7 +11,7 @@
    npm run test:e2e
    npm run package
    ```
-2. Importer `dist/media-harvest-v1.3.1.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
+2. Importer `dist/media-harvest-v1.6.0.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
 
 ## Fiche du magasin
 
@@ -28,13 +28,14 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 - **Sauvegarde disque directe (>512 Mo) :** Écrit en continu les vidéos HTTP progressives et playlists HLS/DASH (avec transmuxage incrémental MPEG-TS vers MP4) directement sur disque via l'API File System Access.
 - **Extraction audio autonome :** Extrait les pistes audio directement dans le navigateur en AAC `.m4a` sans réencodage, Ogg/Opus `.opus` compact via WebCodecs, ou `.wav` PCM 16 bits.
 - **Images, SVG et Lightbox Pro :** Inspecte `<img>`, `<picture>`, `srcset`, Shadow DOM ouvert, `<canvas>`, `<svg>` en ligne et sprites `.svg#symbol`. Inclut les filtres d'orientation (`paysage`/`portrait`/`carré`), le redimensionnement maximal (`512` - `3840` px), l'extraction de palette SVG avec recolorisation en direct et conversion `currentColor`, la conversion WebP/AVIF/SVG vers PNG/JPG et l'export groupé `.zip` compressé DEFLATE.
-- **Sous-titres et boutons intégrés :** Capture `.vtt`, `.srt`, `.ttml`, `.ass` et sous-titres HLS ; ajoute des boutons désactivables en direct sur X/Twitter, les principales plateformes sociales et les lecteurs HTML5 génériques, ainsi que l'enregistrement d'onglet `REC` via `chrome.tabCapture`.
+- **GIF animés et packs de stickers :** Exporte vidéos, flux HLS/DASH, GIF et images en GIF89a en boucle (palette adaptative median-cut), stickers WhatsApp WebP animés (`512x512`, `<=500 Ko`) ou stickers Signal APNG (`512x512`, `<=300 Ko`), avec découpe temporelle, cadrage carré/marges et tiroir Pack de stickers multi-onglets exportant en `.zip` ou `.wastickers`.
+- **Sous-titres et boutons intégrés :** Capture `.vtt`, `.srt`, `.ttml`, `.ass` et sous-titres HLS avec conversion `.srt` en un clic ; ajoute des boutons désactivables en direct sur X/Twitter, les principales plateformes sociales et les lecteurs HTML5 génériques avec exclusions par domaine, ainsi que l'enregistrement d'onglet `REC` via `chrome.tabCapture` et une file de téléchargements par lots en arrière-plan.
 - **Compagnon local optionnel :** Prend en charge un hôte Native Messaging (`companion/`) pilotant `yt-dlp` et `ffmpeg` installés localement par l'utilisateur.
 
 ## Politique de confidentialité et données
 
 - **Zéro télémétrie :** Media Harvest ne collecte, ne stocke et ne transmet aucune statistique, historique de navigation ou donnée utilisateur vers un serveur tiers ou développeur.
-- **Stockage strictement local :** Les URL capturées résident en mémoire transitoire (`chrome.storage.session`), les préférences d'interface dans `chrome.storage.local` et les paramètres dans le profil Chrome Sync de l'utilisateur (`chrome.storage.sync`).
+- **Stockage strictement local :** Les URL capturées résident en mémoire transitoire (`chrome.storage.session`), les préférences d'interface, l'historique récent et les éléments du pack de stickers dans `chrome.storage.local` et les paramètres dans le profil Chrome Sync de l'utilisateur (`chrome.storage.sync`).
 
 ## Justification des permissions
 
@@ -42,8 +43,8 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 |---|---|
 | `downloads` | Déclenche les téléchargements demandés par l'utilisateur (`chrome.downloads.download`), permet l'annulation et nettoie les URL Blob temporaires à la fin du transfert. |
 | `webRequest` + `<all_urls>` | Observe passivement les en-têtes média HTTP (`Content-Type`, `Content-Length`) afin de répertorier les flux vidéo, audio, HLS, DASH et sous-titres chargés par l'onglet actif. |
-| `activeTab` + `scripting` | Injecte `dom_scanner.js` et `mse_bridge.js` uniquement lorsque l'utilisateur ouvre l'interface ou demande un export MSE sur les cadres de l'onglet actif. |
-| `storage` | Enregistre l'état transitoire par onglet (`session`), les filtres de la popup (`local`) et les préférences utilisateur (`sync`). |
+| `activeTab` + `scripting` | Injecte `dom_scanner.js` à la demande sur les cadres de l'onglet actif uniquement lorsque l'utilisateur ouvre l'interface (les scripts déclaratifs `mse_hook.js` / `mse_bridge.js` observent passivement `MediaSource` lorsque la capture MSE est activée). |
+| `storage` | Enregistre l'état transitoire par onglet (`session`), les filtres de la popup, l'historique récent et le pack de stickers (`local`) ainsi que les préférences utilisateur (`sync`). |
 | `offscreen` | Exécute un document offscreen MV3 isolé (`src/offscreen/offscreen.html`) pour le décodage Web Audio, l'encodage Opus WebCodecs, la conversion Canvas, la création ZIP, `MediaRecorder` et le muxage MP4. |
 | `tabCapture` | Enregistre l'audio et la vidéo de l'onglet actif via `chrome.tabCapture.getMediaStreamId` uniquement lorsque l'utilisateur clique sur **Capture onglet**. |
 | `sidePanel` | Permet d'ancrer Media Harvest de manière persistante dans le panneau latéral Chrome à côté de la page consultée. |

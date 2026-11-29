@@ -82,7 +82,7 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first' 
   }
 
   const fakeWindow = {
-    location: { href: 'https://player.example.com/watch?v=42' },
+    location: { href: 'https://player.example.com/watch?v=42', origin: 'https://player.example.com' },
     MediaSource: FakeMediaSource,
     SourceBuffer: FakeSourceBuffer,
     URL: {
@@ -109,6 +109,7 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first' 
         let stopped = false;
         const event = {
           source: fakeWindow,
+          origin: fakeWindow.location.origin,
           data,
           ports,
           stopImmediatePropagation() {

@@ -17,22 +17,58 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import { packageExtension } from '../scripts/package_extension.mjs';
 
-test('packageExtension builds a valid distributable zip archive with correct metadata', () => {
+function readZipEntryUtf8(zipBuf, targetName) {
+  let offset = 0;
+  while (offset + 30 <= zipBuf.length && zipBuf.readUInt32LE(offset) === 0x04034b50) {
+    const method = zipBuf.readUInt16LE(offset + 8);
+    const compSize = zipBuf.readUInt32LE(offset + 18);
+    const nameLen = zipBuf.readUInt16LE(offset + 26);
+    const extraLen = zipBuf.readUInt16LE(offset + 28);
+    const name = zipBuf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    if (name === targetName) {
+      const payload = zipBuf.subarray(dataStart, dataStart + compSize);
+      const raw = method === 8 ? zlib.inflateRawSync(payload) : payload;
+      return raw.toString('utf8');
+    }
+    offset = dataStart + compSize;
+  }
+  throw new Error(`Missing ZIP entry: ${targetName}`);
+}
+
+test('packageExtension builds valid isolated Chromium and Firefox MV3 archives', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const result = packageExtension();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-pkg-'));
+  try {
+    const result = packageExtension({ outDir: tmpDir });
 
-  assert.equal(result.version, pkg.version);
-  assert.ok(result.fileCount >= 30, `Expected at least 30 files in extension package, got ${result.fileCount}`);
-  assert.ok(result.byteLength > 10000, `Expected zip byteLength > 10KB, got ${result.byteLength}`);
-  assert.match(result.sha256, /^[a-f0-9]{64}$/);
-  assert.ok(fs.existsSync(result.zipFilePath), `Expected zip file at ${result.zipFilePath}`);
+    assert.equal(result.version, pkg.version);
+    assert.ok(result.fileCount >= 30, `Expected at least 30 files in extension package, got ${result.fileCount}`);
+    assert.ok(result.byteLength > 10000, `Expected zip byteLength > 10KB, got ${result.byteLength}`);
+    assert.match(result.sha256, /^[a-f0-9]{64}$/);
+    assert.ok(fs.existsSync(result.zipFilePath), `Expected zip file at ${result.zipFilePath}`);
 
-  const buffer = fs.readFileSync(result.zipFilePath);
-  // Standard zip file begins with PK\x03\x04
-  assert.equal(buffer[0], 0x50);
-  assert.equal(buffer[1], 0x4b);
-  assert.equal(buffer[2], 0x03);
-  assert.equal(buffer[3], 0x04);
+    const buffer = fs.readFileSync(result.zipFilePath);
+    // Standard zip file begins with PK\x03\x04
+    assert.equal(buffer[0], 0x50);
+    assert.equal(buffer[1], 0x4b);
+    assert.equal(buffer[2], 0x03);
+    assert.equal(buffer[3], 0x04);
+
+    const ffResult = packageExtension({ target: 'firefox', outDir: tmpDir });
+    assert.equal(ffResult.target, 'firefox');
+    assert.ok(fs.existsSync(ffResult.zipFilePath));
+    const ffManifest = JSON.parse(readZipEntryUtf8(fs.readFileSync(ffResult.zipFilePath), 'manifest.json'));
+    assert.equal(ffManifest.browser_specific_settings.gecko.strict_min_version, '128.0');
+    assert.equal(ffManifest.permissions.includes('sidePanel'), false);
+    assert.equal(ffManifest.permissions.includes('offscreen'), false);
+    assert.equal(ffManifest.permissions.includes('tabCapture'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

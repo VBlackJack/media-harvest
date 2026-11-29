@@ -779,7 +779,9 @@ test('popup controller handles keyboard shortcuts, clear confirmation, and empty
   controller.handleGlobalKeyDown({ key: 'Escape' });
   assert.equal(controller.state.pendingBatchItems, null);
 
-  // Clear button acknowledges with status banner
+  // Clear button asks confirmation on first click and clears on second click
+  await controller.els.clearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_confirm_clear');
   await controller.els.clearBtn.dispatchEvent({ type: 'click' });
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_cleared');
   assert.equal(controller.els.statusBanner.classList.contains('hidden'), false);
@@ -1434,6 +1436,10 @@ test('popup history drawer loads recent downloads, retries via DOWNLOAD_MEDIA, a
   const retryMsg = sentMessages.find((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA);
   assert.ok(retryMsg);
   assert.equal(retryMsg.payload.url, 'https://cdn.example.com/saved.mp4');
+
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(controller.els.historyClearBtn.textContent, 'popup_confirm_clear_action');
+  assert.equal(controller.els.historyList.children.length, 1);
 
   await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
   assert.equal(controller.els.historyList.children.length, 0);

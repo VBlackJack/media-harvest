@@ -20,10 +20,12 @@ import {
   addToStickerPack,
   clearStickerPack,
   loadStickerPack,
-  removeFromStickerPack
+  removeFromStickerPack,
+  updateStickerPackItem
 } from '../src/background/sticker_pack_store.js';
 
 function installMockChromeLocalStorage() {
+  const previousChrome = globalThis.chrome;
   const backing = new Map();
   globalThis.chrome = {
     storage: {
@@ -39,48 +41,65 @@ function installMockChromeLocalStorage() {
       }
     }
   };
-  return backing;
+  return {
+    backing,
+    restore: () => {
+      globalThis.chrome = previousChrome;
+    }
+  };
 }
 
-test('sticker_pack_store persists, deduplicates, removes, and clears items cleanly', async () => {
-  installMockChromeLocalStorage();
+test('sticker_pack_store persists, deduplicates, updates trims, rejects unsafe URLs, and serializes writes', async () => {
+  const { restore } = installMockChromeLocalStorage();
+  try {
+    assert.deepEqual(await loadStickerPack(), []);
 
-  assert.deepEqual(await loadStickerPack(), []);
+    await assert.rejects(
+      () => addToStickerPack({ url: 'javascript:alert(1)' }),
+      /INVALID_URL/
+    );
 
-  const first = await addToStickerPack({
-    url: 'https://video.twimg.com/tweet_video/abc123.mp4',
-    filename: 'cat.mp4',
-    ext: 'mp4',
-    type: 'video'
-  });
-  assert.equal(first.added, true);
-  assert.equal(first.items.length, 1);
+    const [first, second] = await Promise.all([
+      addToStickerPack({
+        url: 'https://video.twimg.com/tweet_video/abc123.mp4',
+        filename: 'cat.mp4',
+        ext: 'mp4',
+        type: 'video'
+      }),
+      addToStickerPack({
+        url: 'https://media.giphy.com/media/xyz/giphy.gif',
+        filename: 'dance.gif',
+        ext: 'gif',
+        type: 'image',
+        isStream: false,
+        startSec: 1.5,
+        durationSec: 2.5
+      })
+    ]);
+    assert.equal(first.added, true);
+    assert.equal(second.added, true);
+    assert.equal((await loadStickerPack()).length, 2);
 
-  const dup = await addToStickerPack({
-    url: 'https://video.twimg.com/tweet_video/abc123.mp4',
-    filename: 'cat.mp4'
-  });
-  assert.equal(dup.added, false);
-  assert.equal(dup.items.length, 1);
+    const dup = await addToStickerPack({
+      url: 'https://video.twimg.com/tweet_video/abc123.mp4',
+      filename: 'cat.mp4'
+    });
+    assert.equal(dup.added, false);
 
-  const second = await addToStickerPack({
-    url: 'https://media.giphy.com/media/xyz/giphy.gif',
-    filename: 'dance.gif',
-    ext: 'gif',
-    type: 'image',
-    isStream: false,
-    startSec: 1.5,
-    durationSec: 2.5
-  });
-  assert.equal(second.added, true);
-  assert.equal(second.items.length, 2);
-  assert.equal(second.items[1].startSec, 1.5);
-  assert.equal(second.items[1].durationSec, 2.5);
+    const afterTrim = await updateStickerPackItem('https://video.twimg.com/tweet_video/abc123.mp4', {
+      startSec: 2,
+      durationSec: 3
+    });
+    assert.equal(afterTrim[0].startSec, 2);
+    assert.equal(afterTrim[0].durationSec, 3);
 
-  const afterRemove = await removeFromStickerPack('https://video.twimg.com/tweet_video/abc123.mp4');
-  assert.equal(afterRemove.length, 1);
-  assert.equal(afterRemove[0].url, 'https://media.giphy.com/media/xyz/giphy.gif');
+    const afterRemove = await removeFromStickerPack('https://video.twimg.com/tweet_video/abc123.mp4');
+    assert.equal(afterRemove.length, 1);
+    assert.equal(afterRemove[0].url, 'https://media.giphy.com/media/xyz/giphy.gif');
 
-  const afterClear = await clearStickerPack();
-  assert.deepEqual(afterClear, []);
+    const afterClear = await clearStickerPack();
+    assert.deepEqual(afterClear, []);
+  } finally {
+    restore();
+  }
 });

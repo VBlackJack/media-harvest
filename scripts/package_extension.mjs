@@ -166,12 +166,16 @@ export function packageExtension(options = {}) {
   let manifestBytes = fs.readFileSync(manifestPath);
 
   if (target === 'firefox') {
+    const CHROME_ONLY_PERMISSIONS = new Set(['sidePanel', 'offscreen', 'tabCapture']);
     const ffManifest = {
       ...manifest,
+      permissions: Array.isArray(manifest.permissions)
+        ? manifest.permissions.filter((perm) => !CHROME_ONLY_PERMISSIONS.has(perm))
+        : [],
       browser_specific_settings: {
         gecko: {
           id: 'media-harvest@julienbombled.dev',
-          strict_min_version: '121.0'
+          strict_min_version: '128.0'
         }
       },
       background: {
