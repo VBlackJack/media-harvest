@@ -68,6 +68,9 @@
       }
       return;
     }
+    if (pendingToHook.length >= 32) {
+      pendingToHook.shift();
+    }
     pendingToHook.push(message);
   }
 
@@ -286,9 +289,38 @@
     }
   }
 
+  const MAX_CANDIDATE_PORTS = 4;
+
+  function getSafePageOrigin() {
+    const origin = typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string'
+      ? window.location.origin
+      : '';
+    return origin && origin !== 'null' ? origin : null;
+  }
+
+  function isSameWindowOrigin(event) {
+    const pageOrigin = getSafePageOrigin();
+    if (pageOrigin) {
+      return event.origin === pageOrigin;
+    }
+    return event.origin === 'null' || event.origin === '';
+  }
+
   function initiateHandshake() {
     if (handshakeAcked || typeof MessageChannel !== 'function') {
       return;
+    }
+    while (candidatePorts.size >= MAX_CANDIDATE_PORTS) {
+      const oldest = candidatePorts.values().next().value;
+      candidatePorts.delete(oldest);
+      try {
+        oldest.onmessage = null;
+        if (typeof oldest.close === 'function') {
+          oldest.close();
+        }
+      } catch {
+        // Ignore close errors
+      }
     }
     const channel = new MessageChannel();
     const port1 = channel.port1;
@@ -304,14 +336,22 @@
         source: BRIDGE_CONFIG.WINDOW_SOURCE,
         kind: BRIDGE_CONFIG.EVENTS.HANDSHAKE_INIT,
         payload: {}
-      }, '*', [channel.port2]);
+      }, getSafePageOrigin() || '*', [channel.port2]);
     } catch {
-      // Ignore postMessage failures on restricted contexts
+      candidatePorts.delete(port1);
+      try {
+        port1.onmessage = null;
+        if (typeof port1.close === 'function') {
+          port1.close();
+        }
+      } catch {
+        // Ignore postMessage/close failures on restricted contexts
+      }
     }
   }
 
   function onWindowHandshakeReady(event) {
-    if (handshakeAcked || !event || event.source !== window || !event.data) {
+    if (handshakeAcked || !event || event.source !== window || !isSameWindowOrigin(event) || !event.data) {
       return;
     }
     if (

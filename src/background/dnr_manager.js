@@ -18,9 +18,10 @@ import { LIMITS, STORAGE_KEYS } from '../config/constants.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 
 let dnrRuleCounter = 0;
-let dnrCounterSeeded = false;
+let dnrCounterSeedPromise = null;
 const downloadDnrRules = new Map();
 const saverTabDnrRules = new Map();
+const temporaryScopedDnrRules = new Set();
 
 function hasSessionStorage() {
   return (
@@ -45,35 +46,37 @@ function dnrSaverTabKey(tabId) {
  * @returns {Promise<void>}
  */
 async function ensureDnrCounterSeeded() {
-  if (dnrCounterSeeded) {
-    return;
+  if (dnrCounterSeedPromise) {
+    return dnrCounterSeedPromise;
   }
-  dnrCounterSeeded = true;
-  if (
-    typeof chrome === 'undefined' ||
-    !chrome.declarativeNetRequest ||
-    typeof chrome.declarativeNetRequest.getSessionRules !== 'function'
-  ) {
-    return;
-  }
-  try {
-    const existing = await chrome.declarativeNetRequest.getSessionRules();
-    if (!Array.isArray(existing)) {
+  dnrCounterSeedPromise = (async () => {
+    if (
+      typeof chrome === 'undefined' ||
+      !chrome.declarativeNetRequest ||
+      typeof chrome.declarativeNetRequest.getSessionRules !== 'function'
+    ) {
       return;
     }
-    let maxOffset = dnrRuleCounter;
-    for (const rule of existing) {
-      if (rule && typeof rule.id === 'number' && rule.id >= LIMITS.DNR_RULE_BASE_ID) {
-        const offset = rule.id - LIMITS.DNR_RULE_BASE_ID;
-        if (offset < LIMITS.DNR_MAX_RULE_OFFSET && offset > maxOffset) {
-          maxOffset = offset;
+    try {
+      const existing = await chrome.declarativeNetRequest.getSessionRules();
+      if (!Array.isArray(existing)) {
+        return;
+      }
+      let maxOffset = dnrRuleCounter;
+      for (const rule of existing) {
+        if (rule && typeof rule.id === 'number' && rule.id >= LIMITS.DNR_RULE_BASE_ID) {
+          const offset = rule.id - LIMITS.DNR_RULE_BASE_ID;
+          if (offset < LIMITS.DNR_MAX_RULE_OFFSET && offset > maxOffset) {
+            maxOffset = offset;
+          }
         }
       }
+      dnrRuleCounter = maxOffset;
+    } catch {
+      // Ignore session rule lookup failures
     }
-    dnrRuleCounter = maxOffset;
-  } catch {
-    // Ignore session rule lookup failures
-  }
+  })();
+  return dnrCounterSeedPromise;
 }
 
 /**
@@ -98,7 +101,6 @@ export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {
   }
   try {
     await ensureDnrCounterSeeded();
-    const targetOrigin = new URL(targetUrl).origin;
     const refererOrigin = new URL(refererUrl).origin;
     const extensionInitiatorOnly = Boolean(options && options.extensionInitiatorOnly);
     const runtimeId = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id ? chrome.runtime.id : '';
@@ -112,7 +114,7 @@ export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {
           resourceTypes: ['xmlhttprequest', 'media', 'other']
         }
       : {
-          urlFilter: `${targetOrigin}/*`,
+          urlFilter: targetUrl,
           resourceTypes: ['xmlhttprequest', 'media', 'image', 'other']
         };
     if (validTabIds.length > 0) {
@@ -275,7 +277,7 @@ export async function pruneOrphanedSessionDnrRules() {
     if (!Array.isArray(existing) || existing.length === 0) {
       return;
     }
-    const activeRuleIds = new Set([...downloadDnrRules.values()]);
+    const activeRuleIds = new Set([...downloadDnrRules.values(), ...temporaryScopedDnrRules.values()]);
     for (const entry of saverTabDnrRules.values()) {
       if (entry && typeof entry.ruleId === 'number') {
         activeRuleIds.add(entry.ruleId);
@@ -313,9 +315,15 @@ export async function pruneOrphanedSessionDnrRules() {
  */
 export async function withTemporaryRefererRule(targetUrl, refererUrl, task, options = { extensionInitiatorOnly: true }) {
   const ruleId = await addTemporaryRefererRule(targetUrl, refererUrl, options);
+  if (typeof ruleId === 'number') {
+    temporaryScopedDnrRules.add(ruleId);
+  }
   try {
     return await task();
   } finally {
+    if (typeof ruleId === 'number') {
+      temporaryScopedDnrRules.delete(ruleId);
+    }
     await removeTemporaryRefererRule(ruleId);
   }
 }

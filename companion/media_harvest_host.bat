@@ -12,9 +12,9 @@ REM distributed under the License is distributed on an "AS IS" BASIS,
 REM WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 REM See the License for the specific language governing permissions and
 REM limitations under the License.
-where python >nul 2>&1
+python --version >nul 2>&1
 if %errorlevel% equ 0 (
-  python "%~dp0media_harvest_host.py" %*
+  python -B "%~dp0media_harvest_host.py" %*
   exit /b %errorlevel%
 )
-py -3 "%~dp0media_harvest_host.py" %*
+py -3 -B "%~dp0media_harvest_host.py" %*

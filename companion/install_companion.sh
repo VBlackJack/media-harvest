@@ -33,18 +33,26 @@ fi
 
 chmod +x "${HOST_SCRIPT}"
 
+FIREFOX_EXTENSION_ID="media-harvest@julienbombled.dev"
 TARGET_DIRS=()
+FIREFOX_DIRS=()
 if [[ "$(uname -s)" == "Darwin" ]]; then
   TARGET_DIRS+=(
     "${HOME}/Library/Application Support/Google/Chrome/NativeMessagingHosts"
     "${HOME}/Library/Application Support/Chromium/NativeMessagingHosts"
     "${HOME}/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
   )
+  FIREFOX_DIRS+=(
+    "${HOME}/Library/Application Support/Mozilla/NativeMessagingHosts"
+  )
 else
   TARGET_DIRS+=(
     "${HOME}/.config/google-chrome/NativeMessagingHosts"
     "${HOME}/.config/chromium/NativeMessagingHosts"
     "${HOME}/.config/microsoft-edge/NativeMessagingHosts"
+  )
+  FIREFOX_DIRS+=(
+    "${HOME}/.mozilla/native-messaging-hosts"
   )
 fi
 
@@ -56,6 +64,13 @@ if command -v python3 >/dev/null 2>&1; then
     "type": "stdio",
     "allowed_origins": [f"chrome-extension://{sys.argv[3]}/"]
   }, indent=2))' "${HOST_NAME}" "${HOST_SCRIPT}" "${EXTENSION_ID}")"
+  FIREFOX_MANIFEST_CONTENT="$(python3 -c 'import json, sys; print(json.dumps({
+    "name": sys.argv[1],
+    "description": "Media Harvest Native Messaging companion for yt-dlp and ffmpeg",
+    "path": sys.argv[2],
+    "type": "stdio",
+    "allowed_extensions": [sys.argv[3]]
+  }, indent=2))' "${HOST_NAME}" "${HOST_SCRIPT}" "${FIREFOX_EXTENSION_ID}")"
 else
   ESCAPED_HOST_SCRIPT="${HOST_SCRIPT//\\/\\\\}"
   ESCAPED_HOST_SCRIPT="${ESCAPED_HOST_SCRIPT//\"/\\\"}"
@@ -71,13 +86,32 @@ else
 }
 EOF
 )
+  FIREFOX_MANIFEST_CONTENT=$(cat <<EOF
+{
+  "name": "${HOST_NAME}",
+  "description": "Media Harvest Native Messaging companion for yt-dlp and ffmpeg",
+  "path": "${ESCAPED_HOST_SCRIPT}",
+  "type": "stdio",
+  "allowed_extensions": [
+    "${FIREFOX_EXTENSION_ID}"
+  ]
+}
+EOF
+)
 fi
 
 for target_dir in "${TARGET_DIRS[@]}"; do
   mkdir -p "${target_dir}"
   manifest_path="${target_dir}/${HOST_NAME}.json"
-  echo "${MANIFEST_CONTENT}" > "${manifest_path}"
+  printf '%s\n' "${MANIFEST_CONTENT}" > "${manifest_path}"
   echo "Registered host manifest at: ${manifest_path}"
+done
+
+for target_dir in "${FIREFOX_DIRS[@]}"; do
+  mkdir -p "${target_dir}"
+  manifest_path="${target_dir}/${HOST_NAME}.json"
+  printf '%s\n' "${FIREFOX_MANIFEST_CONTENT}" > "${manifest_path}"
+  echo "Registered Firefox host manifest at: ${manifest_path}"
 done
 
 HAS_PYTHON=$(command -v python3 >/dev/null 2>&1 && echo "yes" || echo "no")

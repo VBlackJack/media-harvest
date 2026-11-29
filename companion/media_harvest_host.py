@@ -16,6 +16,7 @@
 """Chrome Native Messaging companion host delegating media downloads to yt-dlp."""
 
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -176,14 +177,15 @@ def build_ffmpeg_animated_command(
     if preset not in ALLOWED_ANIMATED_PRESETS:
         raise ValueError('INVALID_PRESET')
     cfg = ANIMATED_PRESET_CONFIG[preset]
-    target_fps = int(fps or cfg['fps'][0])
+    raw_fps = int(fps) if fps is not None and int(fps) > 0 else cfg['fps'][0]
+    target_fps = max(1, min(60, raw_fps))
     is_cover = str(fit_mode or 'contain').strip().lower() == 'cover'
 
     effective_dur = cfg['max_duration']
     if duration_sec is not None:
         try:
             req_dur = float(duration_sec)
-            if req_dur > 0:
+            if math.isfinite(req_dur) and req_dur > 0:
                 effective_dur = min(cfg['max_duration'], req_dur)
         except (TypeError, ValueError):
             pass
@@ -192,7 +194,7 @@ def build_ffmpeg_animated_command(
     if start_sec is not None:
         try:
             req_start = float(start_sec)
-            if req_start > 0:
+            if math.isfinite(req_start) and req_start > 0:
                 seek_args = ['-ss', f'{req_start:.3f}'.rstrip('0').rstrip('.')]
         except (TypeError, ValueError):
             pass
@@ -252,6 +254,41 @@ def build_ffmpeg_animated_command(
     ]
 
 
+def _run_cancellable_ffmpeg(cmd, cancel_event=None, deadline=None):
+    """Runs ffmpeg via Popen while honoring cancel_event and a shared wall-clock deadline."""
+    popen_kwargs = {
+        'stdout': subprocess.DEVNULL,
+        'stderr': subprocess.DEVNULL,
+        'shell': False,
+    }
+    if os.name == 'nt':
+        popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs['start_new_session'] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                terminate_process_tree(proc)
+                raise RuntimeError('CANCELLED')
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    terminate_process_tree(proc)
+                    raise TimeoutError('COMPANION_TIMEOUT')
+                wait_slice = min(STREAM_POLL_INTERVAL_SECONDS, remaining)
+            else:
+                wait_slice = STREAM_POLL_INTERVAL_SECONDS
+            try:
+                return proc.wait(timeout=wait_slice)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+
+
 def convert_file_to_animated_preset(
     ffmpeg_bin,
     input_path,
@@ -261,11 +298,14 @@ def convert_file_to_animated_preset(
     fit_mode='contain',
     start_sec=None,
     duration_sec=None,
+    cancel_event=None,
+    deadline=None,
 ):
     """Runs ffmpeg adaptively until output fits the preset byte ceiling, returning (output_path, under_limit)."""
     cfg = ANIMATED_PRESET_CONFIG[preset]
     ext = cfg['ext']
     max_bytes = cfg['max_bytes']
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS)
     safe_stem = sanitize_output_stem(stem_hint) or sanitize_output_stem(Path(input_path).stem) or 'sticker'
     final_path = Path(output_dir) / f'{safe_stem}.{ext}'
     counter = 1
@@ -291,6 +331,10 @@ def convert_file_to_animated_preset(
                 attempts.append((fps, None, cfg['size']))
 
         for idx, (fps, quality, inner) in enumerate(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError('CANCELLED')
+            if time.monotonic() >= effective_deadline:
+                raise TimeoutError('COMPANION_TIMEOUT')
             candidate = Path(tmp_dir) / f'attempt_{idx}.{ext}'
             cmd = build_ffmpeg_animated_command(
                 ffmpeg_bin,
@@ -304,15 +348,8 @@ def convert_file_to_animated_preset(
                 start_sec=start_sec,
                 duration_sec=duration_sec,
             )
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
-                check=False,
-            )
-            if proc.returncode != 0 or not candidate.exists():
+            returncode = _run_cancellable_ffmpeg(cmd, cancel_event=cancel_event, deadline=effective_deadline)
+            if returncode != 0 or not candidate.exists():
                 continue
             size = candidate.stat().st_size
             if best_size is None or size < best_size:
@@ -497,7 +534,13 @@ def terminate_process_tree(proc):
         pass
 
 
-def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS):
+def stream_download(
+    payload,
+    stream=None,
+    stdin_stream=None,
+    timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS,
+    control_queue=None,
+):
     """Streams yt-dlp progress events over Native Messaging stdout with wall-clock timeout and cancellation."""
     ytdlp_bin = shutil.which('yt-dlp') or ''
     ffmpeg_bin = shutil.which('ffmpeg') or ''
@@ -561,17 +604,16 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
     stdout_thread = threading.Thread(target=read_stdout, daemon=True)
     stdout_thread.start()
 
-    watch_stdin = stdin_stream if stdin_stream is not None else (sys.stdin.buffer if stream is None else None)
-    if watch_stdin is not None:
-        def read_control():
+    control_thread = None
+    if control_queue is not None:
+        def drain_control_queue():
             while not done_event.is_set():
                 try:
-                    msg = read_native_message(watch_stdin)
-                except (ValueError, OSError):
-                    disconnect_event.set()
-                    cancel_event.set()
-                    return
-                if msg is None:
+                    kind, msg = control_queue.get(timeout=STREAM_POLL_INTERVAL_SECONDS)
+                except queue.Empty:
+                    continue
+                if kind == 'eof' or kind == 'error':
+                    control_queue.put((kind, msg))
                     disconnect_event.set()
                     cancel_event.set()
                     return
@@ -579,7 +621,28 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
                     cancel_event.set()
                     return
 
-        threading.Thread(target=read_control, daemon=True).start()
+        control_thread = threading.Thread(target=drain_control_queue, daemon=True)
+        control_thread.start()
+    else:
+        watch_stdin = stdin_stream if stdin_stream is not None else (sys.stdin.buffer if stream is None else None)
+        if watch_stdin is not None:
+            def read_control():
+                while not done_event.is_set():
+                    try:
+                        msg = read_native_message(watch_stdin)
+                    except (ValueError, OSError):
+                        disconnect_event.set()
+                        cancel_event.set()
+                        return
+                    if msg is None:
+                        disconnect_event.set()
+                        cancel_event.set()
+                        return
+                    if isinstance(msg, dict) and msg.get('action') == 'cancel':
+                        cancel_event.set()
+                        return
+
+            threading.Thread(target=read_control, daemon=True).start()
 
     deadline = time.monotonic() + max(0.1, float(timeout_seconds))
     last_percent = -1
@@ -652,8 +715,18 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
                     fit_mode=payload.get('fitMode', 'contain'),
                     start_sec=payload.get('startSec'),
                     duration_sec=payload.get('durationSec'),
+                    cancel_event=cancel_event,
+                    deadline=deadline,
                 )
-            except (OSError, RuntimeError, subprocess.SubprocessError):
+            except TimeoutError:
+                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
+                return
+            except RuntimeError as exc:
+                err_code = str(exc) if str(exc) == 'CANCELLED' else 'ANIMATED_CONVERT_FAILED'
+                if not (err_code == 'CANCELLED' and disconnect_event.is_set()):
+                    safe_write_native_message({'event': 'done', 'ok': False, 'error': err_code}, stream)
+                return
+            except (OSError, subprocess.SubprocessError):
                 safe_write_native_message({'event': 'done', 'ok': False, 'error': 'ANIMATED_CONVERT_FAILED'}, stream)
                 return
             safe_write_native_message(
@@ -670,23 +743,46 @@ def stream_download(payload, stream=None, stdin_stream=None, timeout_seconds=DOW
         safe_write_native_message({'event': 'done', 'ok': True, 'outputDir': str(out_dir)}, stream)
     finally:
         done_event.set()
+        if control_thread is not None:
+            control_thread.join(timeout=STREAM_POLL_INTERVAL_SECONDS * 2)
         if proc.poll() is None:
             terminate_process_tree(proc)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if staging_dir:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def main():
+    stdin_queue = queue.Queue()
+
+    def stdin_reader():
+        while True:
+            try:
+                msg = read_native_message()
+            except (ValueError, OSError) as exc:
+                stdin_queue.put(('error', exc))
+                return
+            if msg is None:
+                stdin_queue.put(('eof', None))
+                return
+            stdin_queue.put(('msg', msg))
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+
     while True:
-        try:
-            message = read_native_message()
-        except (ValueError, OSError):
+        kind, payload = stdin_queue.get()
+        if kind == 'error':
             safe_write_native_message({'ok': False, 'error': 'COMPANION_FAILED'})
             break
-        if message is None:
+        if kind == 'eof':
             break
+        message = payload
         if isinstance(message, dict) and message.get('action') == 'download' and message.get('streamProgress'):
-            stream_download(message)
+            stream_download(message, control_queue=stdin_queue)
         else:
             response = handle_message(message)
             if not safe_write_native_message(response):

@@ -21,10 +21,15 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $HostName = 'com.mediaharvest.companion'
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$FirefoxExtensionId = 'media-harvest@julienbombled.dev'
+$ScriptDir = $PSScriptRoot
 $BatchPath = Join-Path $ScriptDir 'media_harvest_host.bat'
+$HostScriptPath = Join-Path $ScriptDir 'media_harvest_host.py'
 if (-not (Test-Path -LiteralPath $BatchPath)) {
   throw "Missing host launcher: $BatchPath"
+}
+if (-not (Test-Path -LiteralPath $HostScriptPath)) {
+  throw "Missing host script: $HostScriptPath"
 }
 
 $AppDataDir = Join-Path $env:LOCALAPPDATA 'MediaHarvest'
@@ -43,6 +48,19 @@ $ManifestObj = [ordered]@{
 $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
 
+$FirefoxManifestPath = Join-Path $AppDataDir "$HostName.firefox.json"
+$FirefoxManifestObj = [ordered]@{
+  name = $HostName
+  description = 'Media Harvest Native Messaging companion for yt-dlp and ffmpeg'
+  path = $BatchPath
+  type = 'stdio'
+  allowed_extensions = @(
+    $FirefoxExtensionId
+  )
+}
+$FirefoxManifestJson = $FirefoxManifestObj | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($FirefoxManifestPath, $FirefoxManifestJson, [System.Text.UTF8Encoding]::new($false))
+
 $RegistryPaths = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName"
@@ -51,10 +69,23 @@ foreach ($RegPath in $RegistryPaths) {
   New-Item -Path $RegPath -Force | Out-Null
   Set-ItemProperty -Path $RegPath -Name '(Default)' -Value $ManifestPath
 }
+$FirefoxRegPath = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
+New-Item -Path $FirefoxRegPath -Force | Out-Null
+Set-ItemProperty -Path $FirefoxRegPath -Name '(Default)' -Value $FirefoxManifestPath
 
-$HasPython = [bool](Get-Command python -ErrorAction SilentlyContinue) -or [bool](Get-Command py -ErrorAction SilentlyContinue)
+$HasPython = $false
+try {
+  & python --version *> $null
+  if ($LASTEXITCODE -eq 0) { $HasPython = $true }
+} catch { }
+if (-not $HasPython) {
+  try {
+    & py -3 --version *> $null
+    if ($LASTEXITCODE -eq 0) { $HasPython = $true }
+  } catch { }
+}
 $HasYtDlp = [bool](Get-Command yt-dlp -ErrorAction SilentlyContinue)
 $HasFfmpeg = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue)
 
-Write-Host "Registered Native Messaging host manifest at $ManifestPath"
+Write-Host "Registered Native Messaging host manifests at $ManifestPath and $FirefoxManifestPath"
 Write-Host "Checks -> Python: $HasPython | yt-dlp: $HasYtDlp | ffmpeg: $HasFfmpeg"

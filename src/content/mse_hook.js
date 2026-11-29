@@ -496,8 +496,23 @@
     }
   }
 
+  function getSafePageOrigin() {
+    const origin = typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string'
+      ? window.location.origin
+      : '';
+    return origin && origin !== 'null' ? origin : null;
+  }
+
+  function isSameWindowOrigin(event) {
+    const pageOrigin = getSafePageOrigin();
+    if (pageOrigin) {
+      return event.origin === pageOrigin;
+    }
+    return event.origin === 'null' || event.origin === '';
+  }
+
   function onHandshakeMessage(event) {
-    if (bridgePort || !event || event.source !== window || !event.data) {
+    if (bridgePort || !event || event.source !== window || !isSameWindowOrigin(event) || !event.data) {
       return;
     }
     if (
@@ -545,7 +560,7 @@
         source: MSE_HOOK_CONFIG.WINDOW_SOURCE,
         kind: MSE_HOOK_CONFIG.EVENTS.HANDSHAKE_READY,
         payload: {}
-      }, '*');
+      }, getSafePageOrigin() || '*');
     } catch {
       // Ignore postMessage failures on restricted contexts
     }

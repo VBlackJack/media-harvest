@@ -14,11 +14,23 @@
  * limitations under the License.
  */
 
-import { MESSAGE_TYPES, NATIVE_HOST } from '../config/constants.js';
-import { isHttpUrl } from '../shared/media_classifier.js';
+import {
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
+  COMPANION_AUDIO_FORMATS,
+  MESSAGE_TYPES,
+  NATIVE_HOST,
+  QUALITY_PREFERENCES
+} from '../config/constants.js';
+import { isHttpUrl, sanitizeFilename } from '../shared/media_classifier.js';
 import { loadSettings } from '../shared/settings.js';
 
 const activeCompanionPorts = new Map();
+const ALLOWED_QUALITIES = new Set(Object.values(QUALITY_PREFERENCES));
+const ALLOWED_AUDIO_FORMATS = new Set(COMPANION_AUDIO_FORMATS);
+const ALLOWED_ANIMATED_PRESETS = new Set(Object.values(ANIMATED_EXPORT_PRESETS));
+const ALLOWED_FIT_MODES = new Set(Object.values(ANIMATED_FIT_MODES));
+let companionSeq = 0;
 
 /**
  * Probes the local Native Messaging companion host and reports yt-dlp/ffmpeg availability.
@@ -49,16 +61,26 @@ export async function checkCompanionStatus() {
 }
 
 /**
- * Requests cancellation of an active Native Messaging companion download by URL.
- * @param {string} targetUrl
+ * Requests cancellation of an active Native Messaging companion download by request key or URL.
+ * @param {string} targetKeyOrUrl
  */
-export function cancelCompanionDownload(targetUrl) {
-  const port = typeof targetUrl === 'string' && targetUrl ? activeCompanionPorts.get(targetUrl) : null;
-  if (port && typeof port.postMessage === 'function') {
-    try {
-      port.postMessage({ action: NATIVE_HOST.ACTION_CANCEL });
-    } catch {
-      // Port may already be closed
+export function cancelCompanionDownload(targetKeyOrUrl) {
+  if (typeof targetKeyOrUrl !== 'string' || !targetKeyOrUrl) {
+    return;
+  }
+  const direct = activeCompanionPorts.get(targetKeyOrUrl);
+  const targets = direct
+    ? [direct.port]
+    : [...activeCompanionPorts.values()]
+        .filter((entry) => entry && entry.url === targetKeyOrUrl)
+        .map((entry) => entry.port);
+  for (const port of targets) {
+    if (port && typeof port.postMessage === 'function') {
+      try {
+        port.postMessage({ action: NATIVE_HOST.ACTION_CANCEL });
+      } catch {
+        // Port may already be closed
+      }
     }
   }
 }
@@ -82,18 +104,35 @@ export async function downloadWithCompanion(payload) {
   const detectedCookieBrowser = typeof navigator !== 'undefined' && /Edg\//i.test(navigator.userAgent || '')
     ? 'edge'
     : 'chrome';
+  const safeReferer = typeof payload.referer === 'string' && isHttpUrl(payload.referer.trim())
+    ? payload.referer.trim()
+    : '';
+  const safeFilename = typeof payload.filename === 'string' && payload.filename.trim()
+    ? sanitizeFilename(payload.filename.trim())
+    : '';
+  const rawQuality = typeof payload.quality === 'string' ? payload.quality.trim().toLowerCase() : '';
+  const safeQuality = ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : QUALITY_PREFERENCES.BEST;
+  const rawAudioFmt = typeof payload.audioFormat === 'string' ? payload.audioFormat.trim().toLowerCase() : '';
+  const safeAudioFmt = ALLOWED_AUDIO_FORMATS.has(rawAudioFmt) ? rawAudioFmt : 'mp3';
+  const rawPreset = typeof payload.animatedPreset === 'string' ? payload.animatedPreset.trim().toLowerCase() : '';
+  const safePreset = ALLOWED_ANIMATED_PRESETS.has(rawPreset) ? rawPreset : '';
+  const rawFit = typeof payload.fitMode === 'string' ? payload.fitMode.trim().toLowerCase() : '';
+  const safeFit = ALLOWED_FIT_MODES.has(rawFit) ? rawFit : ANIMATED_FIT_MODES.CONTAIN;
+  const parsedStart = Number(payload.startSec);
+  const parsedDuration = Number(payload.durationSec);
+
   const requestPayload = {
     action: NATIVE_HOST.ACTION_DOWNLOAD,
-    url: payload.url,
-    referer: typeof payload.referer === 'string' ? payload.referer : '',
-    filename: typeof payload.filename === 'string' ? payload.filename : '',
-    quality: typeof payload.quality === 'string' ? payload.quality : 'best',
+    url: payload.url.trim(),
+    referer: safeReferer,
+    filename: safeFilename,
+    quality: safeQuality,
     audioOnly: Boolean(payload.audioOnly),
-    audioFormat: typeof payload.audioFormat === 'string' ? payload.audioFormat : 'mp3',
-    animatedPreset: typeof payload.animatedPreset === 'string' ? payload.animatedPreset : '',
-    fitMode: typeof payload.fitMode === 'string' ? payload.fitMode : 'contain',
-    startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : null,
-    durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : null,
+    audioFormat: safeAudioFmt,
+    animatedPreset: safePreset,
+    fitMode: safeFit,
+    startSec: Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : null,
+    durationSec: Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : null,
     cookiesBrowser: settings && settings.enableCompanionCookies ? detectedCookieBrowser : ''
   };
 
@@ -101,7 +140,8 @@ export async function downloadWithCompanion(payload) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let port = null;
-      const companionKey = payload.url;
+      companionSeq += 1;
+      const companionKey = `cmp_${Date.now()}_${companionSeq}`;
       try {
         port = chrome.runtime.connectNative(NATIVE_HOST.NAME);
       } catch (err) {
@@ -109,10 +149,11 @@ export async function downloadWithCompanion(payload) {
         reject(new Error((err && err.message) || 'COMPANION_FAILED'));
         return;
       }
-      activeCompanionPorts.set(companionKey, port);
+      activeCompanionPorts.set(companionKey, { url: payload.url, port });
 
       const cleanup = () => {
-        if (activeCompanionPorts.get(companionKey) === port) {
+        const current = activeCompanionPorts.get(companionKey);
+        if (current && current.port === port) {
           activeCompanionPorts.delete(companionKey);
         }
         if (port && typeof port.disconnect === 'function') {
@@ -153,7 +194,8 @@ export async function downloadWithCompanion(payload) {
       });
 
       port.onDisconnect.addListener(() => {
-        if (activeCompanionPorts.get(companionKey) === port) {
+        const current = activeCompanionPorts.get(companionKey);
+        if (current && current.port === port) {
           activeCompanionPorts.delete(companionKey);
         }
         if (settled) {
@@ -164,7 +206,15 @@ export async function downloadWithCompanion(payload) {
         reject(new Error(runtimeErr || 'COMPANION_FAILED'));
       });
 
-      port.postMessage({ ...requestPayload, streamProgress: true });
+      try {
+        port.postMessage({ ...requestPayload, streamProgress: true });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error((err && err.message) || 'COMPANION_FAILED'));
+        }
+      }
     });
   }
 
