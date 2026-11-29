@@ -28,6 +28,14 @@ test('extractMediaId extracts X/Twitter media IDs from stream and thumb URLs', (
     extractMediaId('https://pbs.twimg.com/ext_tw_video_thumb/2121651904099078267/pu/img/thumb.jpg'),
     '2121651904099078267'
   );
+  assert.equal(
+    extractMediaId('https://video.twimg.com/tweet_video/G9aBcDeFgHiJk.mp4'),
+    'G9aBcDeFgHiJk'
+  );
+  assert.equal(
+    extractMediaId('https://pbs.twimg.com/tweet_video_thumb/G9aBcDeFgHiJk.jpg'),
+    'G9aBcDeFgHiJk'
+  );
   assert.equal(extractMediaId('https://example.com/clip.mp4'), '');
 });
 

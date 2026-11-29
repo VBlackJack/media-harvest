@@ -449,6 +449,8 @@ export const BADGE_CONFIG = Object.freeze({
 export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],
   TWEET_PATH_PATTERN: /^\/([A-Za-z0-9_]+)\/status\/(\d+)/,
+  GIF_THUMB_PATTERN: /tweet_video_thumb\/([A-Za-z0-9_-]+)/i,
+  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/',
   DEBOUNCE_MS: 300,
   BUTTON_ATTR: 'data-media-harvest-attached'
 });

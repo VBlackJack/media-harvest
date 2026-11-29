@@ -26,7 +26,8 @@
     QUALITY_WRAP_CLASS: 'mh-x-quality-wrap',
     QUALITY_MENU_CLASS: 'mh-x-quality-menu',
     SETTINGS_KEY: 'user_settings',
-    MEDIA_ID_PATTERN: /(?:ext_tw_video|amplify_video|tweet_video)(?:_thumb)?\/(\d+)\//i,
+    MEDIA_ID_PATTERN: /(?:ext_tw_video|amplify_video)(?:_thumb)?\/(\d+)\//i,
+    GIF_MEDIA_ID_PATTERN: /tweet_video(?:_thumb)?\/([A-Za-z0-9_-]+)/i,
     STATUS_PATH_PATTERN: /\/([A-Za-z0-9_]+)\/status\/(\d+)/,
     MESSAGE_TYPE: 'DOWNLOAD_TWEET_VIDEO',
     CANCEL_MESSAGE_TYPE: 'CANCEL_DOWNLOAD',
@@ -119,9 +120,15 @@
    */
   function extractTweetMetadata(article, video) {
     const posterUrl = video ? (video.getAttribute('poster') || '') : '';
-    const directSrc = video ? (video.currentSrc || video.getAttribute('src') || '') : '';
+    const sourceEl = video && typeof video.querySelector === 'function' ? video.querySelector('source[src]') : null;
+    const sourceSrc = sourceEl ? (sourceEl.getAttribute('src') || '') : '';
+    const rawSrc = video ? (video.currentSrc || video.getAttribute('src') || sourceSrc || '') : '';
+    const httpSrc = rawSrc.startsWith('http') ? rawSrc : (sourceSrc.startsWith('http') ? sourceSrc : '');
+    const blobUrl = rawSrc.startsWith('blob:') ? rawSrc : '';
     const mediaMatch = posterUrl.match(OVERLAY_CONFIG.MEDIA_ID_PATTERN)
-      || directSrc.match(OVERLAY_CONFIG.MEDIA_ID_PATTERN);
+      || httpSrc.match(OVERLAY_CONFIG.MEDIA_ID_PATTERN)
+      || posterUrl.match(OVERLAY_CONFIG.GIF_MEDIA_ID_PATTERN)
+      || httpSrc.match(OVERLAY_CONFIG.GIF_MEDIA_ID_PATTERN);
 
     let authorHandle = '';
     let tweetId = '';
@@ -141,7 +148,8 @@
     return {
       mediaId: mediaMatch ? mediaMatch[1] : '',
       posterUrl,
-      directSrc: directSrc.startsWith('http') ? directSrc : '',
+      directSrc: httpSrc,
+      blobUrl,
       authorHandle,
       tweetId
     };

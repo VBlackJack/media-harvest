@@ -17,7 +17,8 @@
 import { MEDIA_TYPES } from '../config/constants.js';
 
 const PLATFORM_MEDIA_ID_PATTERNS = [
-  /(?:ext_tw_video|amplify_video|tweet_video)(?:_thumb)?\/(\d+)\//i,
+  /(?:ext_tw_video|amplify_video)(?:_thumb)?\/(\d+)\//i,
+  /tweet_video(?:_thumb)?\/([A-Za-z0-9_-]+)/i,
   /\/(\d{10,24})\/(?:pu|vid|pl|img)\//i
 ];
 

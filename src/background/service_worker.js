@@ -35,6 +35,7 @@ import {
   STREAM_SAVER_PATH,
   SUBTITLE_EXTENSIONS,
   VIDEO_EXTENSIONS,
+  X_INTEGRATION,
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { parseDashManifest } from '../shared/dash_parser.js';
@@ -903,6 +904,21 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       isStream: false,
       ext: DEFAULT_FILENAMES.HLS_FMP4_EXT
     };
+  }
+  if (!chosen && typeof payload.posterUrl === 'string' && payload.posterUrl) {
+    const gifThumbMatch = payload.posterUrl.match(X_INTEGRATION.GIF_THUMB_PATTERN);
+    if (gifThumbMatch && gifThumbMatch[1]) {
+      chosen = {
+        url: `${X_INTEGRATION.TWEET_VIDEO_BASE_URL}${gifThumbMatch[1]}.${DEFAULT_FILENAMES.HLS_FMP4_EXT}`,
+        isStream: false,
+        mimeType: 'video/mp4',
+        ext: DEFAULT_FILENAMES.HLS_FMP4_EXT
+      };
+    }
+  }
+  if (!chosen && typeof payload.blobUrl === 'string' && payload.blobUrl) {
+    const mseItems = await getTabMseMedia(tabId);
+    chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
   if (!chosen && videoCandidates.length > 0) {
     const rankedAll = rankVideoCandidates(videoCandidates);
