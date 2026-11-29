@@ -2,6 +2,15 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [1.6.1] - 2026-11-29
+
+### Fixed
+- **X/Twitter GIF detection & export:** Fixed alphanumeric `tweet_video` / `tweet_video_thumb` media ID matching in `src/content/x_overlay.js` and `src/shared/preview_matcher.js`, added `<source src>` and `tweet_video_thumb` direct MP4 fallbacks plus MSE `blobUrl` matching in `src/background/service_worker.js`.
+- **Signal APNG sticker export:** Decoded video/animated sources once in memory with fast frame resampling/downscaling (`src/offscreen/animated_processor.js`), added compact 8-bit indexed APNG encoding (`assembleIndexedApng` with `PLTE` + `tRNS` in `src/shared/animated_encoders.js` and paletted `ffmpeg` APNG in `companion/media_harvest_host.py`), and wired live progress reporting in `src/offscreen/offscreen.js` so Signal stickers stay fast and fit under 300 KB.
+- **Offscreen, Stream Saver, Lightbox & storage bugs:** Fixed undefined `buildHlsBlob` and `pickVariant` calls in `src/offscreen/offscreen.js`, forwarded `subtitleFormat` for SRT export and `referer` on HLS subtitle downloads, hoisted audio timestamp/sequence state out of the per-segment loop in `src/saver/stream_saver.js`, fixed Lightbox SVG thumbnail updates without mutating `item.url`, serialized `sticker_pack_store.js` writes and `clearDownloadHistory`, persisted Pack Drawer trim edits (`UPDATE_STICKER_PACK_ITEM`), and fixed OPFS/ObjectURL/VideoFrame cleanup leaks.
+- **Security, DNR & companion hardening:** Scoped `mse_hook.js` / `mse_bridge.js` `postMessage` handshake to same-window origin with bounded `candidatePorts`/`pendingToHook`, fixed DNR startup seeding and orphan-pruning races, tightened direct-download DNR `urlFilter`, added boundary validation and unique port keying in `src/background/companion_client.js`, enforced MSE assembly tab ownership and global memory cap, and made companion `ffmpeg` conversion cancellable with a single Windows-safe stdin reader queue (`companion/media_harvest_host.py`).
+- **UI, accessibility, i18n, packaging & CI:** Fixed WCAG AA contrast in `.pack-count-badge` and `stream_saver.html`, styled text inputs in Options dark theme, added two-click clear confirmations and cancellable Pack/Animated exports, fixed keyboard focus/ARIA/i18n gaps, stripped Chrome-only permissions and bumped `strict_min_version` to `128.0` for Firefox MV3 (`scripts/package_extension.mjs`), added Firefox Native Messaging registration and fixed the Windows Store Python alias trap in companion installers, updated v1.6.0 docs, and expanded the test suite to `179/179` passing tests (`tests/pack_controller.test.js`, `tests/animated_encoders.test.js`, isolated `tests/package_extension.test.js`).
+
 ## [1.6.0] - 2026-11-29
 
 ### Added
