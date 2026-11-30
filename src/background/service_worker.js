@@ -950,7 +950,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
   if (animatedPreset) {
     return handleExportAnimatedMedia({
       url: chosen.url,
-      mimeType: chosen.mimeType || 'video/mp4',
+      mimeType: chosen.mimeType || '',
       isStream: Boolean(chosen.isStream),
       filename: templatedStem,
       presetId: animatedPreset,
@@ -1388,6 +1388,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
         url: payload.directVideoUrl,
         isStream: classified ? classified.isStream : false,
         ext: classified ? classified.ext : DEFAULT_FILENAMES.HLS_FMP4_EXT,
+        mimeType: classified && classified.mimeType ? classified.mimeType : '',
         referer: pageUrl
       };
     }
@@ -1439,7 +1440,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   if (animatedPreset) {
     return handleExportAnimatedMedia({
       url: chosen.url,
-      mimeType: chosen.mimeType || 'video/mp4',
+      mimeType: chosen.mimeType || '',
       isStream: Boolean(chosen.isStream),
       filename: templatedStem,
       presetId: animatedPreset,

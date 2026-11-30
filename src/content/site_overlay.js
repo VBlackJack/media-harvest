@@ -106,6 +106,22 @@
       hosts: ['linkedin.com'],
       containerSelectors: ['.feed-shared-update-v2', '.media-player', 'article'],
       titleSelectors: ['.update-components-text', 'h1']
+    },
+    {
+      id: 'giphy',
+      hosts: ['giphy.com'],
+      supportsAnimatedImages: true,
+      imageSelectors: ['img[src*="giphy.com/media/"]', 'picture img'],
+      containerSelectors: ['picture', 'div[class*="giphy-gif"]', 'figure', 'main'],
+      titleSelectors: ['h1', 'h2']
+    },
+    {
+      id: 'tenor',
+      hosts: ['tenor.com'],
+      supportsAnimatedImages: true,
+      imageSelectors: ['img[src*="tenor.com/"]', 'img[src*="media.tenor.com/"]'],
+      containerSelectors: ['.Gif', 'figure', 'main'],
+      titleSelectors: ['h1', 'h2']
     }
   ]);
 
@@ -292,18 +308,80 @@
     return (document.title || '').trim();
   }
 
+  function resolveAnimatedImageUrl(img) {
+    if (!img) {
+      return '';
+    }
+    const attrSrc = typeof img.getAttribute === 'function' ? (img.getAttribute('src') || '') : '';
+    const propSrc = img.src || '';
+    const curSrc = img.currentSrc || '';
+    const candidates = [attrSrc, propSrc, curSrc].filter((u) => typeof u === 'string' && u.startsWith('http'));
+    const gifMatch = candidates.find((u) => /\.gif(?:[?#]|$)/i.test(u));
+    if (gifMatch) {
+      return gifMatch;
+    }
+    const webpMatch = candidates.find((u) => /\.webp(?:[?#]|$)/i.test(u));
+    if (webpMatch) {
+      return webpMatch;
+    }
+    return '';
+  }
+
+  function isEligibleAnimatedImage(img) {
+    if (!img || !resolveAnimatedImageUrl(img)) {
+      return false;
+    }
+    const minWidth = SITE_OVERLAY_CONFIG.MIN_VIDEO_WIDTH_PX;
+    const minHeight = SITE_OVERLAY_CONFIG.MIN_VIDEO_HEIGHT_PX;
+    if (typeof img.getBoundingClientRect === 'function') {
+      const rect = img.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return rect.width >= minWidth && rect.height >= minHeight;
+      }
+    }
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      return img.naturalWidth >= minWidth && img.naturalHeight >= minHeight;
+    }
+    return true;
+  }
+
+  function collectOverlayMediaTargets() {
+    const targets = [];
+    for (const video of document.querySelectorAll('video')) {
+      targets.push({ el: video, isAnimatedImage: false });
+    }
+    if (activeAdapter && activeAdapter.supportsAnimatedImages && Array.isArray(activeAdapter.imageSelectors)) {
+      const seen = new Set();
+      for (const selector of activeAdapter.imageSelectors) {
+        let nodes = [];
+        try {
+          nodes = document.querySelectorAll(selector);
+        } catch {
+          nodes = [];
+        }
+        for (const img of nodes) {
+          if (!seen.has(img)) {
+            seen.add(img);
+            targets.push({ el: img, isAnimatedImage: true });
+          }
+        }
+      }
+    }
+    return targets;
+  }
+
   let isEnabled = true;
 
   function attachButtons() {
     if (!isEnabled) {
       return;
     }
-    for (const video of document.querySelectorAll('video')) {
-      const host = resolveOverlayHost(video);
+    for (const { el: mediaEl, isAnimatedImage } of collectOverlayMediaTargets()) {
+      const host = resolveOverlayHost(mediaEl);
       if (!host || host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR)) {
         continue;
       }
-      if (!isEligibleVideo(video)) {
+      if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl)) {
         continue;
       }
       host.setAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR, 'true');
@@ -344,7 +422,9 @@
         labelEl.textContent = msg('x_btn_downloading');
 
         try {
-          const rawSrc = video.currentSrc || video.src || '';
+          const rawSrc = isAnimatedImage
+            ? resolveAnimatedImageUrl(mediaEl)
+            : (mediaEl.currentSrc || mediaEl.src || '');
           const payload = {
             requestId,
             siteId: activeAdapter.id,
@@ -352,7 +432,7 @@
             title: extractSiteTitle(host),
             directVideoUrl: rawSrc.startsWith('http') ? rawSrc : '',
             blobUrl: rawSrc.startsWith('blob:') ? rawSrc : '',
-            poster: (typeof video.getAttribute === 'function' ? video.getAttribute('poster') : '') || ''
+            poster: (!isAnimatedImage && typeof mediaEl.getAttribute === 'function' ? mediaEl.getAttribute('poster') : '') || ''
           };
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;

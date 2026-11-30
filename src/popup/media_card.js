@@ -957,7 +957,8 @@ export function createMediaCard(item, context = {}) {
   );
   const isGifButtonEligible = !item.isMse && (
     item.type === MEDIA_TYPES.VIDEO ||
-    item.type === MEDIA_TYPES.STREAM
+    item.type === MEDIA_TYPES.STREAM ||
+    (item.type === MEDIA_TYPES.IMAGE && (itemExt === DEFAULT_FILENAMES.WEBP_EXT || itemExt === DEFAULT_FILENAMES.GIF_EXT))
   );
   if (isGifButtonEligible && typeof context.onExportAnimated === 'function') {
     const gifBtn = doc.createElement('button');
