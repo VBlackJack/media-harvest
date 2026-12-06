@@ -37,32 +37,142 @@ let companionSeq = 0;
 const FIREFOX_USER_AGENT_PATTERN = /Firefox\//i;
 const EDGE_USER_AGENT_PATTERN = /Edg\//i;
 
+const HOST_VERSION_PATTERN = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/i;
+const HOST_VERSION_PARTS = 3;
+
+let cachedStatus = null;
+let cachedStatusAt = 0;
+
 /**
- * Probes the local Native Messaging companion host and reports yt-dlp/ffmpeg availability.
- * @returns {Promise<{ available: boolean, ytDlpVersion: string, ffmpegAvailable: boolean, error: string }>}
+ * Parses a host version string such as "1.3.0", "v1.3" or "1.3.0-dev" into numeric parts.
+ * Pre-release and build suffixes are ignored; missing minor or patch parts count as 0.
+ * @param {unknown} version
+ * @returns {number[] | null} [major, minor, patch], or null when missing or invalid
+ */
+export function parseHostVersion(version) {
+  if (typeof version !== 'string') {
+    return null;
+  }
+  const match = HOST_VERSION_PATTERN.exec(version.trim());
+  if (!match) {
+    return null;
+  }
+  return Array.from({ length: HOST_VERSION_PARTS }, (_, i) => Number(match[i + 1] || 0));
+}
+
+/**
+ * Compares two host versions numerically (1.10.0 is greater than 1.9.0).
+ * @param {unknown} left
+ * @param {unknown} right
+ * @returns {number} Negative, zero or positive; NaN when either version is missing or invalid
+ */
+export function compareHostVersions(left, right) {
+  const a = parseHostVersion(left);
+  const b = parseHostVersion(right);
+  if (!a || !b) {
+    return Number.NaN;
+  }
+  for (let i = 0; i < HOST_VERSION_PARTS; i += 1) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return 0;
+}
+
+/**
+ * Reports whether a host version is below a required version. A missing or invalid version counts as below.
+ * @param {unknown} hostVersion
+ * @param {string} requiredVersion
+ * @returns {boolean}
+ */
+export function isHostVersionBelow(hostVersion, requiredVersion) {
+  const diff = compareHostVersions(hostVersion, requiredVersion);
+  return Number.isNaN(diff) || diff < 0;
+}
+
+/**
+ * Builds the status payload for a host that answered the ping.
+ * @param {object | null | undefined} res
+ * @returns {object}
+ */
+function buildAnsweredStatus(res) {
+  const hostVersion = res && typeof res.hostVersion === 'string' ? res.hostVersion : '';
+  const outdated = isHostVersionBelow(hostVersion, NATIVE_HOST.MIN_HOST_VERSION);
+  return {
+    available: Boolean(res && res.ok),
+    ytDlpVersion: (res && res.ytDlpVersion) || '',
+    ffmpegAvailable: Boolean(res && res.ffmpegAvailable),
+    error: (res && res.error) || '',
+    hostVersion,
+    minHostVersion: NATIVE_HOST.MIN_HOST_VERSION,
+    recommendedHostVersion: NATIVE_HOST.RECOMMENDED_HOST_VERSION,
+    outdated,
+    updateRecommended: !outdated && isHostVersionBelow(hostVersion, NATIVE_HOST.RECOMMENDED_HOST_VERSION)
+  };
+}
+
+/**
+ * Builds the status payload for a host that did not answer (not installed, blocked or API missing).
+ * The version is unknown, so the host is not reported as outdated.
+ * @param {string} error
+ * @returns {object}
+ */
+function buildUnansweredStatus(error) {
+  return {
+    available: false,
+    ytDlpVersion: '',
+    ffmpegAvailable: false,
+    error,
+    hostVersion: '',
+    minHostVersion: NATIVE_HOST.MIN_HOST_VERSION,
+    recommendedHostVersion: NATIVE_HOST.RECOMMENDED_HOST_VERSION,
+    outdated: false,
+    updateRecommended: false
+  };
+}
+
+/**
+ * Clears the cached host status (used when the host files may have changed, and by tests).
+ */
+export function resetCompanionStatusCache() {
+  cachedStatus = null;
+  cachedStatusAt = 0;
+}
+
+/**
+ * Probes the local Native Messaging companion host and reports yt-dlp/ffmpeg availability and host version.
+ * `outdated` is true when the host answered with a version below NATIVE_HOST.MIN_HOST_VERSION (or none);
+ * `updateRecommended` is true when it is compatible but below NATIVE_HOST.RECOMMENDED_HOST_VERSION.
+ * @returns {Promise<{ available: boolean, ytDlpVersion: string, ffmpegAvailable: boolean, error: string, hostVersion: string, minHostVersion: string, recommendedHostVersion: string, outdated: boolean, updateRecommended: boolean }>}
  */
 export async function checkCompanionStatus() {
   if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== 'function') {
-    return { available: false, ytDlpVersion: '', ffmpegAvailable: false, error: 'UNAVAILABLE' };
+    return buildUnansweredStatus('UNAVAILABLE');
   }
   try {
     const res = await chrome.runtime.sendNativeMessage(NATIVE_HOST.NAME, {
       action: NATIVE_HOST.ACTION_PING
     });
-    return {
-      available: Boolean(res && res.ok),
-      ytDlpVersion: (res && res.ytDlpVersion) || '',
-      ffmpegAvailable: Boolean(res && res.ffmpegAvailable),
-      error: (res && res.error) || ''
-    };
+    const status = buildAnsweredStatus(res);
+    cachedStatus = status;
+    cachedStatusAt = Date.now();
+    return status;
   } catch (err) {
-    return {
-      available: false,
-      ytDlpVersion: '',
-      ffmpegAvailable: false,
-      error: (err && err.message) || 'COMPANION_UNAVAILABLE'
-    };
+    resetCompanionStatusCache();
+    return buildUnansweredStatus((err && err.message) || 'COMPANION_UNAVAILABLE');
   }
+}
+
+/**
+ * Returns the host status for a download pre-check: a fresh compatible cached status, otherwise a new ping.
+ * An outdated status is never served from the cache, so updating the host files takes effect immediately.
+ * @returns {Promise<object>}
+ */
+async function getStatusForDownload() {
+  const isFresh = cachedStatus && !cachedStatus.outdated
+    && Date.now() - cachedStatusAt < NATIVE_HOST.STATUS_CACHE_TTL_MS;
+  return isFresh ? cachedStatus : checkCompanionStatus();
 }
 
 /**
@@ -75,17 +185,18 @@ export function cancelCompanionDownload(targetKeyOrUrl) {
   }
   const direct = activeCompanionPorts.get(targetKeyOrUrl);
   const targets = direct
-    ? [direct.port]
-    : [...activeCompanionPorts.values()]
-        .filter((entry) => entry && entry.url === targetKeyOrUrl)
-        .map((entry) => entry.port);
-  for (const port of targets) {
-    if (port && typeof port.postMessage === 'function') {
+    ? [direct]
+    : [...activeCompanionPorts.values()].filter((entry) => entry && entry.url === targetKeyOrUrl);
+  for (const entry of targets) {
+    if (entry.port && typeof entry.port.postMessage === 'function') {
       try {
-        port.postMessage({ action: NATIVE_HOST.ACTION_CANCEL });
+        entry.port.postMessage({ action: NATIVE_HOST.ACTION_CANCEL });
       } catch {
         // Port may already be closed
       }
+    } else if (!entry.port) {
+      // The host version pre-check is still running: abort before the download starts.
+      entry.cancelled = true;
     }
   }
 }
@@ -117,6 +228,24 @@ export async function downloadWithCompanion(payload) {
   if (!hasConnect && !hasSend) {
     throw new Error('COMPANION_UNAVAILABLE');
   }
+
+  companionSeq += 1;
+  const companionKey = `cmp_${Date.now()}_${companionSeq}`;
+  const pending = { url: payload.url, port: null, cancelled: false };
+  activeCompanionPorts.set(companionKey, pending);
+  try {
+    const status = await getStatusForDownload();
+    if (pending.cancelled) {
+      throw new Error('DOWNLOAD_CANCELLED');
+    }
+    if (status.outdated) {
+      throw new Error('COMPANION_OUTDATED');
+    }
+  } catch (err) {
+    activeCompanionPorts.delete(companionKey);
+    throw err;
+  }
+
   const settings = await loadSettings().catch(() => ({}));
   const detectedCookieBrowser = detectCookieBrowser();
   const safeReferer = typeof payload.referer === 'string' && isHttpUrl(payload.referer.trim())
@@ -151,20 +280,24 @@ export async function downloadWithCompanion(payload) {
     cookiesBrowser: settings && settings.enableCompanionCookies ? detectedCookieBrowser : ''
   };
 
+  if (pending.cancelled) {
+    activeCompanionPorts.delete(companionKey);
+    throw new Error('DOWNLOAD_CANCELLED');
+  }
+
   if (hasConnect) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let port = null;
-      companionSeq += 1;
-      const companionKey = `cmp_${Date.now()}_${companionSeq}`;
       try {
         port = chrome.runtime.connectNative(NATIVE_HOST.NAME);
       } catch (err) {
         settled = true;
+        activeCompanionPorts.delete(companionKey);
         reject(new Error((err && err.message) || 'COMPANION_FAILED'));
         return;
       }
-      activeCompanionPorts.set(companionKey, { url: payload.url, port });
+      pending.port = port;
 
       const cleanup = () => {
         const current = activeCompanionPorts.get(companionKey);
@@ -233,6 +366,7 @@ export async function downloadWithCompanion(payload) {
     });
   }
 
+  activeCompanionPorts.delete(companionKey);
   const res = await chrome.runtime.sendNativeMessage(NATIVE_HOST.NAME, requestPayload);
   if (!res || !res.ok) {
     throw new Error((res && res.error) || 'COMPANION_FAILED');
