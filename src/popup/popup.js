@@ -1211,7 +1211,10 @@ export function createPopupController(deps = {}) {
     try {
       const status = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
       state.companionAvailable = Boolean(status && status.ok && status.available);
-      packCtrl.setCompanionAvailable(Boolean(state.companionAvailable && status && status.ffmpegAvailable));
+      // A host below the minimum version rejects downloads, so the pack export must not default to it.
+      packCtrl.setCompanionAvailable(Boolean(
+        state.companionAvailable && status && status.ffmpegAvailable && status.outdated !== true
+      ));
     } catch {
       state.companionAvailable = false;
       packCtrl.setCompanionAvailable(false);

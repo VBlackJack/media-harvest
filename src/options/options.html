@@ -199,6 +199,11 @@
         <button id="checkCompanionBtn" class="btn btn-secondary" type="button" data-i18n="options_companion_check"></button>
       </div>
       <div id="companionStatus" class="companion-status" role="status" aria-live="polite"></div>
+      <div id="companionUpdate" class="companion-update hidden" role="status" aria-live="polite">
+        <p id="companionUpdateMsg" class="companion-update-msg"></p>
+        <p id="companionUpdateWindows" class="field-hint"></p>
+        <p id="companionUpdateUnix" class="field-hint"></p>
+      </div>
       <p class="field-hint" data-i18n="options_companion_install_hint"></p>
       <div class="companion-cmd-row">
         <code id="companionCmd" class="companion-cmd">.\companion\install_companion.ps1 -ExtensionId &lt;EXTENSION_ID&gt;</code>

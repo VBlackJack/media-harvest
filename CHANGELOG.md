@@ -2,6 +2,17 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Outdated companion detection:** the status check now returns `hostVersion`, `minHostVersion`, `recommendedHostVersion`, `outdated` and `updateRecommended`. The semver compare tolerates missing or invalid versions (treated as outdated). A minimum host of `1.2.0` blocks companion downloads with a localized `COMPANION_OUTDATED` error (a `1.1.0` host silently ignores animated presets), while the recommended `1.3.0` only warns. Options shows the installed and required versions with update steps for Windows and Linux/macOS (EN/FR). The popup pack export hides the companion option for a too-old host, and auto-routing falls back to in-browser encoding.
+
+### Changed
+- **Companion downloads:** each download first checks the host version (one extra host ping, reused for 5 minutes while the host is compatible, never cached when outdated); Cancel also works during that check.
+
+### Tests
+- Cover outdated, missing, invalid, current and recommended-only host versions, the status cache, Cancel during the pre-check (with and without `connectNative`), Options warning rendering, auto-routing fallback, and locale coverage of the new error map entry.
+
 ## [1.7.1] - 2026-12-06
 
 ### Changed

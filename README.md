@@ -55,6 +55,11 @@ For streams exceeding browser memory limits (`512` MB) or complex platform forma
 
 Use **Check status** in Extension Options to verify the connection. Downloads triggered via the companion save into a `MediaHarvest` folder inside the system Downloads folder (Windows Known Folder, Linux XDG `user-dirs.dirs`, `~/Downloads` otherwise). A custom download folder set in the browser is not detected.
 
+**Updating the companion:** the `companion/` files are not part of the extension package, so after updating the extension, update them from the repository. **Check status** in Options compares the installed host version with the extension: below `1.2.0`, companion downloads are blocked with a "companion too old" error; below `1.3.0`, only a warning is shown and downloads still work.
+
+- **Windows:** replace the files in the `companion/` folder you installed from, or run `.\companion\install_companion.ps1 -ExtensionId <YOUR_EXTENSION_ID>` again from the new folder.
+- **Linux / macOS:** replace the files, then re-run `./companion/install_companion.sh <YOUR_EXTENSION_ID>`.
+
 ## Shortcuts & Controls
 
 - `Alt+Shift+M` (or `Option+Shift+M` on macOS): opens the extension popup instantly from anywhere in Chrome.

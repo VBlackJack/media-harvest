@@ -55,6 +55,11 @@ Pour les vidéos dépassant la limite mémoire navigateur (`512` Mo) ou les form
 
 Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond. Les téléchargements compagnon sont enregistrés dans un dossier `MediaHarvest` du dossier Téléchargements du système (dossier connu Windows, `user-dirs.dirs` XDG sous Linux, `~/Downloads` sinon). Un dossier de téléchargement personnalisé dans le navigateur n'est pas détecté.
 
+**Mettre à jour le compagnon :** les fichiers de `companion/` ne font pas partie du paquet de l'extension : après une mise à jour de l'extension, il faut les mettre à jour depuis le dépôt. **Tester la connexion** dans les Options compare la version de l'hôte installé avec l'extension : en dessous de `1.2.0`, les téléchargements compagnon sont bloqués avec une erreur "compagnon trop ancien" ; en dessous de `1.3.0`, seul un avertissement s'affiche et les téléchargements continuent de fonctionner.
+
+- **Windows :** remplacer les fichiers du dossier `companion/` depuis lequel vous avez installé, ou relancer `.\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>` depuis le nouveau dossier.
+- **Linux / macOS :** remplacer les fichiers, puis relancer `./companion/install_companion.sh <ID_DE_L_EXTENSION>`.
+
 ## Raccourcis et contrôles
 
 - `Alt+Shift+M` (ou `Option+Shift+M` sous macOS) : ouvre instantanément le popup Media Harvest depuis n'importe où dans Chrome.
