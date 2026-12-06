@@ -2,6 +2,11 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Firefox build marked experimental:** README (EN/FR) and ARCHITECTURE no longer present Firefox as a full target; a new README section lists the offscreen, Tab Capture, Side Panel and Stream Saver features missing on Firefox, what the companion still covers, and the temporary install steps.
+
 ## [1.7.0] - 2026-12-06
 
 ### Added

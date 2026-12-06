@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome and Firefox Manifest V3 extension (`v1.7.0`) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome Manifest V3 extension (`v1.7.0`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 
@@ -99,6 +99,14 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select this folder.
 4. Open a page or post (for example on X), play or reload the video, then click the Media Harvest icon or inline post button.
+
+## Firefox Build (Experimental)
+
+The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or later) is published with each release but is **experimental**: Firefox has no `offscreen`, `tabCapture`, or `sidePanel` API and no File System Access save picker, and the CI end-to-end test runs on Chromium only.
+
+- **Not available in-browser on Firefox:** HLS/DASH stream downloads and live recording, MSE (MediaSource) captures, videos with a separate audio track, the Stream Saver (`>512` MB to disk), HLS subtitle tracks (VTT/SRT), image conversion and resizing (PNG/JPG, SVG symbols), audio export (WAV and other formats), GIF/WebP/APNG and sticker exports, Sticker & GIF Pack and ZIP batch exports, **Capture tab**, and the Side Panel. The optional local companion still handles stream, MP3 audio, and single GIF/sticker exports (not packs) through `yt-dlp` and `ffmpeg`.
+- **Expected to work:** media detection and preview, direct downloads of original files (including standalone subtitle files), download history, settings, and the optional local companion.
+- **Install (temporary):** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select the Firefox archive. The archive is not signed by Mozilla, so the add-on is removed when Firefox restarts.
 
 ## Tests, CI & Distribution
 
