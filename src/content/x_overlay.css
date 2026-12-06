@@ -69,7 +69,9 @@
 }
 
 :fullscreen article[data-testid="tweet"]:hover .mh-x-download-btn,
-:-webkit-full-screen article[data-testid="tweet"]:hover .mh-x-download-btn {
+:-webkit-full-screen article[data-testid="tweet"]:hover .mh-x-download-btn,
+:fullscreen .mh-x-download-btn:focus-visible,
+:-webkit-full-screen .mh-x-download-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
 }

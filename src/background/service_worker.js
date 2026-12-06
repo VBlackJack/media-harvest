@@ -22,6 +22,7 @@ import {
   AUDIO_EXTENSIONS,
   BADGE_CONFIG,
   DEFAULT_FILENAMES,
+  DOM_SCANNER_SCRIPT_PATH,
   DOWNLOAD_CATEGORIES,
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
@@ -684,7 +685,9 @@ async function scanTabDom(tabId, tabUrl, settings) {
       maxJsonLdNodes: LIMITS.MAX_JSON_LD_NODES,
       maxSvgItems: LIMITS.MAX_SVG_ITEMS,
       minSvgDimensionPx: LIMITS.MIN_SVG_DIMENSION_PX,
-      minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH
+      minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH,
+      maxCssBgElements: LIMITS.MAX_CSS_BG_ELEMENTS,
+      maxShadowScanRoots: LIMITS.MAX_SHADOW_SCAN_ROOTS
     };
 
     const runScan = (cfg) => (
@@ -707,7 +710,7 @@ async function scanTabDom(tabId, tabUrl, settings) {
         : { tabId, allFrames: true };
       await chrome.scripting.executeScript({
         target: injectTarget,
-        files: ['src/content/dom_scanner.js']
+        files: [DOM_SCANNER_SCRIPT_PATH]
       }).catch(() => {});
       execResults = await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
@@ -904,6 +907,10 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     (item) => item.type === MEDIA_TYPES.STREAM || item.type === MEDIA_TYPES.VIDEO
   );
 
+  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
+    ? payload.animatedPreset
+    : '';
+
   let chosen = null;
   if (payload.mediaId) {
     const mediaMatches = rankVideoCandidates(
@@ -929,7 +936,8 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       };
     }
   }
-  if (!chosen && typeof payload.blobUrl === 'string' && payload.blobUrl) {
+  // Animated exports need an HTTP source: MSE/blob captures cannot be converted to GIF or stickers.
+  if (!chosen && !animatedPreset && typeof payload.blobUrl === 'string' && payload.blobUrl) {
     const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
@@ -940,8 +948,11 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       chosen = rankedAll[0];
     }
   }
+  if (animatedPreset && chosen && (chosen.isMse || isMseUrl(chosen.url))) {
+    chosen = null;
+  }
   if (!chosen) {
-    throw new Error('PLAY_FIRST');
+    throw new Error(animatedPreset ? 'ANIMATED_SOURCE_UNAVAILABLE' : 'PLAY_FIRST');
   }
 
   const audioUrl = chosen.isStream
@@ -959,9 +970,6 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
   });
 
-  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
-    ? payload.animatedPreset
-    : '';
   if (animatedPreset) {
     return handleExportAnimatedMedia({
       url: chosen.url,
@@ -1490,6 +1498,10 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   }
   if (payload.audioOnly && (payload.isAnimatedImage || chosen.type === MEDIA_TYPES.IMAGE)) {
     throw new Error('NO_AUDIO_TRACK');
+  }
+  if (typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
+    && (chosen.isMse || isMseUrl(chosen.url))) {
+    throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
   }
 
   const companionAudioUrl = chosen.isMse

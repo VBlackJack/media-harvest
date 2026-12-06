@@ -290,3 +290,21 @@ test('isRasterImageDataUrl, extractRasterDataUrlExtension, and classifyMedia han
   assert.equal(extractUrlExtension(webpUri), 'webp');
   assert.equal(deriveFilenameStem(pngUri, 'Snapshot', 'https://example.com/art'), 'Snapshot');
 });
+
+test('sanitizeFilename neutralizes Windows reserved names, leading dots, tilde, and Unicode format characters', () => {
+  assert.equal(sanitizeFilename('CON.txt', 'mp4'), '_CON.txt.mp4');
+  assert.equal(sanitizeFilename('nul', 'mp4'), '_nul.mp4');
+  assert.equal(sanitizeFilename('Console', 'mp4'), 'Console.mp4');
+  assert.equal(sanitizeFilename('.hidden', 'mp4'), 'hidden.mp4');
+  assert.equal(sanitizeFilename('..  . spaced', 'mp4'), 'spaced.mp4');
+  assert.equal(sanitizeFilename('a~b', 'mp4'), 'a_b.mp4');
+  // Zero-width joiner inside an emoji sequence must not reach Chrome as a raw format character
+  const zwjName = sanitizeFilename('clip \u{1F468}‍\u{1F469} end', 'mp4');
+  assert.ok(!/\p{Cf}/u.test(zwjName), zwjName);
+  assert.ok(!zwjName.includes('‍'));
+  assert.equal(sanitizeFilename('del\x7Fchar', 'mp4'), 'del_char.mp4');
+  assert.equal(
+    sanitizeFilename('CON/clip', 'mp4', { allowFolders: true }),
+    '_CON/clip.mp4'
+  );
+});

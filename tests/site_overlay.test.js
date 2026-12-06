@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const OVERLAY_COMMON_CODE = fs.readFileSync(path.join(ROOT, 'src/content/overlay_common.js'), 'utf8');
@@ -31,7 +32,8 @@ function createSiteHarness({
   rectWidth = 640,
   rectHeight = 360,
   videoSrc = 'https://cdn.example.com/video.mp4',
-  imageCount = 0
+  imageCount = 0,
+  sharedContainerTag = 'main'
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -136,6 +138,20 @@ function createSiteHarness({
       return this.parentElement;
     }
 
+    querySelectorAll(sel) {
+      const found = [];
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.tagName.toLowerCase() === sel) {
+            found.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return found;
+    }
+
     querySelector(sel) {
       if (sel === 'h1' || sel === 'h1.ytd-watch-metadata') {
         return this.titleNode || null;
@@ -148,7 +164,7 @@ function createSiteHarness({
   playerHost.titleNode = Object.assign(new FakeElement('h1'), { textContent: 'Demo Social Video' });
   const video = new FakeElement('video');
   video.currentSrc = videoSrc;
-  const mainEl = new FakeElement('main');
+  const mainEl = new FakeElement(sharedContainerTag);
   const images = [];
   const imageHosts = [];
   if (imageCount > 0) {
@@ -214,7 +230,8 @@ function createSiteHarness({
     MutationObserver: FakeMutationObserver,
     chrome: {
       i18n: {
-        getMessage: (key) => key
+        getMessage: (key) => key,
+        getUILanguage: () => 'fr'
       },
       storage: {
         sync: {
@@ -242,8 +259,8 @@ function createSiteHarness({
     Date
   };
 
-  vm.runInNewContext(OVERLAY_COMMON_CODE, sandbox, { filename: 'overlay_common.js' });
-  vm.runInNewContext(SITE_OVERLAY_CODE, sandbox, { filename: 'site_overlay.js' });
+  vm.runInNewContext(OVERLAY_COMMON_CODE, sandbox, { filename: pathToFileURL(path.join(ROOT, 'src/content/overlay_common.js')).href });
+  vm.runInNewContext(SITE_OVERLAY_CODE, sandbox, { filename: pathToFileURL(path.join(ROOT, 'src/content/site_overlay.js')).href });
 
   return {
     playerHost,
@@ -413,4 +430,29 @@ test('site_overlay attaches one overlay per GIF even when several share a <main>
   for (const imgHost of harness.imageHosts) {
     assert.equal(imgHost.children.filter((c) => c.classList.contains('mh-site-download-btn')).length, 1);
   }
+});
+
+test('site_overlay gives every GIF its own button when a matched container such as <figure> is shared', () => {
+  const harness = createSiteHarness({ hostname: 'giphy.com', imageCount: 2, sharedContainerTag: 'figure' });
+  assert.equal(harness.imageHosts.length, 2);
+  for (const imgHost of harness.imageHosts) {
+    assert.equal(imgHost.children.filter((c) => c.classList.contains('mh-site-download-btn')).length, 1);
+  }
+});
+
+test('site_overlay uses the shared error labels, the best quality value, and tags buttons with the UI language', async () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com', enableSocialOverlay: true });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  assert.equal(btn.getAttribute('lang'), 'fr');
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  assert.equal(wrap.getAttribute('lang'), 'fr');
+  const [, menu] = wrap.children;
+
+  harness.setResponder(async () => ({ ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' }));
+  await btn.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(btn.children[1].textContent, 'x_btn_animated_unavailable');
+
+  harness.setResponder(async () => ({ ok: true, downloadId: 1 }));
+  await menu.children[0].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'best');
 });

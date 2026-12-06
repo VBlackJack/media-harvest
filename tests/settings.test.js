@@ -28,6 +28,7 @@ import {
 import {
   applyFilenameTemplate,
   isFolderFilenameTemplate,
+  isWindowsReservedName,
   loadSettings,
   normalizeDownloadFolder,
   normalizeSettings,
@@ -220,4 +221,13 @@ test('normalizeDownloadFolder and normalizeSettings fall back to empty folders',
   assert.equal(mixed.downloadFolderAudio, '');
   assert.equal(mixed.downloadFolderAnimated, '');
   assert.equal(mixed.downloadFolderSubtitle, '');
+});
+
+test('isWindowsReservedName matches device names with or without extension, case-insensitively', () => {
+  for (const name of ['CON', 'nul', 'Com1', 'LPT9', 'aux.txt', 'PRN.tar.gz', 'CLOCK$']) {
+    assert.equal(isWindowsReservedName(name), true, name);
+  }
+  for (const name of ['Console', 'clock', 'com10', 'my.con', 'lpt', '', null]) {
+    assert.equal(isWindowsReservedName(name), false, String(name));
+  }
 });

@@ -32,15 +32,9 @@
     CANCEL_MESSAGE_TYPE: 'CANCEL_DOWNLOAD',
     PROGRESS_MESSAGE_TYPE: 'DOWNLOAD_PROGRESS',
     DEBOUNCE_MS: 300,
-    RESET_DELAY_MS: 3000
-  });
-
-  const X_ERROR_KEY_MAP = Object.freeze({
-    PLAY_FIRST: 'x_btn_play_first',
-    ENCRYPTED_STREAM: 'x_btn_encrypted',
-    STREAM_TOO_LARGE: 'x_btn_too_large',
-    FETCH_TIMEOUT: 'x_btn_timeout',
-    DOWNLOAD_CANCELLED: 'x_btn_cancelled'
+    RESET_DELAY_MS: 3000,
+    ICON_SIZE_PX: 13,
+    BEST_QUALITY: 'best'
   });
 
   const OVERLAY_COMMON = typeof globalThis !== 'undefined' && globalThis.__mediaHarvestOverlayCommon
@@ -49,31 +43,11 @@
   const msg = OVERLAY_COMMON ? OVERLAY_COMMON.msg : ((key, substitutions) => chrome.i18n.getMessage(key, substitutions) || key);
 
   /**
-   * Creates the inline SVG download icon element.
-   * @returns {SVGSVGElement}
+   * Creates the inline SVG download icon element via the shared overlay helper.
+   * @returns {SVGElement}
    */
   function createDownloadIcon() {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '13');
-    svg.setAttribute('height', '13');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2.2');
-
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4');
-    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-    poly.setAttribute('points', '7 10 12 15 17 10');
-    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    line.setAttribute('x1', '12');
-    line.setAttribute('y1', '15');
-    line.setAttribute('x2', '12');
-    line.setAttribute('y2', '3');
-
-    svg.append(path, poly, line);
-    return svg;
+    return OVERLAY_COMMON.createDownloadIcon(OVERLAY_CONFIG.ICON_SIZE_PX);
   }
 
   /**
@@ -190,8 +164,7 @@
    * @returns {{ label: string, isError: boolean, tooltip: string }}
    */
   function formatOverlayError(errorCode) {
-    const key = X_ERROR_KEY_MAP[errorCode] || 'x_btn_error';
-    const label = msg(key);
+    const label = OVERLAY_COMMON.formatOverlayError(errorCode, msg);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
     return { label, isError, tooltip: label };
   }
@@ -217,6 +190,7 @@
       actionBar.setAttribute(OVERLAY_CONFIG.BUTTON_ATTR, 'true');
 
       const btn = document.createElement('button');
+      OVERLAY_COMMON.applyOverlayLang(btn);
       btn.type = 'button';
       btn.className = OVERLAY_CONFIG.BUTTON_CLASS;
       const labelEl = document.createElement('span');
@@ -308,7 +282,7 @@
       menu.setAttribute('role', 'menu');
 
       const presets = [
-        { key: 'overlay_quality_best', qualityPreference: 'highest', audioOnly: false, animatedPreset: '' },
+        { key: 'overlay_quality_best', qualityPreference: OVERLAY_CONFIG.BEST_QUALITY, audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_lowest', qualityPreference: 'lowest', audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_audio', qualityPreference: '', audioOnly: true, animatedPreset: '' },
         { key: 'overlay_preset_gif', qualityPreference: '', audioOnly: false, animatedPreset: 'gif' },

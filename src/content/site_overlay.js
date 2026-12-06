@@ -32,7 +32,10 @@
     GENERIC_MIN_VIDEO_WIDTH_PX: 220,
     GENERIC_MIN_VIDEO_HEIGHT_PX: 140,
     DEBOUNCE_MS: 300,
-    RESET_DELAY_MS: 2500
+    RESET_DELAY_MS: 2500,
+    ICON_SIZE_PX: 14,
+    BEST_QUALITY: 'best',
+    IMAGE_TAG_SELECTOR: 'img'
   });
 
   const X_EXCLUDED_HOSTS = new Set(['x.com', 'twitter.com']);
@@ -128,16 +131,6 @@
     ? globalThis.__mediaHarvestOverlayCommon
     : null;
 
-  const SITE_ERROR_KEY_MAP = Object.freeze({
-    PLAY_FIRST: 'x_btn_play_first',
-    ENCRYPTED_STREAM: 'x_btn_encrypted',
-    DRM_PROTECTED: 'x_btn_encrypted',
-    STREAM_TOO_LARGE: 'x_btn_too_large',
-    FETCH_TIMEOUT: 'x_btn_timeout',
-    DOWNLOAD_CANCELLED: 'x_btn_cancelled',
-    NO_AUDIO_TRACK: 'popup_error_no_audio_track'
-  });
-
   const msg = OVERLAY_COMMON ? OVERLAY_COMMON.msg : ((key, substitutions) => chrome.i18n.getMessage(key, substitutions) || key);
 
   function findSiteAdapter(hostname) {
@@ -187,30 +180,7 @@
   const activeButtonsByRequestId = new Map();
 
   function createDownloadIcon() {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('width', '14');
-    svg.setAttribute('height', '14');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2.2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4');
-    const polyline = document.createElementNS(ns, 'polyline');
-    polyline.setAttribute('points', '7 10 12 15 17 10');
-    const line = document.createElementNS(ns, 'line');
-    line.setAttribute('x1', '12');
-    line.setAttribute('y1', '15');
-    line.setAttribute('x2', '12');
-    line.setAttribute('y2', '3');
-
-    svg.append(path, polyline, line);
-    return svg;
+    return OVERLAY_COMMON.createDownloadIcon(SITE_OVERLAY_CONFIG.ICON_SIZE_PX);
   }
 
   function createChevronIcon() {
@@ -248,8 +218,7 @@
   }
 
   function formatOverlayError(errorCode) {
-    const key = SITE_ERROR_KEY_MAP[errorCode] || 'x_btn_error';
-    const label = msg(key);
+    const label = OVERLAY_COMMON.formatOverlayError(errorCode, msg);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
     return { label, isError, tooltip: label };
   }
@@ -276,12 +245,27 @@
     return true;
   }
 
-  function resolveOverlayHost(video) {
+  function countAnimatedImages(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') {
+      return 0;
+    }
+    try {
+      return container.querySelectorAll(SITE_OVERLAY_CONFIG.IMAGE_TAG_SELECTOR).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  function resolveOverlayHost(video, isAnimatedImage = false) {
     if (typeof video.closest === 'function') {
       for (const selector of activeAdapter.containerSelectors) {
         try {
           const match = video.closest(selector);
           if (match) {
+            // A container shared by several GIFs would carry a single button: use the image's own parent instead
+            if (isAnimatedImage && countAnimatedImages(match) > 1) {
+              return video.parentElement || match;
+            }
             return match;
           }
         } catch {
@@ -378,7 +362,7 @@
       return;
     }
     for (const { el: mediaEl, isAnimatedImage } of collectOverlayMediaTargets()) {
-      const host = resolveOverlayHost(mediaEl);
+      const host = resolveOverlayHost(mediaEl, isAnimatedImage);
       if (!host || host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR)) {
         continue;
       }
@@ -389,6 +373,7 @@
       host.classList.add(SITE_OVERLAY_CONFIG.HOST_CLASS);
 
       const btn = document.createElement('button');
+      OVERLAY_COMMON.applyOverlayLang(btn);
       btn.type = 'button';
       btn.className = SITE_OVERLAY_CONFIG.BUTTON_CLASS;
       const idleLabel = isAnimatedImage ? msg('overlay_gif_btn_download') : msg('x_btn_download');
@@ -501,7 +486,7 @@
         { key: 'overlay_preset_signal', qualityPreference: '', audioOnly: false, animatedPreset: 'signal_sticker' }
       ];
       const videoPresets = [
-        { key: 'overlay_quality_best', qualityPreference: 'highest', audioOnly: false, animatedPreset: '' },
+        { key: 'overlay_quality_best', qualityPreference: SITE_OVERLAY_CONFIG.BEST_QUALITY, audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_lowest', qualityPreference: 'lowest', audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_audio', qualityPreference: '', audioOnly: true, animatedPreset: '' },
         { key: 'overlay_preset_gif', qualityPreference: '', audioOnly: false, animatedPreset: 'gif' },

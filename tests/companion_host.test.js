@@ -113,7 +113,7 @@ except ValueError as exc:
 print('PY_COMPANION_OK')
 `;
 
-  const result = spawnSync(py[0], [...py[1], '-c', script], { encoding: 'utf8' });
+  const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.ok(result.stdout.includes('PY_COMPANION_OK'));
 });
@@ -155,7 +155,7 @@ finally:
     mod.build_ytdlp_command = orig_build
 `;
 
-  const result = spawnSync(py[0], [...py[1], '-c', script], { encoding: 'utf8' });
+  const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.ok(result.stdout.includes('PY_TIMEOUT_OK'));
 });
@@ -189,4 +189,65 @@ print('PY_SIGNAL_FILTER_OK')
   const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.ok(result.stdout.includes('PY_SIGNAL_FILTER_OK'));
+});
+
+test('companion host resolves the Downloads root from XDG user-dirs with safe fallbacks', (t) => {
+  const py = detectPythonCommand();
+  if (!py) {
+    t.skip('Python 3 runtime not available on test runner');
+    return;
+  }
+
+  const script = `
+import importlib.util, os, tempfile
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.stringify(HOST_SCRIPT)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.HOST_VERSION == '1.3.0', mod.HOST_VERSION
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp) / 'home'
+    config = Path(tmp) / 'config'
+    custom = home / 'Telechargements'
+    custom.mkdir(parents=True)
+    config.mkdir()
+    dirs_file = config / 'user-dirs.dirs'
+    env = {'XDG_CONFIG_HOME': str(config)}
+
+    def resolve(content, environment=env, platform='linux'):
+        if content is None:
+            if dirs_file.exists():
+                dirs_file.unlink()
+        else:
+            dirs_file.write_text(content, encoding='utf-8')
+        return mod.resolve_downloads_root(platform=platform, env=environment, home=home)
+
+    default = home / 'Downloads'
+    assert resolve('XDG_DOWNLOAD_DIR="$HOME/Telechargements"\\n') == custom
+    assert resolve('XDG_DOWNLOAD_DIR="\${HOME}/Telechargements"\\n') == custom
+    assert resolve('XDG_DOWNLOAD_DIR="' + str(custom) + '"\\n') == custom
+    assert resolve('XDG_DOWNLOAD_DIR="$HOME/"\\n') == default
+    assert resolve('XDG_DOWNLOAD_DIR="$HOME"\\n') == default
+    assert resolve('XDG_DOWNLOAD_DIR="Downloads"\\n') == default
+    assert resolve('XDG_DOWNLOAD_DIR="$HOME/Missing"\\n') == default
+    assert resolve('XDG_MUSIC_DIR="$HOME/Music"\\n') == default
+    assert resolve(None) == default
+    assert resolve('XDG_DOWNLOAD_DIR="$HOME/Telechargements"\\n', platform='darwin') == default
+
+    # Without XDG_CONFIG_HOME the file is read from <home>/.config
+    (home / '.config').mkdir()
+    (home / '.config' / 'user-dirs.dirs').write_text('XDG_DOWNLOAD_DIR="$HOME/Telechargements"\\n', encoding='utf-8')
+    assert mod.resolve_downloads_root(platform='linux', env={}, home=home) == custom
+
+    # resolve_output_dir keeps the explicit base_dir override
+    explicit = Path(tmp) / 'explicit'
+    assert mod.resolve_output_dir(explicit) == explicit and explicit.is_dir()
+print('PY_DOWNLOADS_ROOT_OK')
+`;
+
+  const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(result.stdout.includes('PY_DOWNLOADS_ROOT_OK'));
 });
