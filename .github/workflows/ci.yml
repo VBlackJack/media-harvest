@@ -31,3 +31,4 @@ jobs:
           test -x "$CHROME_PATH"
           echo "CHROME_PATH=$CHROME_PATH" >> "$GITHUB_ENV"
       - run: npm run test:e2e -- --strict
+        timeout-minutes: 6
