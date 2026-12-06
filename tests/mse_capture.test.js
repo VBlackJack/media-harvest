@@ -26,8 +26,10 @@ const HOOK_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_hook.js'), 'u
 const BRIDGE_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_bridge.js'), 'utf8');
 const HOOK_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_hook.js')).href;
 const BRIDGE_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_bridge.js')).href;
+const EXPORT_CHUNK_KIND = 'MSE_EXPORT_CHUNK';
+const FOREIGN_ARRAY_BUFFER = vm.runInNewContext('ArrayBuffer');
 
-function createFakeMessageChannel() {
+function createFakeMessageChannel(chunkTransform = null) {
   class FakeMessagePort {
     constructor() {
       this.onmessage = null;
@@ -43,9 +45,12 @@ function createFakeMessageChannel() {
         return;
       }
       const target = this.peer;
+      const delivered = chunkTransform && data && data.kind === EXPORT_CHUNK_KIND
+        ? { ...data, payload: { ...data.payload, buffer: chunkTransform(data.payload.buffer) } }
+        : data;
       queueMicrotask(() => {
         if (!target.closed && typeof target.onmessage === 'function') {
-          target.onmessage({ data });
+          target.onmessage({ data: delivered });
         }
       });
     }
@@ -60,7 +65,7 @@ function createFakeMessageChannel() {
   };
 }
 
-function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first' } = {}) {
+function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first', chunkTransform = null } = {}) {
   const messageListeners = [];
   const runtimeListeners = [];
   const storageListeners = [];
@@ -129,7 +134,7 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first' 
     }
   };
 
-  const FakeMessageChannel = createFakeMessageChannel();
+  const FakeMessageChannel = createFakeMessageChannel(chunkTransform);
   const sandbox = {
     window: fakeWindow,
     document: { title: 'Test Player Stream' },
@@ -381,4 +386,45 @@ test('mse_hook and mse_bridge establish MessageChannel in hook-first order and r
   const realUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   assert.ok(realUpdates.length >= 1);
   assert.notEqual(realUpdates[realUpdates.length - 1].stream.mseId, 'spoofed_1');
+});
+
+/**
+ * Drives a capture + export through a harness whose port rewrites every export chunk buffer.
+ * @param {(buffer: ArrayBuffer) => unknown} chunkTransform
+ * @returns {Promise<Array<object>>} The OFFSCREEN_BUILD_MSE_BLOB append messages.
+ */
+async function exportWithChunkTransform(chunkTransform) {
+  const harness = createMseHarness({ chunkTransform });
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_mse_realm',
+    mseId: streamUpdates[streamUpdates.length - 1].stream.mseId
+  });
+  return harness.runtimeMessages.filter(
+    (m) => m.type === 'OFFSCREEN_BUILD_MSE_BLOB' && m.action === 'append'
+  );
+}
+
+test('mse_bridge accepts export chunks whose ArrayBuffer comes from another realm', async () => {
+  const appends = await exportWithChunkTransform((buffer) => {
+    const foreign = new FOREIGN_ARRAY_BUFFER(buffer.byteLength);
+    new Uint8Array(foreign).set(new Uint8Array(buffer));
+    assert.equal(foreign instanceof ArrayBuffer, false);
+    return foreign;
+  });
+  assert.equal(appends.length, 1);
+  assert.equal(Buffer.from(appends[0].chunkBase64, 'base64').length, 40 * 1024);
+});
+
+test('mse_bridge still rejects export chunks whose buffer is not an ArrayBuffer', async () => {
+  const appends = await exportWithChunkTransform((buffer) => new Uint8Array(buffer));
+  assert.equal(appends.length, 0);
+  const strings = await exportWithChunkTransform(() => 'not-a-buffer');
+  assert.equal(strings.length, 0);
 });

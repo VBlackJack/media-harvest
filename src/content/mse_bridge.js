@@ -21,6 +21,7 @@
     DEFAULT_BUFFER_CAP_BYTES: 150 * 1024 * 1024,
     DEFAULT_SLICE_BYTES: 2 * 1024 * 1024,
     BASE64_SLICE_BYTES: 0x8000,
+    ARRAY_BUFFER_TAG: '[object ArrayBuffer]',
     MAX_KNOWN_STREAMS: 32,
     MAX_MSE_ID_LENGTH: 128,
     EXPORT_TIMEOUT_MS: 30000,
@@ -121,6 +122,16 @@
     }
   }
 
+  /**
+   * Realm-safe ArrayBuffer check. A buffer transferred from the MAIN world belongs to another
+   * compartment in Firefox content scripts, where `instanceof ArrayBuffer` is false.
+   * @param {unknown} value
+   * @returns {boolean}
+   */
+  function isArrayBufferLike(value) {
+    return Object.prototype.toString.call(value) === BRIDGE_CONFIG.ARRAY_BUFFER_TAG;
+  }
+
   function arrayBufferToBase64(buffer) {
     const bytes = new Uint8Array(buffer);
     const chunkSize = BRIDGE_CONFIG.BASE64_SLICE_BYTES;
@@ -213,7 +224,7 @@
 
     if (kind === BRIDGE_CONFIG.EVENTS.EXPORT_CHUNK) {
       const pending = pendingExports.get(payload.requestId);
-      if (!pending || pending.settled || pending.queueError || !(payload.buffer instanceof ArrayBuffer)) {
+      if (!pending || pending.settled || pending.queueError || !isArrayBufferLike(payload.buffer)) {
         return;
       }
       if (payload.track !== 'video' && payload.track !== 'audio') {
