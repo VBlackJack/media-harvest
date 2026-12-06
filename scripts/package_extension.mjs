@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +23,19 @@ import zlib from 'node:zlib';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const INCLUDE_ROOTS = ['_locales', 'assets', 'src'];
+const MANIFEST_NAME = 'manifest.json';
+const ALLOWED_FILE_MODES = new Set(['100644', '100755']);
+const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+const GIT_ENV_VARS_TO_DROP = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_PREFIX',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES'
+];
 
 const CRC_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -151,19 +165,160 @@ function createZipBuffer(files) {
 }
 
 /**
+ * Builds an environment for git child processes that ignores any repository
+ * selection inherited from the caller (hooks, worktrees, CI wrappers).
+ * @returns {NodeJS.ProcessEnv}
+ */
+function buildGitEnv() {
+  const env = { ...process.env };
+  for (const name of GIT_ENV_VARS_TO_DROP) {
+    delete env[name];
+  }
+  return env;
+}
+
+/**
+ * Reads the packaged file set (manifest.json plus the include roots) from the
+ * HEAD tree of the repository rooted at rootDir, never from the working tree.
+ * Returns null when git is unavailable (missing binary, not a repository root,
+ * no HEAD). Throws for real errors (unsupported file mode, missing blob).
+ * @param {string} rootDir
+ * @returns {Array<{ zipPath: string, data: Buffer }> | null}
+ */
+function readTrackedFiles(rootDir) {
+  const env = buildGitEnv();
+  let listing;
+  try {
+    const prefix = execFileSync('git', ['rev-parse', '--show-prefix'], {
+      cwd: rootDir,
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    if (prefix.trim() !== '') {
+      return null;
+    }
+    listing = execFileSync(
+      'git',
+      ['ls-tree', '-r', '-z', 'HEAD', '--', ...INCLUDE_ROOTS, MANIFEST_NAME],
+      {
+        cwd: rootDir,
+        env,
+        encoding: 'utf8',
+        maxBuffer: GIT_MAX_BUFFER_BYTES,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    );
+  } catch {
+    return null;
+  }
+
+  const records = [];
+  for (const line of listing.split('\0')) {
+    if (!line) {
+      continue;
+    }
+    const tab = line.indexOf('\t');
+    if (tab < 0) {
+      throw new Error(`Unexpected git ls-tree record: ${line}`);
+    }
+    const [mode, type, sha] = line.slice(0, tab).split(' ');
+    const zipPath = line.slice(tab + 1);
+    const underRoot = INCLUDE_ROOTS.some((root) => zipPath.startsWith(`${root}/`));
+    if (zipPath !== MANIFEST_NAME && !underRoot) {
+      continue;
+    }
+    if (!ALLOWED_FILE_MODES.has(mode) || type !== 'blob') {
+      throw new Error(`Unsupported git file mode ${mode} (${type}) for ${zipPath}; only regular files can be packaged`);
+    }
+    records.push({ zipPath, sha });
+  }
+
+  if (!records.some((record) => record.zipPath === MANIFEST_NAME)) {
+    throw new Error('manifest.json is not tracked in HEAD');
+  }
+  if (!records.some((record) => record.zipPath !== MANIFEST_NAME)) {
+    throw new Error(`No files tracked in HEAD under ${INCLUDE_ROOTS.join(', ')}`);
+  }
+
+  const output = execFileSync('git', ['cat-file', '--batch'], {
+    cwd: rootDir,
+    env,
+    input: `${records.map((record) => record.sha).join('\n')}\n`,
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+
+  const files = [];
+  let pos = 0;
+  for (const record of records) {
+    const newline = output.indexOf(0x0a, pos);
+    if (newline < 0) {
+      throw new Error(`Truncated git cat-file output for ${record.zipPath}`);
+    }
+    const header = output.toString('latin1', pos, newline).split(' ');
+    if (header[0] !== record.sha || header[1] === 'missing' || header[1] !== 'blob') {
+      throw new Error(`Cannot read blob ${record.sha} for ${record.zipPath}: ${header.join(' ')}`);
+    }
+    const size = Number(header[2]);
+    const start = newline + 1;
+    if (!Number.isInteger(size) || size < 0 || start + size > output.length) {
+      throw new Error(`Invalid blob size in git cat-file output for ${record.zipPath}`);
+    }
+    files.push({ zipPath: record.zipPath, data: Buffer.from(output.subarray(start, start + size)) });
+    pos = start + size + 1;
+  }
+  return files;
+}
+
+/**
+ * Reads the packaged file set from the working tree (fallback when git is
+ * unavailable).
+ * @param {string} rootDir
+ * @returns {Array<{ zipPath: string, data: Buffer }>}
+ */
+function readWorkingTreeFiles(rootDir) {
+  const manifestPath = path.join(rootDir, MANIFEST_NAME);
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error('Missing manifest.json');
+  }
+  const files = [{ zipPath: MANIFEST_NAME, data: fs.readFileSync(manifestPath) }];
+  for (const root of INCLUDE_ROOTS) {
+    for (const file of collectFiles(path.join(rootDir, root), root)) {
+      files.push({
+        zipPath: file.relPath.replace(/\\/g, '/'),
+        data: fs.readFileSync(file.absPath)
+      });
+    }
+  }
+  return files;
+}
+
+/**
  * Packages the extension into a distributable zip archive.
  */
 export function packageExtension(options = {}) {
   const target = options.target === 'firefox' ? 'firefox' : 'chromium';
   const outDir = options.outDir || DIST_DIR;
-  const manifestPath = path.join(ROOT_DIR, 'manifest.json');
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error('Missing manifest.json');
+  const rootDir = options.rootDir || ROOT_DIR;
+  const requireGit = options.requireGit === true;
+
+  let zipEntries = readTrackedFiles(rootDir);
+  if (zipEntries === null) {
+    if (requireGit) {
+      throw new Error(`git is required to package from HEAD, but no usable repository root was found at ${rootDir}`);
+    }
+    console.warn(
+      'WARNING: git is unavailable or the root is not a repository; packaging from the working tree, '
+      + 'the archive may differ from the CI release build'
+    );
+    zipEntries = readWorkingTreeFiles(rootDir);
   }
 
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  // Version and Firefox transform use the exact manifest bytes that are archived.
+  const manifestEntry = zipEntries.find((entry) => entry.zipPath === MANIFEST_NAME);
+  const manifest = JSON.parse(manifestEntry.data.toString('utf8'));
   const version = manifest.version || '1.0.0';
-  let manifestBytes = fs.readFileSync(manifestPath);
 
   if (target === 'firefox') {
     const CHROME_ONLY_PERMISSIONS = new Set(['sidePanel', 'offscreen', 'tabCapture']);
@@ -186,29 +341,9 @@ export function packageExtension(options = {}) {
     };
     delete ffManifest.side_panel;
     delete ffManifest.minimum_chrome_version;
-    manifestBytes = Buffer.from(`${JSON.stringify(ffManifest, null, 2)}\n`, 'utf8');
+    manifestEntry.data = Buffer.from(`${JSON.stringify(ffManifest, null, 2)}\n`, 'utf8');
   }
 
-  const includeRoots = ['_locales', 'assets', 'src'];
-  const zipEntries = [];
-
-  // Add manifest.json at zip root
-  zipEntries.push({
-    zipPath: 'manifest.json',
-    data: manifestBytes
-  });
-
-  // Collect files from included directories in deterministic sorted order
-  for (const root of includeRoots) {
-    const fullRoot = path.join(ROOT_DIR, root);
-    const files = collectFiles(fullRoot, root);
-    for (const file of files) {
-      zipEntries.push({
-        zipPath: file.relPath.replace(/\\/g, '/'),
-        data: fs.readFileSync(file.absPath)
-      });
-    }
-  }
   zipEntries.sort((a, b) => a.zipPath.localeCompare(b.zipPath, 'en'));
 
   if (!fs.existsSync(outDir)) {
@@ -240,5 +375,6 @@ export function packageExtension(options = {}) {
 if (process.argv[1] && process.argv[1].endsWith('package_extension.mjs')) {
   const targetIdx = process.argv.indexOf('--target');
   const target = targetIdx >= 0 && process.argv[targetIdx + 1] ? process.argv[targetIdx + 1] : 'chromium';
-  packageExtension({ target });
+  const requireGit = process.argv.includes('--require-git');
+  packageExtension({ target, requireGit });
 }

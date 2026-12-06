@@ -2,6 +2,11 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Reproducible release archives:** `scripts/package_extension.mjs` now lists and reads the packaged files from the git `HEAD` tree (`git ls-tree` and `git cat-file --batch`) instead of walking the working tree, so untracked files, uncommitted edits and local line endings can no longer change the ZIP. When git is unavailable it falls back to the working tree with a warning; `--require-git` makes that case an error, and the release workflow uses it.
+
 ## [1.7.1] - 2026-12-06
 
 ### Changed
