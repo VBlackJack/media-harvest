@@ -13,8 +13,9 @@ REM WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 REM See the License for the specific language governing permissions and
 REM limitations under the License.
 python --version >nul 2>&1
-if %errorlevel% equ 0 (
-  python -B "%~dp0media_harvest_host.py" %*
-  exit /b %errorlevel%
-)
+if errorlevel 1 goto use_py_launcher
+python -B "%~dp0media_harvest_host.py" %*
+exit /b %errorlevel%
+:use_py_launcher
 py -3 -B "%~dp0media_harvest_host.py" %*
+exit /b %errorlevel%
