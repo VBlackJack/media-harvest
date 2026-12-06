@@ -291,6 +291,15 @@ test('isRasterImageDataUrl, extractRasterDataUrlExtension, and classifyMedia han
   assert.equal(deriveFilenameStem(pngUri, 'Snapshot', 'https://example.com/art'), 'Snapshot');
 });
 
+test('sanitizeFilename keeps a reserved stem within the length cap after the underscore prefix', () => {
+  const capped = sanitizeFilename('con.'.padEnd(200, 'x'), 'mp4');
+  const stem = capped.slice(0, -'.mp4'.length);
+  assert.ok(stem.startsWith('_con.'), stem);
+  assert.equal(stem.length, 96);
+  const reserved = sanitizeFilename('con', 'mp4');
+  assert.equal(reserved, '_con.mp4');
+});
+
 test('sanitizeFilename neutralizes Windows reserved names, leading dots, tilde, and Unicode format characters', () => {
   assert.equal(sanitizeFilename('CON.txt', 'mp4'), '_CON.txt.mp4');
   assert.equal(sanitizeFilename('nul', 'mp4'), '_nul.mp4');

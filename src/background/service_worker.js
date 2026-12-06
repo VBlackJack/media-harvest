@@ -937,6 +937,10 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     }
   }
   // Animated exports need an HTTP source: MSE/blob captures cannot be converted to GIF or stickers.
+  let rejectedMse = false;
+  if (!chosen && animatedPreset && typeof payload.blobUrl === 'string' && payload.blobUrl) {
+    rejectedMse = true;
+  }
   if (!chosen && !animatedPreset && typeof payload.blobUrl === 'string' && payload.blobUrl) {
     const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
@@ -950,9 +954,10 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
   }
   if (animatedPreset && chosen && (chosen.isMse || isMseUrl(chosen.url))) {
     chosen = null;
+    rejectedMse = true;
   }
   if (!chosen) {
-    throw new Error(animatedPreset ? 'ANIMATED_SOURCE_UNAVAILABLE' : 'PLAY_FIRST');
+    throw new Error(animatedPreset && rejectedMse ? 'ANIMATED_SOURCE_UNAVAILABLE' : 'PLAY_FIRST');
   }
 
   const audioUrl = chosen.isStream
@@ -1481,7 +1486,10 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   const preferStreamOverDirect = Boolean(
     matchedDirectStream && (isLikelyVideoOnlyDirectUrl(exactDirect.url) || exactDirect.isStream)
   );
-  const chosen = (payload.isAnimatedImage ? exactDirect : null)
+  const hasAnimatedPreset = typeof payload.animatedPreset === 'string'
+    && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset);
+  const firstHttpCandidate = streams[0] || directNetworkVideos[0] || null;
+  let chosen = (payload.isAnimatedImage ? exactDirect : null)
     || (preferStreamOverDirect ? matchedDirectStream : null)
     || (exactDirect && !isLikelyVideoOnlyDirectUrl(exactDirect.url) ? exactDirect : null)
     || (preferMatchedMse ? matchedMse : null)
@@ -1493,14 +1501,18 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     || sortedMseItems[0]
     || null;
 
+  if (chosen && hasAnimatedPreset && (chosen.isMse || isMseUrl(chosen.url)) && firstHttpCandidate
+    && !firstHttpCandidate.isMse && !isMseUrl(firstHttpCandidate.url)) {
+    // Animated exports cannot use MSE/blob captures: fall back to an HTTP candidate.
+    chosen = firstHttpCandidate;
+  }
   if (!chosen) {
     throw new Error('PLAY_FIRST');
   }
   if (payload.audioOnly && (payload.isAnimatedImage || chosen.type === MEDIA_TYPES.IMAGE)) {
     throw new Error('NO_AUDIO_TRACK');
   }
-  if (typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
-    && (chosen.isMse || isMseUrl(chosen.url))) {
+  if (hasAnimatedPreset && (chosen.isMse || isMseUrl(chosen.url))) {
     throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
   }
 

@@ -1655,6 +1655,58 @@ test('service_worker rejects animated exports of MSE/blob sources with ANIMATED_
   assert.equal(siteResp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
 });
 
+test('service_worker keeps PLAY_FIRST for an animated preset when no candidate was ever rejected', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}152`, []);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}152`, []);
+  const tabSender = { tab: { id: 152, url: 'https://x.com/creator/status/901' } };
+  const tweetResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+      payload: {
+        requestId: 'tweet_anim_empty_req',
+        animatedPreset: 'gif',
+        authorHandle: 'creator',
+        tweetId: '901'
+      }
+    },
+    tabSender
+  );
+  assert.equal(tweetResp.ok, false);
+  assert.equal(tweetResp.error, 'PLAY_FIRST');
+});
+
+test('service_worker site path falls back to an HTTP stream when an animated preset matches an MSE capture', async () => {
+  offscreenMessages.length = 0;
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}153`, [
+    {
+      url: 'https://cdn.example.com/anim/master.m3u8',
+      type: 'stream',
+      ext: 'mp4',
+      isStream: true
+    }
+  ]);
+  const mseBase = { isMse: true, type: 'video', ext: 'mp4', mimeType: 'video/mp4' };
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}153`, [
+    { ...mseBase, url: 'mse://mse_anim_a', mseId: 'mse_anim_a', blobUrl: 'blob:https://www.instagram.com/anim-a' },
+    { ...mseBase, url: 'mse://mse_anim_b', mseId: 'mse_anim_b', blobUrl: 'blob:https://www.instagram.com/anim-b' }
+  ]);
+  const siteResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_anim_mse_fallback_req',
+        siteId: 'instagram',
+        pageUrl: 'https://www.instagram.com/',
+        blobUrl: 'blob:https://www.instagram.com/anim-a',
+        animatedPreset: 'gif'
+      }
+    },
+    { tab: { id: 153, url: 'https://www.instagram.com/' } }
+  );
+  assert.notEqual(siteResp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
+  assert.equal(siteResp.ok, true);
+});
+
 test('service_worker passes the DOM scan limits from constants to the injected scanner', async () => {
   scriptInjections.length = 0;
   await dispatchRuntimeMessage({

@@ -173,6 +173,26 @@
     "message": "Hide",
     "description": "Button label to hide video preview."
   },
+  "popup_action_preview_named": {
+    "message": "Preview: $NAME$",
+    "description": "Accessible name of the preview button, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_hide_preview_named": {
+    "message": "Hide: $NAME$",
+    "description": "Accessible name of the hide-preview button, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_preview_loading": {
     "message": "Loading video preview...",
     "description": "Status shown while loading HLS preview clip."
@@ -1572,7 +1592,7 @@
     }
   },
   "x_btn_animated_unavailable": {
-    "message": "GIF unavailable",
+    "message": "Animated export unavailable",
     "description": "Tooltip on the X overlay button when animated export is not possible."
   },
   "popup_status_preparing": {

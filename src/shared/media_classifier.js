@@ -270,7 +270,7 @@ function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH)
     .replace(/\.+$/g, '')
     .slice(0, maxLength)
     .replace(/^_+|_+$/g, '');
-  return isWindowsReservedName(cleaned) ? `_${cleaned}` : cleaned;
+  return isWindowsReservedName(cleaned) ? `_${cleaned}`.slice(0, maxLength) : cleaned;
 }
 
 /**

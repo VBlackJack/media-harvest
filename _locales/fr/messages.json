@@ -173,6 +173,26 @@
     "message": "Masquer",
     "description": "Bouton pour masquer l'aperçu vidéo."
   },
+  "popup_action_preview_named": {
+    "message": "Aperçu : $NAME$",
+    "description": "Nom accessible du bouton d'aperçu, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_hide_preview_named": {
+    "message": "Masquer : $NAME$",
+    "description": "Nom accessible du bouton de masquage de l'aperçu, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_preview_loading": {
     "message": "Chargement de l'aperçu vidéo...",
     "description": "Message pendant le chargement de l'extrait HLS."
@@ -1572,7 +1592,7 @@
     }
   },
   "x_btn_animated_unavailable": {
-    "message": "GIF indisponible",
+    "message": "Export animé indisponible",
     "description": "Info-bulle du bouton de la surcouche X quand l'export animé est impossible."
   },
   "popup_status_preparing": {

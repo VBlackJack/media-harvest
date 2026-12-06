@@ -58,13 +58,14 @@ async function fetchPreviewSegmentBuffer(url, byteRange) {
  * Builds the accessible label of a preview trigger, keeping the file name so
  * the label stays unique after a card is re-rendered.
  * @param {object} entry
- * @param {string} label
+ * @param {boolean} expanded
  * @returns {string}
  */
-function buildPreviewAriaLabel(entry, label) {
+function buildPreviewAriaLabel(entry, expanded) {
   const item = entry && entry.item ? entry.item : {};
   const name = getLeafFileName(item.suggestedFilename) || item.url || '';
-  return name ? `${label}: ${name}` : label;
+  const labelKey = expanded ? 'popup_action_hide_preview' : 'popup_action_preview';
+  return name ? t(`${labelKey}_named`, [name]) : t(labelKey);
 }
 
 /**
@@ -98,7 +99,7 @@ export function closeCardPreview(entry) {
     entry.previewBtn.textContent = t('popup_action_preview');
   }
   if (entry.thumbEl && entry.thumbEl.tagName === 'BUTTON') {
-    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, t('popup_action_preview')));
+    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, false));
     entry.thumbEl.setAttribute('aria-expanded', 'false');
   }
 }
@@ -244,7 +245,7 @@ function setPreviewExpandedState(entry, expanded) {
     entry.previewBtn.textContent = label;
   }
   if (entry.thumbEl && entry.thumbEl.tagName === 'BUTTON') {
-    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, label));
+    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, expanded));
     entry.thumbEl.setAttribute('aria-expanded', String(expanded));
   }
 }
