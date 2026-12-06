@@ -112,7 +112,7 @@ L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus
 
 ## Tests, intégration continue et distribution
 
-Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`329` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
+Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe des fichiers commités (`HEAD`, Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`335` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
 
 ```powershell
 npm run check

@@ -11,6 +11,7 @@
    npm run test:e2e
    npm run package
    ```
+   L'archive est construite à partir des fichiers commités dans `HEAD` (lus par git : fichiers non suivis, modifications non commitées et fins de ligne locales ne changent rien) ; commiter avant d'empaqueter.
 2. Importer `dist/media-harvest-v1.7.1.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
 
 ## Fiche du magasin
