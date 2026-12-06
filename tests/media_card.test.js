@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, LIMITS, QUALITY_PREFERENCES, UNIT_CONVERSIONS } from '../src/config/constants.js';
+import { ANIMATED_EXPORT_PRESETS, DEFAULT_SETTINGS, LIMITS, QUALITY_PREFERENCES, UNIT_CONVERSIONS } from '../src/config/constants.js';
 import {
   applyStreamMetadata,
   createMediaCard,
@@ -843,4 +843,72 @@ test('createMediaCard supports HLS subtitles, live stream blocking, audio previe
   assert.equal(hugeProgressiveCard.saveLargeBtn.classList.contains('hidden'), false);
   await hugeProgressiveCard.saveLargeBtn.dispatchEvent({ type: 'click' });
   assert.deepEqual(largeDirectCalls, ['https://cdn.example.com/huge_raw.mp4']);
+});
+
+test('createMediaCard shows the GIF export button on GIF and WebP image cards only', async () => {
+  const doc = createFakeDoc();
+  const exportCalls = [];
+  const buildImageCard = (ext, withHandler = true) => createMediaCard(
+    {
+      url: `https://cdn.example.com/anim.${ext}`,
+      type: 'image',
+      ext,
+      isStream: false,
+      source: 'dom',
+      suggestedFilename: `anim.${ext}`
+    },
+    {
+      documentRef: doc,
+      translateFn: (k) => k,
+      hlsMetaByUrl: new Map(),
+      getSettings: () => DEFAULT_SETTINGS,
+      ...(withHandler ? { onExportAnimated: (entry, preset) => exportCalls.push({ entry, preset }) } : {})
+    }
+  );
+
+  for (const ext of ['gif', 'webp']) {
+    const card = buildImageCard(ext);
+    assert.ok(card.gifExportBtn, `${ext} image cards expose the GIF export button`);
+    assert.equal(card.gifExportBtn.textContent, 'popup_action_export_gif');
+    await card.gifExportBtn.dispatchEvent({ type: 'click' });
+    assert.equal(exportCalls.at(-1).entry, card);
+    assert.equal(exportCalls.at(-1).preset, ANIMATED_EXPORT_PRESETS.GIF);
+  }
+  assert.equal(exportCalls.length, 2);
+
+  assert.equal(buildImageCard('jpg').gifExportBtn, undefined);
+  assert.equal(buildImageCard('png').gifExportBtn, undefined);
+  assert.equal(buildImageCard('gif', false).gifExportBtn, undefined);
+});
+
+test('createMediaCard and updateCardEntry display only the leaf file name while keeping the full value', () => {
+  const doc = createFakeDoc();
+  const fullName = 'example.com/2026-12-06/clip.mp4';
+  const context = {
+    documentRef: doc,
+    translateFn: (k) => k,
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS
+  };
+  const card = createMediaCard(
+    {
+      url: 'https://cdn.example.com/clip.mp4',
+      type: 'video',
+      ext: 'mp4',
+      isStream: false,
+      source: 'dom',
+      suggestedFilename: fullName
+    },
+    context
+  );
+  assert.equal(card.nameEl.textContent, 'clip.mp4');
+  assert.ok(card.nameEl.title.includes(fullName));
+  assert.equal(card.item.suggestedFilename, fullName);
+  assert.ok(card.selectCheckbox.getAttribute('aria-label').endsWith(': clip.mp4'));
+
+  const nextName = 'other.org/2026-12-07/next.mp4';
+  updateCardEntry(card, { ...card.item, suggestedFilename: nextName }, context);
+  assert.equal(card.nameEl.textContent, 'next.mp4');
+  assert.ok(card.nameEl.title.includes(nextName));
+  assert.equal(card.item.suggestedFilename, nextName);
 });

@@ -1434,5 +1434,80 @@
   "popup_status_confirm_clear": {
     "message": "Click again to confirm clearing.",
     "description": "Status prompt shown on the first click of a destructive clear button."
+  },
+  "popup_error_http_status": {
+    "message": "Server returned HTTP $STATUS$.",
+    "description": "Error shown when a server answers with an HTTP error status.",
+    "placeholders": {
+      "status": {
+        "content": "$1",
+        "example": "404"
+      }
+    }
+  },
+  "saver_error_picker_failed": {
+    "message": "Could not open the save file dialog.",
+    "description": "Error when the save file picker cannot be opened."
+  },
+  "popup_error_animated_convert_failed": {
+    "message": "Could not convert this media to an animated format.",
+    "description": "Error when conversion to an animated image format fails."
+  },
+  "saver_error_progressive_audio": {
+    "message": "This stream has a separate audio track that cannot be merged while streaming to disk. Use the regular download instead (up to $LIMIT_MB$ MB).",
+    "description": "Error when a progressive stream with separate audio cannot be saved directly to disk.",
+    "placeholders": {
+      "limit_mb": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
+  "overlay_gif_btn_download": {
+    "message": "Download",
+    "description": "Label of the inline GIF and sticker download button."
+  },
+  "overlay_gif_btn_aria": {
+    "message": "Download this GIF or sticker",
+    "description": "Accessible label of the inline GIF and sticker download button."
+  },
+  "overlay_gif_menu_aria": {
+    "message": "Choose GIF or sticker format",
+    "description": "Accessible label of the GIF and sticker format menu."
+  },
+  "overlay_gif_original": {
+    "message": "Original file",
+    "description": "Menu entry to download the original GIF or sticker file."
+  },
+  "popup_unit_kb": {
+    "message": "$VALUE$ KB",
+    "description": "Size in kilobytes.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
+  "popup_unit_mb": {
+    "message": "$VALUE$ MB",
+    "description": "Size in megabytes.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "12.5"
+      }
+    }
+  },
+  "popup_unit_gb": {
+    "message": "$VALUE$ GB",
+    "description": "Size in gigabytes.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "1.2"
+      }
+    }
   }
+
 }

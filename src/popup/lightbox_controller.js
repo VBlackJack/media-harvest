@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { DEFAULT_FILENAMES, LIGHTBOX_BG_MODES } from '../config/constants.js';
+import { DEFAULT_FILENAMES, LIGHTBOX_BG_MODES, LIMITS } from '../config/constants.js';
 import { isSvgDataUrl } from '../shared/media_classifier.js';
 import {
   convertSvgToCurrentColor,
@@ -22,7 +22,7 @@ import {
   replaceSvgColor
 } from '../shared/svg_utils.js';
 import { resolveSvgMarkup } from './media_card.js';
-import { localizeError } from './popup_helpers.js';
+import { getLeafFileName, localizeError } from './popup_helpers.js';
 
 /**
  * Creates a controller managing the popup modal Lightbox Pro preview and SVG recoloring.
@@ -32,6 +32,7 @@ import { localizeError } from './popup_helpers.js';
  *   applyRecoloredSvgToLightbox: (updatedSvg: string) => void,
  *   renderLightboxPalette: (svgMarkup: string) => void,
  *   copyLightboxContent: () => Promise<void>,
+ *   showLightboxStatus: (text: string, isError?: boolean) => void,
  *   openLightbox: (entry: object) => void,
  *   closeLightbox: () => void,
  *   bindLightboxEvents: (onDownloadEntry: (entry: object) => void) => void
@@ -45,6 +46,57 @@ export function createLightboxController({
   setStatusBanner,
   writeClipboardFn
 }) {
+  let copyResetTimer = null;
+
+  /**
+   * Writes a message to the live status line inside the lightbox panel (the global status
+   * banner sits under the lightbox backdrop and cannot be seen while the modal is open).
+   * @param {string} text
+   * @param {boolean} [isError=false]
+   */
+  function showLightboxStatus(text, isError = false) {
+    if (!els.lightboxStatus) {
+      return;
+    }
+    els.lightboxStatus.textContent = text || '';
+    els.lightboxStatus.classList.toggle('hidden', !text);
+    els.lightboxStatus.classList.toggle('is-error', Boolean(text) && isError);
+  }
+
+  function reportStatus(text, isError = false) {
+    if (els.lightboxStatus) {
+      showLightboxStatus(text, isError);
+    } else {
+      setStatusBanner(text, isError);
+    }
+  }
+
+  function getCopyLabelKey(item) {
+    return isSvgItemEntry(item) ? 'popup_lightbox_copy_svg' : 'popup_lightbox_copy_url';
+  }
+
+  function flashCopiedLabel(item) {
+    if (!els.lightboxCopyBtn) {
+      return;
+    }
+    els.lightboxCopyBtn.textContent = translateFn('popup_action_copied');
+    els.lightboxCopyBtn.classList.add('is-copied');
+    clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = null;
+      els.lightboxCopyBtn.textContent = translateFn(getCopyLabelKey(item));
+      els.lightboxCopyBtn.classList.remove('is-copied');
+    }, LIMITS.COPY_FEEDBACK_MS);
+  }
+
+  function resetCopyLabel() {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = null;
+    if (els.lightboxCopyBtn && els.lightboxCopyBtn.classList) {
+      els.lightboxCopyBtn.classList.remove('is-copied');
+    }
+  }
+
   function applyLightboxBg(mode) {
     const safeMode = Object.values(LIGHTBOX_BG_MODES).includes(mode)
       ? mode
@@ -224,9 +276,10 @@ export function createLightboxController({
     if (writeFn && payloadText) {
       try {
         await writeFn(payloadText);
-        setStatusBanner(translateFn('popup_action_copied'));
+        flashCopiedLabel(item);
+        reportStatus(translateFn('popup_action_copied'));
       } catch (err) {
-        setStatusBanner(localizeError(err && err.message, translateFn), true);
+        reportStatus(localizeError(err && err.message, translateFn), true);
       }
     }
   }
@@ -244,10 +297,13 @@ export function createLightboxController({
     state.lightboxEntry = entry;
     state.lightboxSvgMarkup = '';
     els.lightboxImg.src = entry.recoloredSvgUrl || item.url || '';
-    els.lightboxImg.alt = item.suggestedFilename || '';
+    const displayName = getLeafFileName(item.suggestedFilename);
+    els.lightboxImg.alt = displayName;
     if (els.lightboxTitle) {
-      els.lightboxTitle.textContent = item.suggestedFilename || item.url || '';
+      els.lightboxTitle.textContent = displayName || item.url || '';
     }
+    resetCopyLabel();
+    showLightboxStatus('');
     if (els.lightboxMeta) {
       const parts = [];
       if (item.width && item.height) {
@@ -261,9 +317,7 @@ export function createLightboxController({
     }
     const isSvgItem = isSvgItemEntry(item);
     if (els.lightboxCopyBtn) {
-      els.lightboxCopyBtn.textContent = translateFn(
-        isSvgItem ? 'popup_lightbox_copy_svg' : 'popup_lightbox_copy_url'
-      );
+      els.lightboxCopyBtn.textContent = translateFn(getCopyLabelKey(item));
     }
     renderLightboxPalette('');
     if (isSvgItem) {
@@ -295,6 +349,8 @@ export function createLightboxController({
     }
     state.lightboxEntry = null;
     state.lightboxSvgMarkup = '';
+    resetCopyLabel();
+    showLightboxStatus('');
     renderLightboxPalette('');
     els.imageLightbox.classList.add('hidden');
     if (els.lightboxImg) {
@@ -381,6 +437,7 @@ export function createLightboxController({
     applyRecoloredSvgToLightbox,
     renderLightboxPalette,
     copyLightboxContent,
+    showLightboxStatus,
     openLightbox,
     closeLightbox,
     bindLightboxEvents

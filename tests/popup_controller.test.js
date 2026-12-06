@@ -14,16 +14,18 @@
  * limitations under the License.
  */
 
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SETTINGS,
   IMAGE_CONVERT_FORMATS,
+  LIMITS,
   MESSAGE_TYPES,
   POPUP_VIEW_MODES,
   SORT_MODES,
   STORAGE_KEYS
 } from '../src/config/constants.js';
+import { createLightboxController } from '../src/popup/lightbox_controller.js';
 import { createPopupController } from '../src/popup/popup.js';
 
 function createFakeNode(tagName, id = '', initialClasses = []) {
@@ -220,6 +222,7 @@ function createFakePopupDocument() {
   makeTracked('button', 'lightboxCopyBtn');
   makeTracked('button', 'lightboxDownloadBtn');
   makeTracked('button', 'lightboxCloseBtn');
+  makeTracked('div', 'lightboxStatus', ['hidden']);
   makeTracked('div', 'lightboxPaletteBar', ['hidden']);
   makeTracked('div', 'lightboxPaletteSwatches');
   makeTracked('button', 'lightboxCurrentColorBtn');
@@ -554,7 +557,7 @@ test('popup controller reattaches active builds, handles filtered empty state re
   await controller.executeBatchDownloads(items.slice(1));
   assert.equal(
     controller.els.statusBanner.textContent,
-    'popup_status_batch_partial:1,1,popup_error_download_failed:HTTP 403'
+    'popup_status_batch_partial:1,1,popup_error_http_status:403'
   );
 });
 
@@ -1124,8 +1127,13 @@ test('popup controller manages Tab Capture REC toggle/recovery and Lightbox Pro 
   assert.equal(controller.els.lightboxBgLightBtn.classList.contains('is-active'), true);
   await controller.els.lightboxCopyBtn.dispatchEvent({ type: 'click' });
   assert.deepEqual(copiedTexts, [svgCode]);
+  // Feedback goes to the status line inside the lightbox panel (the global banner is under the backdrop).
+  assert.equal(controller.els.lightboxStatus.textContent, 'popup_action_copied');
+  assert.equal(controller.els.lightboxStatus.classList.contains('hidden'), false);
+  assert.equal(controller.els.lightboxCopyBtn.textContent, 'popup_action_copied');
   await controller.els.lightboxDownloadBtn.dispatchEvent({ type: 'click' });
   assert.ok(sentMessages.some((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA && m.payload.url === items[0].url));
+  assert.equal(controller.els.lightboxStatus.textContent, 'popup_status_download_started');
   controller.closeLightbox();
 
   // Tab Capture start, live progress, and stop toggle
@@ -1444,4 +1452,147 @@ test('popup history drawer loads recent downloads, retries via DOWNLOAD_MEDIA, a
   await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
   assert.equal(controller.els.historyList.children.length, 0);
   assert.equal(controller.els.historyEmpty.classList.contains('hidden'), false);
+});
+
+function createLightboxHarness({ item, writeClipboardFn } = {}) {
+  const makeEl = () => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      textContent: '',
+      src: '',
+      alt: '',
+      value: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+          return on;
+        },
+        contains: (c) => classes.has(c)
+      },
+      setAttribute() {},
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      click: () => listeners.get('click')(),
+      focus() {},
+      replaceChildren() {},
+      appendChild() {}
+    };
+  };
+  const els = {};
+  for (const name of [
+    'imageLightbox', 'lightboxImg', 'lightboxTitle', 'lightboxMeta', 'lightboxCopyBtn', 'lightboxResetColorsBtn',
+    'lightboxCloseBtn', 'lightboxPaletteBar', 'lightboxPaletteSwatches', 'lightboxStatus'
+  ]) {
+    els[name] = makeEl();
+  }
+  const thumbImg = { src: item.url };
+  const thumbEl = { tagName: 'BUTTON', querySelector: (sel) => (sel === 'img' ? thumbImg : null) };
+  const entry = { item, thumbEl };
+  const state = { lightboxEntry: null, lightboxBg: 'checker', lightboxSvgMarkup: '' };
+  const banner = [];
+  const controller = createLightboxController({
+    doc: { createElement: makeEl, activeElement: null },
+    els,
+    state,
+    translateFn: (k) => k,
+    setStatusBanner: (text, isError) => banner.push({ text, isError }),
+    writeClipboardFn
+  });
+  controller.bindLightboxEvents(() => {});
+  return { controller, els, state, entry, thumbImg, banner };
+}
+
+test('lightbox SVG recolor updates the thumbnail image, keeps item.url, and reset restores the original', () => {
+  const originalSvg = '<svg xmlns="http://www.w3.org/2000/svg"><path fill="#ff0000" d="M0 0h1v1z"/></svg>';
+  const originalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(originalSvg)}`;
+  const item = { url: originalUrl, ext: 'svg', type: 'image', svgMarkup: originalSvg, svgSymbolId: 'sym1' };
+  const { controller, els, state, entry, thumbImg } = createLightboxHarness({ item });
+
+  controller.openLightbox(entry);
+  assert.equal(els.lightboxResetColorsBtn.classList.contains('hidden'), true);
+
+  const recolored = originalSvg.replace('#ff0000', '#00aa55');
+  controller.applyRecoloredSvgToLightbox(recolored);
+
+  const recoloredUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(recolored)}`;
+  assert.equal(thumbImg.src, recoloredUrl);
+  assert.equal(els.lightboxImg.src, recoloredUrl);
+  assert.equal(entry.recoloredSvgUrl, recoloredUrl);
+  assert.equal(item.url, originalUrl, 'item.url is never mutated by a recolor');
+  assert.equal(item.svgMarkup, recolored);
+  assert.equal(item.svgSymbolId, '');
+  assert.equal(els.lightboxResetColorsBtn.classList.contains('hidden'), false);
+
+  els.lightboxResetColorsBtn.click();
+
+  assert.equal(thumbImg.src, originalUrl);
+  assert.equal(els.lightboxImg.src, originalUrl);
+  assert.equal(entry.recoloredSvgUrl, '');
+  assert.equal(item.url, originalUrl);
+  assert.equal(item.svgMarkup, originalSvg);
+  assert.equal(item.svgSymbolId, 'sym1');
+  assert.equal(state.lightboxSvgMarkup, originalSvg);
+  assert.equal(els.lightboxResetColorsBtn.classList.contains('hidden'), true);
+});
+
+test('lightbox shows only the leaf file name and routes copy feedback to its own status line', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const copied = [];
+    const item = {
+      url: 'https://cdn.example.com/photo.png',
+      ext: 'png',
+      type: 'image',
+      suggestedFilename: 'example.com/2026-12-06/photo.png'
+    };
+    const { controller, els, entry, banner } = createLightboxHarness({
+      item,
+      writeClipboardFn: async (text) => copied.push(text)
+    });
+
+    controller.openLightbox(entry);
+    assert.equal(els.lightboxTitle.textContent, 'photo.png');
+    assert.equal(els.lightboxImg.alt, 'photo.png');
+    assert.equal(item.suggestedFilename, 'example.com/2026-12-06/photo.png');
+    assert.equal(els.lightboxCopyBtn.textContent, 'popup_lightbox_copy_url');
+
+    els.lightboxCopyBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(copied, [item.url]);
+    assert.equal(els.lightboxStatus.textContent, 'popup_action_copied');
+    assert.equal(els.lightboxStatus.classList.contains('hidden'), false);
+    assert.equal(els.lightboxCopyBtn.textContent, 'popup_action_copied');
+    assert.deepEqual(banner, [], 'the hidden global banner is not used while the lightbox is open');
+
+    mock.timers.tick(LIMITS.COPY_FEEDBACK_MS);
+    assert.equal(els.lightboxCopyBtn.textContent, 'popup_lightbox_copy_url');
+
+    controller.closeLightbox();
+    assert.equal(els.lightboxStatus.textContent, '');
+    assert.equal(els.lightboxStatus.classList.contains('hidden'), true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('every element id looked up by popup.js exists in popup.html', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
+  const js = readFileSync(new URL('../src/popup/popup.js', import.meta.url), 'utf8');
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+  const lookedUp = [...new Set([...js.matchAll(/getElementById\('([^']+)'\)/g)].map((match) => match[1]))];
+  // Ids created or looked up dynamically that are intentionally absent from the static markup.
+  const optionalIds = new Set([]);
+  assert.ok(lookedUp.length > 20, 'the scan must find the popup element lookups');
+  const missing = lookedUp.filter((id) => !htmlIds.has(id) && !optionalIds.has(id));
+  assert.deepEqual(missing, []);
+  assert.ok(lookedUp.includes('lightboxStatus'));
 });

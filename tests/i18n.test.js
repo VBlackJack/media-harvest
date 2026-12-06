@@ -60,6 +60,16 @@ test('t, getUiLanguage, and applyTranslations hydrate nodes from chrome.i18n', (
       }
     };
 
+    const ariaNode = {
+      attributes: new Map([['data-i18n-aria', 'tip_key']]),
+      getAttribute(name) {
+        return this.attributes.get(name) || null;
+      },
+      setAttribute(name, value) {
+        this.attributes.set(name, value);
+      }
+    };
+
     const fakeRoot = {
       querySelectorAll(selector) {
         if (selector === '[data-i18n]') {
@@ -68,6 +78,9 @@ test('t, getUiLanguage, and applyTranslations hydrate nodes from chrome.i18n', (
         if (selector === '[data-i18n-title]') {
           return [titleNode];
         }
+        if (selector === '[data-i18n-aria]') {
+          return [ariaNode];
+        }
         return [];
       }
     };
@@ -75,7 +88,10 @@ test('t, getUiLanguage, and applyTranslations hydrate nodes from chrome.i18n', (
     applyTranslations(fakeRoot);
     assert.equal(textNode.textContent, 'Titre');
     assert.equal(titleNode.attributes.get('title'), 'Infobulle');
-    assert.equal(titleNode.attributes.get('aria-label'), 'Infobulle');
+    // data-i18n-title must only set the tooltip: it must not override a visible label.
+    assert.equal(titleNode.attributes.has('aria-label'), false);
+    assert.equal(ariaNode.attributes.get('aria-label'), 'Infobulle');
+    assert.equal(ariaNode.attributes.has('title'), false);
   } finally {
     globalThis.chrome = prevChrome;
   }

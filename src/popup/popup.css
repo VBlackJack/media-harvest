@@ -680,6 +680,25 @@ input:focus-visible {
   border-radius: 10px;
 }
 
+.lightbox-status {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.lightbox-status.is-error {
+  background: var(--danger-bg);
+  border-color: rgba(248, 113, 113, 0.4);
+  color: #fecaca;
+}
+
+.lightbox-status.hidden {
+  display: none;
+}
+
 .lightbox-header {
   display: flex;
   align-items: center;

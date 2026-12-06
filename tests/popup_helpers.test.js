@@ -19,7 +19,9 @@ import assert from 'node:assert/strict';
 import { LIMITS, SORT_MODES, UNIT_CONVERSIONS } from '../src/config/constants.js';
 import {
   formatBytes,
+  describeErrorReason,
   formatDuration,
+  getLeafFileName,
   getEstimatedStreamBytes,
   localizeError,
   matchesFilter,
@@ -30,10 +32,14 @@ import {
 } from '../src/popup/popup_helpers.js';
 
 test('formatBytes and formatDuration produce compact readable strings', () => {
-  assert.equal(formatBytes(0), '');
-  assert.equal(formatBytes(512), '1 KB');
-  assert.equal(formatBytes(2048), '2 KB');
-  assert.equal(formatBytes(3 * 1024 * 1024), '3.0 MB');
+  const translate = (key, args = []) => `${key}:${args.join(',')}`;
+  assert.equal(formatBytes(0, translate), '');
+  assert.equal(formatBytes(512, translate), 'popup_unit_kb:1');
+  assert.equal(formatBytes(2048, translate), 'popup_unit_kb:2');
+  assert.equal(formatBytes(3 * UNIT_CONVERSIONS.BYTES_PER_MB, translate), 'popup_unit_mb:3');
+  assert.equal(formatBytes(1.5 * UNIT_CONVERSIONS.BYTES_PER_MB, translate), 'popup_unit_mb:1.5');
+  assert.equal(formatBytes(2.5 * UNIT_CONVERSIONS.BYTES_PER_GB, translate), 'popup_unit_gb:2.5');
+  assert.equal(formatBytes(UNIT_CONVERSIONS.BYTES_PER_GB - 1, translate).startsWith('popup_unit_mb:'), true);
 
   assert.equal(formatDuration(0), '');
   assert.equal(formatDuration(9), '0:09');
@@ -61,7 +67,7 @@ test('localizeError maps all known internal error codes cleanly', () => {
   assert.equal(localizeError('DOWNLOAD_FAILED', translate), 'popup_error_generic_download');
   const expectedMaxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
   assert.equal(localizeError('STREAM_TOO_LARGE', translate), `popup_error_stream_too_large:${expectedMaxMb}`);
-  assert.equal(localizeError('HTTP 404', translate), 'popup_error_download_failed:HTTP 404');
+  assert.equal(localizeError('HTTP 404', translate), 'popup_error_http_status:404');
 });
 
 test('matchesFilter and getEstimatedStreamBytes handle media categories and variant selection', () => {
@@ -186,4 +192,63 @@ test('matchesImageQuickFilters filters images by pixel size and extension while 
   assert.equal(matchesImageQuickFilters(thumb, { orientation: 'square' }), true);
   assert.equal(matchesImageQuickFilters({ type: 'image', ext: 'png', width: 400, height: 900 }, { orientation: 'portrait' }), true);
   assert.equal(matchesImageQuickFilters(video, { orientation: 'landscape' }), true);
+});
+
+test('describeErrorReason returns bare localized reasons for every branch', () => {
+  const translate = (key, args = []) => (args.length ? `${key}:${args.join(',')}` : key);
+  const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
+
+  assert.equal(describeErrorReason('STREAM_TOO_LARGE', translate), `popup_error_stream_too_large:${maxMb}`);
+  assert.equal(describeErrorReason('PROGRESSIVE_AUDIO_UNSUPPORTED', translate), `saver_error_progressive_audio:${maxMb}`);
+  assert.equal(describeErrorReason('HTTP 404', translate), 'popup_error_http_status:404');
+  assert.equal(describeErrorReason('HTTP_403', translate), 'popup_error_http_status:403');
+  assert.equal(describeErrorReason('PICKER_FAILED', translate), 'saver_error_picker_failed');
+  assert.equal(describeErrorReason('', translate), 'popup_error_unknown');
+  assert.equal(describeErrorReason(undefined, translate), 'popup_error_unknown');
+  assert.equal(describeErrorReason('SOMETHING_ODD', translate), 'SOMETHING_ODD');
+  assert.equal(describeErrorReason('HTTP 4040', translate), 'HTTP 4040');
+  assert.equal(describeErrorReason('toString', translate), 'toString');
+});
+
+test('localizeError maps the extended error codes and keeps the generic wrapper for unknown codes', () => {
+  const translate = (key, args = []) => (args.length ? `${key}:${args.join(',')}` : key);
+
+  assert.equal(localizeError('DRM_PROTECTED', translate), 'popup_error_encrypted_stream');
+  assert.equal(localizeError('HLS_EMPTY', translate), 'popup_error_empty_playlist');
+  assert.equal(localizeError('STREAM_ERROR', translate), 'popup_error_stream_failed');
+  assert.equal(localizeError('PICKER_FAILED', translate), 'saver_error_picker_failed');
+  assert.equal(localizeError('ANIMATED_CONVERT_FAILED', translate), 'popup_error_animated_convert_failed');
+  assert.equal(localizeError('INVALID_WEBM_INIT', translate), 'popup_error_invalid_fmp4');
+  assert.equal(localizeError('INVALID_WEBM_TRACKS', translate), 'popup_error_invalid_fmp4');
+  assert.equal(localizeError('EMPTY_WEBM_CLUSTERS', translate), 'popup_error_invalid_fmp4');
+  assert.equal(localizeError('HTTP 404', translate), 'popup_error_http_status:404');
+  assert.match(localizeError('PROGRESSIVE_AUDIO_UNSUPPORTED', translate), /^saver_error_progressive_audio:/);
+  assert.equal(localizeError('SOMETHING_ODD', translate), 'popup_error_download_failed:SOMETHING_ODD');
+  assert.equal(localizeError('', translate), 'popup_error_download_failed:popup_error_unknown');
+});
+
+test('formatBytes uses the UI language decimal separator and the localized unit keys', () => {
+  const previousChrome = globalThis.chrome;
+  const messages = { popup_unit_mb: (v) => `${v} Mo`, popup_unit_gb: (v) => `${v} Go` };
+  globalThis.chrome = {
+    i18n: {
+      getUILanguage: () => 'fr',
+      getMessage: (key, subs) => (messages[key] ? messages[key](subs[0]) : '')
+    }
+  };
+  try {
+    assert.equal(formatBytes(1.5 * UNIT_CONVERSIONS.BYTES_PER_MB), '1,5 Mo');
+    assert.equal(formatBytes(1234 * UNIT_CONVERSIONS.BYTES_PER_MB), '1,2 Go');
+  } finally {
+    globalThis.chrome = previousChrome;
+  }
+});
+
+test('getLeafFileName strips folder segments but leaves plain names untouched', () => {
+  assert.equal(getLeafFileName('example.com/2026-12-06/clip.mp4'), 'clip.mp4');
+  assert.equal(getLeafFileName('folder\\sub\\clip.mp4'), 'clip.mp4');
+  assert.equal(getLeafFileName('clip.mp4'), 'clip.mp4');
+  assert.equal(getLeafFileName(''), '');
+  assert.equal(getLeafFileName(undefined), '');
+  assert.equal(getLeafFileName('folder/'), 'folder/');
 });

@@ -22,7 +22,7 @@ import {
   UNIT_CONVERSIONS
 } from '../config/constants.js';
 import { runWithConcurrency } from '../shared/fetch_utils.js';
-import { t } from '../shared/i18n.js';
+import { getUiLanguage, t } from '../shared/i18n.js';
 
 export { runWithConcurrency };
 
@@ -55,22 +55,56 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   TAB_CAPTURE_FAILED: 'popup_error_tab_capture_failed',
   COMPANION_UNAVAILABLE: 'popup_error_companion_unavailable',
   COMPANION_FAILED: 'popup_error_companion_failed',
-  DOWNLOAD_FAILED: 'popup_error_generic_download'
+  DOWNLOAD_FAILED: 'popup_error_generic_download',
+  DRM_PROTECTED: 'popup_error_encrypted_stream',
+  HLS_EMPTY: 'popup_error_empty_playlist',
+  STREAM_ERROR: 'popup_error_stream_failed',
+  PICKER_FAILED: 'saver_error_picker_failed',
+  ANIMATED_CONVERT_FAILED: 'popup_error_animated_convert_failed',
+  INVALID_WEBM_INIT: 'popup_error_invalid_fmp4',
+  INVALID_WEBM_TRACKS: 'popup_error_invalid_fmp4',
+  EMPTY_WEBM_CLUSTERS: 'popup_error_invalid_fmp4'
 });
 
+const HTTP_ERROR_PATTERN = /^HTTP[ _](\d{3})$/;
+
+const BYTE_SIZE_FRACTION_DIGITS = 1;
+
 /**
- * Formats byte counts into readable KB or MB strings.
+ * Formats byte counts into a localized KB, MB or GB string (locale-aware decimal separator).
  * @param {number} bytes
+ * @param {(key: string, substitutions?: string[]) => string} [translate]
  * @returns {string}
  */
-export function formatBytes(bytes) {
+export function formatBytes(bytes, translate = t) {
   if (!bytes || bytes <= 0) {
     return '';
   }
-  if (bytes >= UNIT_CONVERSIONS.BYTES_PER_MB) {
-    return `${(bytes / UNIT_CONVERSIONS.BYTES_PER_MB).toFixed(1)} MB`;
+  const formatter = new Intl.NumberFormat(getUiLanguage(), {
+    maximumFractionDigits: BYTE_SIZE_FRACTION_DIGITS,
+    useGrouping: false
+  });
+  if (bytes >= UNIT_CONVERSIONS.BYTES_PER_GB) {
+    return translate('popup_unit_gb', [formatter.format(bytes / UNIT_CONVERSIONS.BYTES_PER_GB)]);
   }
-  return `${Math.max(1, Math.round(bytes / UNIT_CONVERSIONS.BYTES_PER_KB))} KB`;
+  if (bytes >= UNIT_CONVERSIONS.BYTES_PER_MB) {
+    return translate('popup_unit_mb', [formatter.format(bytes / UNIT_CONVERSIONS.BYTES_PER_MB)]);
+  }
+  return translate('popup_unit_kb', [
+    formatter.format(Math.max(1, Math.round(bytes / UNIT_CONVERSIONS.BYTES_PER_KB)))
+  ]);
+}
+
+/**
+ * Returns only the leaf file name of a suggested filename that may contain folders
+ * (for example "example.com/2026-12-06/clip.mp4" becomes "clip.mp4").
+ * @param {string} name
+ * @returns {string}
+ */
+export function getLeafFileName(name) {
+  const value = String(name || '');
+  const leaf = value.split(/[\\/]/).pop();
+  return leaf || value;
 }
 
 /**
@@ -87,20 +121,52 @@ export function formatDuration(seconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+function isKnownErrorCode(errorCode) {
+  return errorCode === 'STREAM_TOO_LARGE'
+    || errorCode === 'PROGRESSIVE_AUDIO_UNSUPPORTED'
+    || (typeof errorCode === 'string' && HTTP_ERROR_PATTERN.test(errorCode))
+    || Object.hasOwn(ERROR_KEY_BY_CODE, errorCode);
+}
+
+/**
+ * Returns the localized reason for an internal error code, without any
+ * "Download failed" prefix. Unknown codes are returned as-is.
+ * @param {string} errorCode
+ * @param {(key: string, substitutions?: Array<string>) => string} [translateFn=t]
+ * @returns {string}
+ */
+export function describeErrorReason(errorCode, translateFn = t) {
+  if (!errorCode) {
+    return translateFn('popup_error_unknown');
+  }
+  if (errorCode === 'STREAM_TOO_LARGE' || errorCode === 'PROGRESSIVE_AUDIO_UNSUPPORTED') {
+    const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
+    const key = errorCode === 'STREAM_TOO_LARGE'
+      ? 'popup_error_stream_too_large'
+      : 'saver_error_progressive_audio';
+    return translateFn(key, [maxMb]);
+  }
+  const httpMatch = typeof errorCode === 'string' ? HTTP_ERROR_PATTERN.exec(errorCode) : null;
+  if (httpMatch) {
+    return translateFn('popup_error_http_status', [httpMatch[1]]);
+  }
+  if (Object.hasOwn(ERROR_KEY_BY_CODE, errorCode)) {
+    return translateFn(ERROR_KEY_BY_CODE[errorCode]);
+  }
+  return String(errorCode);
+}
+
 /**
  * Maps internal error codes from background/offscreen to localized messages.
+ * Known codes yield their bare reason; unknown codes are wrapped in the
+ * generic "Download failed" message.
  * @param {string} errorCode
  * @param {(key: string, substitutions?: Array<string>) => string} [translateFn=t]
  * @returns {string}
  */
 export function localizeError(errorCode, translateFn = t) {
-  if (errorCode === 'STREAM_TOO_LARGE') {
-    const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
-    return translateFn('popup_error_stream_too_large', [maxMb]);
-  }
-  const mappedKey = ERROR_KEY_BY_CODE[errorCode];
-  if (mappedKey) {
-    return translateFn(mappedKey);
+  if (isKnownErrorCode(errorCode)) {
+    return describeErrorReason(errorCode, translateFn);
   }
   return translateFn('popup_error_download_failed', [errorCode || translateFn('popup_error_unknown')]);
 }

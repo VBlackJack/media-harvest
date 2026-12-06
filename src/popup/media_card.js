@@ -34,7 +34,13 @@ import {
   optimizeSvgMarkup,
   splitSvgSpriteUrl
 } from '../shared/svg_utils.js';
-import { formatBytes, formatDuration, getEstimatedStreamBytes, localizeError } from './popup_helpers.js';
+import {
+  formatBytes,
+  formatDuration,
+  getEstimatedStreamBytes,
+  getLeafFileName,
+  localizeError
+} from './popup_helpers.js';
 import { closeCardPreview, refreshOpenPreview, toggleVideoPreview } from './preview_player.js';
 
 /**
@@ -742,7 +748,7 @@ export function createMediaCard(item, context = {}) {
   const row = doc.createElement('div');
   row.className = 'media-row';
 
-  const displayName = item.suggestedFilename || item.url || '';
+  const displayName = getLeafFileName(item.suggestedFilename) || item.url || '';
   const selectCheckbox = doc.createElement('input');
   selectCheckbox.type = 'checkbox';
   selectCheckbox.className = 'card-select';
@@ -772,7 +778,7 @@ export function createMediaCard(item, context = {}) {
 
   const nameEl = doc.createElement('div');
   nameEl.className = 'filename';
-  nameEl.textContent = item.suggestedFilename || item.url;
+  nameEl.textContent = getLeafFileName(item.suggestedFilename) || item.url;
   const fullName = item.suggestedFilename || '';
   nameEl.title = fullName && fullName !== item.url ? `${fullName}\n${item.url}` : item.url;
   meta.appendChild(nameEl);
@@ -1137,7 +1143,7 @@ export function updateCardEntry(entry, nextItem, context = {}) {
   if (prevBlocked) {
     entry.item.isBlocked = prevBlocked;
   }
-  entry.nameEl.textContent = nextItem.suggestedFilename || nextItem.url;
+  entry.nameEl.textContent = getLeafFileName(nextItem.suggestedFilename) || nextItem.url;
   const nextFullName = nextItem.suggestedFilename || '';
   entry.nameEl.title = nextFullName && nextFullName !== nextItem.url
     ? `${nextFullName}\n${nextItem.url}`

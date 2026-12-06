@@ -1434,5 +1434,80 @@
   "popup_status_confirm_clear": {
     "message": "Cliquer à nouveau pour confirmer le vidage.",
     "description": "Message affiché au premier clic sur un bouton de vidage."
+  },
+  "popup_error_http_status": {
+    "message": "Le serveur a répondu HTTP $STATUS$.",
+    "description": "Erreur affichée quand un serveur répond avec un statut d'erreur HTTP.",
+    "placeholders": {
+      "status": {
+        "content": "$1",
+        "example": "404"
+      }
+    }
+  },
+  "saver_error_picker_failed": {
+    "message": "Impossible d'ouvrir la fenêtre d'enregistrement.",
+    "description": "Erreur quand le sélecteur de fichier d'enregistrement ne peut pas s'ouvrir."
+  },
+  "popup_error_animated_convert_failed": {
+    "message": "Impossible de convertir ce média en format animé.",
+    "description": "Erreur quand la conversion vers un format d'image animée échoue."
+  },
+  "saver_error_progressive_audio": {
+    "message": "Ce flux a une piste audio séparée qui ne peut pas être fusionnée pendant l'enregistrement direct. Utilisez le téléchargement normal (jusqu'à $LIMIT_MB$ Mo).",
+    "description": "Erreur quand un flux progressif à piste audio séparée ne peut pas être enregistré directement sur le disque.",
+    "placeholders": {
+      "limit_mb": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
+  "overlay_gif_btn_download": {
+    "message": "Télécharger",
+    "description": "Libellé du bouton de téléchargement intégré pour les GIF et les stickers."
+  },
+  "overlay_gif_btn_aria": {
+    "message": "Télécharger ce GIF ou ce sticker",
+    "description": "Libellé accessible du bouton de téléchargement intégré pour les GIF et les stickers."
+  },
+  "overlay_gif_menu_aria": {
+    "message": "Choisir le format GIF ou sticker",
+    "description": "Libellé accessible du menu de format des GIF et des stickers."
+  },
+  "overlay_gif_original": {
+    "message": "Fichier d'origine",
+    "description": "Entrée de menu pour télécharger le fichier GIF ou sticker d'origine."
+  },
+  "popup_unit_kb": {
+    "message": "$VALUE$ Ko",
+    "description": "Taille en kilooctets.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
+  "popup_unit_mb": {
+    "message": "$VALUE$ Mo",
+    "description": "Taille en mégaoctets.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "12.5"
+      }
+    }
+  },
+  "popup_unit_gb": {
+    "message": "$VALUE$ Go",
+    "description": "Taille en gigaoctets.",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "1.2"
+      }
+    }
   }
+
 }

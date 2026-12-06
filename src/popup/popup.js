@@ -102,6 +102,7 @@ export function collectPopupElements(doc) {
     lightboxPaletteSwatches: doc.getElementById('lightboxPaletteSwatches'),
     lightboxCurrentColorBtn: doc.getElementById('lightboxCurrentColorBtn'),
     lightboxResetColorsBtn: doc.getElementById('lightboxResetColorsBtn'),
+    lightboxStatus: doc.getElementById('lightboxStatus'),
     downloadAllBtn: doc.getElementById('downloadAllBtn'),
     companionPageBtn: doc.getElementById('companionPageBtn'),
     stopBatchBtn: doc.getElementById('stopBatchBtn'),
@@ -231,11 +232,25 @@ export function createPopupController(deps = {}) {
       els.statusBanner.classList.add('hidden');
       els.statusBanner.classList.remove('banner-error');
       els.statusBanner.textContent = '';
+      mirrorStatusToLightbox('', false);
       return;
     }
     els.statusBanner.textContent = text;
     els.statusBanner.classList.remove('hidden');
     els.statusBanner.classList.toggle('banner-error', isError);
+    mirrorStatusToLightbox(text, isError);
+  }
+
+  /**
+   * The global banner is hidden under the lightbox backdrop, so while the lightbox is open the
+   * same message is shown in its own live status line.
+   * @param {string} text
+   * @param {boolean} isError
+   */
+  function mirrorStatusToLightbox(text, isError) {
+    if (state.lightboxEntry) {
+      lightbox.showLightboxStatus(text, isError);
+    }
   }
 
   const lightbox = createLightboxController({
