@@ -2,6 +2,14 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Popup and options colours:** every colour literal (hex, rgb, rgba) outside `:root` in `popup.css` and `options.css` now lives in a named custom property declared in that file's own `:root`; computed colours are unchanged, so there is no visual change.
+
+### Tests
+- `tests/css_tokens.test.js` guards both stylesheets: no colour literal outside `:root`, every `var(--x)` defined, no custom property declared outside `:root`, and WCAG contrast of the base text and control outline (both files) and of the new popup text tokens.
+
 ## [1.7.1] - 2026-12-06
 
 ### Changed
