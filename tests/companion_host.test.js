@@ -16,6 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -250,4 +251,27 @@ print('PY_DOWNLOADS_ROOT_OK')
   const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.ok(result.stdout.includes('PY_DOWNLOADS_ROOT_OK'));
+});
+
+test('batch launcher propagates the interpreter exit code outside any parenthesised block', () => {
+  const lines = fs
+    .readFileSync(path.join(ROOT, 'companion', 'media_harvest_host.bat'), 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*rem\b/i.test(line));
+  let depth = 0;
+  for (const line of lines) {
+    if (depth > 0) {
+      assert.ok(!/%errorlevel%/i.test(line), `errorlevel expanded inside a block: ${line}`);
+    }
+    depth += (line.match(/\(/g) || []).length - (line.match(/\)/g) || []).length;
+    depth = Math.max(depth, 0);
+  }
+  const invocations = lines
+    .map((line, idx) => ({ line, idx }))
+    .filter(({ line }) => /media_harvest_host\.py/.test(line));
+  assert.equal(invocations.length, 2);
+  for (const { line, idx } of invocations) {
+    assert.match(line, / -B /);
+    assert.match(lines[idx + 1].trim(), /^exit \/b %errorlevel%$/i);
+  }
 });

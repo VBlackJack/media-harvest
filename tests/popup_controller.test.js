@@ -1590,6 +1590,12 @@ test('popup controller Escape clears only the search, expires an armed clear, an
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_zip_preparing:4,10');
   assert.equal(controller.els.statusAnnouncer.textContent, 'popup_status_zip_preparing:3,10');
 
+  // Focus on the cancel button returns to the ZIP button (not the search box) once it hides.
+  let zipBtnFocused = false;
+  let searchFocused = false;
+  controller.els.downloadZipBtn.focus = () => { zipBtnFocused = true; };
+  controller.els.searchInput.focus = () => { searchFocused = true; };
+  doc.activeElement = controller.els.cancelZipBtn;
   await controller.els.cancelZipBtn.dispatchEvent({ type: 'click' });
   const cancelMsg = sent.find((m) => m.type === MESSAGE_TYPES.CANCEL_DOWNLOAD);
   assert.ok(cancelMsg);
@@ -1600,6 +1606,8 @@ test('popup controller Escape clears only the search, expires an armed clear, an
   assert.equal(controller.state.activeZipRequestId, '');
   assert.equal(controller.els.cancelZipBtn.classList.contains('hidden'), true);
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+  assert.equal(zipBtnFocused, true);
+  assert.equal(searchFocused, false);
 });
 
 test('popup history drawer shows an error banner when the history cannot be loaded', async () => {

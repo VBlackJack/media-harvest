@@ -22,7 +22,7 @@ import {
   replaceSvgColor
 } from '../shared/svg_utils.js';
 import { resolveSvgMarkup } from './media_card.js';
-import { getLeafFileName, localizeError } from './popup_helpers.js';
+import { getLeafFileName } from './popup_helpers.js';
 
 /**
  * Creates a controller managing the popup modal Lightbox Pro preview and SVG recoloring.
@@ -342,7 +342,7 @@ export function createLightboxController({
           .catch((err) => {
             // Without markup the palette stays hidden; say why instead of failing silently.
             if (state.lightboxEntry === entry) {
-              reportStatus(localizeError(err && err.message, translateFn), true);
+              reportStatus(translateFn('popup_error_palette'), true);
             }
           });
       }

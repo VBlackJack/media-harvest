@@ -435,6 +435,10 @@
     "message": "Lancez la vidéo une fois avant de télécharger.",
     "description": "Affiché lorsqu'un flux vidéo n'a pas encore été capturé."
   },
+  "popup_error_palette": {
+    "message": "Impossible de lire les couleurs du SVG.",
+    "description": "Affiché lorsque la source du SVG nécessaire à la palette de couleurs ne peut pas être chargée."
+  },
   "popup_error_clear_failed": {
     "message": "Impossible d'effacer la liste des médias.",
     "description": "Affiché lorsque le nettoyage de la liste échoue."
