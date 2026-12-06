@@ -63,7 +63,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 ## Limitations & Safety Boundaries
 
 - **DRM / Encryption:** HLS `AES-128` streams (`METHOD=AES-128`) are decrypted natively in browser memory via Web Crypto, whereas DRM-protected HLS (`SAMPLE-AES` / `#EXT-X-SESSION-KEY`) and DASH (`ContentProtection`) streams are detected and blocked with a localized error message.
-- **Live Streams:** Live HLS and dynamic DASH (`type="dynamic"`) broadcasts can be captured via DVR mode (`Record live` / `Stop & Save`, bounded by the `512` MB memory cap) with an active `REC` toolbar badge indicator.
+- **Live Streams:** Live HLS and dynamic DASH (`type="dynamic"`) broadcasts can be captured via DVR mode (`Record live` / `Stop & Save`; segments are spooled to disk as they arrive and the `512` MB cap applies to the spooled bytes) with an active `REC` toolbar badge indicator.
 - **Memory Cap:** Offscreen stream assembly is capped at `512` MB (`LIMITS.MAX_HLS_BUFFER_BYTES`) to protect browser tab stability.
 
 ## Permissions

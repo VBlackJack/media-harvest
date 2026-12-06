@@ -22,6 +22,7 @@ import {
   HLS_SUBTITLE_CONSTANTS,
   IMAGE_CONVERT_FORMATS,
   LIMITS,
+  LIVE_SPOOL_ROLES,
   MESSAGE_TYPES,
   QUALITY_PREFERENCES,
   ZIP_RENAME_MODES
@@ -88,7 +89,9 @@ import {
   renderWhatsAppTrayIcon,
   resolvePresetSpec
 } from './animated_processor.js';
-import { createOpfsSpool, pruneOrphanedOpfsSpools } from './opfs_spool.js';
+import { pruneOrphanedOpfsSpools } from './opfs_spool.js';
+import { createLiveSegmentSpool } from './live_segment_spool.js';
+import { assembleLiveRecording } from './live_recording_assembly.js';
 import {
   startTabCaptureRecording as runTabCaptureRecording,
   stopTabCaptureSessions as runStopTabCaptureSessions
@@ -114,14 +117,16 @@ pruneOrphanedOpfsSpools().catch(() => {});
  * @param {AbortSignal} cancelSignal
  * @param {Map<string, object>} rangeCacheByUrl
  * @param {{ bytes: number }} byteTracker
+ * @param {number} [maxBytes] Optional lower cap than the default memory cap.
  * @returns {Promise<ArrayBuffer>}
  */
-async function fetchSegmentBuffer(url, byteRange, cancelSignal, rangeCacheByUrl, byteTracker) {
+async function fetchSegmentBuffer(url, byteRange, cancelSignal, rangeCacheByUrl, byteTracker, maxBytes) {
   if (!byteRange) {
     const { buffer } = await fetchWithManagedTimeout(url, {
       responseMode: 'bufferWithStatus',
       cancelSignal,
       byteTracker,
+      maxBytes,
       retries: LIMITS.SEGMENT_FETCH_RETRIES
     });
     return buffer;
@@ -154,6 +159,7 @@ async function fetchSegmentBuffer(url, byteRange, cancelSignal, rangeCacheByUrl,
         cancelSignal,
         headers,
         byteTracker,
+        maxBytes,
         retries: LIMITS.SEGMENT_FETCH_RETRIES
       });
       if (status === 200) {
@@ -176,7 +182,8 @@ async function fetchSegmentBuffer(url, byteRange, cancelSignal, rangeCacheByUrl,
     cancelSignal,
     headers,
     retries: LIMITS.SEGMENT_FETCH_RETRIES,
-    byteTracker
+    byteTracker,
+    maxBytes
   });
   if (status === 200) {
     rangeCacheByUrl.set(url, { mode: '200', buffer });
@@ -998,45 +1005,16 @@ function waitForLivePollDelay(delayMs, recorderState, cancelSignal) {
 }
 
 /**
- * Fetches unseen segments (and init segment once) from a polled HLS playlist into an accumulation array.
+ * Lists the playlist segments that were not recorded yet, in playlist order.
  * @param {object} playlist
  * @param {Set<string>} seenKeys
- * @param {Array<ArrayBuffer>} targetBuffers
- * @param {{ initLoaded: boolean }} initState
- * @param {number} concurrency
- * @param {AbortSignal} cancelSignal
- * @param {Map<string, object>} fullBodyCache
- * @param {Map<string, Promise<CryptoKey>>} keyCacheByUrl
- * @param {{ bytes: number }} byteTracker
- * @returns {Promise<number>}
+ * @returns {Array<{ key: string, discontinuity: boolean, req: object }>}
  */
-async function appendUnseenPlaylistSegments(
-  playlist,
-  seenKeys,
-  targetBuffers,
-  initState,
-  concurrency,
-  cancelSignal,
-  fullBodyCache,
-  keyCacheByUrl,
-  byteTracker
-) {
-  if (!playlist || !Array.isArray(playlist.segments)) {
-    return 0;
-  }
-  if (playlist.initSegmentUrl && !initState.initLoaded) {
-    const initBuf = await fetchSegmentBuffer(
-      playlist.initSegmentUrl,
-      playlist.initSegmentByteRange || null,
-      cancelSignal,
-      fullBodyCache,
-      byteTracker
-    );
-    targetBuffers.push(initBuf);
-    initState.initLoaded = true;
-  }
-
+function collectPendingSegments(playlist, seenKeys) {
   const pending = [];
+  if (!playlist || !Array.isArray(playlist.segments)) {
+    return pending;
+  }
   for (let i = 0; i < playlist.segments.length; i += 1) {
     const seg = playlist.segments[i];
     const br = seg.byteRange ? `${seg.byteRange.offset}-${seg.byteRange.length}` : '';
@@ -1046,6 +1024,7 @@ async function appendUnseenPlaylistSegments(
     }
     pending.push({
       key,
+      discontinuity: Boolean(seg.discontinuity),
       req: {
         url: seg.url,
         byteRange: seg.byteRange || null,
@@ -1054,36 +1033,86 @@ async function appendUnseenPlaylistSegments(
       }
     });
   }
-  if (pending.length === 0) {
-    return 0;
-  }
+  return pending;
+}
 
-  const downloaded = await mapWithConcurrency(
-    pending,
-    concurrency,
-    cancelSignal,
+/**
+ * Fetches the init segment of a live track once and writes it first into the track spool.
+ * @param {object} playlist
+ * @param {{ initLoaded: boolean }} initState
+ * @param {object} spool
+ * @param {object} fetchContext
+ * @returns {Promise<void>}
+ */
+async function spoolTrackInitSegment(playlist, initState, spool, fetchContext) {
+  if (!playlist || !playlist.initSegmentUrl || initState.initLoaded) {
+    return;
+  }
+  const initBuf = await fetchSegmentBuffer(
+    playlist.initSegmentUrl,
+    playlist.initSegmentByteRange || null,
+    fetchContext.cancelSignal,
+    fetchContext.fullBodyCache,
+    { bytes: fetchContext.getSpooledBytes() },
+    fetchContext.maxBytes
+  );
+  await spool.appendInit(initBuf);
+  initState.initLoaded = true;
+}
+
+/**
+ * Fetches one ordered batch of unseen segments and appends it to the track spool before marking
+ * its keys as seen, so retained heap stays bounded to one batch and a failed batch is retried.
+ * The fetch byte tracker starts from the bytes already spooled, so the memory cap guard applies to
+ * the whole recording.
+ * @param {Array<{ key: string, discontinuity: boolean, req: object }>} batch
+ * @param {Set<string>} seenKeys
+ * @param {object} spool
+ * @param {object} fetchContext
+ * @returns {Promise<void>}
+ */
+async function spoolPendingBatch(batch, seenKeys, spool, fetchContext) {
+  if (batch.length === 0) {
+    return;
+  }
+  const byteTracker = { bytes: fetchContext.getSpooledBytes() };
+  const buffers = await mapWithConcurrency(
+    batch,
+    batch.length,
+    fetchContext.cancelSignal,
     async (entry) => {
       const rawBuf = await fetchSegmentBuffer(
         entry.req.url,
         entry.req.byteRange,
-        cancelSignal,
-        fullBodyCache,
-        byteTracker
+        fetchContext.cancelSignal,
+        fetchContext.fullBodyCache,
+        byteTracker,
+        fetchContext.maxBytes
       );
-      return maybeDecryptSegment(rawBuf, entry.req, keyCacheByUrl, cancelSignal);
+      return maybeDecryptSegment(rawBuf, entry.req, fetchContext.keyCacheByUrl, fetchContext.cancelSignal);
     }
   );
-
-  for (let i = 0; i < pending.length; i += 1) {
-    seenKeys.add(pending[i].key);
-    targetBuffers.push(downloaded[i]);
+  try {
+    for (let i = 0; i < batch.length; i += 1) {
+      if (!buffers[i]) {
+        // The pool stopped early because the build was aborted: do not mark unfetched segments as seen.
+        break;
+      }
+      await spool.appendSegment(buffers[i], { discontinuity: batch[i].discontinuity });
+      seenKeys.add(batch[i].key);
+      buffers[i] = null;
+    }
+  } finally {
+    fetchContext.fullBodyCache.clear();
   }
-  return downloaded.length;
 }
 
 /**
  * Records a live HLS stream (DVR mode) until stopped, ended, or reaching buffer cap, then exports MP4.
- * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number }} payload
+ * Segments are spooled to disk batch by batch while recording, and Stop & Save streams them through
+ * the muxers into the output file, so memory stays bounded to a few segments at any time.
+ * `maxBufferBytes` is an internal field that can only lower `LIMITS.MAX_HLS_BUFFER_BYTES`, never raise it.
+ * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number, maxBufferBytes?: number }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
  */
 async function recordLiveHlsBlob(payload) {
@@ -1098,6 +1127,12 @@ async function recordLiveHlsBlob(payload) {
     LIMITS.MIN_HLS_CONCURRENCY,
     LIMITS.MAX_HLS_CONCURRENCY
   );
+  const maxSpoolBytes = clampInteger(
+    payload.maxBufferBytes,
+    LIMITS.MAX_HLS_BUFFER_BYTES,
+    LIMITS.MIN_LIVE_BUFFER_CAP_BYTES,
+    LIMITS.MAX_HLS_BUFFER_BYTES
+  );
   const qualityPreference = payload.qualityPreference || QUALITY_PREFERENCES.BEST;
   const preferredAudioUrl = typeof payload.audioUrl === 'string' ? payload.audioUrl : '';
   const buildController = new AbortController();
@@ -1107,14 +1142,25 @@ async function recordLiveHlsBlob(payload) {
 
   const fullBodyCache = new Map();
   const keyCacheByUrl = new Map();
-  const byteTracker = { bytes: 0 };
-  const videoBuffers = [];
-  const audioBuffers = [];
   const seenVideoKeys = new Set();
   const seenAudioKeys = new Set();
   const videoInitState = { initLoaded: false };
   const audioInitState = { initLoaded: false };
+  let videoSpool = null;
+  let audioSpool = null;
   let recordedSegments = 0;
+  let retainRawVideo = false;
+
+  const getSpooledBytes = () => (
+    (videoSpool ? videoSpool.getBytesSpooled() : 0) + (audioSpool ? audioSpool.getBytesSpooled() : 0)
+  );
+  const fetchContext = {
+    cancelSignal: buildController.signal,
+    fullBodyCache,
+    keyCacheByUrl,
+    getSpooledBytes,
+    maxBytes: maxSpoolBytes
+  };
 
   try {
     const initialPlan = await resolveStreamPlan(
@@ -1135,9 +1181,12 @@ async function recordLiveHlsBlob(payload) {
     const videoPlaylistUrl = initialPlan.videoPlaylistUrl || playlistUrl;
     const audioPlaylistUrl = initialPlan.audioPlaylistUrl || '';
 
+    videoSpool = await createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.VIDEO });
+
     notifyProgress(requestId, originalUrl, 0, 0, { isLiveRecord: true, bytes: 0 });
 
-    for (let pollIndex = 0; !recorderState.stopped; pollIndex += 1) {
+    // The first poll always runs, so a Stop pressed while the initial plan resolves still saves its first batch.
+    for (let pollIndex = 0; !recorderState.stopped || pollIndex === 0; pollIndex += 1) {
       if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
         throw new Error(CANCEL_REASON);
       }
@@ -1201,34 +1250,42 @@ async function recordLiveHlsBlob(payload) {
       }
 
       try {
-        const addedVideo = await appendUnseenPlaylistSegments(
-          latestMediaPlaylist,
-          seenVideoKeys,
-          videoBuffers,
-          videoInitState,
-          concurrency,
-          buildController.signal,
-          fullBodyCache,
-          keyCacheByUrl,
-          byteTracker
+        const audioHasSegments = Boolean(
+          latestAudioPlaylist
+          && Array.isArray(latestAudioPlaylist.segments)
+          && latestAudioPlaylist.segments.length > 0
         );
-        if (latestAudioPlaylist) {
-          await appendUnseenPlaylistSegments(
-            latestAudioPlaylist,
-            seenAudioKeys,
-            audioBuffers,
-            audioInitState,
-            concurrency,
-            buildController.signal,
-            fullBodyCache,
-            keyCacheByUrl,
-            byteTracker
-          );
+        if (audioHasSegments && !audioSpool) {
+          audioSpool = await createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.AUDIO });
         }
-        recordedSegments += addedVideo;
+        await spoolTrackInitSegment(latestMediaPlaylist, videoInitState, videoSpool, fetchContext);
+        if (audioSpool) {
+          await spoolTrackInitSegment(latestAudioPlaylist, audioInitState, audioSpool, fetchContext);
+        }
+
+        const pendingVideo = collectPendingSegments(latestMediaPlaylist, seenVideoKeys);
+        const pendingAudio = audioSpool ? collectPendingSegments(latestAudioPlaylist, seenAudioKeys) : [];
+        const batchCount = Math.ceil(Math.max(pendingVideo.length, pendingAudio.length) / concurrency);
+        for (let batchIndex = 0; batchIndex < batchCount; batchIndex += 1) {
+          if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
+            throw new Error(CANCEL_REASON);
+          }
+          if (recorderState.stopped && recordedSegments > 0) {
+            // Batches already spooled are kept; the rest of this poll is dropped. The first batch is
+            // always saved so an early Stop never ends with an empty recording.
+            break;
+          }
+          const from = batchIndex * concurrency;
+          const to = from + concurrency;
+          await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoSpool, fetchContext);
+          recordedSegments = videoSpool.getSegmentCount();
+          if (audioSpool) {
+            await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioSpool, fetchContext);
+          }
+        }
         notifyProgress(requestId, originalUrl, recordedSegments, 0, {
           isLiveRecord: true,
-          bytes: byteTracker.bytes
+          bytes: getSpooledBytes()
         });
       } catch (err) {
         if (err && err.message === 'STREAM_TOO_LARGE' && recordedSegments > 0) {
@@ -1261,39 +1318,36 @@ async function recordLiveHlsBlob(payload) {
 
     notifyProgress(requestId, originalUrl, recordedSegments, recordedSegments, {
       isLiveRecord: true,
-      bytes: byteTracker.bytes
+      bytes: getSpooledBytes()
     });
 
-    const { outputParts, outputExtension, mimeType } = assembleOutputParts(
-      latestMediaPlaylist,
-      latestAudioPlaylist,
-      videoBuffers,
-      audioBuffers
-    );
+    fullBodyCache.clear();
+    keyCacheByUrl.clear();
+    const videoReader = await videoSpool.finalize();
+    const audioReader = audioSpool && audioSpool.getSegmentCount() > 0 ? await audioSpool.finalize() : null;
+    const assembled = await assembleLiveRecording({
+      mediaPlaylist: latestMediaPlaylist,
+      audioPlaylist: latestAudioPlaylist,
+      videoReader,
+      audioReader,
+      requestId,
+      concurrency,
+      cancelSignal: buildController.signal,
+      TransmuxerCtor: globalThis.muxjs && globalThis.muxjs.Transmuxer
+    });
 
-    const spool = await createOpfsSpool(requestId, mimeType);
-    let finalized;
+    const { blob, byteLength, cleanup, outputExtension } = assembled;
+    let blobUrl;
     try {
-      for (const part of outputParts) {
-        await spool.append(part);
-      }
-      videoBuffers.length = 0;
-      audioBuffers.length = 0;
-      outputParts.length = 0;
-      fullBodyCache.clear();
-      keyCacheByUrl.clear();
-      finalized = await spool.finalize();
-    } catch (spoolErr) {
-      await spool.abort().catch(() => {});
-      throw spoolErr;
-    }
-
-    const { blob, byteLength, cleanup } = finalized;
-    const blobUrl = URL.createObjectURL(blob);
-    activeBlobUrls.add(blobUrl);
-    if (typeof cleanup === 'function') {
+      blobUrl = URL.createObjectURL(blob);
+      activeBlobUrls.add(blobUrl);
       blobCleanupByUrl.set(blobUrl, cleanup);
+    } catch (registerErr) {
+      await cleanup().catch(() => {});
+      throw registerErr;
     }
+    // Only now does the blob URL own the cleanup of the handed-off raw spool.
+    retainRawVideo = assembled.retainedRawVideo;
 
     return {
       blobUrl,
@@ -1306,6 +1360,12 @@ async function recordLiveHlsBlob(payload) {
     activeLiveRecorders.delete(requestId);
     buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
+    if (videoSpool && !retainRawVideo) {
+      await videoSpool.dispose().catch(() => {});
+    }
+    if (audioSpool) {
+      await audioSpool.dispose().catch(() => {});
+    }
   }
 }
 
@@ -2377,7 +2437,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       requestId,
       concurrency: message.concurrency,
       qualityPreference: message.qualityPreference,
-      pollIntervalMs: message.pollIntervalMs
+      pollIntervalMs: message.pollIntervalMs,
+      maxBufferBytes: message.maxBufferBytes
     })
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message || 'HLS_ERROR' }));

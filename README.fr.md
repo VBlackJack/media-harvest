@@ -63,7 +63,7 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 ## Limites et garde-fous
 
 - **DRM / Chiffrement :** Les flux HLS chiffrés en `AES-128` (`METHOD=AES-128`) sont déchiffrés nativement en mémoire via Web Crypto, tandis que les flux DRM (`SAMPLE-AES` / `#EXT-X-SESSION-KEY` et DASH `ContentProtection`) sont détectés et refusés explicitement.
-- **Flux directs (Live) :** Les diffusions HLS en direct et DASH dynamiques (`type="dynamic"`) peuvent être capturées en mode DVR (`Enregistrer` / `Arrêter & sauver` dans la limite de `512` Mo) avec indicateur `REC` sur l'icône d'extension.
+- **Flux directs (Live) :** Les diffusions HLS en direct et DASH dynamiques (`type="dynamic"`) peuvent être capturées en mode DVR (`Enregistrer` / `Arrêter & sauver` ; les segments sont écrits sur disque à leur arrivée et la limite de `512` Mo porte sur les octets écrits) avec indicateur `REC` sur l'icône d'extension.
 - **Plafond mémoire :** L'assemblage en mémoire dans le document offscreen est plafonné à `512` Mo (`LIMITS.MAX_HLS_BUFFER_BYTES`) afin de préserver la stabilité du navigateur.
 
 ## Permissions

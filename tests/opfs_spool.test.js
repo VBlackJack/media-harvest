@@ -102,3 +102,73 @@ test('createOpfsSpool surfaces a rejected OPFS write on append and fails finaliz
   assert.equal(aborted, true);
   assert.match(removedFile, /^rec_fail_\d+\.bin$/);
 });
+
+/** Minimal OPFS fake that records every created and removed file name. */
+function createRecordingStorage() {
+  const created = [];
+  const removed = [];
+  const files = new Map();
+  const dir = {
+    getFileHandle: async (name) => {
+      created.push(name);
+      const chunks = [];
+      files.set(name, chunks);
+      return {
+        createWritable: async () => ({
+          write: async (chunk) => {
+            chunks.push(chunk.slice());
+          },
+          close: async () => {},
+          abort: async () => {}
+        }),
+        getFile: async () => new Blob(chunks)
+      };
+    },
+    removeEntry: async (name) => {
+      removed.push(name);
+      files.delete(name);
+    }
+  };
+  return {
+    created,
+    removed,
+    storage: { getDirectory: async () => ({ getDirectoryHandle: async () => dir }) }
+  };
+}
+
+test('createOpfsSpool gives every spool of the same request id its own temp file, with an optional role tag', async () => {
+  const { created, storage } = createRecordingStorage();
+  await createOpfsSpool('same_id', 'video/webm', { storageApi: storage });
+  await createOpfsSpool('same_id', 'video/webm', { storageApi: storage });
+  await createOpfsSpool('same_id', 'video/webm', { storageApi: storage, role: 'v' });
+  await createOpfsSpool('same_id', 'video/webm', { storageApi: storage, role: 'a' });
+  assert.equal(new Set(created).size, 4);
+  assert.match(created[2], /^same_id_v_\d+\.bin$/);
+  assert.match(created[3], /^same_id_a_\d+\.bin$/);
+});
+
+test('createOpfsSpool dispose removes the temp file after finalize, where abort is a no-op', async () => {
+  const { removed, storage } = createRecordingStorage();
+  const spool = await createOpfsSpool('rec_dispose', 'video/mp4', { storageApi: storage });
+  await spool.append(new Uint8Array([1, 2, 3]));
+  const { blob } = await spool.finalize();
+  assert.equal(blob.size, 3);
+  await spool.abort();
+  assert.equal(removed.length, 0);
+  await spool.dispose();
+  assert.equal(removed.length, 1);
+  assert.match(removed[0], /^rec_dispose_\d+\.bin$/);
+});
+
+test('createOpfsSpool dispose is idempotent and also removes a spool that was never finalized', async () => {
+  const { removed, storage } = createRecordingStorage();
+  const spool = await createOpfsSpool('rec_idem', 'video/mp4', { storageApi: storage });
+  await spool.append(new Uint8Array([9]));
+  await Promise.all([spool.dispose(), spool.dispose()]);
+  await spool.dispose();
+  assert.equal(removed.length, 1);
+  const memorySpool = await createOpfsSpool('mem_dispose', 'video/mp4', { storageApi: {} });
+  await memorySpool.append(new Uint8Array([1]));
+  await memorySpool.dispose();
+  await memorySpool.dispose();
+});

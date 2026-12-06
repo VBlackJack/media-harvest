@@ -248,7 +248,18 @@ export const LIMITS = Object.freeze({
   MAX_STICKER_PACK_ITEMS: 200,
   WHATSAPP_PACK_MAX_ITEMS: 30,
   WHATSAPP_TRAY_ICON_PX: 96,
-  WHATSAPP_TRAY_ICON_MAX_BYTES: 50 * 1024
+  WHATSAPP_TRAY_ICON_MAX_BYTES: 50 * 1024,
+  /** Leading bytes of a live raw spool kept in memory to sniff the container. */
+  LIVE_SPOOL_HEAD_SNIFF_BYTES: 16,
+  /** Smallest byte cap a live recording may be limited to (internal `maxBufferBytes` field). */
+  MIN_LIVE_BUFFER_CAP_BYTES: 1
+});
+
+/** Role tags added to live recording spool file names so each spool of a request is distinguishable. */
+export const LIVE_SPOOL_ROLES = Object.freeze({
+  VIDEO: 'v',
+  AUDIO: 'a',
+  OUTPUT: 'out'
 });
 
 /**
