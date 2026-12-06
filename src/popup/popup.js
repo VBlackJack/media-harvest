@@ -30,6 +30,7 @@ import {
   POPUP_VIEW_MODES,
   SORT_MODES,
   STORAGE_KEYS,
+  UNIT_CONVERSIONS,
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
@@ -1159,6 +1160,14 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Whether this browser can write straight to disk (File System Access save picker).
+   * @returns {boolean}
+   */
+  function canStreamToDisk() {
+    return Boolean(win) && typeof win.showSaveFilePicker === 'function';
+  }
+
+  /**
    * Launches the dedicated direct disk stream saver tab for streams over 512 MB.
    * @param {object} entry
    * @param {string} selectedPlaylistUrl
@@ -1166,6 +1175,11 @@ export function createPopupController(deps = {}) {
    */
   async function triggerOpenStreamSaver(entry, selectedPlaylistUrl, selectedAudioUrl) {
     if (!entry || !entry.item) {
+      return;
+    }
+    if (!canStreamToDisk()) {
+      const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
+      setStatusBanner(translateFn('popup_error_stream_saver_unsupported', [maxMb]), true);
       return;
     }
     try {
@@ -1291,6 +1305,7 @@ export function createPopupController(deps = {}) {
     hlsMetaByUrl: state.hlsMetaByUrl,
     getSettings: () => state.settings,
     isCompanionAvailable: () => state.companionAvailable,
+    canStreamToDisk: () => canStreamToDisk(),
     onCompanionDownload: (entry, targetUrl) => triggerCompanionDownload(entry, targetUrl),
     onExtractAudio: triggerAudioExtraction,
     onSaveLargeStream: triggerOpenStreamSaver,

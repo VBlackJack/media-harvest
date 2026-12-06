@@ -531,6 +531,16 @@
     "message": "Le navigateur a refusé ou interrompu le téléchargement.",
     "description": "Erreur lorsque chrome.downloads échoue."
   },
+  "popup_error_stream_saver_unsupported": {
+    "message": "L'écriture directe sur disque n'est pas disponible dans ce navigateur. Utilisez un téléchargement classique (jusqu'à $LIMIT_MB$ Mo) ou le compagnon.",
+    "description": "Erreur affichée lorsque l'enregistrement direct sur disque est demandé dans un navigateur sans sélecteur de fichier (Firefox, Brave).",
+    "placeholders": {
+      "limit_mb": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
   "popup_error_inspect_failed": {
     "message": "Impossible de charger les qualités ($REASON$).",
     "description": "Erreur affichée à côté du bouton Réessayer après échec d'inspection.",

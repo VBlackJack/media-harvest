@@ -23,7 +23,8 @@ import {
   MESSAGE_TYPES,
   POPUP_VIEW_MODES,
   SORT_MODES,
-  STORAGE_KEYS
+  STORAGE_KEYS,
+  UNIT_CONVERSIONS
 } from '../src/config/constants.js';
 import { createLightboxController } from '../src/popup/lightbox_controller.js';
 import { createPopupController } from '../src/popup/popup.js';
@@ -1110,7 +1111,7 @@ test('popup controller manages Tab Capture REC toggle/recovery and Lightbox Pro 
 
   const controller = createPopupController({
     documentRef: doc,
-    windowRef: { addEventListener: () => {} },
+    windowRef: { addEventListener: () => {}, showSaveFilePicker: () => {} },
     chromeApi,
     loadSettingsFn: async () => DEFAULT_SETTINGS,
     translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
@@ -1782,4 +1783,73 @@ test('every element id looked up by popup.js exists in popup.html', async () => 
   const missing = lookedUp.filter((id) => !htmlIds.has(id) && !optionalIds.has(id));
   assert.deepEqual(missing, []);
   assert.ok(lookedUp.includes('lightboxStatus'));
+});
+
+test('popup controller hides save-large and refuses OPEN_STREAM_SAVER without showSaveFilePicker', async () => {
+  const doc = createFakePopupDocument();
+  const sentMessages = [];
+  const items = [
+    {
+      url: 'https://cdn.example.com/huge.m3u8',
+      type: 'stream',
+      ext: 'm3u8',
+      isStream: true,
+      streamKind: 'hls',
+      source: 'network',
+      suggestedFilename: 'movie.mp4'
+    }
+  ];
+  const chromeApi = {
+    tabs: { query: async () => [{ id: 22, url: 'https://example.com/stream', title: 'Stream' }] },
+    runtime: {
+      onMessage: { addListener: () => {} },
+      sendMessage: async (msg) => {
+        sentMessages.push(msg);
+        if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+          return { ok: true, items, hasBlobVideo: false };
+        }
+        if (msg.type === MESSAGE_TYPES.GET_ACTIVE_BUILDS) {
+          return { ok: true, builds: [] };
+        }
+        if (msg.type === MESSAGE_TYPES.INSPECT_HLS) {
+          return {
+            ok: true,
+            encrypted: false,
+            isDynamic: false,
+            variants: [
+              { url: 'https://cdn.example.com/huge_4k.m3u8', height: 2160, estimatedBytes: 700 * 1024 * 1024 }
+            ]
+          };
+        }
+        return { ok: true };
+      }
+    },
+    storage: {
+      local: { get: async () => ({}), set: async () => {} },
+      sync: { get: async () => ({}) }
+    }
+  };
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi,
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    writeClipboardFn: async () => {}
+  });
+  await controller.init();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const entry = controller.state.cardsByUrl.get(items[0].url);
+  assert.ok(entry.saveLargeBtn);
+  assert.equal(entry.saveLargeBtn.classList.contains('hidden'), true);
+  await entry.saveLargeBtn.dispatchEvent({ type: 'click' });
+  assert.equal(sentMessages.some((m) => m.type === MESSAGE_TYPES.OPEN_STREAM_SAVER), false);
+  const expectedLimitMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
+  assert.equal(
+    controller.els.statusBanner.textContent,
+    `popup_error_stream_saver_unsupported:${expectedLimitMb}`
+  );
+  assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true);
 });
