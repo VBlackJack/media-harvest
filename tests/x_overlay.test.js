@@ -24,7 +24,15 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const OVERLAY_COMMON_CODE = fs.readFileSync(path.join(ROOT, 'src/content/overlay_common.js'), 'utf8');
 const OVERLAY_CODE = fs.readFileSync(path.join(ROOT, 'src/content/x_overlay.js'), 'utf8');
 
-function createDomHarness({ initialEnableXOverlay = true } = {}) {
+const DEFAULT_VIDEO_CONFIG = Object.freeze({
+  poster: 'https://pbs.twimg.com/ext_tw_video_thumb/2121651904099078267/pu/img/a.jpg',
+  src: 'https://video.twimg.com/clip.mp4',
+  sourceSrc: '',
+  currentSrc: ''
+});
+
+function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {}) {
+  const videoCfg = { ...DEFAULT_VIDEO_CONFIG, ...videoConfig };
   class FakeElement {
     constructor(tagName) {
       this.tagName = tagName.toUpperCase();
@@ -102,8 +110,8 @@ function createDomHarness({ initialEnableXOverlay = true } = {}) {
       this.listeners.get(type).push(fn);
     }
 
-    async trigger(type) {
-      const event = { preventDefault() {}, stopPropagation() {} };
+    async trigger(type, { isTrusted = true } = {}) {
+      const event = { isTrusted, preventDefault() {}, stopPropagation() {} };
       for (const fn of this.listeners.get(type) || []) {
         await fn(event);
       }
@@ -173,8 +181,22 @@ function createDomHarness({ initialEnableXOverlay = true } = {}) {
   const statusLink = new FakeElement('a');
   statusLink.setAttribute('href', 'https://x.com/PunchingCat/status/2121651904099078267');
   const video = new FakeElement('video');
-  video.setAttribute('poster', 'https://pbs.twimg.com/ext_tw_video_thumb/2121651904099078267/pu/img/a.jpg');
-  video.src = 'https://video.twimg.com/clip.mp4';
+  if (videoCfg.poster) {
+    video.setAttribute('poster', videoCfg.poster);
+  }
+  if (videoCfg.src) {
+    video.setAttribute('src', videoCfg.src);
+    video.src = videoCfg.src;
+  }
+  video.currentSrc = videoCfg.currentSrc;
+  video.querySelector = (selector) => {
+    if (selector === 'source[src]' && videoCfg.sourceSrc) {
+      const source = new FakeElement('source');
+      source.setAttribute('src', videoCfg.sourceSrc);
+      return source;
+    }
+    return null;
+  };
   const actionBar = new FakeElement('div');
   actionBar.setAttribute('role', 'group');
 
@@ -362,4 +384,57 @@ test('x_overlay quick quality/audio menu forwards qualityPreference and audioOnl
     'sync'
   );
   assert.equal(harness.body.querySelectorAll('.mh-x-quality-wrap').length, 0);
+});
+
+test('x_overlay ignores untrusted clicks and keeps request ids and raw error codes off the page', async () => {
+  const harness = createDomHarness({ initialEnableXOverlay: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+  const toggle = harness.body.querySelectorAll('.mh-x-quality-toggle')[0];
+  const wrap = harness.body.querySelectorAll('.mh-x-quality-wrap')[0];
+  const options = harness.body.querySelectorAll('.mh-x-quality-option');
+
+  await btn.trigger('click', { isTrusted: false });
+  await toggle.trigger('click', { isTrusted: false });
+  assert.equal(wrap.classList.contains('mh-is-open'), false);
+  for (const option of options) {
+    await option.trigger('click', { isTrusted: false });
+  }
+  assert.equal(harness.sentMessages.length, 0);
+
+  let attrsDuringRequest = null;
+  harness.setResponder(async () => {
+    attrsDuringRequest = [...btn.attributes.keys()];
+    return { ok: false, error: 'SOME_INTERNAL_CODE' };
+  });
+  await btn.trigger('click');
+  assert.equal(attrsDuringRequest.some((k) => k.includes('request-id')), false);
+  assert.equal(btn.title, 'x_btn_error');
+});
+
+test('x_overlay extracts alphanumeric tweet_video ids from the poster, the <source> fallback and blob URLs', async () => {
+  const gifPoster = createDomHarness({
+    videoConfig: { poster: 'https://pbs.twimg.com/tweet_video_thumb/Ab-C_123xyz.jpg', src: '' }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await gifPoster.body.querySelectorAll('.mh-x-download-btn')[0].trigger('click');
+  assert.equal(gifPoster.sentMessages[0].payload.mediaId, 'Ab-C_123xyz');
+
+  const sourceFallback = createDomHarness({
+    videoConfig: { poster: '', src: '', sourceSrc: 'https://video.twimg.com/tweet_video/Zk9_Q-1.mp4' }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await sourceFallback.body.querySelectorAll('.mh-x-download-btn')[0].trigger('click');
+  assert.equal(sourceFallback.sentMessages[0].payload.mediaId, 'Zk9_Q-1');
+  assert.equal(sourceFallback.sentMessages[0].payload.directSrc, 'https://video.twimg.com/tweet_video/Zk9_Q-1.mp4');
+
+  const blobOnly = createDomHarness({
+    videoConfig: { poster: '', src: '', currentSrc: 'blob:https://x.com/abc-123' }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await blobOnly.body.querySelectorAll('.mh-x-download-btn')[0].trigger('click');
+  assert.equal(blobOnly.sentMessages[0].payload.blobUrl, 'blob:https://x.com/abc-123');
+  assert.equal(blobOnly.sentMessages[0].payload.directSrc, '');
+  assert.equal(blobOnly.sentMessages[0].payload.mediaId, '');
 });

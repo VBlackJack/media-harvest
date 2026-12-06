@@ -30,7 +30,8 @@ function createSiteHarness({
   enableGenericVideoOverlay = true,
   rectWidth = 640,
   rectHeight = 360,
-  videoSrc = 'https://cdn.example.com/video.mp4'
+  videoSrc = 'https://cdn.example.com/video.mp4',
+  imageCount = 0
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -122,7 +123,16 @@ function createSiteHarness({
       return { width: rectWidth, height: rectHeight };
     }
 
-    closest() {
+    closest(selector) {
+      if (this.strictClosest) {
+        // Image targets: only tag selectors match real ancestors (e.g. a surrounding <main>)
+        for (let node = this.parentElement; node; node = node.parentElement) {
+          if (node.tagName.toLowerCase() === selector) {
+            return node;
+          }
+        }
+        return null;
+      }
       return this.parentElement;
     }
 
@@ -138,7 +148,24 @@ function createSiteHarness({
   playerHost.titleNode = Object.assign(new FakeElement('h1'), { textContent: 'Demo Social Video' });
   const video = new FakeElement('video');
   video.currentSrc = videoSrc;
-  playerHost.appendChild(video);
+  const mainEl = new FakeElement('main');
+  const images = [];
+  const imageHosts = [];
+  if (imageCount > 0) {
+    for (let i = 0; i < imageCount; i += 1) {
+      const imgHost = new FakeElement('div');
+      const img = new FakeElement('img');
+      img.strictClosest = true;
+      img.setAttribute('src', `https://media.giphy.com/media/id${i}/giphy.gif`);
+      img.src = `https://media.giphy.com/media/id${i}/giphy.gif`;
+      imgHost.appendChild(img);
+      mainEl.appendChild(imgHost);
+      images.push(img);
+      imageHosts.push(imgHost);
+    }
+  } else {
+    playerHost.appendChild(video);
+  }
 
   const storageListeners = [];
   const runtimeListeners = [];
@@ -152,7 +179,10 @@ function createSiteHarness({
     createElementNS: (_ns, tag) => new FakeElement(tag),
     querySelectorAll: (sel) => {
       if (sel === 'video') {
-        return [video];
+        return imageCount > 0 ? [] : [video];
+      }
+      if (imageCount > 0 && sel.startsWith('img[')) {
+        return sel.includes('giphy.com/media/') ? images : [];
       }
       if (sel === '.mh-site-download-btn') {
         return playerHost.children.filter((c) => c.classList.contains('mh-site-download-btn'));
@@ -166,7 +196,7 @@ function createSiteHarness({
       return [];
     }
   };
-  doc.body.appendChild(playerHost);
+  doc.body.appendChild(imageCount > 0 ? mainEl : playerHost);
 
   class FakeMutationObserver {
     observe() {}
@@ -217,6 +247,7 @@ function createSiteHarness({
 
   return {
     playerHost,
+    imageHosts,
     sentMessages,
     storageListeners,
     runtimeListeners,
@@ -232,7 +263,7 @@ test('site_overlay attaches button on supported host, sends DOWNLOAD_SITE_VIDEO,
   assert.equal(btns.length, 1);
 
   await btns[0].dispatchEvent({
-    type: 'click',
+    type: 'click', isTrusted: true,
     preventDefault: () => {},
     stopPropagation: () => {}
   });
@@ -270,7 +301,7 @@ test('site_overlay excludes x.com, supports generic HTML5 players with size thre
   const btns = genericActive.playerHost.children.filter((c) => c.classList.contains('mh-site-download-btn'));
   assert.equal(btns.length, 1);
   await btns[0].dispatchEvent({
-    type: 'click',
+    type: 'click', isTrusted: true,
     preventDefault: () => {},
     stopPropagation: () => {}
   });
@@ -288,27 +319,98 @@ test('site_overlay quick quality/audio menu sends lowest quality or audioOnly an
   const [toggle, menu] = wrap.children;
   assert.equal(menu.children.length, 6);
 
-  await toggle.dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await toggle.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(wrap.classList.contains('mh-is-open'), true);
 
-  await menu.children[1].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await menu.children[1].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(wrap.classList.contains('mh-is-open'), false);
   assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'lowest');
 
-  await menu.children[2].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await menu.children[2].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.audioOnly, true);
 
-  await menu.children[3].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await menu.children[3].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'gif');
 
-  await menu.children[4].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await menu.children[4].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'whatsapp_sticker');
 
-  await menu.children[5].dispatchEvent({ type: 'click', preventDefault: () => {}, stopPropagation: () => {} });
+  await menu.children[5].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'signal_sticker');
 
   for (const fn of harness.storageListeners) {
     fn({ user_settings: { newValue: { enableSocialOverlay: false } } }, 'sync');
   }
   assert.equal(harness.playerHost.children.some((c) => c.classList.contains('mh-site-quality-wrap')), false);
+});
+
+test('site_overlay ignores untrusted clicks on the main button, the menu toggle and every menu item', async () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com', enableSocialOverlay: true });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  const [toggle, menu] = wrap.children;
+  const forged = { type: 'click', isTrusted: false, preventDefault: () => {}, stopPropagation: () => {} };
+
+  await btn.dispatchEvent(forged);
+  await toggle.dispatchEvent(forged);
+  assert.equal(wrap.classList.contains('mh-is-open'), false);
+  for (const item of menu.children) {
+    await item.dispatchEvent(forged);
+  }
+  assert.equal(harness.sentMessages.length, 0);
+  assert.equal(btn.hasAttribute('data-mh-site-request-id'), false);
+});
+
+test('site_overlay keeps request ids and raw error codes out of page-visible attributes', async () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com', enableSocialOverlay: true });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  let attrsDuringRequest = null;
+  harness.setResponder(async () => {
+    attrsDuringRequest = [...btn.attributes.keys()];
+    return { ok: false, error: 'SOME_INTERNAL_CODE' };
+  });
+  await btn.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+  assert.ok(attrsDuringRequest);
+  assert.equal(attrsDuringRequest.some((k) => k.includes('request-id')), false);
+  assert.equal(btn.title.includes('SOME_INTERNAL_CODE'), false);
+  assert.equal(btn.title, 'x_btn_error');
+});
+
+test('site_overlay gives Giphy GIF images their own label and the 4-entry original/preset menu', async () => {
+  const harness = createSiteHarness({ hostname: 'giphy.com', imageCount: 1 });
+  const imgHost = harness.imageHosts[0];
+  const btn = imgHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  assert.ok(btn);
+  assert.equal(btn.children[1].textContent, 'overlay_gif_btn_download');
+  assert.equal(btn.title, 'overlay_gif_btn_aria');
+  // No fixed aria-label: it would mask the changing visible state (Downloading, progress, Done, error)
+  assert.ok(!btn.getAttribute('aria-label'));
+  const wrap = imgHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  const [toggle, menu] = wrap.children;
+  assert.equal(toggle.getAttribute('aria-label'), 'overlay_gif_menu_aria');
+  assert.deepEqual(menu.children.map((c) => c.textContent), [
+    'overlay_gif_original',
+    'overlay_preset_gif',
+    'overlay_preset_whatsapp',
+    'overlay_preset_signal'
+  ]);
+
+  await btn.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+  const payload = harness.sentMessages.at(-1).payload;
+  assert.equal(payload.isAnimatedImage, true);
+  assert.equal(payload.directVideoUrl, 'https://media.giphy.com/media/id0/giphy.gif');
+  assert.equal(payload.audioOnly, undefined);
+  assert.equal(payload.qualityPreference, undefined);
+  assert.equal(payload.animatedPreset, undefined);
+
+  await menu.children[3].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+  assert.equal(harness.sentMessages.at(-1).payload.animatedPreset, 'signal_sticker');
+});
+
+test('site_overlay attaches one overlay per GIF even when several share a <main> element', () => {
+  const harness = createSiteHarness({ hostname: 'giphy.com', imageCount: 2 });
+  assert.equal(harness.imageHosts.length, 2);
+  for (const imgHost of harness.imageHosts) {
+    assert.equal(imgHost.children.filter((c) => c.classList.contains('mh-site-download-btn')).length, 1);
+  }
 });

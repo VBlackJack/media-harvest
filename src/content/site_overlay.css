@@ -38,7 +38,6 @@
   cursor: pointer;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(4px);
-  opacity: 0.88;
   transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
@@ -86,8 +85,12 @@
 }
 
 :fullscreen .mh-site-overlay-host:hover .mh-site-download-btn,
-:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-download-btn {
-  opacity: 0.88;
+:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-download-btn,
+:fullscreen .mh-site-download-btn:focus-visible,
+:-webkit-full-screen .mh-site-download-btn:focus-visible,
+:fullscreen .mh-site-quality-wrap.mh-is-open,
+:-webkit-full-screen .mh-site-quality-wrap.mh-is-open {
+  opacity: 1;
   pointer-events: auto;
 }
 
@@ -96,7 +99,6 @@
   top: 10px;
   right: 10px;
   z-index: 2147483000;
-  opacity: 0.88;
   transition: opacity 0.15s ease;
 }
 
@@ -172,6 +174,6 @@
 
 :fullscreen .mh-site-overlay-host:hover .mh-site-quality-wrap,
 :-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap {
-  opacity: 0.88;
+  opacity: 1;
   pointer-events: auto;
 }

@@ -21,7 +21,6 @@
     ACTION_GROUP_SELECTOR: '[role="group"]',
     STATUS_LINK_SELECTOR: 'a[href*="/status/"]',
     BUTTON_ATTR: 'data-media-harvest-attached',
-    ACTIVE_REQ_ATTR: 'data-mh-request-id',
     BUTTON_CLASS: 'mh-x-download-btn',
     QUALITY_WRAP_CLASS: 'mh-x-quality-wrap',
     QUALITY_MENU_CLASS: 'mh-x-quality-menu',
@@ -156,6 +155,8 @@
   }
 
   const resetTimers = new WeakMap();
+  // Pending request ids live in script memory so the page cannot read or forge them
+  const pendingRequestIds = new WeakMap();
   const activeButtonsByRequestId = new Map();
 
   /**
@@ -192,8 +193,7 @@
     const key = X_ERROR_KEY_MAP[errorCode] || 'x_btn_error';
     const label = msg(key);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
-    const tooltip = key === 'x_btn_error' && errorCode ? `${label}: ${errorCode}` : label;
-    return { label, isError, tooltip };
+    return { label, isError, tooltip: label };
   }
 
   let isEnabled = true;
@@ -224,7 +224,7 @@
       btn.append(createDownloadIcon(), labelEl);
 
       const triggerDownload = async (options = {}) => {
-        const activeReqId = btn.getAttribute(OVERLAY_CONFIG.ACTIVE_REQ_ATTR);
+        const activeReqId = pendingRequestIds.get(btn);
         if (activeReqId) {
           btn.disabled = true;
           try {
@@ -242,7 +242,7 @@
         }
 
         const requestId = `x_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        btn.setAttribute(OVERLAY_CONFIG.ACTIVE_REQ_ATTR, requestId);
+        pendingRequestIds.set(btn, requestId);
         activeButtonsByRequestId.set(requestId, { btn, labelEl });
         btn.disabled = true;
         btn.title = '';
@@ -278,13 +278,16 @@
           flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
         } finally {
           activeButtonsByRequestId.delete(requestId);
-          btn.removeAttribute(OVERLAY_CONFIG.ACTIVE_REQ_ATTR);
+          pendingRequestIds.delete(btn);
           btn.classList.remove('mh-is-cancelable');
           btn.disabled = false;
         }
       };
 
       btn.addEventListener('click', (event) => {
+        if (!event.isTrusted) {
+          return undefined;
+        }
         event.preventDefault();
         event.stopPropagation();
         return triggerDownload();
@@ -324,6 +327,9 @@
         }
         optionBtn.textContent = msg(preset.key);
         optionBtn.addEventListener('click', (event) => {
+          if (!event.isTrusted) {
+            return undefined;
+          }
           event.preventDefault();
           event.stopPropagation();
           qualityWrap.classList.remove('mh-is-open');
@@ -347,6 +353,9 @@
       } else {
         toggleBtn.setAttribute('aria-haspopup', 'menu');
         toggleBtn.addEventListener('click', (event) => {
+          if (!event.isTrusted) {
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           const isOpen = qualityWrap.classList.toggle('mh-is-open');

@@ -783,7 +783,9 @@ async function collectMediaForTab(tabId, tabUrl) {
     });
     return {
       ...item,
-      suggestedFilename: sanitizeFilename(templatedStem, item.ext)
+      suggestedFilename: sanitizeFilename(templatedStem, item.ext, {
+        allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
+      })
     };
   });
 
@@ -942,7 +944,9 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
   });
-  const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT);
+  const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
+    allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
+  });
 
   const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
     ? payload.animatedPreset
@@ -1357,7 +1361,7 @@ async function handleDownloadHlsSubtitle(payload) {
 /**
  * Resolves and downloads the best available video stream or capture for a site overlay click.
  * @param {number} tabId
- * @param {{ requestId?: string, siteId?: string, pageUrl?: string, title?: string, directVideoUrl?: string, blobUrl?: string }} payload
+ * @param {{ requestId?: string, siteId?: string, pageUrl?: string, title?: string, directVideoUrl?: string, blobUrl?: string, isAnimatedImage?: boolean }} payload
  * @param {string} [fallbackPageUrl='']
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
@@ -1405,7 +1409,8 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   const preferStreamOverDirect = Boolean(
     matchedDirectStream && (isLikelyVideoOnlyDirectUrl(exactDirect.url) || exactDirect.isStream)
   );
-  const chosen = (preferStreamOverDirect ? matchedDirectStream : null)
+  const chosen = (payload.isAnimatedImage ? exactDirect : null)
+    || (preferStreamOverDirect ? matchedDirectStream : null)
     || (exactDirect && !isLikelyVideoOnlyDirectUrl(exactDirect.url) ? exactDirect : null)
     || (preferMatchedMse ? matchedMse : null)
     || matchedDirectStream
@@ -1418,6 +1423,9 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
 
   if (!chosen) {
     throw new Error('PLAY_FIRST');
+  }
+  if (payload.audioOnly && (payload.isAnimatedImage || chosen.type === MEDIA_TYPES.IMAGE)) {
+    throw new Error('NO_AUDIO_TRACK');
   }
 
   const companionAudioUrl = chosen.isMse
@@ -1432,7 +1440,9 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
   });
-  const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT);
+  const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
+    allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
+  });
 
   const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
     ? payload.animatedPreset

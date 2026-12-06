@@ -173,6 +173,9 @@
     };
 
     toggleBtn.addEventListener('click', (event) => {
+      if (!event.isTrusted) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       const willOpen = !qualityWrap.classList.contains(openClass);

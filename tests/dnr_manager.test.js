@@ -145,3 +145,105 @@ test('dnr_manager persists saver tab rules and prunes orphaned session rules', a
     globalThis.chrome = originalChrome;
   }
 });
+
+test('addTemporaryRefererRule scopes extension-initiator rules to request domains with rising priority', async () => {
+  const originalChrome = globalThis.chrome;
+  const addedRules = [];
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  try {
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4', 'https://pageA.test/watch', { extensionInitiatorOnly: true });
+    await addTemporaryRefererRule('https://cdn.example.com/b.mp4', 'https://pageB.test/watch', { extensionInitiatorOnly: true });
+    assert.deepEqual(
+      [...addedRules[0].condition.requestDomains].sort(),
+      ['cdn.example.com', 'example.com', 'pagea.test']
+    );
+    assert.equal(addedRules[0].condition.requestDomains.includes('pageb.test'), false);
+    assert.ok(addedRules[1].priority > addedRules[0].priority);
+
+    // Two-label host: no parent domain; IPv4 host: no parent domain
+    await addTemporaryRefererRule('https://example.org/a.mp4', 'https://example.org/p', { extensionInitiatorOnly: true });
+    assert.deepEqual(addedRules[2].condition.requestDomains, ['example.org']);
+    await addTemporaryRefererRule('http://10.1.2.3/a.mp4', 'https://example.org/p', { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[3].condition.requestDomains].sort(), ['10.1.2.3', 'example.org']);
+
+    // IPv6 literals are never passed to requestDomains
+    await addTemporaryRefererRule('http://[::1]:8080/a.mp4', 'https://example.org/p', { extensionInitiatorOnly: true });
+    assert.deepEqual(addedRules[4].condition.requestDomains, ['example.org']);
+    await addTemporaryRefererRule('http://[::1]/a.mp4', 'http://[::1]/p', { extensionInitiatorOnly: true });
+    assert.equal(addedRules[5].condition.requestDomains, undefined);
+    assert.equal(addedRules[5].condition.urlFilter, 'http://[::1]/a.mp4');
+
+    // Tab-scoped rules (Stream Saver) keep the tabIds scope and get no requestDomains
+    await addTemporaryRefererRule('https://cdn.example.com/c.mp4', 'https://example.org/p', {
+      extensionInitiatorOnly: true,
+      tabIds: [7]
+    });
+    assert.deepEqual(addedRules[6].condition.tabIds, [7]);
+    assert.equal(addedRules[6].condition.requestDomains, undefined);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule never scopes requestDomains to a shared hosting suffix or ccSLD', async () => {
+  const originalChrome = globalThis.chrome;
+  const addedRules = [];
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  try {
+    const referer = 'https://page.test/watch';
+    await addTemporaryRefererRule('https://d123.cloudfront.net/a.mp4', referer, { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[0].condition.requestDomains].sort(), ['d123.cloudfront.net', 'page.test']);
+    await addTemporaryRefererRule('https://news.bbc.co.uk/a.mp4', referer, { extensionInitiatorOnly: true });
+    // The registrable parent bbc.co.uk is kept; only the public suffix co.uk is excluded (see bbc.co.uk below)
+    assert.deepEqual([...addedRules[1].condition.requestDomains].sort(), ['bbc.co.uk', 'news.bbc.co.uk', 'page.test']);
+    await addTemporaryRefererRule('https://bucket.s3.amazonaws.com/a.mp4', referer, { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[2].condition.requestDomains].sort(), ['bucket.s3.amazonaws.com', 'page.test']);
+    await addTemporaryRefererRule('https://a.b.cloudfront.net/a.mp4', referer, { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[3].condition.requestDomains].sort(), ['a.b.cloudfront.net', 'page.test']);
+    await addTemporaryRefererRule('https://bbc.co.uk/a.mp4', referer, { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[4].condition.requestDomains].sort(), ['bbc.co.uk', 'page.test']);
+    // A regular registrable parent is still kept
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4', referer, { extensionInitiatorOnly: true });
+    assert.deepEqual([...addedRules[5].condition.requestDomains].sort(), ['cdn.example.com', 'example.com', 'page.test']);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule re-seeds the priority counter above surviving session rules after a restart', async () => {
+  const originalChrome = globalThis.chrome;
+  const addedRules = [];
+  const survivingPriority = 50;
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      getSessionRules: async () => [{ id: 9005, priority: survivingPriority }],
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  try {
+    // A fresh module instance simulates a service-worker restart (counters back to zero)
+    const fresh = await import(`../src/background/dnr_manager.js?restart=${Date.now()}`);
+    await fresh.addTemporaryRefererRule('https://example.org/a.mp4', 'https://page.test/p');
+    assert.ok(addedRules[0].priority > survivingPriority);
+    assert.ok(addedRules[0].id > 9005);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
