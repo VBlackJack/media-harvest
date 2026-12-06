@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { DEFAULT_FILENAMES, QUALITY_PREFERENCES } from '../config/constants.js';
+import { ANIMATED_FIT_MODES, DEFAULT_FILENAMES, QUALITY_PREFERENCES } from '../config/constants.js';
 import { parseDashManifest } from './dash_parser.js';
 import { isDashDescriptor, looksLikeDashXml } from './fetch_utils.js';
 import { parseHlsPlaylist, selectBestVariant } from './hls_parser.js';
@@ -35,9 +35,11 @@ export function isBlockedPlaylistEncryption(parsed) {
  * @param {Array<object>} variants
  * @param {string} preferredVariantUrl
  * @param {string} qualityPreference
+ * @param {{ targetPx?: number, fitMode?: string } | null} [target=null] Optional size target: picks the smallest
+ *   variant whose short side (cover) or long side (contain) reaches targetPx. Unknown dimensions fall back to BEST.
  * @returns {object | null}
  */
-export function pickStreamVariant(variants, preferredVariantUrl, qualityPreference) {
+export function pickStreamVariant(variants, preferredVariantUrl, qualityPreference, target = null) {
   if (!Array.isArray(variants) || variants.length === 0) {
     return null;
   }
@@ -49,6 +51,21 @@ export function pickStreamVariant(variants, preferredVariantUrl, qualityPreferen
   }
   if (qualityPreference === QUALITY_PREFERENCES.LOWEST) {
     return [...variants].sort((a, b) => (a.bandwidth || 0) - (b.bandwidth || 0))[0];
+  }
+  const targetPx = target ? Number(target.targetPx) : 0;
+  if (targetPx > 0 && qualityPreference !== QUALITY_PREFERENCES.LOWEST) {
+    const isCover = target.fitMode === ANIMATED_FIT_MODES.COVER;
+    const measured = variants
+      .filter((v) => v && v.width > 0 && v.height > 0)
+      .map((v) => ({
+        variant: v,
+        sidePx: isCover ? Math.min(v.width, v.height) : Math.max(v.width, v.height)
+      }));
+    const sufficient = measured.filter((m) => m.sidePx >= targetPx);
+    if (sufficient.length > 0) {
+      sufficient.sort((a, b) => (a.sidePx - b.sidePx) || ((a.variant.bandwidth || 0) - (b.variant.bandwidth || 0)));
+      return sufficient[0].variant;
+    }
   }
   return selectBestVariant(variants);
 }
@@ -117,6 +134,8 @@ export function resolveHlsMasterAudioTrack(audioTracks, chosenVariant, preferred
  * @param {(url: string) => Promise<string>} params.fetchText
  * @param {boolean} [params.allowLiveHls=false]
  * @param {boolean} [params.allowLiveDash=false]
+ * @param {{ targetPx?: number, fitMode?: string } | null} [params.variantTarget=null] Optional size target for variant selection
+ * @param {boolean} [params.skipAudio=false] Skips resolving separate audio playlists/tracks
  * @param {string} [params.encryptedErrorCode='ENCRYPTED_STREAM']
  * @param {string} [params.emptyErrorCode='EMPTY_PLAYLIST']
  * @returns {Promise<{
@@ -137,6 +156,8 @@ export async function resolveStreamPlan({
   fetchText,
   allowLiveHls = false,
   allowLiveDash = false,
+  variantTarget = null,
+  skipAudio = false,
   encryptedErrorCode = 'ENCRYPTED_STREAM',
   emptyErrorCode = 'EMPTY_PLAYLIST'
 }) {
@@ -151,12 +172,12 @@ export async function resolveStreamPlan({
     if (dashParsed.isDynamic && !allowLiveDash) {
       throw new Error('LIVE_STREAM');
     }
-    const chosenVariant = pickStreamVariant(dashParsed.variants, preferredVariantUrl, qualityPreference);
+    const chosenVariant = pickStreamVariant(dashParsed.variants, preferredVariantUrl, qualityPreference, variantTarget);
     if (!chosenVariant || !Array.isArray(chosenVariant.segments) || chosenVariant.segments.length === 0) {
       throw new Error(emptyErrorCode);
     }
     const isWebm = chosenVariant.mimeType === 'video/webm';
-    const chosenAudio = resolveDashAudioTrack(dashParsed.audioTracks, isWebm, preferredAudioUrl);
+    const chosenAudio = skipAudio ? null : resolveDashAudioTrack(dashParsed.audioTracks, isWebm, preferredAudioUrl);
     return {
       format: 'dash',
       mediaPlaylist: {
@@ -190,7 +211,7 @@ export async function resolveStreamPlan({
   if (!rootParsed.isMaster) {
     let siblingAudioParsed = null;
     let siblingAudioUrl = '';
-    if (isHttpUrl(preferredAudioUrl) && preferredAudioUrl !== masterOrMediaUrl) {
+    if (!skipAudio && isHttpUrl(preferredAudioUrl) && preferredAudioUrl !== masterOrMediaUrl) {
       try {
         const audioText = await fetchText(preferredAudioUrl);
         const candidate = parseHlsPlaylist(audioText, preferredAudioUrl);
@@ -211,7 +232,7 @@ export async function resolveStreamPlan({
     };
   }
 
-  const chosenVariant = pickStreamVariant(rootParsed.variants, preferredVariantUrl, qualityPreference);
+  const chosenVariant = pickStreamVariant(rootParsed.variants, preferredVariantUrl, qualityPreference, variantTarget);
   if (!chosenVariant) {
     throw new Error(emptyErrorCode);
   }
@@ -227,7 +248,9 @@ export async function resolveStreamPlan({
 
   let audioParsed = null;
   let audioPlaylistUrl = '';
-  const matchingAudio = resolveHlsMasterAudioTrack(rootParsed.audioTracks, chosenVariant, preferredAudioUrl);
+  const matchingAudio = skipAudio
+    ? null
+    : resolveHlsMasterAudioTrack(rootParsed.audioTracks, chosenVariant, preferredAudioUrl);
   if (matchingAudio && matchingAudio.url && matchingAudio.url !== chosenVariant.url) {
     const audioText = await fetchText(matchingAudio.url);
     const candidate = parseHlsPlaylist(audioText, matchingAudio.url);

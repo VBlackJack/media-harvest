@@ -176,6 +176,10 @@ export const LIMITS = Object.freeze({
   MAX_HLS_CONCURRENCY: 8,
   INSPECT_CONCURRENCY: 3,
   MAX_HLS_BUFFER_BYTES: 512 * 1024 * 1024,
+  MAX_TEXT_FETCH_BYTES: 32 * 1024 * 1024,
+  MAX_KEY_FETCH_BYTES: 4 * 1024,
+  MAX_RASTER_FETCH_BYTES: 64 * 1024 * 1024,
+  MAX_SVG_FETCH_BYTES: 8 * 1024 * 1024,
   DEFAULT_LARGE_STREAM_WARNING_MB: 250,
   LARGE_STREAM_WARNING_MIN_MB: 0,
   LARGE_STREAM_WARNING_MAX_MB: 512,
@@ -224,6 +228,31 @@ export const LIMITS = Object.freeze({
   WHATSAPP_TRAY_ICON_PX: 96,
   WHATSAPP_TRAY_ICON_MAX_BYTES: 50 * 1024
 });
+
+/**
+ * Multi-tenant hosting suffixes: a parent domain equal to, or under, one of these is never added to a
+ * DNR requestDomains scope, because it would cover unrelated tenants.
+ */
+export const DNR_SHARED_DOMAIN_SUFFIXES = Object.freeze([
+  'cloudfront.net',
+  'amazonaws.com',
+  's3.amazonaws.com',
+  'akamaized.net',
+  'akamaihd.net',
+  'azureedge.net',
+  'blob.core.windows.net',
+  'fastly.net',
+  'edgesuite.net',
+  'googleusercontent.com',
+  'appspot.com',
+  'github.io',
+  'herokuapp.com',
+  'b-cdn.net',
+  'cdn77.org'
+]);
+
+/** Two-label country-code second-level domains (co.uk, com.au, ...) that are public suffixes. */
+export const DNR_CCSLD_PATTERN = /^(co|com|net|org|gov|edu|ac|ne|or|go)\.[a-z]{2}$/;
 
 export const STORAGE_KEYS = Object.freeze({
   TAB_MEDIA_PREFIX: 'tab_media_',
@@ -510,6 +539,7 @@ export const HLS_SUBTITLE_CONSTANTS = Object.freeze({
 export const UNIT_CONVERSIONS = Object.freeze({
   BYTES_PER_KB: 1024,
   BYTES_PER_MB: 1024 * 1024,
+  BYTES_PER_GB: 1024 * 1024 * 1024,
   BITS_PER_KBPS: 1000,
   SECONDS_PER_MINUTE: 60
 });

@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import {
   looksLikeAdtsAudio,
   parseAdtsFrames,
+  buildSoundFmp4InitSegment,
   skipLeadingId3v2Tags,
   transmuxAdtsSegmentsToFmp4Parts
 } from '../src/shared/adts_transmuxer.js';
@@ -107,4 +108,46 @@ test('transmuxAdtsSegmentsToFmp4Parts builds valid soun initSegment and moof+mda
 
   assert.throws(() => transmuxAdtsSegmentsToFmp4Parts([]), /TRANSMUX_EMPTY/);
   assert.throws(() => transmuxAdtsSegmentsToFmp4Parts([new Uint8Array([1, 2, 3, 4])]), /TRANSMUX_EMPTY/);
+});
+
+function findBoxPayload(bytes, path) {
+  let region = bytes;
+  for (const type of path) {
+    const box = parseIsoBoxes(region).find((b) => b.type === type);
+    assert.ok(box, `missing box ${type}`);
+    region = region.subarray(box.start + 8, box.end);
+  }
+  return region;
+}
+
+test('buildSoundFmp4InitSegment writes ISO 14496-12 mvhd and tkhd rate, volume, matrix and next track id', () => {
+  const init = buildSoundFmp4InitSegment({
+    sampleRate: 44100,
+    defaultSampleDuration: 1024,
+    sampleEntryBox: new Uint8Array([0, 0, 0, 8, 0x6d, 0x70, 0x34, 0x61])
+  });
+
+  // Payload starts at the version/flags word, so body offsets below are shifted by 4 bytes.
+  const mvhd = findBoxPayload(init, ['moov', 'mvhd']);
+  const mv = new DataView(mvhd.buffer, mvhd.byteOffset, mvhd.byteLength);
+  assert.equal(mvhd[0], 0, 'version 0');
+  assert.equal(mv.getUint32(4 + 8, false), 44100, 'timescale');
+  assert.equal(mv.getUint32(4 + 16, false), 0x00010000, 'rate');
+  assert.equal(mv.getUint16(4 + 20, false), 0x0100, 'volume');
+  assert.equal(mv.getUint32(4 + 32, false), 0x00010000, 'matrix a');
+  assert.equal(mv.getUint32(4 + 48, false), 0x00010000, 'matrix d');
+  assert.equal(mv.getUint32(4 + 64, false), 0x40000000, 'matrix w');
+  assert.equal(mv.getUint32(4 + 92, false), 2, 'next_track_ID');
+  assert.equal(mvhd.byteLength, 4 + 96);
+
+  const trak = findBoxPayload(init, ['moov', 'trak']);
+  const tkhdBox = parseIsoBoxes(trak).find((b) => b.type === 'tkhd');
+  const tkhd = trak.subarray(tkhdBox.start + 8, tkhdBox.end);
+  const tk = new DataView(tkhd.buffer, tkhd.byteOffset, tkhd.byteLength);
+  assert.equal(tkhd.byteLength, 4 + 80);
+  assert.equal(tk.getUint32(4 + 8, false), 1, 'track_ID');
+  assert.equal(tk.getUint16(4 + 32, false), 0x0100, 'volume');
+  assert.equal(tk.getUint32(4 + 36, false), 0x00010000, 'matrix a');
+  assert.equal(tk.getUint32(4 + 52, false), 0x00010000, 'matrix d');
+  assert.equal(tk.getUint32(4 + 68, false), 0x40000000, 'matrix w');
 });

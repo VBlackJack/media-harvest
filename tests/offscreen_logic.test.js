@@ -16,7 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { MESSAGE_TYPES } from '../src/config/constants.js';
+import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
 import { buildIsoBox, countTracksInInit, hasAudioTrackInInit } from '../src/shared/fmp4_muxer.js';
 import { buildEbmlElement, countTracksInWebmInit } from '../src/shared/webm_muxer.js';
 
@@ -1643,4 +1643,394 @@ test('offscreen muxes dual-track WebM MSE streams, DASH WebM audio, HLS fMP4+ADT
   assert.equal(mixedMkvResp.ok, true);
   assert.equal(mixedMkvResp.outputExtension, 'mkv');
   assert.equal(countTracksInWebmInit(await createdBlobs.get(mixedMkvResp.blobUrl).arrayBuffer()), 2);
+});
+
+test('live DASH refresh falls back to pickStreamVariant when the representation id changes between polls', async () => {
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]);
+  const moov = buildIsoBox('moov', [new Uint8Array(12)]);
+  const vInit = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  vInit.set(ftyp, 0);
+  vInit.set(moov, ftyp.byteLength);
+  const seg1 = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
+  const seg2 = buildIsoBox('mdat', [new Uint8Array([4, 5, 6])]);
+
+  const makeMpd = (repId, segments) => `
+    <MPD type="dynamic"><Period><AdaptationSet mimeType="video/mp4">
+      <Representation id="${repId}" bandwidth="1500000" width="1280" height="720">
+        <SegmentList><Initialization sourceURL="init.mp4"/>
+          ${segments.map((s) => `<SegmentURL media="${s}"/>`).join('')}
+        </SegmentList>
+      </Representation></AdaptationSet></Period></MPD>`;
+
+  let polls = 0;
+  const prevSendMessage = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && msg.done >= 2) {
+      queueMicrotask(() => {
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+          requestId: 'live-dash-fallback'
+        });
+      });
+    }
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith('live.mpd')) {
+      polls += 1;
+      const body = polls === 1 ? makeMpd('rep_a', ['s1.m4s']) : makeMpd('rep_b', ['s1.m4s', 's2.m4s']);
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => body };
+    }
+    const data = target.endsWith('init.mp4') ? vInit : (target.endsWith('s1.m4s') ? seg1 : seg2);
+    return { ok: true, status: 200, headers: { get: () => String(data.byteLength) }, arrayBuffer: async () => data.slice().buffer };
+  };
+
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE,
+      requestId: 'live-dash-fallback',
+      playlistUrl: 'https://cdn.example.com/dash/live.mpd',
+      originalUrl: 'https://cdn.example.com/dash/live.mpd',
+      pollIntervalMs: 10
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.ok(polls >= 2);
+    assert.equal(resp.outputExtension, 'mp4');
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSendMessage;
+  }
+});
+
+test('OFFSCREEN_BUILD_SUBTITLE_BLOB forwards subtitleFormat so HLS WebVTT segments become SRT', async () => {
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key.endsWith('sub_srt.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => ['#EXTM3U', '#EXTINF:4.0,', 'cue1.vtt', '#EXT-X-ENDLIST'].join('\n')
+      };
+    }
+    const bytes = new TextEncoder().encode('WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nBonjour\n');
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.buffer
+    };
+  };
+
+  const resp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
+    requestId: 'sub-srt-forward',
+    subtitleUrl: 'https://cdn.example.com/hls/sub_srt.m3u8',
+    subtitleFormat: 'srt'
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(resp.outputExtension, 'srt');
+  const srtText = await createdBlobs.get(resp.blobUrl).text();
+  assert.ok(srtText.includes('00:00:01,000 --> 00:00:02,500'));
+  assert.ok(!srtText.includes('WEBVTT'));
+});
+
+test('failed HLS build stops the worker pool early and aborts in-flight fetches (BUILD_FINISHED)', async () => {
+  const segmentFetches = [];
+  let hangingSignal = null;
+  globalThis.fetch = async (url, init = {}) => {
+    const key = String(url);
+    if (key.endsWith('pool.m3u8')) {
+      const lines = ['#EXTM3U'];
+      for (let i = 0; i < 12; i += 1) {
+        lines.push('#EXTINF:2.0,', `seg${i}.ts`);
+      }
+      lines.push('#EXT-X-ENDLIST');
+      return { ok: true, status: 200, headers: new Headers(), text: async () => lines.join('\n') };
+    }
+    segmentFetches.push(key);
+    if (key.endsWith('seg0.ts')) {
+      hangingSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    }
+    return { ok: false, status: 404, headers: new Headers() };
+  };
+
+  const resp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId: 'pool-fail-fast',
+    playlistUrl: 'https://cdn.example.com/hls/pool.m3u8',
+    originalUrl: 'https://cdn.example.com/hls/pool.m3u8',
+    concurrency: 2
+  });
+  assert.equal(resp.ok, false);
+  assert.match(resp.error, /HTTP 404/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(segmentFetches.length <= 3, `pool kept pulling items: ${segmentFetches.length} fetches`);
+  assert.ok(hangingSignal && hangingSignal.aborted, 'in-flight fetch must be aborted when the build ends');
+});
+
+const LATE_SIBLING_FAILURE_TICKS = 40;
+const LATE_SIBLING_MAX_RELEASE_TICKS = 70;
+const LATE_SIBLING_MAX_FETCHES_AFTER_FAILURE = 1;
+// Measured over the sweep: with the pool's failed flag, a fetch starts after the failure for 25 of the 71 release
+// delays (the sibling was already between two items); without the flag the sibling keeps pulling for 38 of them.
+const LATE_SIBLING_MAX_DELAYS_WITH_LATE_FETCH = 30;
+
+test('failed HLS build never starts new segments even when a sibling worker finishes right after the failure', async () => {
+  // The abort of the build signal only happens once the failure has propagated, so a sibling worker that
+  // completes in the few microtasks between the failure and that abort must be stopped by the pool itself.
+  // The sibling's release delay is swept around the failure time so it lands inside that window whatever the
+  // exact number of async hops is.
+  let delaysWithLateFetch = 0;
+  for (let releaseTickDelay = 0; releaseTickDelay <= LATE_SIBLING_MAX_RELEASE_TICKS; releaseTickDelay += 1) {
+    const segmentFetches = [];
+    let releaseSeg0 = null;
+    let fetchesWhenFailureReturned = -1;
+    globalThis.fetch = async (url) => {
+      const key = String(url);
+      if (key.endsWith('late.m3u8')) {
+        const lines = ['#EXTM3U'];
+        for (let i = 0; i < 12; i += 1) {
+          lines.push('#EXTINF:2.0,', `seg${i}.ts`);
+        }
+        lines.push('#EXT-X-ENDLIST');
+        return { ok: true, status: 200, headers: new Headers(), text: async () => lines.join('\n') };
+      }
+      segmentFetches.push(key);
+      if (key.endsWith('seg0.ts')) {
+        // Ignores the abort signal: it completes only when seg1 triggers it, so the worker owning seg0
+        // becomes free to pull the next item while the pool is already failing.
+        return new Promise((resolve) => {
+          releaseSeg0 = () => resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-length': '4' }),
+            arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+          });
+        });
+      }
+      if (key.endsWith('seg1.ts')) {
+        const releaseAfterTicks = async () => {
+          for (let tick = 0; tick < releaseTickDelay; tick += 1) {
+            await Promise.resolve();
+          }
+          if (releaseSeg0) {
+            releaseSeg0();
+          }
+        };
+        releaseAfterTicks();
+        for (let tick = 0; tick < LATE_SIBLING_FAILURE_TICKS; tick += 1) {
+          await Promise.resolve();
+        }
+        fetchesWhenFailureReturned = segmentFetches.length;
+        return { ok: false, status: 404, headers: new Headers() };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '4' }),
+        arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+      };
+    };
+
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: `pool-fail-late-sibling-${releaseTickDelay}`,
+      playlistUrl: 'https://cdn.example.com/hls/late.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/late.m3u8',
+      concurrency: 2
+    });
+    assert.equal(resp.ok, false);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Items may legitimately start before the failure, and one sibling may start in the few microtasks
+    // between the failing response and the pool noticing it; the pool must never keep pulling afterwards.
+    assert.ok(fetchesWhenFailureReturned >= 0);
+    const lateFetches = segmentFetches.length - fetchesWhenFailureReturned;
+    assert.ok(
+      lateFetches <= LATE_SIBLING_MAX_FETCHES_AFTER_FAILURE,
+      `segments kept being fetched after the failure (release tick delay ${releaseTickDelay}): ${lateFetches} late fetches`
+    );
+    if (lateFetches > 0) {
+      delaysWithLateFetch += 1;
+    }
+  }
+  assert.ok(
+    delaysWithLateFetch <= LATE_SIBLING_MAX_DELAYS_WITH_LATE_FETCH,
+    `the pool kept pulling segments after the failure for ${delaysWithLateFetch} release delays`
+  );
+});
+
+test('offscreen caps AES key and manifest fetches even without a shared byte tracker', async () => {
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key.endsWith('keyed.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/hls/big.key"',
+          '#EXTINF:2.0,',
+          'seg.ts',
+          '#EXT-X-ENDLIST'
+        ].join('\n')
+      };
+    }
+    if (key.endsWith('big.key')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(LIMITS.MAX_KEY_FETCH_BYTES + 1) }),
+        arrayBuffer: async () => new ArrayBuffer(16)
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': '4' }),
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+    };
+  };
+  const keyResp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId: 'key-cap',
+    playlistUrl: 'https://cdn.example.com/hls/keyed.m3u8',
+    originalUrl: 'https://cdn.example.com/hls/keyed.m3u8'
+  });
+  assert.equal(keyResp.ok, false);
+  assert.equal(keyResp.error, 'STREAM_TOO_LARGE');
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(LIMITS.MAX_TEXT_FETCH_BYTES + 1) }),
+    arrayBuffer: async () => new ArrayBuffer(8)
+  });
+  const manifestResp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
+    requestId: 'manifest-cap',
+    subtitleUrl: 'https://cdn.example.com/subs/huge.m3u8'
+  });
+  assert.equal(manifestResp.ok, false);
+  assert.equal(manifestResp.error, 'STREAM_TOO_LARGE');
+});
+
+test('animated conversion of an HLS stream calls buildStreamBlob with the smallest sufficient variant, no audio, and only the TS window', async () => {
+  const prevDocument = globalThis.document;
+  const prevImage = globalThis.Image;
+  const seekTargets = [];
+
+  const makeCtx = (canvas) => ({
+    clearRect: () => {},
+    drawImage: () => {},
+    getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) })
+  });
+  globalThis.document = {
+    createElement: (tag) => {
+      if (tag === 'video') {
+        const listeners = {};
+        let currentTime = 0;
+        const video = {
+          duration: 100,
+          videoWidth: 854,
+          videoHeight: 480,
+          addEventListener: (name, fn) => { listeners[name] = fn; },
+          removeEventListener: (name) => { delete listeners[name]; },
+          removeAttribute: () => {},
+          pause: () => {},
+          load: () => {},
+          get currentTime() { return currentTime; },
+          set currentTime(value) {
+            currentTime = value;
+            seekTargets.push(value);
+            queueMicrotask(() => { if (listeners.seeked) { listeners.seeked(); } });
+          },
+          set src(_value) {
+            queueMicrotask(() => { if (listeners.loadeddata) { listeners.loadeddata(); } });
+          }
+        };
+        return video;
+      }
+      const canvas = { width: 0, height: 0 };
+      canvas.getContext = () => makeCtx(canvas);
+      canvas.toBlob = (cb, mime) => cb(new Blob([new Uint8Array([1])], { type: mime }));
+      return canvas;
+    }
+  };
+
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key.startsWith('blob:')) {
+      return { blob: async () => createdBlobs.get(key) };
+    }
+    fetched.push(key);
+    if (key.endsWith('master.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",LANGUAGE="en",DEFAULT=YES,URI="audio.m3u8"',
+          '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="aud"',
+          'v1080.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480,AUDIO="aud"',
+          'v480.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=426x240,AUDIO="aud"',
+          'v240.m3u8'
+        ].join('\n')
+      };
+    }
+    if (key.endsWith('v480.m3u8')) {
+      const lines = ['#EXTM3U'];
+      for (let i = 0; i < 10; i += 1) {
+        lines.push('#EXTINF:10.0,', `v480_seg${i}.ts`);
+      }
+      lines.push('#EXT-X-ENDLIST');
+      return { ok: true, status: 200, headers: new Headers(), text: async () => lines.join('\n') };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': '8' }),
+      arrayBuffer: async () => new Uint8Array(8).buffer
+    };
+  };
+
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+      requestId: 'anim-stream-1',
+      targetUrl: 'https://cdn.example.com/hls/master.m3u8',
+      isStream: true,
+      presetId: 'gif',
+      startSec: 40,
+      durationSec: 10
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'gif');
+
+    assert.ok(fetched.some((u) => u.endsWith('v480.m3u8')), 'smallest sufficient variant playlist fetched');
+    assert.ok(!fetched.some((u) => u.endsWith('v1080.m3u8')));
+    assert.ok(!fetched.some((u) => u.endsWith('audio.m3u8')), 'audio playlist skipped');
+    const segmentFetches = fetched.filter((u) => /v480_seg\d+\.ts$/.test(u)).sort();
+    assert.deepEqual(segmentFetches.map((u) => u.match(/seg(\d+)/)[1]), ['3', '4', '5']);
+    // Window [40, 50] starts 10 s into segment 3 (which begins at 30 s).
+    assert.equal(seekTargets[0], 10);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Image = prevImage;
+  }
 });

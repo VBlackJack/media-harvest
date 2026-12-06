@@ -187,3 +187,78 @@ test('mergeWebmVideoAndAudioParts trims misaligned leading clusters when alignAb
   }
   assert.equal(ts, 10000);
 });
+
+test('splitWebmInitAndClusters keeps a truncated Segment and rebuilds a truncated trailing Cluster', () => {
+  const videoFull = makeWebmStream({
+    trackType: 1,
+    clusters: [
+      makeCluster(0, [makeSimpleBlock(1, 0x01)]),
+      makeCluster(2000, [makeSimpleBlock(1, 0x02), makeSimpleBlock(1, 0x03), makeSimpleBlock(1, 0x04)])
+    ]
+  });
+  // Cut inside the last SimpleBlock: Segment and second Cluster now declare more bytes than exist.
+  const truncated = videoFull.subarray(0, videoFull.byteLength - 2);
+
+  const split = splitWebmInitAndClusters(truncated);
+  assert.equal(split.clusters.length, 2);
+
+  const lastCluster = split.clusters[1];
+  const [clusterEl] = parseEbmlElements(lastCluster);
+  assert.equal(clusterEl.end, lastCluster.byteLength, 'rebuilt cluster header matches its real size');
+  const children = parseEbmlElements(lastCluster, clusterEl.dataStart, clusterEl.end);
+  assert.equal(children.filter((c) => c.id === 0xa3).length, 2, 'only complete blocks survive');
+});
+
+test('splitWebmInitAndClusters drops a truncated Cluster that holds no complete media block', () => {
+  const videoFull = makeWebmStream({
+    trackType: 1,
+    clusters: [
+      makeCluster(0, [makeSimpleBlock(1, 0x01)]),
+      makeCluster(2000, [makeSimpleBlock(1, 0x02)])
+    ]
+  });
+  // Cut inside the only block of the second cluster.
+  const truncated = videoFull.subarray(0, videoFull.byteLength - 2);
+  const split = splitWebmInitAndClusters(truncated);
+  assert.equal(split.clusters.length, 1);
+});
+
+test('mergeWebmVideoAndAudioParts keeps audio when the video capture is truncated', () => {
+  const videoFull = makeWebmStream({
+    trackType: 1,
+    clusters: [
+      makeCluster(0, [makeSimpleBlock(1, 0xaa)]),
+      makeCluster(2000, [makeSimpleBlock(1, 0xab), makeSimpleBlock(1, 0xac)])
+    ]
+  });
+  const audioBuf = makeWebmStream({
+    trackType: 2,
+    clusters: [
+      makeCluster(0, [makeSimpleBlock(1, 0xba)]),
+      makeCluster(1000, [makeSimpleBlock(1, 0xbb)])
+    ]
+  });
+  const truncatedVideo = videoFull.subarray(0, videoFull.byteLength - 2);
+
+  const merged = Buffer.concat(mergeWebmVideoAndAudioParts([truncatedVideo], [audioBuf]));
+  assert.equal(countTracksInWebmInit(merged), 2);
+  const split = splitWebmInitAndClusters(merged);
+  // 2 video clusters (second one rebuilt) + 2 audio clusters; audio blocks are remapped to track 2.
+  assert.equal(split.clusters.length, 4);
+  const audioBlockTracks = [];
+  for (const cluster of split.clusters) {
+    const [el] = parseEbmlElements(cluster);
+    for (const child of parseEbmlElements(cluster, el.dataStart, el.end)) {
+      if (child.id === 0xa3 && child.data[4] >= 0xb0) {
+        audioBlockTracks.push(child.data[0]);
+      }
+    }
+  }
+  assert.deepEqual(audioBlockTracks, [0x82, 0x82]);
+});
+
+test('parseEbmlElements still rejects non-container elements that run past the buffer', () => {
+  const block = makeSimpleBlock(1, 0x01);
+  const cut = block.subarray(0, block.byteLength - 1);
+  assert.equal(parseEbmlElements(cut).length, 0);
+});

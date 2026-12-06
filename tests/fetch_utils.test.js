@@ -16,11 +16,13 @@
 
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { LIMITS } from '../src/config/constants.js';
 import {
   CANCEL_REASON,
   fetchWithManagedTimeout,
   isDashDescriptor,
-  looksLikeDashXml
+  looksLikeDashXml,
+  runWithConcurrency
 } from '../src/shared/fetch_utils.js';
 
 const origFetch = globalThis.fetch;
@@ -188,4 +190,126 @@ test('fetchWithManagedTimeout retries transient 503/network errors cleanly and d
     /HTTP 404/
   );
   assert.equal(permanentAttempts, 1);
+});
+
+function makeStreamingResponse(chunkSchedule, headers = {}, signal = null) {
+  let index = 0;
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers(headers),
+    body: {
+      getReader: () => ({
+        read: async () => {
+          if (index >= chunkSchedule.length) {
+            return { done: true, value: undefined };
+          }
+          const step = chunkSchedule[index];
+          index += 1;
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, step.delayMs);
+            if (signal) {
+              signal.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+              }, { once: true });
+            }
+          });
+          return { done: false, value: step.bytes };
+        },
+        cancel: async () => {}
+      })
+    }
+  };
+}
+
+test('fetchWithManagedTimeout treats the timeout as an idle timer that resets on every chunk', async () => {
+  // Total transfer (6 x 20 ms = 120 ms) far exceeds timeoutMs, but no single gap does.
+  const chunks = Array.from({ length: 6 }, () => ({ delayMs: 20, bytes: new Uint8Array([1, 2]) }));
+  globalThis.fetch = async (_url, { signal }) => makeStreamingResponse(chunks, {}, signal);
+  const buf = await fetchWithManagedTimeout('https://example.com/slow_body.bin', {
+    responseMode: 'buffer',
+    timeoutMs: 70
+  });
+  assert.equal(buf.byteLength, 12);
+
+  // A stalled body (single gap above timeoutMs) still times out.
+  globalThis.fetch = async (_url, { signal }) => makeStreamingResponse([
+    { delayMs: 5, bytes: new Uint8Array([1]) },
+    { delayMs: 200, bytes: new Uint8Array([2]) }
+  ], {}, signal);
+  await assert.rejects(
+    fetchWithManagedTimeout('https://example.com/stalled.bin', {
+      responseMode: 'buffer',
+      timeoutMs: 40
+    }),
+    /FETCH_TIMEOUT/
+  );
+});
+
+test('fetchWithManagedTimeout still times out while waiting for response headers', async () => {
+  globalThis.fetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+  });
+  await assert.rejects(
+    fetchWithManagedTimeout('https://example.com/no_headers.bin', {
+      responseMode: 'buffer',
+      byteTracker: { bytes: 0 },
+      timeoutMs: 20
+    }),
+    /FETCH_TIMEOUT/
+  );
+});
+
+test('fetchWithManagedTimeout enforces maxBytes without a byteTracker and caps text fetches by default', async () => {
+  globalThis.fetch = async () => makeStreamingResponse(
+    [{ delayMs: 0, bytes: new Uint8Array(100) }, { delayMs: 0, bytes: new Uint8Array(100) }]
+  );
+  await assert.rejects(
+    fetchWithManagedTimeout('https://example.com/big.bin', { responseMode: 'buffer', maxBytes: 150 }),
+    /STREAM_TOO_LARGE/
+  );
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': '10' }),
+    arrayBuffer: async () => new ArrayBuffer(10)
+  });
+  const small = await fetchWithManagedTimeout('https://example.com/small.bin', {
+    responseMode: 'buffer',
+    maxBytes: 10
+  });
+  assert.equal(small.byteLength, 10);
+
+  // Text mode defaults to LIMITS.MAX_TEXT_FETCH_BYTES, so an oversized declared length is rejected.
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(LIMITS.MAX_TEXT_FETCH_BYTES + 1) }),
+    arrayBuffer: async () => new ArrayBuffer(8)
+  });
+  await assert.rejects(
+    fetchWithManagedTimeout('https://example.com/huge.m3u8', { responseMode: 'text' }),
+    /STREAM_TOO_LARGE/
+  );
+});
+
+test('runWithConcurrency stops starting new items after the first worker failure', async () => {
+  const started = [];
+  const items = Array.from({ length: 10 }, (_v, i) => i);
+  await assert.rejects(
+    runWithConcurrency(items, 2, async (item) => {
+      started.push(item);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (item === 1) {
+        throw new Error('WORKER_FAILED');
+      }
+      return item;
+    }),
+    /WORKER_FAILED/
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(started.length < items.length, `expected pool to stop early, started ${started.length}`);
+  assert.ok(started.length <= 4);
 });

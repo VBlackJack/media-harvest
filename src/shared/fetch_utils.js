@@ -86,12 +86,18 @@ export async function runWithConcurrency(items, concurrency, worker) {
   const limit = Math.max(1, Math.min(concurrency || LIMITS.INSPECT_CONCURRENCY, items.length));
   const results = new Array(items.length);
   let nextIndex = 0;
+  let failed = false;
 
   const runWorker = async () => {
-    while (nextIndex < items.length) {
+    while (!failed && nextIndex < items.length) {
       const idx = nextIndex;
       nextIndex += 1;
-      results[idx] = await worker(items[idx], idx);
+      try {
+        results[idx] = await worker(items[idx], idx);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   };
 
@@ -105,11 +111,13 @@ export async function runWithConcurrency(items, concurrency, worker) {
  * @param {Response} response
  * @param {{ bytes: number } | undefined} byteTracker
  * @param {number} maxBytes
+ * @param {(() => void) | undefined} [touch] Called after every received chunk so the caller can reset an idle timer.
  * @returns {Promise<ArrayBuffer>}
  */
-async function readBoundedBuffer(response, byteTracker, maxBytes) {
+async function readBoundedBuffer(response, byteTracker, maxBytes, touch) {
   if (!byteTracker) {
-    return response.arrayBuffer();
+    // Always enforce maxBytes, even when the caller does not share a tracker.
+    return readBoundedBuffer(response, { bytes: 0 }, maxBytes, touch);
   }
 
   const rawLength = response.headers && typeof response.headers.get === 'function'
@@ -160,6 +168,9 @@ async function readBoundedBuffer(response, byteTracker, maxBytes) {
           continue;
         }
         actualBytes += value.byteLength;
+        if (typeof touch === 'function') {
+          touch();
+        }
         if (actualBytes > reservedBytes) {
           const extra = actualBytes - reservedBytes;
           if (byteTracker.bytes + extra > maxBytes) {
@@ -276,10 +287,18 @@ async function executeSingleFetchAttempt(url, options) {
   if (cancelSignal) {
     cancelSignal.addEventListener('abort', onCancel, { once: true });
   }
-  const timerId = setTimeout(() => {
-    abortedByTimeout = true;
-    controller.abort();
-  }, timeoutMs);
+  let timerId = null;
+  // Armed for the wait on response headers, then re-armed as an idle timer on every received chunk.
+  const armTimer = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    timerId = setTimeout(() => {
+      abortedByTimeout = true;
+      controller.abort();
+    }, timeoutMs);
+  };
+  armTimer();
 
   try {
     const fetchOpts = headers
@@ -289,10 +308,13 @@ async function executeSingleFetchAttempt(url, options) {
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
+    // Headers arrived: restart the clock so the body gets a fresh idle window.
+    // Without a stream reader (arrayBuffer fallback) this remains a total deadline.
+    armTimer();
 
     if (responseMode === 'text') {
       if (response.body || typeof response.arrayBuffer === 'function') {
-        const textBuf = await readBoundedBuffer(response, byteTracker, maxBytes);
+        const textBuf = await readBoundedBuffer(response, byteTracker, maxBytes, armTimer);
         return new TextDecoder('utf-8').decode(textBuf);
       }
       const text = await response.text();
@@ -302,7 +324,7 @@ async function executeSingleFetchAttempt(url, options) {
       return text;
     }
 
-    const buffer = await readBoundedBuffer(response, byteTracker, maxBytes);
+    const buffer = await readBoundedBuffer(response, byteTracker, maxBytes, armTimer);
     if (responseMode === 'bufferWithStatus') {
       return { status: response.status, buffer };
     }
@@ -316,7 +338,9 @@ async function executeSingleFetchAttempt(url, options) {
     }
     throw err;
   } finally {
-    clearTimeout(timerId);
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
     if (cancelSignal) {
       cancelSignal.removeEventListener('abort', onCancel);
     }
@@ -349,7 +373,9 @@ export async function fetchWithManagedTimeout(url, options = {}) {
     headers,
     cancelSignal = null,
     byteTracker,
-    maxBytes = LIMITS.MAX_HLS_BUFFER_BYTES,
+    maxBytes = (responseMode === 'text' && !byteTracker)
+      ? LIMITS.MAX_TEXT_FETCH_BYTES
+      : LIMITS.MAX_HLS_BUFFER_BYTES,
     retries = 0,
     retryDelayMs = LIMITS.SEGMENT_RETRY_DELAY_MS
   } = options;

@@ -98,6 +98,7 @@ import { buildZipBlobAsync, resolveZipEntryFilename } from '../shared/zip_builde
 
 const activeBlobUrls = new Set();
 const blobCleanupByUrl = new Map();
+const BUILD_FINISHED_REASON = 'BUILD_FINISHED';
 const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
@@ -201,7 +202,8 @@ function resolveCachedCryptoKey(keyUrl, keyCacheByUrl, cancelSignal) {
       ? decodeBase64DataUri(keyUrl)
       : await fetchWithManagedTimeout(keyUrl, {
         responseMode: 'buffer',
-        cancelSignal
+        cancelSignal,
+        maxBytes: LIMITS.MAX_KEY_FETCH_BYTES
       });
     return importAes128Key(rawKey);
   })().catch((err) => {
@@ -241,9 +243,10 @@ async function maybeDecryptSegment(buffer, req, keyCacheByUrl, cancelSignal) {
 async function mapWithConcurrency(items, concurrency, cancelSignal, worker) {
   const results = new Array(items.length);
   let nextIndex = 0;
+  let failed = false;
 
   const runWorker = async () => {
-    while (nextIndex < items.length) {
+    while (!failed && nextIndex < items.length) {
       if (cancelSignal && cancelSignal.aborted) {
         if (cancelSignal.reason === CANCEL_REASON) {
           throw new Error(CANCEL_REASON);
@@ -252,7 +255,12 @@ async function mapWithConcurrency(items, concurrency, cancelSignal, worker) {
       }
       const current = nextIndex;
       nextIndex += 1;
-      results[current] = await worker(items[current], current);
+      try {
+        results[current] = await worker(items[current], current);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   };
 
@@ -296,6 +304,8 @@ async function resolveStreamPlan(
     preferredAudioUrl,
     allowLiveHls: Boolean(options && options.allowLiveHls),
     allowLiveDash: Boolean(options && options.allowLiveDash),
+    variantTarget: (options && options.variantTarget) || null,
+    skipAudio: Boolean(options && options.skipAudio),
     fetchText: (url) => fetchWithManagedTimeout(url, {
       responseMode: 'text',
       cancelSignal,
@@ -729,6 +739,57 @@ function assembleMuxedAudioOnlyParts(mediaPlaylist, videoBuffers) {
 }
 
 /**
+ * Narrows an MPEG-TS media playlist to the segments overlapping a time window, plus a one-segment margin on each side.
+ * Returns the offset of the requested start inside the first kept segment so callers can seek correctly.
+ * Non-TS playlists (fMP4, progressive) and playlists without durations are returned unchanged.
+ * @param {object} playlist
+ * @param {number} startSec
+ * @param {number} windowSec
+ * @returns {{ playlist: object, startOffsetSec: number }}
+ */
+function narrowTsPlaylistToWindow(playlist, startSec, windowSec) {
+  const isTs = playlist
+    && playlist.outputExtension === DEFAULT_FILENAMES.HLS_TS_EXT
+    && !playlist.initSegmentUrl
+    && !playlist.isProgressive
+    && Array.isArray(playlist.segments);
+  if (!isTs || !(windowSec > 0)) {
+    return { playlist, startOffsetSec: Math.max(0, Number(startSec) || 0) };
+  }
+  const safeStart = Math.max(0, Number(startSec) || 0);
+  const windowEnd = safeStart + windowSec;
+  const starts = [];
+  let cursor = 0;
+  for (const seg of playlist.segments) {
+    starts.push(cursor);
+    cursor += Math.max(0, Number(seg.duration) || 0);
+  }
+  if (cursor <= 0) {
+    return { playlist, startOffsetSec: safeStart };
+  }
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < playlist.segments.length; i += 1) {
+    const segEnd = i + 1 < starts.length ? starts[i + 1] : cursor;
+    if (segEnd > safeStart && starts[i] < windowEnd) {
+      if (first < 0) {
+        first = i;
+      }
+      last = i;
+    }
+  }
+  if (first < 0) {
+    return { playlist, startOffsetSec: safeStart };
+  }
+  const from = Math.max(0, first - 1);
+  const to = Math.min(playlist.segments.length - 1, last + 1);
+  return {
+    playlist: { ...playlist, segments: playlist.segments.slice(from, to + 1) },
+    startOffsetSec: Math.max(0, safeStart - starts[from])
+  };
+}
+
+/**
  * Fetches an HLS or DASH stream, muxes segments into a Blob URL, and enforces caps/cancellation.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, audioOnly?: boolean }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
@@ -748,6 +809,7 @@ async function buildStreamBlob(payload) {
   const qualityPreference = payload.qualityPreference || QUALITY_PREFERENCES.BEST;
   const preferredAudioUrl = typeof payload.audioUrl === 'string' ? payload.audioUrl : '';
   const audioOnly = Boolean(payload.audioOnly);
+  const skipAudio = Boolean(payload.skipAudio) && !audioOnly;
   const buildController = new AbortController();
   activeBuildControllers.set(requestId, buildController);
 
@@ -756,7 +818,7 @@ async function buildStreamBlob(payload) {
   const byteTracker = { bytes: 0 };
 
   try {
-    const { mediaPlaylist, audioPlaylist } = payload.progressiveMux && isHttpUrl(preferredAudioUrl)
+    const resolvedPlan = payload.progressiveMux && isHttpUrl(preferredAudioUrl)
       ? {
           mediaPlaylist: {
             isProgressive: true,
@@ -778,8 +840,21 @@ async function buildStreamBlob(payload) {
           playlistUrl,
           qualityPreference,
           buildController.signal,
-          preferredAudioUrl
+          preferredAudioUrl,
+          { variantTarget: payload.variantTarget, skipAudio }
         );
+    let mediaPlaylist = resolvedPlan.mediaPlaylist;
+    const audioPlaylist = skipAudio ? null : resolvedPlan.audioPlaylist;
+    let startOffsetSec = 0;
+    if (payload.segmentWindow) {
+      const narrowed = narrowTsPlaylistToWindow(
+        mediaPlaylist,
+        payload.segmentWindow.startSec,
+        payload.segmentWindow.durationSec
+      );
+      mediaPlaylist = narrowed.playlist;
+      startOffsetSec = narrowed.startOffsetSec;
+    }
     const hasSeparateAudio = Boolean(
       audioPlaylist && Array.isArray(audioPlaylist.segments) && audioPlaylist.segments.length > 0
     );
@@ -877,11 +952,13 @@ async function buildStreamBlob(payload) {
     return {
       blobUrl,
       outputExtension: finalExtension,
-      byteLength: finalBlob.size
+      byteLength: finalBlob.size,
+      ...(payload.segmentWindow ? { startOffsetSec } : {})
     };
   } finally {
     fullBodyCache.clear();
     keyCacheByUrl.clear();
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1227,6 +1304,7 @@ async function recordLiveHlsBlob(payload) {
     fullBodyCache.clear();
     keyCacheByUrl.clear();
     activeLiveRecorders.delete(requestId);
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1353,6 +1431,7 @@ async function buildSubtitleBlob(payload) {
   } finally {
     fullBodyCache.clear();
     keyCacheByUrl.clear();
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1615,6 +1694,7 @@ async function decodeDirectMediaToWav(payload) {
       byteLength: blob.size
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1638,6 +1718,7 @@ async function extractSvgSymbolBlob(payload) {
       byteLength: outBlob.size
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1682,6 +1763,7 @@ async function convertImageBlob(payload) {
       byteLength: outBlob.size
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1696,12 +1778,15 @@ function isStreamTargetUrl(targetUrl, isStreamFlag = false, mimeType = '') {
 
 /**
  * Resolves an HLS/DASH stream into an in-memory video Blob for animated conversion, then revokes the temp URL.
+ * Picks the smallest variant that satisfies the preset size, skips audio, and for MPEG-TS playlists
+ * only downloads the segments overlapping the requested window.
  * @param {string} targetUrl
  * @param {string} requestId
  * @param {AbortSignal} [parentSignal]
- * @returns {Promise<Blob>}
+ * @param {{ spec: object, fitMode?: string, startSec?: number, durationSec?: number }} [animatedOptions]
+ * @returns {Promise<{ blob: Blob, startSec: number }>}
  */
-async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSignal) {
+async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSignal, animatedOptions = {}) {
   const tempReqId = `${requestId}_stream_${Math.random().toString(36).slice(2, 6)}`;
   const onParentAbort = () => {
     const childController = activeBuildControllers.get(tempReqId);
@@ -1716,6 +1801,16 @@ async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSign
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
 
+  const spec = animatedOptions.spec || resolvePresetSpec('');
+  const fitMode = animatedOptions.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+  const startSec = Math.max(0, Number(animatedOptions.startSec) || 0);
+  const requestedDurationSec = Number(animatedOptions.durationSec) > 0
+    ? Number(animatedOptions.durationSec)
+    : spec.maxDurationSec;
+  const windowSec = Math.min(requestedDurationSec, spec.maxDurationSec);
+
   let streamResult;
   try {
     streamResult = await buildStreamBlob({
@@ -1723,7 +1818,15 @@ async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSign
       originalUrl: targetUrl,
       qualityPreference: QUALITY_PREFERENCES.BEST,
       concurrency: LIMITS.HLS_FETCH_CONCURRENCY,
-      requestId: tempReqId
+      requestId: tempReqId,
+      skipAudio: true,
+      variantTarget: {
+        targetPx: fitMode === ANIMATED_FIT_MODES.COVER
+          ? Math.min(spec.maxWidthPx, spec.maxHeightPx)
+          : Math.max(spec.maxWidthPx, spec.maxHeightPx),
+        fitMode
+      },
+      segmentWindow: { startSec, durationSec: windowSec }
     });
   } finally {
     if (parentSignal) {
@@ -1732,7 +1835,10 @@ async function buildStreamSourceBlobForAnimated(targetUrl, requestId, parentSign
   }
   try {
     const res = await fetch(streamResult.blobUrl);
-    return await res.blob();
+    return {
+      blob: await res.blob(),
+      startSec: Number.isFinite(streamResult.startOffsetSec) ? streamResult.startOffsetSec : startSec
+    };
   } finally {
     if (streamResult && streamResult.blobUrl) {
       URL.revokeObjectURL(streamResult.blobUrl);
@@ -1779,11 +1885,22 @@ async function convertAnimatedMediaBlob(payload) {
         onProgress
       });
     } else if (isStreamTargetUrl(targetUrl, Boolean(payload.isStream), payload.mimeType || '')) {
-      const sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, requestId, buildController.signal);
+      const streamSource = await buildStreamSourceBlobForAnimated(
+        targetUrl,
+        requestId,
+        buildController.signal,
+        {
+          spec: resolvePresetSpec(payload.presetId),
+          fitMode,
+          startSec: payload.startSec,
+          durationSec: payload.durationSec
+        }
+      );
+      const sourceBlob = streamSource.blob;
       result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
         mimeType: sourceBlob.type || 'video/mp4',
         fitMode,
-        startSec: payload.startSec,
+        startSec: streamSource.startSec,
         durationSec: payload.durationSec,
         cancelSignal: buildController.signal,
         onProgress
@@ -1812,6 +1929,7 @@ async function convertAnimatedMediaBlob(payload) {
       presetId: result.presetId
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -1889,11 +2007,17 @@ async function buildStickerPackArchive(payload) {
             cancelSignal: buildController.signal
           });
         } else if (isStreamTargetUrl(targetUrl, Boolean(item && item.isStream), (item && item.mimeType) || '')) {
-          sourceBlob = await buildStreamSourceBlobForAnimated(targetUrl, `${requestId}_${index}`, buildController.signal);
+          const streamSource = await buildStreamSourceBlobForAnimated(
+            targetUrl,
+            `${requestId}_${index}`,
+            buildController.signal,
+            { spec, fitMode, startSec: itemStartSec, durationSec: itemDurationSec }
+          );
+          sourceBlob = streamSource.blob;
           converted = await convertSourceBlobToAnimated(sourceBlob, spec.id, {
             mimeType: sourceBlob.type || 'video/mp4',
             fitMode,
-            startSec: itemStartSec,
+            startSec: streamSource.startSec,
             durationSec: itemDurationSec,
             cancelSignal: buildController.signal
           });
@@ -1998,6 +2122,7 @@ async function buildStickerPackArchive(payload) {
       overLimitCount
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
@@ -2151,6 +2276,7 @@ async function buildZipBlobArchive(payload) {
       entryCount: validEntries.length
     };
   } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
 }
