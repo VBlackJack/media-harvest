@@ -255,3 +255,46 @@ test('dual WebM muxer emits the merged prefix once then video and rewritten audi
   assert.deepEqual(muxer.pushPair(1, video.cluster, null).length, 1);
   assert.deepEqual(muxer.finish(), []);
 });
+
+function makeSounInit(trackId) {
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x6d])]);
+  const mvhd = new Uint8Array(100);
+  new DataView(mvhd.buffer).setUint32(96, trackId + 1, false);
+  const tkhd = new Uint8Array(84);
+  new DataView(tkhd.buffer).setUint32(12, trackId, false);
+  const hdlr = new Uint8Array(24);
+  for (let i = 0; i < 4; i += 1) {
+    hdlr[8 + i] = 'soun'.charCodeAt(i);
+  }
+  const trex = new Uint8Array(24);
+  new DataView(trex.buffer).setUint32(4, trackId, false);
+  const moov = buildIsoBox('moov', [
+    buildIsoBox('mvhd', [mvhd]),
+    buildIsoBox('trak', [buildIsoBox('tkhd', [tkhd]), buildIsoBox('mdia', [buildIsoBox('hdlr', [hdlr])])]),
+    buildIsoBox('mvex', [buildIsoBox('trex', [trex])])
+  ]);
+  const out = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  out.set(ftyp, 0);
+  out.set(moov, ftyp.byteLength);
+  return out;
+}
+
+test('dual fMP4 muxer rejects a video init that already has audio only when rejectVideoInitWithAudio is set', () => {
+  const withAudioInit = makeSounInit(1);
+  const strict = createDualFmp4StreamMuxer({
+    videoInit: withAudioInit,
+    audioInit: makeFmp4Init(2),
+    rejectVideoInitWithAudio: true
+  });
+  assert.throws(() => strict.start(), /VIDEO_INIT_HAS_AUDIO/);
+
+  const lenient = createDualFmp4StreamMuxer({ videoInit: withAudioInit, audioInit: makeFmp4Init(2) });
+  assert.ok(lenient.start().length > 0);
+
+  const plainVideo = createDualFmp4StreamMuxer({
+    videoInit: makeFmp4Init(1),
+    audioInit: makeFmp4Init(2),
+    rejectVideoInitWithAudio: true
+  });
+  assert.ok(plainVideo.start().length > 0);
+});

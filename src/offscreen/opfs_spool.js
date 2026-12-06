@@ -15,6 +15,8 @@
  */
 
 const OPFS_SPOOL_DIR = 'media-harvest-spool';
+/** Monotonic counter that keeps temp file names unique even for the same request id and millisecond. */
+let spoolFileCounter = 0;
 
 /**
  * Removes leftover OPFS spool files from prior offscreen crashes or forced teardowns.
@@ -47,20 +49,31 @@ export async function pruneOrphanedOpfsSpools() {
  * Creates a streaming chunk spool backed by the Origin Private File System (OPFS)
  * when available, falling back transparently to in-memory chunk accumulation.
  * Keeps long Tab Capture and Live DVR recordings off the JS heap.
+ *
+ * Lifecycle: `append` any number of chunks, then either `finalize` (returns the blob; its
+ * `cleanup` removes the temp file) or `abort`. `abort` is a no-op once `finalize` has run, so
+ * `dispose` is the one call that always removes the temp file, before or after `finalize`, and is
+ * safe to call repeatedly. Every spool gets its own unique temp file name.
  * @param {string} requestId
  * @param {string} [mimeType='video/webm']
- * @param {{ storageApi?: { getDirectory?: () => Promise<any> } }} [options={}]
+ * @param {{
+ *   storageApi?: { getDirectory?: () => Promise<any> },
+ *   role?: string
+ * }} [options={}] `role` is an optional short tag added to the temp file name (for example 'v', 'a', 'out').
  * @returns {Promise<{
  *   isDiskBacked: boolean,
  *   append: (chunk: Blob | Uint8Array | ArrayBuffer) => Promise<number>,
  *   finalize: () => Promise<{ blob: Blob, byteLength: number, cleanup: () => Promise<void> }>,
  *   abort: () => Promise<void>,
+ *   dispose: () => Promise<void>,
  *   getBytesWritten: () => number
  * }>}
  */
 export async function createOpfsSpool(requestId, mimeType = 'video/webm', options = {}) {
   const safeId = String(requestId || `spool_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const fileName = `${safeId}_${Date.now()}.bin`;
+  const safeRole = options.role ? `${String(options.role).replace(/[^a-zA-Z0-9-]/g, '')}_` : '';
+  spoolFileCounter += 1;
+  const fileName = `${safeId}_${safeRole}${Date.now()}${spoolFileCounter}.bin`;
   const storageApi = options.storageApi
     || (typeof navigator !== 'undefined' && navigator.storage ? navigator.storage : null);
 
@@ -89,7 +102,12 @@ export async function createOpfsSpool(requestId, mimeType = 'video/webm', option
   let writeChain = Promise.resolve();
   let closed = false;
 
+  let tempFileRemoved = false;
   const removeTempFile = async () => {
+    if (tempFileRemoved) {
+      return;
+    }
+    tempFileRemoved = true;
     if (dirHandle && typeof dirHandle.removeEntry === 'function') {
       await dirHandle.removeEntry(fileName).catch(() => {});
     }
@@ -183,11 +201,29 @@ export async function createOpfsSpool(requestId, mimeType = 'video/webm', option
     await removeTempFile();
   }
 
+  let disposePromise = null;
+
+  /**
+   * Always removes the temp file, whatever the spool state; idempotent.
+   * @returns {Promise<void>}
+   */
+  function dispose() {
+    if (!disposePromise) {
+      disposePromise = (async () => {
+        await abort();
+        memoryChunks.length = 0;
+        await removeTempFile();
+      })();
+    }
+    return disposePromise;
+  }
+
   return {
     isDiskBacked,
     append,
     finalize,
     abort,
+    dispose,
     getBytesWritten: () => bytesWritten
   };
 }

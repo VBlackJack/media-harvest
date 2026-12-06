@@ -16,9 +16,14 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
 import { buildIsoBox, countTracksInInit, hasAudioTrackInInit } from '../src/shared/fmp4_muxer.js';
 import { buildEbmlElement, countTracksInWebmInit } from '../src/shared/webm_muxer.js';
+
+v8.setFlagsFromString('--expose-gc');
+const forceGc = vm.runInNewContext('gc');
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -2272,5 +2277,703 @@ test('audio decode rejects oversized input before decodeAudioData and oversized 
     assert.equal(decodeCalls, 1);
   } finally {
     globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Live DVR recording: raw segments are spooled per batch and streamed at Stop & Save
+// ---------------------------------------------------------------------------
+
+const LIVE_TEST_SEGMENT_PAD_BYTES = 2000;
+/**
+ * Retention bound for the no-leak test: at any fetch, at most one in-flight batch plus the previous
+ * batch that is still being released may be alive, so two batches of `concurrency` segments.
+ */
+const LIVE_TEST_RETENTION_BATCHES = 2;
+const LIVE_TEST_CONCURRENCY = 2;
+
+function makePaddedMediaChunk(trackId, markerByte, padBytes) {
+  const tfhdPayload = makeFullBoxPayload(0, 8);
+  new DataView(tfhdPayload.buffer).setUint32(4, trackId, false);
+  const moof = buildIsoBox('moof', [buildIsoBox('traf', [buildIsoBox('tfhd', [tfhdPayload])])]);
+  const mdat = buildIsoBox('mdat', [new Uint8Array(padBytes).fill(markerByte)]);
+  const out = new Uint8Array(moof.byteLength + mdat.byteLength);
+  out.set(moof, 0);
+  out.set(mdat, moof.byteLength);
+  return out;
+}
+
+/** Installs a fake OPFS on navigator.storage; fake writables keep COPIES of what they are given. */
+function installFakeOpfs() {
+  const files = new Map();
+  const stats = { created: [], removed: [], writtenBytes: 0, failWrite: null };
+  const dir = {
+    getFileHandle: async (name) => {
+      const entry = { chunks: [] };
+      files.set(name, entry);
+      stats.created.push(name);
+      return {
+        createWritable: async () => ({
+          write: async (chunk) => {
+            if (stats.failWrite && stats.failWrite(name)) {
+              throw new Error('FAKE_WRITE_FAILED');
+            }
+            const copy = chunk.slice();
+            entry.chunks.push(copy);
+            stats.writtenBytes += copy.byteLength;
+          },
+          close: async () => {},
+          abort: async () => {}
+        }),
+        getFile: async () => new Blob(entry.chunks)
+      };
+    },
+    removeEntry: async (name) => {
+      stats.removed.push(name);
+      files.delete(name);
+    }
+  };
+  const previous = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  Object.defineProperty(globalThis.navigator, 'storage', {
+    configurable: true,
+    value: { getDirectory: async () => ({ getDirectoryHandle: async () => dir }) }
+  });
+  return {
+    files,
+    stats,
+    restore() {
+      if (previous) {
+        Object.defineProperty(globalThis.navigator, 'storage', previous);
+      } else {
+        delete globalThis.navigator.storage;
+      }
+    }
+  };
+}
+
+function textResponse(text) {
+  return { ok: true, status: 200, headers: { get: () => null }, text: async () => text };
+}
+
+function binaryResponse(bytes) {
+  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(bytes.byteLength) : null) },
+    arrayBuffer: async () => buffer
+  };
+}
+
+function buildMediaPlaylistText({ initUri, segmentUris, live }) {
+  const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'];
+  if (initUri) {
+    lines.push(`#EXT-X-MAP:URI="${initUri}"`);
+  }
+  for (const uri of segmentUris) {
+    lines.push('#EXTINF:2.0,', uri);
+  }
+  if (!live) {
+    lines.push('#EXT-X-ENDLIST');
+  }
+  return lines.join('\n');
+}
+
+const LIVE_TEST_MASTER_TEXT = [
+  '#EXTM3U',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"',
+  '#EXT-X-STREAM-INF:BANDWIDTH=1200000,AUDIO="aud"',
+  'video.m3u8'
+].join('\n');
+
+/**
+ * Serves a playlist set and binary routes by URL suffix. `onBinary(suffix, bytes)` may run async
+ * checks before a binary response is returned.
+ */
+function installRoutedFetch({ texts, binaries, onBinary }) {
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    for (const [suffix, text] of Object.entries(texts)) {
+      if (target.endsWith(suffix)) {
+        return textResponse(text);
+      }
+    }
+    for (const [suffix, bytes] of Object.entries(binaries)) {
+      if (target.endsWith(suffix)) {
+        if (onBinary) {
+          await onBinary(suffix, bytes);
+        }
+        return binaryResponse(bytes);
+      }
+    }
+    throw new Error(`Unexpected fetch ${target}`);
+  };
+}
+
+/**
+ * Starts a live recording that stops itself once a progress event reports `stopAtSegments`.
+ * @returns {Promise<object>} the offscreen response
+ */
+async function recordLiveForTest({ requestId, url, stopAtSegments, extra = {} }) {
+  const prevSendMessage = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (
+      stopAtSegments
+      && msg
+      && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS
+      && msg.isLiveRecord
+      && msg.total === 0
+      && msg.done >= stopAtSegments
+    ) {
+      queueMicrotask(() => {
+        dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD, requestId });
+      });
+    }
+    return { ok: true };
+  };
+  try {
+    return await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE,
+      requestId,
+      playlistUrl: url,
+      originalUrl: url,
+      pollIntervalMs: 10,
+      ...extra
+    });
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSendMessage;
+  }
+}
+
+function tickMacrotask() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function buildFmp4Fixture({ segmentCount, live, withAudio, audioKind = 'fmp4', pad = LIVE_TEST_SEGMENT_PAD_BYTES }) {
+  const videoUris = Array.from({ length: segmentCount }, (_, i) => `v${i + 1}.m4s`);
+  const audioExt = audioKind === 'adts' ? 'aac' : 'm4s';
+  const audioUris = Array.from({ length: segmentCount }, (_, i) => `a${i + 1}.${audioExt}`);
+  const texts = {};
+  const binaries = { 'v_init.mp4': makeFmp4Init(1) };
+  texts['video.m3u8'] = buildMediaPlaylistText({ initUri: 'v_init.mp4', segmentUris: videoUris, live });
+  videoUris.forEach((uri, i) => {
+    binaries[uri] = makePaddedMediaChunk(1, 0x10 + i, pad);
+  });
+  if (withAudio) {
+    texts['master.m3u8'] = LIVE_TEST_MASTER_TEXT;
+    texts['audio.m3u8'] = buildMediaPlaylistText({
+      initUri: audioKind === 'fmp4' ? 'a_init.mp4' : '',
+      segmentUris: audioUris,
+      live
+    });
+    if (audioKind === 'fmp4') {
+      binaries['a_init.mp4'] = makeFmp4Init(1);
+    }
+    audioUris.forEach((uri, i) => {
+      binaries[uri] = audioKind === 'adts' ? buildTestAdtsSegment(0x40 + i) : makePaddedMediaChunk(1, 0x80 + i, pad);
+    });
+  }
+  return { texts, binaries, entryUrl: withAudio ? 'https://cdn.example.com/live/master.m3u8' : 'https://cdn.example.com/live/video.m3u8' };
+}
+
+async function blobBytes(url) {
+  return new Uint8Array(await createdBlobs.get(url).arrayBuffer());
+}
+
+test('live recording keeps at most about two batches of fetched segments alive and writes each batch before the next', async (t) => {
+  const segmentCount = 12;
+  const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: true });
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  const refs = [];
+  let delivered = 0;
+  let maxAlive = 0;
+  let maxLag = 0;
+  const original = fixture.binaries;
+  // Hand out a fresh ArrayBuffer per fetch so every delivered buffer can be tracked by a WeakRef.
+  installRoutedFetch({
+    texts: fixture.texts,
+    binaries: original,
+    onBinary: async (suffix, bytes) => {
+      await tickMacrotask();
+      forceGc();
+      const alive = refs.filter((ref) => ref.deref() !== undefined).length;
+      maxAlive = Math.max(maxAlive, alive);
+      maxLag = Math.max(maxLag, delivered - opfs.stats.writtenBytes);
+      delivered += bytes.byteLength;
+    }
+  });
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const response = await baseFetch(url);
+    if (typeof response.arrayBuffer === 'function') {
+      const trackedBuffer = await response.arrayBuffer();
+      refs.push(new WeakRef(trackedBuffer));
+      return { ...response, arrayBuffer: async () => trackedBuffer };
+    }
+    return response;
+  };
+  try {
+    const resp = await recordLiveForTest({
+      requestId: 'live-retention-1',
+      url: fixture.entryUrl,
+      stopAtSegments: segmentCount,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), 2);
+    const retentionBound = LIVE_TEST_RETENTION_BATCHES * LIVE_TEST_CONCURRENCY;
+    t.diagnostic(`fetched ${refs.length} buffers, peak alive ${maxAlive} (bound ${retentionBound}), peak write lag ${maxLag} bytes (segment ${segmentSize})`);
+    assert.ok(maxAlive >= 1, 'the probe must observe in-flight buffers');
+    assert.ok(
+      maxAlive <= retentionBound,
+      `alive fetched buffers peaked at ${maxAlive}, bound ${retentionBound} (of ${refs.length} fetched)`
+    );
+    assert.ok(refs.length >= segmentCount * 2, 'both tracks must have been fetched');
+    assert.ok(
+      maxLag <= LIVE_TEST_CONCURRENCY * segmentSize,
+      `delivered-but-unwritten bytes peaked at ${maxLag}, bound ${LIVE_TEST_CONCURRENCY * segmentSize}`
+    );
+    // The raw per-track files are gone as soon as the output exists; only the output file remains.
+    assert.equal(opfs.files.size, 1);
+    assert.equal(opfs.stats.removed.length, opfs.stats.created.length - 1);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+for (const [label, audioKind, withAudio] of [
+  ['fMP4 video only', 'fmp4', false],
+  ['fMP4 video + fMP4 audio', 'fmp4', true],
+  ['fMP4 video + ADTS audio', 'adts', true]
+]) {
+  test(`live recording of ${label} is byte-identical to the VOD build of the same segments`, async () => {
+    const segmentCount = 5;
+    const opfs = installFakeOpfs();
+    try {
+      const vodFixture = buildFmp4Fixture({ segmentCount, live: false, withAudio, audioKind });
+      installRoutedFetch(vodFixture);
+      const vodResp = await dispatchOffscreenMessage({
+        target: 'offscreen',
+        type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+        requestId: `vod-equiv-${label}`,
+        playlistUrl: vodFixture.entryUrl,
+        originalUrl: vodFixture.entryUrl,
+        concurrency: LIVE_TEST_CONCURRENCY
+      });
+      assert.equal(vodResp.ok, true, vodResp.error);
+      const vodBytes = await blobBytes(vodResp.blobUrl);
+
+      const liveFixture = buildFmp4Fixture({ segmentCount, live: true, withAudio, audioKind });
+      installRoutedFetch(liveFixture);
+      const liveResp = await recordLiveForTest({
+        requestId: `live-equiv-${label}`,
+        url: liveFixture.entryUrl,
+        stopAtSegments: segmentCount,
+        extra: { concurrency: LIVE_TEST_CONCURRENCY }
+      });
+      assert.equal(liveResp.ok, true, liveResp.error);
+      assert.equal(liveResp.outputExtension, vodResp.outputExtension);
+      assert.equal(liveResp.byteLength, vodBytes.byteLength);
+      const liveBytes = await blobBytes(liveResp.blobUrl);
+      assert.deepEqual(liveBytes, vodBytes);
+      assert.ok(opfs.stats.created.length >= (withAudio ? 3 : 1), 'the live recording must have used disk spools');
+      if (withAudio) {
+        assert.equal(countTracksInInit(liveBytes), 2);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+      opfs.restore();
+    }
+  });
+}
+
+test('live recording of MPEG-TS flushes the transmuxer per window of segments and once at the end', async () => {
+  const prevMux = globalThis.muxjs;
+  const log = [];
+  const fakeInit = makeFmp4Init(1);
+  class LoggingTransmuxer {
+    constructor() {
+      this.handlers = [];
+      this.pending = [];
+    }
+    on(event, fn) {
+      if (event === 'data') {
+        this.handlers.push(fn);
+      }
+    }
+    push(chunk) {
+      log.push('push');
+      this.pending.push(chunk[0]);
+    }
+    flush() {
+      log.push('flush');
+      for (const marker of this.pending) {
+        for (const fn of this.handlers) {
+          fn({ initSegment: fakeInit, data: makeMediaChunk(1, marker) });
+        }
+      }
+      this.pending = [];
+    }
+    endTimeline() {
+      log.push('endTimeline');
+    }
+  }
+  globalThis.muxjs = { Transmuxer: LoggingTransmuxer };
+  const opfs = installFakeOpfs();
+  try {
+    const segmentCount = 5;
+    const uris = Array.from({ length: segmentCount }, (_, i) => `t${i + 1}.ts`);
+    const binaries = {};
+    uris.forEach((uri, i) => {
+      binaries[uri] = new Uint8Array([0x40 + i, 0x47, 0x00, 0x01]);
+    });
+    installRoutedFetch({
+      texts: { 'video.m3u8': buildMediaPlaylistText({ initUri: '', segmentUris: uris, live: true }) },
+      binaries
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-ts-1',
+      url: 'https://cdn.example.com/live/video.m3u8',
+      stopAtSegments: segmentCount,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'mp4');
+    // 5 segments with a window of 2: flush after 2, after 4, then the final flush
+    assert.equal(log.filter((entry) => entry === 'push').length, segmentCount);
+    assert.equal(log.filter((entry) => entry === 'flush').length, 3);
+    assert.equal(log[log.length - 1], 'endTimeline');
+    const out = await blobBytes(resp.blobUrl);
+    const expectedLength = fakeInit.byteLength + segmentCount * makeMediaChunk(1, 0x40).byteLength;
+    assert.equal(out.byteLength, expectedLength);
+    assert.deepEqual([...out.subarray(0, fakeInit.byteLength)], [...fakeInit]);
+  } finally {
+    globalThis.muxjs = prevMux;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording without a transmuxer hands the raw TS bytes off with the .ts extension', async () => {
+  const prevMux = globalThis.muxjs;
+  globalThis.muxjs = undefined;
+  const opfs = installFakeOpfs();
+  try {
+    const uris = ['t1.ts', 't2.ts', 't3.ts'];
+    const binaries = {};
+    uris.forEach((uri, i) => {
+      binaries[uri] = new Uint8Array([0x47, i, i, i]);
+    });
+    installRoutedFetch({
+      texts: { 'video.m3u8': buildMediaPlaylistText({ initUri: '', segmentUris: uris, live: true }) },
+      binaries
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-ts-raw-1',
+      url: 'https://cdn.example.com/live/video.m3u8',
+      stopAtSegments: 3
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'ts');
+    assert.equal(resp.byteLength, 12);
+    assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/mp2t');
+    // The raw video file is the output: it stays until the blob is revoked
+    assert.equal(opfs.files.size, 1);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.muxjs = prevMux;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording stops and saves the spooled segments when the byte cap is reached', async () => {
+  const segmentCount = 10;
+  const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: false });
+  const initSize = fixture.binaries['v_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch(fixture);
+    // Room for the init plus three segments: the second batch of two cannot fit, the first one did
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initSize + 3 * segmentSize + 1 }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.byteLength, initSize + 2 * segmentSize);
+    assert.ok(resp.byteLength < initSize + segmentCount * segmentSize);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording that hits the byte cap before any segment is spooled fails and removes its temp files', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 4, live: true, withAudio: false });
+  const initSize = fixture.binaries['v_init.mp4'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-0',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initSize + 10 }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'STREAM_TOO_LARGE');
+    assert.ok(opfs.stats.created.length >= 1);
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('cancelling a live recording mid-way removes every temp file', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 12, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  let segmentFetches = 0;
+  try {
+    installRoutedFetch({
+      ...fixture,
+      onBinary: async (suffix) => {
+        if (suffix.endsWith('.m4s')) {
+          segmentFetches += 1;
+          if (segmentFetches === 7) {
+            dispatchOffscreenMessage({
+              target: 'offscreen',
+              type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+              requestId: 'live-cancel-1'
+            });
+          }
+        }
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-cancel-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+    assert.ok(opfs.stats.created.length >= 2, 'both track spools were created');
+    assert.equal(opfs.files.size, 0);
+    assert.equal(createdBlobs.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('an error while registering the finished recording removes the output and the raw temp files', async () => {
+  for (const withAudio of [true, false]) {
+    const fixture = buildFmp4Fixture({ segmentCount: 4, live: true, withAudio });
+    const opfs = installFakeOpfs();
+    const prevCreate = URL.createObjectURL;
+    URL.createObjectURL = () => {
+      throw new Error('FAKE_BLOB_URL_FAILURE');
+    };
+    try {
+      installRoutedFetch(fixture);
+      const resp = await recordLiveForTest({
+        requestId: `live-register-err-${withAudio}`,
+        url: fixture.entryUrl,
+        stopAtSegments: 4,
+        extra: { concurrency: LIVE_TEST_CONCURRENCY }
+      });
+      assert.equal(resp.ok, false);
+      assert.equal(resp.error, 'FAKE_BLOB_URL_FAILURE');
+      assert.ok(opfs.stats.created.length >= 1);
+      assert.equal(opfs.files.size, 0);
+    } finally {
+      URL.createObjectURL = prevCreate;
+      globalThis.fetch = prevFetch;
+      opfs.restore();
+    }
+  }
+});
+
+test('live recording falls back to the raw video bytes when the muxed output cannot be written', async () => {
+  const segmentCount = 4;
+  const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  opfs.stats.failWrite = (name) => name.includes('_out_');
+  try {
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-fallback-1',
+      url: fixture.entryUrl,
+      stopAtSegments: segmentCount,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    const initSize = fixture.binaries['v_init.mp4'].byteLength;
+    const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+    assert.equal(resp.byteLength, initSize + segmentCount * segmentSize);
+    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), 1);
+    // Output and audio files are gone; the raw video file is the output until revoked
+    assert.equal(opfs.files.size, 1);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('a Stop sent before the first segment batch lands still saves that batch', async () => {
+  const segmentCount = 6;
+  const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: false });
+  const initSize = fixture.binaries['v_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch({
+      ...fixture,
+      onBinary: async (suffix) => {
+        if (suffix === 'v_init.mp4') {
+          dispatchOffscreenMessage({
+            target: 'offscreen',
+            type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+            requestId: 'live-early-stop'
+          });
+        }
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-early-stop',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    // Exactly the first batch of `concurrency` segments is kept
+    assert.equal(resp.byteLength, initSize + LIVE_TEST_CONCURRENCY * segmentSize);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+function makeSounFmp4Init(trackId) {
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x6d])]);
+  const mvhdPayload = makeFullBoxPayload(0, 96);
+  new DataView(mvhdPayload.buffer).setUint32(96, trackId + 1, false);
+  const tkhdPayload = makeFullBoxPayload(0, 80);
+  new DataView(tkhdPayload.buffer).setUint32(12, trackId, false);
+  const hdlrPayload = makeFullBoxPayload(0, 20);
+  for (let i = 0; i < 4; i += 1) {
+    hdlrPayload[8 + i] = 'soun'.charCodeAt(i);
+  }
+  const trexPayload = makeFullBoxPayload(0, 20);
+  new DataView(trexPayload.buffer).setUint32(4, trackId, false);
+  const moov = buildIsoBox('moov', [
+    buildIsoBox('mvhd', [mvhdPayload]),
+    buildIsoBox('trak', [buildIsoBox('tkhd', [tkhdPayload]), buildIsoBox('mdia', [buildIsoBox('hdlr', [hdlrPayload])])]),
+    buildIsoBox('mvex', [buildIsoBox('trex', [trexPayload])])
+  ]);
+  const out = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  out.set(ftyp, 0);
+  out.set(moov, ftyp.byteLength);
+  return out;
+}
+
+function installTsLiveFixture(segmentCount) {
+  const videoUris = Array.from({ length: segmentCount }, (_, i) => `t${i + 1}.ts`);
+  const audioUris = Array.from({ length: segmentCount }, (_, i) => `s${i + 1}.ts`);
+  const binaries = {};
+  videoUris.forEach((uri, i) => {
+    binaries[uri] = new Uint8Array([0x40 + i, 0x47, 0, 1]);
+  });
+  audioUris.forEach((uri, i) => {
+    binaries[uri] = new Uint8Array([0x60 + i, 0x47, 0, 1]);
+  });
+  installRoutedFetch({
+    texts: {
+      'master.m3u8': LIVE_TEST_MASTER_TEXT,
+      'video.m3u8': buildMediaPlaylistText({ initUri: '', segmentUris: videoUris, live: true }),
+      'audio.m3u8': buildMediaPlaylistText({ initUri: '', segmentUris: audioUris, live: true })
+    },
+    binaries
+  });
+  return 'https://cdn.example.com/live/master.m3u8';
+}
+
+test('live TS video that already carries audio falls back to video-only instead of a third track', async () => {
+  const prevMux = globalThis.muxjs;
+  const soundInit = makeSounFmp4Init(1);
+  class EmbeddedAudioTransmuxer {
+    constructor() {
+      this.handlers = [];
+      this.pending = [];
+    }
+    on(event, fn) {
+      if (event === 'data') {
+        this.handlers.push(fn);
+      }
+    }
+    push(chunk) {
+      this.pending.push(chunk[0]);
+    }
+    flush() {
+      for (const marker of this.pending) {
+        for (const fn of this.handlers) {
+          fn({ initSegment: soundInit, data: makeMediaChunk(1, marker) });
+        }
+      }
+      this.pending = [];
+    }
+    endTimeline() {}
+  }
+  globalThis.muxjs = { Transmuxer: EmbeddedAudioTransmuxer };
+  const opfs = installFakeOpfs();
+  try {
+    const entryUrl = installTsLiveFixture(3);
+    const resp = await recordLiveForTest({ requestId: 'live-ts-embedded-audio', url: entryUrl, stopAtSegments: 3 });
+    assert.equal(resp.ok, true, resp.error);
+    const out = await blobBytes(resp.blobUrl);
+    assert.equal(countTracksInInit(out), 1);
+    assert.equal(hasAudioTrackInInit(out), true);
+    assert.equal(out.byteLength, soundInit.byteLength + 3 * makeMediaChunk(1, 0x40).byteLength);
+  } finally {
+    globalThis.muxjs = prevMux;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('without OPFS a failed dual TS attempt surfaces its own error, not the consumed-reader error', async () => {
+  const prevMux = globalThis.muxjs;
+  class SilentTransmuxer {
+    on() {}
+    push() {}
+    flush() {}
+    endTimeline() {}
+  }
+  globalThis.muxjs = { Transmuxer: SilentTransmuxer };
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: undefined });
+  try {
+    const entryUrl = installTsLiveFixture(3);
+    const resp = await recordLiveForTest({ requestId: 'live-mem-consumed', url: entryUrl, stopAtSegments: 3 });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'HLS_EMPTY');
+  } finally {
+    if (prevStorage) {
+      Object.defineProperty(globalThis.navigator, 'storage', prevStorage);
+    } else {
+      delete globalThis.navigator.storage;
+    }
+    globalThis.muxjs = prevMux;
+    globalThis.fetch = prevFetch;
   }
 });

@@ -5,11 +5,13 @@ All notable engineering changes to Media Harvest are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **Stream Saver muxing core:** the pure dual-track fMP4 / WebM / incremental MPEG-TS muxing now lives in `src/shared/streaming_mux.js`, shared by the Stream Saver and the live recorder; an ADTS segment without a decodable frame is skipped instead of failing the whole stream.
 - **Firefox build marked experimental:** README (EN/FR) and ARCHITECTURE no longer present Firefox as a full target; a new README section lists the offscreen, Tab Capture, Side Panel and Stream Saver features missing on Firefox, what the companion still covers, and the temporary install steps.
 - **Build and CI:** `minimum_chrome_version` `116` (removed from the Firefox build, which declares `data_collection_permissions` none); `.gitattributes` keeps text files LF so local and CI archives match; workflow actions bumped to Node 24 majors and pinned by commit SHA, with Dependabot; `check_syntax` fails in CI without Python; `engines.node >= 22`.
 - **Companion:** writes to `MediaHarvest` inside the platform Downloads folder (Windows Known Folder, XDG `user-dirs.dirs`) instead of a fixed `~/Downloads`; cookies follow the running browser, Firefox included; host version `1.3.0`.
 
 ### Fixed
+- **Live DVR memory:** live HLS/DASH recording now writes each batch of `concurrency` segments to OPFS as it arrives (one raw spool per track) instead of keeping every segment in memory until Stop & Save, and Stop & Save streams the muxed output to a second spool one segment pair at a time instead of building it whole (peak heap was 2-3x the `512` MB cap). The cap now applies to spooled bytes. Temp files are unique per spool and are removed on cancel, error, stop with no segment and revoke. Discontinuity indices come from the recorded segments instead of the last playlist window, and Stop is honoured between batches (the first batch is always saved).
 - **Offscreen pipeline:** sticker packs get a byte budget per item instead of one shared `512` MB budget; tab capture settles once, stops the recorder on error and fails with `TAB_CAPTURE_FAILED` on an OPFS write error instead of losing the recording; audio decode input and WAV output are size-checked (`STREAM_TOO_LARGE`).
 - **DASH:** exact ISO durations for segment counts (`PT6.4S` at 2 s now gives 4 segments); `SegmentTimeline` `t`/`d` handled as 64-bit integers so `$Time$` URLs stay exact on live streams; `$Number%0Nd$` padding width capped.
 - **Filenames:** `~`, DEL, Unicode format characters, leading dots and Windows reserved names no longer produce Chrome "Invalid filename" errors.

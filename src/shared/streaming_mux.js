@@ -27,6 +27,7 @@ import {
 } from './adts_transmuxer.js';
 import { transmuxWebmOpusToFmp4Parts } from './mixed_mse_muxer.js';
 import {
+  hasAudioTrackInInit,
   mergeFmp4InitSegments,
   normalizeFmp4Fragment
 } from './fmp4_muxer.js';
@@ -37,6 +38,7 @@ import {
 } from './webm_muxer.js';
 
 const EMPTY_OUTPUT_ERROR = 'HLS_EMPTY';
+const VIDEO_INIT_HAS_AUDIO_ERROR = 'VIDEO_INIT_HAS_AUDIO';
 const TRANSMUX_EMPTY_ERROR = 'TRANSMUX_EMPTY';
 const WEBM_AUDIO_MIME_TYPE = 'audio/webm';
 /** First byte of the EBML magic number (0x1A45DFA3) that starts every WebM init segment. */
@@ -149,11 +151,13 @@ function createWindowedTsCollector(TransmuxerCtor, windowSegments) {
  *   videoSegmentCount?: number,
  *   audioSegmentCount?: number,
  *   flushWindowSegments?: number,
- *   maxPendingPairs?: number
+ *   maxPendingPairs?: number,
+ *   rejectVideoInitWithAudio?: boolean
  * }} options
  *   `videoSegmentCount` / `audioSegmentCount` mark the last segment so the TS timeline is closed
  *   with it; when unknown (live), `finish()` closes it. `flushWindowSegments` is how many TS
- *   segments are pushed per mux.js flush (1 = flush every segment).
+ *   segments are pushed per mux.js flush (1 = flush every segment). `rejectVideoInitWithAudio`
+ *   (default false) makes the header step throw when the video init already has an audio track.
  * @returns {{
  *   start: () => Array<Uint8Array>,
  *   pushPair: (index: number, videoBytes: ArrayBuffer | Uint8Array | null, audioBytes: ArrayBuffer | Uint8Array | null) => Array<Uint8Array>,
@@ -169,7 +173,8 @@ export function createDualFmp4StreamMuxer(options = {}) {
     videoSegmentCount = Number.POSITIVE_INFINITY,
     audioSegmentCount = Number.POSITIVE_INFINITY,
     flushWindowSegments = DEFAULT_FLUSH_WINDOW_SEGMENTS,
-    maxPendingPairs = LIMITS.STREAM_SAVER_MAX_PENDING_DUAL_PAIRS
+    maxPendingPairs = LIMITS.STREAM_SAVER_MAX_PENDING_DUAL_PAIRS,
+    rejectVideoInitWithAudio = false
   } = options;
   const flushWindow = Math.max(DEFAULT_FLUSH_WINDOW_SEGMENTS, Math.floor(flushWindowSegments) || DEFAULT_FLUSH_WINDOW_SEGMENTS);
   const hasVideoInit = Boolean(options.videoInit);
@@ -195,6 +200,10 @@ export function createDualFmp4StreamMuxer(options = {}) {
   const tryWriteHeader = (out) => {
     if (wroteHeader || !videoInitBytes || !(convertedAudioInit || (!audioIsWebmOpus && audioInitBytes))) {
       return;
+    }
+    if (rejectVideoInitWithAudio && hasAudioTrackInInit(videoInitBytes)) {
+      // The video stream already carries its own audio: merging a second audio track would give three tracks.
+      throw new Error(VIDEO_INIT_HAS_AUDIO_ERROR);
     }
     const { initParts, audioTrackId } = mergeFmp4InitSegments(videoInitBytes, convertedAudioInit || audioInitBytes);
     mergedTrackId = audioTrackId;
