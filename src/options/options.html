@@ -53,6 +53,36 @@
         </select>
       </div>
 
+      <fieldset class="field-group">
+        <legend data-i18n="options_download_folders_title"></legend>
+        <p id="downloadFoldersHint" class="field-hint" data-i18n="options_download_folders_hint"></p>
+        <div class="field">
+          <label for="downloadFolderVideo" data-i18n="options_download_folder_video_label"></label>
+          <input id="downloadFolderVideo" name="downloadFolderVideo" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderVideoError" data-i18n-placeholder="options_download_folder_placeholder">
+          <p id="downloadFolderVideoError" class="field-error hidden"></p>
+        </div>
+        <div class="field">
+          <label for="downloadFolderImage" data-i18n="options_download_folder_image_label"></label>
+          <input id="downloadFolderImage" name="downloadFolderImage" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderImageError" data-i18n-placeholder="options_download_folder_placeholder">
+          <p id="downloadFolderImageError" class="field-error hidden"></p>
+        </div>
+        <div class="field">
+          <label for="downloadFolderAudio" data-i18n="options_download_folder_audio_label"></label>
+          <input id="downloadFolderAudio" name="downloadFolderAudio" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAudioError" data-i18n-placeholder="options_download_folder_placeholder">
+          <p id="downloadFolderAudioError" class="field-error hidden"></p>
+        </div>
+        <div class="field">
+          <label for="downloadFolderAnimated" data-i18n="options_download_folder_animated_label"></label>
+          <input id="downloadFolderAnimated" name="downloadFolderAnimated" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAnimatedError" data-i18n-placeholder="options_download_folder_placeholder">
+          <p id="downloadFolderAnimatedError" class="field-error hidden"></p>
+        </div>
+        <div class="field">
+          <label for="downloadFolderSubtitle" data-i18n="options_download_folder_subtitle_label"></label>
+          <input id="downloadFolderSubtitle" name="downloadFolderSubtitle" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderSubtitleError" data-i18n-placeholder="options_download_folder_placeholder">
+          <p id="downloadFolderSubtitleError" class="field-error hidden"></p>
+        </div>
+      </fieldset>
+
       <div class="field">
         <label for="minImageDimensionPx" data-i18n="options_min_image_px"></label>
         <input id="minImageDimensionPx" name="minImageDimensionPx" type="number" min="0" max="2000" step="1" aria-describedby="minImageDimensionHint" required>

@@ -299,6 +299,72 @@
     "message": "Impossible d'enregistrer les paramètres.",
     "description": "Erreur affichée lorsque la sauvegarde échoue."
   },
+  "options_download_folders_title": {
+    "message": "Dossier par défaut par type de média",
+    "description": "Légende du groupe de dossiers de téléchargement par type de média."
+  },
+  "options_download_folders_hint": {
+    "message": "Sous-dossiers du dossier Téléchargements du navigateur. Laissez vide pour enregistrer directement dans Téléchargements. Exemple : Videos ou Media/Videos. Non utilisé par l'enregistrement direct des gros flux ni par le compagnon.",
+    "description": "Aide partagée sous le groupe de dossiers de téléchargement par type de média."
+  },
+  "options_download_folder_video_label": {
+    "message": "Vidéos et flux",
+    "description": "Libellé du champ de sous-dossier pour les vidéos et les flux."
+  },
+  "options_download_folder_image_label": {
+    "message": "Images",
+    "description": "Libellé du champ de sous-dossier pour les images."
+  },
+  "options_download_folder_audio_label": {
+    "message": "Audio",
+    "description": "Libellé du champ de sous-dossier pour les fichiers audio."
+  },
+  "options_download_folder_animated_label": {
+    "message": "GIF et stickers",
+    "description": "Libellé du champ de sous-dossier pour les images animées et stickers."
+  },
+  "options_download_folder_subtitle_label": {
+    "message": "Sous-titres",
+    "description": "Libellé du champ de sous-dossier pour les sous-titres."
+  },
+  "options_download_folder_placeholder": {
+    "message": "Vide : dossier Téléchargements",
+    "description": "Texte indicatif des champs de sous-dossier."
+  },
+  "options_download_folder_error_absolute": {
+    "message": "Indiquez un dossier relatif à Téléchargements, pas un chemin complet.",
+    "description": "Erreur affichée quand un dossier de téléchargement est un chemin absolu."
+  },
+  "options_download_folder_error_traversal": {
+    "message": "\".\" et \"..\" ne sont pas autorisés.",
+    "description": "Erreur affichée quand un dossier contient des segments point ou double point."
+  },
+  "options_download_folder_error_invalid_chars": {
+    "message": "Retirez les caractères invalides (< > : \" | ? * ~ ou points en début/fin).",
+    "description": "Erreur affichée quand un dossier contient des caractères invalides dans un nom de fichier."
+  },
+  "options_download_folder_error_reserved": {
+    "message": "Ce nom est réservé par Windows.",
+    "description": "Erreur affichée quand un dossier utilise un nom réservé par Windows."
+  },
+  "options_download_folder_error_too_long": {
+    "message": "Trop long : $DEPTH$ niveaux et $LENGTH$ caractères au maximum.",
+    "description": "Erreur affichée quand un dossier a trop de niveaux ou de caractères.",
+    "placeholders": {
+      "depth": {
+        "content": "$1",
+        "example": "3"
+      },
+      "length": {
+        "content": "$2",
+        "example": "64"
+      }
+    }
+  },
+  "options_error_invalid_fields": {
+    "message": "Corrigez les champs signalés avant d'enregistrer.",
+    "description": "Erreur affichée quand des champs invalides bloquent l'enregistrement."
+  },
   "popup_filter_nav_label": {
     "message": "Catégories de médias",
     "description": "Libellé accessible pour la barre de filtres."

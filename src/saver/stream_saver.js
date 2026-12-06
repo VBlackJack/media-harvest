@@ -1110,6 +1110,26 @@ export function createStreamSaverController(deps = {}) {
   }
 
   /**
+   * Validates picker options read from session storage (untrusted shape).
+   * @param {unknown} raw
+   * @returns {{startIn: string, id: string}|{}} Safe options to spread, or an empty object.
+   */
+  function sanitizePickerOptions(raw) {
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      !Array.isArray(raw) &&
+      typeof raw.startIn === 'string' &&
+      raw.startIn &&
+      typeof raw.id === 'string' &&
+      raw.id
+    ) {
+      return { startIn: raw.startIn, id: raw.id };
+    }
+    return {};
+  }
+
+  /**
    * Opens the native save file picker (under user click gesture) and streams segments directly to disk.
    */
   async function handleStartClick() {
@@ -1125,7 +1145,8 @@ export function createStreamSaverController(deps = {}) {
     let fileHandle;
     try {
       fileHandle = await win.showSaveFilePicker({
-        suggestedName: activeJob.suggestedFilename || `${DEFAULT_FILENAMES.BASE}.${DEFAULT_FILENAMES.HLS_FMP4_EXT}`
+        suggestedName: activeJob.suggestedFilename || `${DEFAULT_FILENAMES.BASE}.${DEFAULT_FILENAMES.HLS_FMP4_EXT}`,
+        ...sanitizePickerOptions(activeJob.pickerOptions)
       });
     } catch (err) {
       if (err && err.name === 'AbortError') {

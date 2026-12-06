@@ -16,13 +16,22 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, LIMITS } from '../src/config/constants.js';
+import { DEFAULT_SETTINGS, DOWNLOAD_FOLDER_SETTING_KEYS, LIMITS } from '../src/config/constants.js';
 import { createOptionsController } from '../src/options/options.js';
+
+const FOLDER_KEYS = Object.values(DOWNLOAD_FOLDER_SETTING_KEYS);
 
 function createFakeElement(initial = {}) {
   const classes = new Set(initial.classes || []);
   const listeners = new Map();
+  const attributes = new Map();
   return {
+    attributes,
+    focused: false,
+    setAttribute: (name, value) => attributes.set(name, String(value)),
+    removeAttribute: (name) => attributes.delete(name),
+    getAttribute: (name) => (attributes.has(name) ? attributes.get(name) : null),
+    focus() { this.focused = true; },
     value: initial.value || '',
     checked: Boolean(initial.checked),
     disabled: false,
@@ -66,6 +75,10 @@ function createFakeDocument() {
     ['enableMseCapture', createFakeElement({ checked: true })],
     ['enableCompanionCookies', createFakeElement({ checked: false })],
     ['promptSaveAs', createFakeElement({ checked: false })],
+    ...FOLDER_KEYS.flatMap((key) => [
+      [key, createFakeElement()],
+      [`${key}Error`, createFakeElement({ classes: ['hidden'] })]
+    ]),
     ['checkCompanionBtn', createFakeElement()],
     ['companionStatus', createFakeElement()],
     ['resetBtn', createFakeElement()],
@@ -176,4 +189,96 @@ test('options controller syncs LIMITS bounds, confirms resets, keeps errors visi
   // Shortcut button opens extensions shortcuts settings
   await controller.els.openShortcutsBtn.dispatchEvent({ type: 'click' });
   assert.equal(openedTabUrl, 'chrome://extensions/shortcuts');
+});
+
+function createController(doc, overrides = {}) {
+  const state = { stored: { ...DEFAULT_SETTINGS }, saveCalls: 0 };
+  const controller = createOptionsController({
+    documentRef: doc,
+    loadSettingsFn: async () => state.stored,
+    saveSettingsFn: async (next) => {
+      state.saveCalls += 1;
+      state.stored = next;
+      return next;
+    },
+    translateFn: (key) => key,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    chromeRuntimeId: 'test-extension-id',
+    sendMessageFn: async () => ({ ok: true, available: false }),
+    ...overrides
+  });
+  return { controller, state };
+}
+
+test('options controller renders and reads the per-type download folders', async () => {
+  const doc = createFakeDocument();
+  const { controller, state } = createController(doc);
+  state.stored = { ...DEFAULT_SETTINGS, downloadFolderVideo: 'Media/Videos', downloadFolderImage: 'Pics' };
+  await controller.init();
+
+  for (const key of FOLDER_KEYS) {
+    assert.equal(controller.els[key].maxLength, undefined);
+  }
+  assert.equal(controller.els.downloadFolderVideo.value, 'Media/Videos');
+  assert.equal(controller.els.downloadFolderImage.value, 'Pics');
+  assert.equal(controller.els.downloadFolderAudio.value, '');
+
+  const read = controller.readFormValues();
+  assert.equal(read.downloadFolderVideo, 'Media/Videos');
+  assert.equal(read.downloadFolderImage, 'Pics');
+  assert.equal(read.downloadFolderSubtitle, '');
+  assert.equal(controller.checkDirtyState(), false);
+});
+
+test('options controller flags invalid download folders and blocks saving', async () => {
+  const doc = createFakeDocument();
+  const { controller, state } = createController(doc);
+  await controller.init();
+
+  const codeCases = [
+    ['/Users/me', 'options_download_folder_error_absolute'],
+    ['a/../b', 'options_download_folder_error_traversal'],
+    ['bad|name', 'options_download_folder_error_invalid_chars'],
+    ['CON', 'options_download_folder_error_reserved'],
+    ['a/b/c/d', 'options_download_folder_error_too_long']
+  ];
+  for (const [value, expectedKey] of codeCases) {
+    controller.els.downloadFolderAudio.value = value;
+    await controller.els.form.dispatchEvent({ type: 'input', target: controller.els.downloadFolderAudio });
+    assert.equal(controller.els.downloadFolderAudio.getAttribute('aria-invalid'), 'true', value);
+    assert.equal(controller.els.downloadFolderAudioError.textContent, expectedKey, value);
+    assert.equal(controller.els.downloadFolderAudioError.classList.contains('hidden'), false);
+  }
+
+  const savesBefore = state.saveCalls;
+  await controller.handleSubmit({ preventDefault: () => {} });
+  assert.equal(state.saveCalls, savesBefore);
+  assert.equal(controller.els.statusBanner.textContent, 'options_error_invalid_fields');
+  assert.equal(controller.els.statusBanner.classList.contains('status-error'), true);
+  assert.equal(controller.els.downloadFolderAudio.focused, true);
+  assert.equal(controller.els.downloadFolderVideo.focused, false);
+
+  controller.els.downloadFolderAudio.value = 'Music';
+  await controller.els.form.dispatchEvent({ type: 'input', target: controller.els.downloadFolderAudio });
+  assert.equal(controller.els.downloadFolderAudio.getAttribute('aria-invalid'), null);
+  assert.equal(controller.els.downloadFolderAudioError.textContent, '');
+  assert.equal(controller.els.downloadFolderAudioError.classList.contains('hidden'), true);
+});
+
+test('options controller saves a valid nested folder and reset clears the folders', async () => {
+  const doc = createFakeDocument();
+  const { controller, state } = createController(doc);
+  await controller.init();
+
+  controller.els.downloadFolderVideo.value = 'Media/Videos';
+  await controller.handleSubmit({ preventDefault: () => {} });
+  assert.equal(state.stored.downloadFolderVideo, 'Media/Videos');
+  assert.equal(controller.els.statusBanner.textContent, 'options_status_saved');
+
+  await controller.handleReset();
+  for (const key of FOLDER_KEYS) {
+    assert.equal(state.stored[key], '');
+    assert.equal(controller.els[key].value, '');
+  }
 });

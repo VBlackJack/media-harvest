@@ -1257,3 +1257,350 @@ test('service_worker DOWNLOAD_TWEET_VIDEO falls back to the GIF thumbnail patter
   assert.equal(tabMessages[0].msg.type, MESSAGE_TYPES.EXPORT_MSE_STREAM);
   assert.equal(tabMessages[0].msg.mseId, 'mse_blob_1');
 });
+
+const FOLDER_SETTINGS = {
+  downloadFolderVideo: 'Videos',
+  downloadFolderImage: 'Images',
+  downloadFolderAudio: 'Audio',
+  downloadFolderAnimated: 'GIF',
+  downloadFolderSubtitle: 'Subtitles'
+};
+
+function lastDownload() {
+  return downloads[downloads.length - 1];
+}
+
+test('service_worker applies the video folder after the host-folder template on direct downloads', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, {
+    filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER,
+    ...FOLDER_SETTINGS
+  });
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/media/clip.mp4',
+      filename: 'example.com/clip.mp4',
+      allowFolders: true
+    }
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(lastDownload().filename, 'Videos/example.com/clip.mp4');
+});
+
+test('service_worker classifies direct downloads by payload mediaType and keeps the root without folders', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://cdn.example.com/media/talk.webm', filename: 'talk.webm', mediaType: 'audio' }
+  });
+  assert.equal(lastDownload().filename, 'Audio/talk.webm');
+
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, {});
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://cdn.example.com/media/talk.webm', filename: 'talk.webm', mediaType: 'audio' }
+  });
+  assert.equal(lastDownload().filename, 'talk.webm');
+});
+
+test('service_worker routes conversions, subtitles, animated exports, and extraction to their folders', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/png', outputExtension: 'png' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://cdn.example.com/pic.webp', filename: 'pic.png', convertTo: 'png' }
+  });
+  assert.equal(lastDownload().filename, 'Images/pic.png');
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/vtt', outputExtension: 'vtt' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/hls/subs/fr.m3u8', filename: 'clip_subtitles' }
+  });
+  assert.equal(lastDownload().filename, 'Subtitles/clip_subtitles.vtt');
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/gif', outputExtension: 'gif' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+    payload: { url: 'https://cdn.example.com/clip.mp4', filename: 'clip', presetId: 'gif' }
+  });
+  assert.equal(lastDownload().filename, 'GIF/clip.gif');
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/wa', outputExtension: 'webp' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+    payload: { url: 'https://cdn.example.com/clip.mp4', filename: 'sticker', presetId: 'whatsapp_sticker' }
+  });
+  assert.equal(lastDownload().filename, 'GIF/sticker.webp');
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/m4a', outputExtension: 'm4a' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://cdn.example.com/clip.mp4', filename: 'clip_audio.m4a', audioOnly: true }
+  });
+  assert.equal(lastDownload().filename, 'Audio/clip_audio.m4a');
+});
+
+test('service_worker routes tab capture, sticker packs, and ZIP archives by category', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  globalThis.chrome.tabCapture = { getMediaStreamId: async () => 'stream-id' };
+  try {
+    offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/cap', outputExtension: 'webm' });
+    const capResp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_TAB_CAPTURE,
+      payload: { tabId: 5, tabUrl: 'https://example.com/live', title: 'Capture' }
+    });
+    assert.equal(capResp.ok, true);
+    assert.equal(lastDownload().filename, 'Videos/Capture.webm');
+  } finally {
+    delete globalThis.chrome.tabCapture;
+  }
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/pack', outputExtension: 'zip' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+    payload: {
+      packName: 'mypack',
+      items: [{ url: 'https://cdn.example.com/a.mp4', filename: 'a' }]
+    }
+  });
+  assert.equal(lastDownload().filename, 'GIF/mypack.zip');
+
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+    payload: {
+      filename: 'images.zip',
+      items: [
+        { url: 'https://cdn.example.com/a.png', ext: 'png' },
+        { url: 'https://cdn.example.com/b.webp', ext: 'webp', convertTo: 'jpg' }
+      ]
+    }
+  });
+  assert.equal(lastDownload().filename, 'Images/images.zip');
+
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+    payload: {
+      filename: 'mixed.zip',
+      items: [
+        { url: 'https://cdn.example.com/a.png', ext: 'png' },
+        { url: 'https://cdn.example.com/b.mp4', ext: 'mp4' }
+      ]
+    }
+  });
+  assert.equal(lastDownload().filename, 'mixed.zip');
+});
+
+test('service_worker keeps history entries folder-free so a retry gets a single prefix', async () => {
+  localStore.clear();
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4' }
+  });
+  assert.equal(lastDownload().filename, 'Videos/clip.mp4');
+
+  const histResp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  const entry = histResp.history[0];
+  assert.equal(entry.filename, 'clip.mp4');
+
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: entry.url, filename: entry.filename }
+  });
+  assert.equal(lastDownload().filename, 'Videos/clip.mp4');
+});
+
+test('service_worker routes the site overlay original image download to the animated folder', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}150`, []);
+  const resp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_gif_original',
+        siteId: 'generic',
+        title: 'Funny',
+        pageUrl: 'https://www.example.com/watch',
+        directVideoUrl: 'https://cdn.example.com/media/funny.webp',
+        isAnimatedImage: true
+      }
+    },
+    { tab: { id: 150, url: 'https://www.example.com/watch' } }
+  );
+  assert.equal(resp.ok, true);
+  assert.match(lastDownload().filename, /^GIF\/.+\.webp$/);
+});
+
+test('service_worker retries without the folder when Chrome rejects the prefixed filename', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  const originalDownload = globalThis.chrome.downloads.download;
+  let calls = 0;
+  globalThis.chrome.downloads.download = async (opts) => {
+    calls += 1;
+    if (calls === 1) {
+      throw new Error('Invalid filename');
+    }
+    return originalDownload(opts);
+  };
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4' }
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(calls, 2);
+    assert.equal(lastDownload().filename, 'clip.mp4');
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+});
+
+test('service_worker does not retry a cancelled or non-filename failure and retries only filename errors', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  const rejectOnce = (message) => async (opts) => {
+    attempts.push(opts);
+    if (attempts.length === 1) {
+      throw new Error(message);
+    }
+    return originalDownload(opts);
+  };
+  try {
+    syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+    globalThis.chrome.downloads.download = rejectOnce('Download canceled by the user');
+    const cancelled = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4', saveAs: true }
+    });
+    assert.equal(cancelled.ok, false);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].saveAs, true);
+
+    attempts.length = 0;
+    globalThis.chrome.downloads.download = rejectOnce('Invalid filename');
+    const invalid = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4' }
+    });
+    assert.equal(invalid.ok, true);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].filename, 'Videos/clip.mp4');
+    assert.equal(attempts[1].filename, 'clip.mp4');
+
+    attempts.length = 0;
+    syncStore.set(STORAGE_KEYS.USER_SETTINGS, {});
+    globalThis.chrome.downloads.download = rejectOnce('Invalid filename');
+    const noFolder = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4' }
+    });
+    assert.equal(noFolder.ok, false);
+    assert.equal(attempts.length, 1);
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+});
+
+test('service_worker routes audio-only stream and MSE downloads to the audio folder', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/aud', outputExtension: 'webm' });
+  const streamResp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/hls/master.m3u8',
+      playlistUrl: 'https://cdn.example.com/hls/master.m3u8',
+      isStream: true,
+      audioOnly: true,
+      filename: 'talk'
+    }
+  });
+  assert.equal(streamResp.ok, true);
+  assert.equal(lastDownload().filename, 'Audio/talk.webm');
+
+  const mseResp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'mse://mse_audio_1',
+      mseId: 'mse_audio_1',
+      isMse: true,
+      audioOnly: true,
+      tabId: 160,
+      filename: 'podcast'
+    }
+  });
+  assert.equal(mseResp.ok, true);
+  assert.match(lastDownload().filename, /^Audio\/podcast\./);
+});
+
+test('service_worker routes an image ZIP item with an empty extension by its type to the images folder', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/zip', outputExtension: 'zip' });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+    payload: {
+      filename: 'pics.zip',
+      items: [
+        { url: 'https://cdn.example.com/a', ext: '', type: 'image' },
+        { url: 'https://cdn.example.com/b', ext: '', type: 'image' }
+      ]
+    }
+  });
+  assert.equal(lastDownload().filename, 'Images/pics.zip');
+});
+
+test('service_worker history keeps mediaType and category hint so a retry stays in its category', async () => {
+  localStore.clear();
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/media/loop.webp',
+      filename: 'loop.webp',
+      mediaType: 'image',
+      downloadCategory: 'animated'
+    }
+  });
+  assert.equal(lastDownload().filename, 'GIF/loop.webp');
+
+  const histResp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  const entry = histResp.history[0];
+  assert.equal(entry.filename, 'loop.webp');
+  assert.equal(entry.mediaType, 'image');
+  assert.equal(entry.downloadCategory, 'animated');
+
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: entry.url,
+      filename: entry.filename,
+      mediaType: entry.mediaType,
+      downloadCategory: entry.downloadCategory
+    }
+  });
+  assert.equal(lastDownload().filename, 'GIF/loop.webp');
+});
+
+test('service_worker adds stream saver pickerOptions only when a video folder is set', async () => {
+  globalThis.chrome.tabs.create = async (opts) => ({ id: 708, ...opts });
+  const payload = {
+    url: 'https://cdn.example.com/huge.m3u8',
+    playlistUrl: 'https://cdn.example.com/huge.m3u8',
+    isStream: true,
+    filename: 'Huge.mp4'
+  };
+  try {
+    const withoutFolder = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.OPEN_STREAM_SAVER, payload });
+    const jobKey = (id) => `${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}${id}`;
+    assert.equal(sessionStore.get(jobKey(withoutFolder.jobId)).pickerOptions, null);
+
+    syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+    const withFolder = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.OPEN_STREAM_SAVER, payload });
+    const picker = sessionStore.get(jobKey(withFolder.jobId)).pickerOptions;
+    assert.equal(typeof picker.id, 'string');
+    assert.equal(typeof picker.startIn, 'string');
+  } finally {
+    delete globalThis.chrome.tabs.create;
+  }
+});

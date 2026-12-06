@@ -69,6 +69,8 @@ export function recordDownloadHistory(entry) {
     isMse: Boolean(entry.isMse),
     audioOnly: Boolean(entry.audioOnly),
     qualityPreference: typeof entry.qualityPreference === 'string' ? entry.qualityPreference : '',
+    mediaType: typeof entry.mediaType === 'string' ? entry.mediaType : '',
+    downloadCategory: typeof entry.downloadCategory === 'string' ? entry.downloadCategory : '',
     ok: Boolean(entry.ok),
     error: typeof entry.error === 'string' ? entry.error : '',
     timestamp: Date.now()
