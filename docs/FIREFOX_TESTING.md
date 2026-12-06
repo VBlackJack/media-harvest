@@ -20,6 +20,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 | Direct MP4, HLS VOD (fMP4), ZIP | shared flows from the Chromium run | exact bytes, box structure, ZIP entries and CRCs |
 | Live HLS: refused without Record, **Record** then **Stop & Save**, stream that ends by itself | `OFFSCREEN_RECORD_HLS_LIVE`, OPFS live spool | growing byte count while live, spool file, contiguous segments, exact bytes, spool cleaned up |
 | MSE capture | MAIN-world hook -> content bridge -> background bridge listener | WebM output from a `MediaSource` fed with a clip recorded in the browser |
+| MSE capture -> GIF | `EXPORT_ANIMATED_MEDIA` with the listed MSE item: video-only export, in-process staging, trim and conversion | GIF89a with several frames and a non-zero size |
 | Separate video and audio tracks | progressive mux | merged file with a video and an audio track, each carrying media blocks |
 | Video -> GIF and WhatsApp sticker | `<video>` decoding in the background page, GIF and WebP encoders | GIF89a with several frames; RIFF/WEBP with `ANIM` and `ANMF` chunks |
 | Sticker & GIF Pack (`.zip` and `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entries, tray icon, metadata files, CRCs |
