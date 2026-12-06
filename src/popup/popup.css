@@ -19,6 +19,8 @@
   --surface: #1e293b;
   --surface-hover: #273449;
   --border: #334155;
+  /* Control outlines: at least 3:1 against both --bg and --surface (WCAG 1.4.11). */
+  --border-control: #6b7d96;
   --text: #f1f5f9;
   --muted: #94a3b8;
   --accent: #38bdf8;
@@ -27,6 +29,7 @@
   --danger: #f87171;
   --info-bg: rgba(56, 189, 248, 0.12);
   --danger-bg: rgba(248, 113, 113, 0.14);
+  color-scheme: dark;
 }
 
 * {
@@ -68,6 +71,18 @@ input:focus-visible {
 
 .hidden {
   display: none !important;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .topbar {
@@ -214,8 +229,9 @@ input:focus-visible {
 .search-input {
   flex: 1 1 0;
   min-width: 0;
+  min-height: 24px;
   padding: 5px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
@@ -229,8 +245,9 @@ input:focus-visible {
 .sort-select {
   flex: 0 0 auto;
   max-width: 150px;
+  min-height: 24px;
   padding: 5px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
@@ -409,8 +426,8 @@ input:focus-visible {
 }
 
 .card-select {
-  width: 15px;
-  height: 15px;
+  width: 24px;
+  height: 24px;
   margin: 0;
   flex-shrink: 0;
   accent-color: var(--accent);
@@ -547,8 +564,9 @@ input:focus-visible {
 .quality-select {
   flex: 1 1 140px;
   min-width: 140px;
+  min-height: 24px;
   padding: 5px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   background: var(--bg);
   color: var(--text);
@@ -603,6 +621,7 @@ input:focus-visible {
 
 .btn-compact {
   width: auto;
+  min-height: 24px;
 }
 
 .btn-full {
@@ -617,6 +636,25 @@ input:focus-visible {
 
 .btn-cancel:hover:not(:disabled) {
   background: rgba(248, 113, 113, 0.24);
+}
+
+/* Armed (confirm) state of destructive buttons, toggled from JS. */
+.btn-danger {
+  background: var(--danger-bg);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.24);
+}
+
+/* Active (pressed / open / armed) state of header toggles and chips, toggled from JS. */
+.icon-btn.is-active,
+.action-chip.is-active {
+  background: var(--info-bg);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .progress-line {
@@ -804,8 +842,10 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 2px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 999px;
   background: var(--surface);
   font-size: 10px;
@@ -974,6 +1014,7 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 24px;
   cursor: pointer;
 }
 
@@ -985,8 +1026,9 @@ input:focus-visible {
 
 .pack-trim-input {
   width: 72px;
+  min-height: 24px;
   padding: 2px 5px;
-  border: 1px solid var(--border, #cbd5e1);
+  border: 1px solid var(--border-control, #6b7d96);
   border-radius: 4px;
   background: var(--surface, #ffffff);
   color: inherit;

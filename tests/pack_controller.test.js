@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { MESSAGE_TYPES } from '../src/config/constants.js';
+import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
 import { createPackController } from '../src/popup/pack_controller.js';
 
 function createFakeElement(tag) {
@@ -160,4 +160,53 @@ test('createPackController persists trim inputs, confirms clear, and supports ca
   assert.equal(els.packClearBtn.textContent, 'popup_confirm_clear_action');
   await ctrl.clearPack();
   assert.equal(ctrl.getItems().length, 0);
+});
+
+test('createPackController labels the toggle with the count and expires an armed clear', async () => {
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select')
+  };
+  els.packClearBtn.textContent = 'Clear';
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    sendMessage: async () => ({ ok: true, items: [] }),
+    setStatusBanner: () => {}
+  });
+
+  assert.equal(els.packToggleBtn.getAttribute('aria-label') ?? 'popup_header_pack_title', 'popup_header_pack_title');
+  ctrl.renderPackItems([
+    { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 },
+    { url: 'https://cdn.example.com/b.mp4', filename: 'b.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+  ]);
+  assert.equal(els.packToggleBtn.getAttribute('aria-label'), 'popup_header_pack_title_count:2');
+  ctrl.renderPackItems([]);
+  assert.equal(els.packToggleBtn.getAttribute('aria-label'), 'popup_header_pack_title');
+
+  ctrl.renderPackItems([
+    { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+  ]);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await ctrl.clearPack();
+    assert.equal(els.packClearBtn.classList.contains('btn-danger'), true);
+    mock.timers.tick(LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+    assert.equal(els.packClearBtn.classList.contains('btn-danger'), false);
+    assert.equal(els.packClearBtn.textContent, 'popup_pack_clear');
+
+    await ctrl.clearPack();
+    assert.equal(els.packClearBtn.classList.contains('btn-danger'), true);
+    ctrl.resetClearConfirm();
+    assert.equal(els.packClearBtn.classList.contains('btn-danger'), false);
+  } finally {
+    mock.timers.reset();
+  }
 });

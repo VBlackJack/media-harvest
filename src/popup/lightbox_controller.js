@@ -211,6 +211,7 @@ export function createLightboxController({
     state.lightboxEntry.item.svgMarkup = updatedSvg;
     state.lightboxEntry.item.svgSymbolId = '';
     state.lightboxEntry.recoloredSvgUrl = dataUrl;
+    state.lightboxEntry._recoloredSvgMarkup = updatedSvg;
     if (els.lightboxImg) {
       els.lightboxImg.src = dataUrl;
     }
@@ -236,6 +237,7 @@ export function createLightboxController({
     entry.item.svgMarkup = entry._originalSvgMarkup;
     entry.item.svgSymbolId = entry._originalSvgSymbolId || '';
     entry.recoloredSvgUrl = '';
+    entry._recoloredSvgMarkup = '';
     const originalUrl = entry._originalUrl || entry.item.url || '';
     state.lightboxSvgMarkup = entry._originalSvgMarkup;
     if (els.lightboxImg) {
@@ -273,14 +275,19 @@ export function createLightboxController({
       || (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
         ? (text) => navigator.clipboard.writeText(text)
         : null);
-    if (writeFn && payloadText) {
-      try {
-        await writeFn(payloadText);
-        flashCopiedLabel(item);
-        reportStatus(translateFn('popup_action_copied'));
-      } catch (err) {
-        reportStatus(localizeError(err && err.message, translateFn), true);
-      }
+    if (!payloadText) {
+      return;
+    }
+    if (!writeFn) {
+      reportStatus(translateFn('popup_error_clipboard'), true);
+      return;
+    }
+    try {
+      await writeFn(payloadText);
+      flashCopiedLabel(item);
+      reportStatus(translateFn('popup_action_copied'));
+    } catch {
+      reportStatus(translateFn('popup_error_clipboard'), true);
     }
   }
 
@@ -332,7 +339,12 @@ export function createLightboxController({
               renderLightboxPalette(markup);
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            // Without markup the palette stays hidden; say why instead of failing silently.
+            if (state.lightboxEntry === entry) {
+              reportStatus(localizeError(err && err.message, translateFn), true);
+            }
+          });
       }
     }
     applyLightboxBg(state.lightboxBg);

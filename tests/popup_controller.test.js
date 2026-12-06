@@ -195,6 +195,8 @@ function createFakePopupDocument() {
   makeTracked('main', 'mediaList');
   makeTracked('div', 'hintBanner', ['hidden']);
   makeTracked('div', 'statusBanner', ['hidden']);
+  makeTracked('div', 'statusAnnouncer');
+  makeTracked('button', 'cancelZipBtn', ['hidden']);
   makeTracked('input', 'searchInput');
   makeTracked('select', 'sortSelect');
   makeTracked('button', 'viewModeBtn');
@@ -1504,6 +1506,131 @@ test('popup history drawer loads recent downloads, retries via DOWNLOAD_MEDIA, a
   await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
   assert.equal(controller.els.historyList.children.length, 0);
   assert.equal(controller.els.historyEmpty.classList.contains('hidden'), false);
+});
+
+test('popup controller Escape clears only the search, expires an armed clear, and cancels ZIP exports', async () => {
+  const doc = createFakePopupDocument();
+  const sent = [];
+  let rejectZip;
+  const items = [
+    { url: 'https://cdn.example.com/a.png', type: 'image', ext: 'png', isStream: false, source: 'dom', suggestedFilename: 'a.png' },
+    { url: 'https://cdn.example.com/b.png', type: 'image', ext: 'png', isStream: false, source: 'dom', suggestedFilename: 'b.png' }
+  ];
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 61, url: 'https://example.com' }] },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: (msg) => {
+          sent.push(msg);
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return Promise.resolve({ ok: true, items, hasBlobVideo: false });
+          }
+          if (msg.type === MESSAGE_TYPES.EXPORT_BATCH_ZIP) {
+            return new Promise((_resolve, reject) => {
+              rejectZip = reject;
+            });
+          }
+          return Promise.resolve({ ok: true });
+        }
+      },
+      storage: { local: { get: async () => ({}), set: async () => {} }, sync: { get: async () => ({}) } }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+
+  // Escape in the search box clears the search text but keeps the category filter.
+  await doc.getElementById('filterImages').dispatchEvent({ type: 'click' });
+  assert.equal(controller.state.filter, 'images');
+  doc.activeElement = controller.els.searchInput;
+  controller.els.searchInput.value = 'a';
+  controller.state.searchQuery = 'a';
+  controller.handleGlobalKeyDown({ key: 'Escape' });
+  assert.equal(controller.els.searchInput.value, '');
+  assert.equal(controller.state.searchQuery, '');
+  assert.equal(controller.state.filter, 'images');
+
+  // An armed clear confirmation expires after LIMITS.CLEAR_CONFIRM_TIMEOUT_MS.
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await controller.els.clearBtn.dispatchEvent({ type: 'click' });
+    assert.equal(controller.state.pendingClearConfirm, true);
+    assert.equal(controller.els.clearBtn.classList.contains('is-active'), true);
+    mock.timers.tick(LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+    assert.equal(controller.state.pendingClearConfirm, false);
+    assert.equal(controller.els.clearBtn.classList.contains('is-active'), false);
+    assert.equal(controller.els.statusBanner.classList.contains('hidden'), true);
+  } finally {
+    mock.timers.reset();
+  }
+
+  // ZIP export: cancel button appears, sends CANCEL_DOWNLOAD, and hides when the export ends.
+  assert.equal(controller.els.cancelZipBtn.classList.contains('hidden'), true);
+  await controller.els.selectAllBtn.dispatchEvent({ type: 'click' });
+  const zipRun = controller.els.downloadZipBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const zipRequestId = controller.state.activeZipRequestId;
+  assert.ok(zipRequestId);
+  assert.equal(controller.els.cancelZipBtn.classList.contains('hidden'), false);
+
+  // Progress ticks update the banner each time but reach the live region only at milestones.
+  const startText = controller.els.statusAnnouncer.textContent;
+  controller.handleRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: zipRequestId, done: 1, total: 10 });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_zip_preparing:1,10');
+  assert.equal(controller.els.statusAnnouncer.textContent, startText);
+  controller.handleRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: zipRequestId, done: 3, total: 10 });
+  assert.equal(controller.els.statusAnnouncer.textContent, 'popup_status_zip_preparing:3,10');
+  controller.handleRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: zipRequestId, done: 4, total: 10 });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_zip_preparing:4,10');
+  assert.equal(controller.els.statusAnnouncer.textContent, 'popup_status_zip_preparing:3,10');
+
+  await controller.els.cancelZipBtn.dispatchEvent({ type: 'click' });
+  const cancelMsg = sent.find((m) => m.type === MESSAGE_TYPES.CANCEL_DOWNLOAD);
+  assert.ok(cancelMsg);
+  assert.equal(cancelMsg.requestId, zipRequestId);
+  rejectZip(new Error('DOWNLOAD_CANCELLED'));
+  await zipRun;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.state.activeZipRequestId, '');
+  assert.equal(controller.els.cancelZipBtn.classList.contains('hidden'), true);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+});
+
+test('popup history drawer shows an error banner when the history cannot be loaded', async () => {
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {}, location: { search: '' }, close: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 62, windowId: 1, url: 'https://example.com', title: 'Ex' }] },
+      runtime: {
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: [] };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+            throw new Error('boom');
+          }
+          return { ok: true, available: false };
+        }
+      },
+      storage: { sync: { get: async () => ({}) } }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k) => k,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  await controller.els.historyToggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_error_history_load');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true);
 });
 
 function createLightboxHarness({ item, writeClipboardFn } = {}) {

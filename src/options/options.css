@@ -19,6 +19,8 @@
   --surface: #1e293b;
   --surface-hover: #273449;
   --border: #334155;
+  /* Control outlines: at least 3:1 against both --bg and --surface (WCAG 1.4.11). */
+  --border-control: #6b7d96;
   --text: #f1f5f9;
   --muted: #94a3b8;
   --accent: #38bdf8;
@@ -27,6 +29,7 @@
   --info-bg: rgba(56, 189, 248, 0.14);
   --danger: #fca5a5;
   --danger-bg: rgba(248, 113, 113, 0.14);
+  color-scheme: dark;
 }
 
 * {
@@ -127,8 +130,9 @@ input:focus-visible {
 .field select,
 .field input[type="number"],
 .field input[type="text"] {
+  min-height: 24px;
   padding: 7px 9px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
@@ -167,8 +171,9 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 24px;
   padding: 9px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   background: var(--surface);
   cursor: pointer;
@@ -318,6 +323,7 @@ input:focus-visible {
 }
 
 .btn-compact {
+  min-height: 24px;
   padding: 5px 10px;
   font-size: 11px;
   white-space: nowrap;

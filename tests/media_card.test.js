@@ -912,3 +912,71 @@ test('createMediaCard and updateCardEntry display only the leaf file name while 
   assert.ok(card.nameEl.title.includes(nextName));
   assert.equal(card.item.suggestedFilename, nextName);
 });
+
+test('copy URL button reports a clipboard error instead of "Copied" when the clipboard is missing or rejects', async () => {
+  const doc = createFakeDoc();
+  const item = {
+    url: 'https://cdn.example.com/clip.mp4',
+    type: 'video',
+    ext: 'mp4',
+    isStream: false,
+    source: 'network',
+    suggestedFilename: 'clip.mp4'
+  };
+  const buildContext = (writeClipboardFn, reports) => ({
+    documentRef: doc,
+    translateFn: (k) => k,
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS,
+    writeClipboardFn,
+    onStatus: (msg, isError) => reports.push({ msg, isError: Boolean(isError) })
+  });
+
+  const rejectReports = [];
+  const rejecting = createMediaCard(item, buildContext(async () => { throw new Error('denied'); }, rejectReports));
+  await rejecting.copyBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(rejectReports, [{ msg: 'popup_error_clipboard', isError: true }]);
+  assert.equal(rejecting.copyBtn.classList.contains('is-copied'), false);
+
+  // No injected writer and no navigator.clipboard in the test runtime.
+  const missingReports = [];
+  const missing = createMediaCard(item, buildContext(undefined, missingReports));
+  await missing.copyBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(missingReports, [{ msg: 'popup_error_clipboard', isError: true }]);
+  assert.equal(missing.copyBtn.classList.contains('is-copied'), false);
+});
+
+test('updateCardEntry keeps an SVG recolor in sync with the refreshed item and thumbnail', () => {
+  const doc = createFakeDoc();
+  const context = {
+    documentRef: doc,
+    translateFn: (k) => k,
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS
+  };
+  const originalSvg = '<svg xmlns="http://www.w3.org/2000/svg"><path fill="#ff0000" d="M0 0h1v1z"/></svg>';
+  const baseItem = {
+    url: 'https://cdn.example.com/logo.svg',
+    type: 'image',
+    ext: 'svg',
+    isStream: false,
+    source: 'dom',
+    suggestedFilename: 'logo.svg',
+    svgMarkup: originalSvg
+  };
+  const entry = createMediaCard({ ...baseItem }, context);
+  const recoloredSvg = originalSvg.replace('#ff0000', '#00ff00');
+  entry.recoloredSvgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(recoloredSvg)}`;
+  entry._recoloredSvgMarkup = recoloredSvg;
+
+  entry.thumbEl.querySelector = (sel) => (
+    sel === 'img' ? entry.thumbEl.children.find((child) => child.tagName === 'IMG') || null : null
+  );
+  const refreshed = { ...baseItem };
+  updateCardEntry(entry, refreshed, context);
+  assert.equal(entry.item.svgMarkup, recoloredSvg);
+  assert.equal(entry.item.svgSymbolId, '');
+  const thumbImg = entry.thumbEl.children.find((child) => child.tagName === 'IMG');
+  assert.ok(thumbImg);
+  assert.equal(thumbImg.src, entry.recoloredSvgUrl);
+});

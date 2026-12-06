@@ -166,6 +166,7 @@ test('toggleVideoPreview opens DASH fMP4 preview clip, updates ARIA state, and r
   assert.equal(entry.previewBlobUrl, 'blob:preview-test/1');
   assert.equal(thumbBtn.getAttribute('aria-expanded'), 'true');
   assert.equal(previewBtn.textContent, 'popup_action_hide_preview');
+  assert.equal(thumbBtn.getAttribute('aria-label'), 'popup_action_hide_preview: https://cdn.example.com/vod/manifest.mpd');
   const videoNode = previewBox.querySelector('video');
   assert.ok(videoNode);
   assert.equal(videoNode.src, 'blob:preview-test/1');
@@ -176,6 +177,8 @@ test('toggleVideoPreview opens DASH fMP4 preview clip, updates ARIA state, and r
   assert.equal(entry.previewBlobUrl, '');
   assert.equal(thumbBtn.getAttribute('aria-expanded'), 'false');
   assert.equal(previewBtn.textContent, 'popup_action_preview');
+  // The accessible label keeps the file name after the preview closes (and a card re-renders).
+  assert.equal(thumbBtn.getAttribute('aria-label'), 'popup_action_preview: https://cdn.example.com/vod/manifest.mpd');
 });
 
 test('buildStreamPreviewUrl rejects dynamic live DASH streams and encrypted HLS cleanly', async () => {
