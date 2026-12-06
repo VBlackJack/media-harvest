@@ -1619,6 +1619,14 @@
     "message": "Could not convert this media to an animated format.",
     "description": "Error when conversion to an animated image format fails."
   },
+  "popup_error_animated_source_unavailable": {
+    "message": "No video track is available for an animated export.",
+    "description": "Error when an animated export (GIF or sticker) has no usable video source."
+  },
+  "popup_error_mse_buffer_limit": {
+    "message": "The captured stream is too large to export from the page.",
+    "description": "Error when an MSE captured stream exceeds the in-page export size limit."
+  },
   "saver_error_progressive_audio": {
     "message": "This stream has a separate audio track that cannot be merged while streaming to disk. Use the regular download instead (up to $LIMIT_MB$ MB).",
     "description": "Error when a progressive stream with separate audio cannot be saved directly to disk.",

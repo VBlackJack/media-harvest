@@ -52,13 +52,16 @@
   function formatOverlayError(errorCode, translateFn = msg) {
     switch (errorCode) {
       case 'PLAY_FIRST':
+      case 'MSE_NOT_FOUND':
         return translateFn('x_btn_play_first');
       case 'ENCRYPTED_STREAM':
       case 'DRM_PROTECTED':
         return translateFn('x_btn_encrypted');
       case 'STREAM_TOO_LARGE':
+      case 'MSE_BUFFER_LIMIT':
         return translateFn('x_btn_too_large');
       case 'FETCH_TIMEOUT':
+      case 'MSE_TIMEOUT':
         return translateFn('x_btn_timeout');
       case 'DOWNLOAD_CANCELLED':
         return translateFn('x_btn_cancelled');

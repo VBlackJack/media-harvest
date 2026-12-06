@@ -84,6 +84,7 @@ import {
 import { clampInteger } from '../shared/settings.js';
 import { convertWebVttToSrt } from '../shared/subtitle_utils.js';
 import { splitSvgSpriteUrl } from '../shared/svg_utils.js';
+import { buildMseAnimatedSource, extractVideoCodecMime } from '../shared/mse_animated_source.js';
 import { decodeMediaPartsToAudioBlob } from './audio_transcoder.js';
 import {
   imageDataUrlToBlob,
@@ -120,6 +121,17 @@ const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
 const activeMseAssemblies = new Map();
+/**
+ * Video-only MSE captures waiting for their animated conversion step, keyed by request id.
+ * @type {Map<string, { chunks: Uint8Array[] | null, videoMime: string, ownerTabId: number | null, byteLength: number, createdAt: number }>}
+ */
+const mseAnimatedSources = new Map();
+/**
+ * Request ids cancelled recently, mapped to their expiry timestamp, so a second build step that
+ * starts after the cancel (such as the animated conversion of a staged MSE capture) is refused.
+ * @type {Map<string, number>}
+ */
+const cancelledBuildIds = new Map();
 
 let localMessageSink = null;
 let runtimeInitPromise = null;
@@ -1679,16 +1691,32 @@ function concatUint8Arrays(chunks) {
  * @returns {{ ok: boolean, blobUrl?: string, outputExtension?: string, byteLength?: number, error?: string }}
  */
 function pruneStaleMseAssemblies() {
-  const cutoff = Date.now() - LIMITS.MSE_ASSEMBLY_TTL_MS;
+  const now = Date.now();
+  const cutoff = now - LIMITS.MSE_ASSEMBLY_TTL_MS;
   for (const [id, session] of activeMseAssemblies.entries()) {
     if (session && typeof session.updatedAt === 'number' && session.updatedAt < cutoff) {
       activeMseAssemblies.delete(id);
     }
   }
+  const stageCutoff = now - LIMITS.MSE_ANIMATED_STAGE_TTL_MS;
+  for (const [id, entry] of mseAnimatedSources.entries()) {
+    if (!entry || typeof entry.createdAt !== 'number' || entry.createdAt < stageCutoff) {
+      mseAnimatedSources.delete(id);
+    }
+  }
 }
 
+/**
+ * Upper bound on MSE captures held at once: assemblies still receiving chunks plus video-only
+ * captures staged for an animated conversion (both hold the captured bytes in memory).
+ */
 const MAX_CONCURRENT_MSE_ASSEMBLIES = 8;
 
+/**
+ * Sums the bytes held by MSE assemblies and by staged animated sources, checked against
+ * LIMITS.MAX_HLS_BUFFER_BYTES before each append.
+ * @returns {number}
+ */
 function getTotalActiveMseBytes() {
   let total = 0;
   for (const session of activeMseAssemblies.values()) {
@@ -1696,7 +1724,85 @@ function getTotalActiveMseBytes() {
       total += session.totalBytes;
     }
   }
+  for (const entry of mseAnimatedSources.values()) {
+    if (entry && typeof entry.byteLength === 'number') {
+      total += entry.byteLength;
+    }
+  }
   return total;
+}
+
+/**
+ * Drops expired cancel tombstones.
+ */
+function pruneCancelledBuildIds() {
+  const now = Date.now();
+  for (const [id, expiresAt] of cancelledBuildIds.entries()) {
+    if (expiresAt <= now) {
+      cancelledBuildIds.delete(id);
+    }
+  }
+}
+
+/**
+ * Remembers a cancelled request id for LIMITS.CANCELLED_BUILD_TOMBSTONE_TTL_MS.
+ * @param {string} requestId
+ */
+function recordCancelledBuild(requestId) {
+  pruneCancelledBuildIds();
+  cancelledBuildIds.set(requestId, Date.now() + LIMITS.CANCELLED_BUILD_TOMBSTONE_TTL_MS);
+}
+
+/**
+ * Tells whether a request id was cancelled recently, without consuming the tombstone.
+ * @param {string} requestId
+ * @returns {boolean}
+ */
+function isBuildCancelled(requestId) {
+  pruneCancelledBuildIds();
+  return cancelledBuildIds.has(requestId);
+}
+
+/**
+ * Consumes the cancel tombstone of a request id.
+ * @param {string} requestId
+ * @returns {boolean} True when the request had been cancelled.
+ */
+function consumeCancelledBuild(requestId) {
+  const cancelled = isBuildCancelled(requestId);
+  cancelledBuildIds.delete(requestId);
+  return cancelled;
+}
+
+/**
+ * Stages the video chunks of a finished video-only MSE capture for the animated conversion step,
+ * instead of building a downloadable Blob.
+ * @param {string} requestId
+ * @param {{ videoChunks: Uint8Array[], audioChunks: Uint8Array[], ownerTabId: number | null } | undefined} session
+ * @param {object} message finalize message
+ * @returns {{ ok: boolean, staged?: boolean, byteLength?: number, error?: string }}
+ */
+function stageMseAnimatedSource(requestId, session, message) {
+  if (isBuildCancelled(requestId)) {
+    return { ok: false, error: CANCEL_REASON };
+  }
+  if (!session || session.videoChunks.length === 0) {
+    return { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' };
+  }
+  const chunks = session.videoChunks;
+  let byteLength = 0;
+  for (const chunk of chunks) {
+    byteLength += chunk.byteLength;
+  }
+  session.audioChunks.length = 0;
+  mseAnimatedSources.set(requestId, {
+    chunks,
+    videoMime: typeof message.videoMime === 'string' ? message.videoMime : '',
+    ownerTabId: session.ownerTabId,
+    byteLength,
+    createdAt: Date.now()
+  });
+  return { ok: true, staged: true, byteLength };
 }
 
 function handleMseBlobMessage(message, sender = null) {
@@ -1722,7 +1828,7 @@ function handleMseBlobMessage(message, sender = null) {
       return { ok: false, error: 'FORBIDDEN_SENDER' };
     }
     if (!session) {
-      if (activeMseAssemblies.size >= MAX_CONCURRENT_MSE_ASSEMBLIES) {
+      if (activeMseAssemblies.size + mseAnimatedSources.size >= MAX_CONCURRENT_MSE_ASSEMBLIES) {
         return { ok: false, error: 'STREAM_TOO_LARGE' };
       }
       session = { videoChunks: [], audioChunks: [], totalBytes: 0, ownerTabId: senderTabId, updatedAt: Date.now() };
@@ -1752,6 +1858,9 @@ function handleMseBlobMessage(message, sender = null) {
       return { ok: false, error: 'FORBIDDEN_SENDER' };
     }
     activeMseAssemblies.delete(requestId);
+    if (message.videoOnly) {
+      return stageMseAnimatedSource(requestId, session, message);
+    }
     if (!session || (session.videoChunks.length === 0 && session.audioChunks.length === 0)) {
       return { ok: false, error: 'MSE_NOT_FOUND' };
     }
@@ -2136,6 +2245,108 @@ async function convertAnimatedMediaBlob(payload) {
         onProgress
       });
     }
+
+    const blobUrl = URL.createObjectURL(result.blob);
+    activeBlobUrls.add(blobUrl);
+    return {
+      blobUrl,
+      outputExtension: result.ext,
+      byteLength: result.bytes.length,
+      underLimit: result.underLimit,
+      presetId: result.presetId
+    };
+  } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
+    activeBuildControllers.delete(requestId);
+  }
+}
+
+/**
+ * Probes whether this runtime can decode a video codec MIME type, using a detached <video>.
+ * @param {string} codecMime
+ * @returns {boolean} False only when the probe ran and answered '' (cannot play); true when the
+ *   codec may be playable or when no probe is available in this context.
+ */
+function canProbablyDecodeVideo(codecMime) {
+  if (!codecMime || typeof document === 'undefined' || !document || typeof document.createElement !== 'function') {
+    return true;
+  }
+  let probe = null;
+  try {
+    probe = document.createElement('video');
+  } catch {
+    return true;
+  }
+  if (!probe || typeof probe.canPlayType !== 'function') {
+    return true;
+  }
+  return probe.canPlayType(codecMime) !== '';
+}
+
+/**
+ * Converts a staged video-only MSE capture into an animated GIF, WhatsApp WebP sticker, or Signal
+ * APNG sticker. The staged entry is consumed in every path.
+ * @param {{ mseSourceRequestId: string, mseSourceTabId: number | null, codecMime?: string, targetUrl: string, presetId: string, fitMode?: string, startSec?: number, durationSec?: number, requestId: string }} payload
+ *   targetUrl is the mse:// URL of the capture, used only to label progress messages
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, underLimit: boolean, presetId: string }>}
+ */
+async function convertMseCaptureToAnimated(payload) {
+  const sourceId = payload.mseSourceRequestId;
+  const requestId = payload.requestId || sourceId;
+  const targetUrl = typeof payload.targetUrl === 'string' ? payload.targetUrl : '';
+  pruneStaleMseAssemblies();
+  const entry = mseAnimatedSources.get(sourceId);
+  mseAnimatedSources.delete(sourceId);
+  const cancelledAsRequest = consumeCancelledBuild(requestId);
+  const cancelledAsSource = sourceId !== requestId && consumeCancelledBuild(sourceId);
+  if (cancelledAsRequest || cancelledAsSource) {
+    if (entry) {
+      entry.chunks = null;
+    }
+    throw new Error(CANCEL_REASON);
+  }
+  if (!entry || !Array.isArray(entry.chunks)) {
+    throw new Error('MSE_NOT_FOUND');
+  }
+  const expectedTabId = typeof payload.mseSourceTabId === 'number' ? payload.mseSourceTabId : null;
+  if (entry.ownerTabId !== expectedTabId) {
+    entry.chunks = null;
+    throw new Error('FORBIDDEN_SENDER');
+  }
+
+  const buildController = new AbortController();
+  activeBuildControllers.set(requestId, buildController);
+  const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
+    ? ANIMATED_FIT_MODES.COVER
+    : ANIMATED_FIT_MODES.CONTAIN;
+
+  try {
+    const probe = extractVideoCodecMime(payload.codecMime || entry.videoMime);
+    if (probe && !canProbablyDecodeVideo(probe)) {
+      throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
+    }
+    const spec = resolvePresetSpec(payload.presetId);
+    const requestedSec = Number(payload.durationSec);
+    const windowSec = Math.min(requestedSec > 0 ? requestedSec : spec.maxDurationSec, spec.maxDurationSec);
+    let built;
+    try {
+      built = buildMseAnimatedSource(entry.chunks, {
+        startSec: Math.max(0, Number(payload.startSec) || 0),
+        windowSec
+      });
+    } finally {
+      entry.chunks = null;
+    }
+    const sourceBlob = new Blob(built.parts, { type: built.mimeType });
+    const spanSec = Number.isFinite(built.spanSec) && built.spanSec > 0 ? built.spanSec : windowSec;
+    const result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
+      mimeType: built.mimeType,
+      fitMode,
+      startSec: built.startOffsetSec,
+      durationSec: Math.min(windowSec, spanSec),
+      cancelSignal: buildController.signal,
+      onProgress: (done, total) => notifyProgress(requestId, targetUrl, done, total)
+    });
 
     const blobUrl = URL.createObjectURL(result.blob);
     activeBlobUrls.add(blobUrl);
@@ -2565,7 +2776,8 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     const uniqueActiveIds = new Set([
       ...activeBuildControllers.keys(),
       ...activeLiveRecorders.keys(),
-      ...activeTabCaptures.keys()
+      ...activeTabCaptures.keys(),
+      ...mseAnimatedSources.keys()
     ]);
     const activeCount = uniqueActiveIds.size + activeMseAssemblies.size;
     sendResponse({
@@ -2741,6 +2953,22 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
 
   if (message.type === MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED) {
     const requestId = message.requestId || `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    if (typeof message.mseSourceRequestId === 'string' && message.mseSourceRequestId) {
+      convertMseCaptureToAnimated({
+        mseSourceRequestId: message.mseSourceRequestId,
+        mseSourceTabId: message.mseSourceTabId,
+        codecMime: typeof message.codecMime === 'string' ? message.codecMime : '',
+        targetUrl: message.targetUrl,
+        presetId: message.presetId || ANIMATED_EXPORT_PRESETS.GIF,
+        fitMode: message.fitMode || ANIMATED_FIT_MODES.CONTAIN,
+        startSec: message.startSec,
+        durationSec: message.durationSec,
+        requestId
+      })
+        .then((result) => sendResponse({ ok: true, ...result }))
+        .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
+      return true;
+    }
     convertAnimatedMediaBlob({
       targetUrl: message.targetUrl,
       mimeType: message.mimeType || '',
@@ -2794,12 +3022,15 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
   if (message.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD) {
     if (message.requestId) {
       activeMseAssemblies.delete(message.requestId);
+      mseAnimatedSources.delete(message.requestId);
+      recordCancelledBuild(message.requestId);
       const controller = activeBuildControllers.get(message.requestId);
       if (controller) {
         controller.abort(CANCEL_REASON);
       }
     } else {
       activeMseAssemblies.clear();
+      mseAnimatedSources.clear();
       for (const controller of activeBuildControllers.values()) {
         controller.abort(CANCEL_REASON);
       }

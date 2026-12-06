@@ -55,6 +55,10 @@ const MIN_CANVAS_PX = 16;
 const DEFAULT_SINGLE_FRAME_DELAY_MS = 100;
 const MAX_EXTRACTED_FRAMES = 120;
 const SUBSAMPLE_TOLERANCE_FRAME_RATIO = 0.5;
+/** HTML MediaError code for a source the browser cannot decode (fallback when MediaError is unavailable). */
+const MEDIA_ERR_SRC_NOT_SUPPORTED_CODE = 4;
+/** Progress steps reported for a decode that is not frame-by-frame (animated image or static image). */
+const SINGLE_DECODE_STEP = 1;
 
 /**
  * Resolves a preset specification object from a preset identifier, defaulting to GIF.
@@ -237,6 +241,30 @@ function seekVideoElement(video, targetTime) {
   });
 }
 
+/**
+ * Tells whether a media element failed because its source format or codec is not supported.
+ * @param {{ error?: { code?: number, MEDIA_ERR_SRC_NOT_SUPPORTED?: number } | null }} video
+ * @returns {boolean}
+ */
+function isSourceNotSupported(video) {
+  const mediaError = video && video.error;
+  if (!mediaError || typeof mediaError.code !== 'number') {
+    return false;
+  }
+  const notSupportedCode = typeof mediaError.MEDIA_ERR_SRC_NOT_SUPPORTED === 'number'
+    ? mediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+    : MEDIA_ERR_SRC_NOT_SUPPORTED_CODE;
+  return mediaError.code === notSupportedCode;
+}
+
+/**
+ * Loads a video Blob into a detached <video> element and waits for its first decoded frame.
+ * Rejects with ANIMATED_SOURCE_UNAVAILABLE when the browser cannot decode the source, with
+ * ANIMATED_CONVERT_FAILED on any other media error or on timeout.
+ * @param {Blob} blob
+ * @param {AbortSignal | null} [cancelSignal=null]
+ * @returns {Promise<{ video: HTMLVideoElement, dispose: () => void }>}
+ */
 function loadVideoFromBlob(blob, cancelSignal = null) {
   const objectUrl = URL.createObjectURL(blob);
   const video = document.createElement('video');
@@ -272,25 +300,25 @@ function loadVideoFromBlob(blob, cancelSignal = null) {
         dispose: disposeNow
       });
     };
-    const onError = () => {
+    const fail = (code) => {
       if (settled) {
         return;
       }
       settled = true;
       cleanupEvents();
       disposeNow();
-      reject(new Error('ANIMATED_CONVERT_FAILED'));
+      reject(new Error(code));
+    };
+    const onError = () => {
+      fail(isSourceNotSupported(video) ? 'ANIMATED_SOURCE_UNAVAILABLE' : 'ANIMATED_CONVERT_FAILED');
+    };
+    const onTimeout = () => {
+      fail('ANIMATED_CONVERT_FAILED');
     };
     const onAbort = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanupEvents();
-      disposeNow();
-      reject(new Error(cancelSignal && cancelSignal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED'));
+      fail(cancelSignal && cancelSignal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED');
     };
-    const timer = setTimeout(onError, LIMITS.FETCH_TIMEOUT_MS);
+    const timer = setTimeout(onTimeout, LIMITS.FETCH_TIMEOUT_MS);
     if (cancelSignal) {
       if (cancelSignal.aborted) {
         onAbort();
@@ -473,7 +501,8 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
  * Samples frames from a video Blob onto preset-sized canvases.
  * @param {Blob} blob
  * @param {object} spec
- * @param {{ fps: number, scaleFactor: number, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal }} options
+ * @param {{ fps: number, scaleFactor: number, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal, onFrame?: (done: number, frameCount: number) => void }} options
+ *   onFrame is called after each sampled frame so long seek-based decodes report progress
  * @returns {Promise<{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }>}
  */
 async function decodeVideoFrames(blob, spec, options) {
@@ -488,6 +517,7 @@ async function decodeVideoFrames(blob, spec, options) {
     const delayMs = Math.max(LIMITS.ANIMATED_MIN_FRAME_DELAY_MS, Math.round((effectiveDur * 1000) / frameCount));
     const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor, options.fitMode);
 
+    const onFrame = typeof options.onFrame === 'function' ? options.onFrame : null;
     const frames = [];
     for (let i = 0; i < frameCount; i += 1) {
       throwIfAborted(options.cancelSignal);
@@ -508,6 +538,9 @@ async function decodeVideoFrames(blob, spec, options) {
         layout.drawH
       );
       frames.push({ canvas, delayMs });
+      if (onFrame) {
+        onFrame(frames.length, frameCount);
+      }
     }
 
     return {
@@ -704,6 +737,8 @@ export function downscaleDecodedFrames(decoded, scaleFactor) {
 /**
  * Converts a media Blob (video, GIF, or image) into an animated GIF, WhatsApp WebP sticker, or Signal APNG sticker.
  * Decodes source frames once at full resolution/max FPS, then steps down scale, FPS, and quality in memory.
+ * Progress is monotonic over the whole job: the decode steps come first (one per sampled video frame,
+ * or a single step for images), then one step per encode attempt of the ladder.
  * @param {Blob} sourceBlob
  * @param {string} presetId
  * @param {{ mimeType?: string, startSec?: number, durationSec?: number, cancelSignal?: AbortSignal, onProgress?: (done: number, total: number) => void }} [options={}]
@@ -716,9 +751,14 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
   const isAnimatedImage = mimeType === 'image/gif' || mimeType === 'image/webp' || mimeType === 'image/apng';
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
 
+  const encodeStepsFor = (isStatic) => spec.scaleLadder.length
+    * (isStatic ? 1 : spec.fpsLadder.length)
+    * spec.qualityLadder.length;
+
   throwIfAborted(options.cancelSignal);
   let treatedAsStatic = !isVideo && !isAnimatedImage;
   let baseDecoded = null;
+  let decodeSteps = SINGLE_DECODE_STEP;
   if (isVideo) {
     baseDecoded = await decodeVideoFrames(sourceBlob, spec, {
       fps: spec.fpsLadder[0],
@@ -726,8 +766,12 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
       fitMode: options.fitMode,
       startSec: options.startSec,
       durationSec: options.durationSec,
-      cancelSignal: options.cancelSignal
+      cancelSignal: options.cancelSignal,
+      onFrame: onProgress
+        ? (done, frameCount) => onProgress(done, frameCount + encodeStepsFor(frameCount <= 1))
+        : null
     });
+    decodeSteps = Math.max(SINGLE_DECODE_STEP, baseDecoded.frames.length);
   } else if (isAnimatedImage) {
     baseDecoded = await decodeAnimatedImageFrames(
       sourceBlob,
@@ -752,8 +796,11 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
 
   let bestResult = null;
   const fpsCandidates = treatedAsStatic ? [spec.fpsLadder[0]] : spec.fpsLadder;
-  const totalSteps = spec.scaleLadder.length * fpsCandidates.length * spec.qualityLadder.length;
-  let completedSteps = 0;
+  const totalSteps = decodeSteps + encodeStepsFor(treatedAsStatic);
+  let completedSteps = decodeSteps;
+  if (onProgress && !isVideo) {
+    onProgress(completedSteps, totalSteps);
+  }
 
   for (const scaleFactor of spec.scaleLadder) {
     const scaledBase = downscaleDecodedFrames(baseDecoded, scaleFactor / spec.scaleLadder[0]);

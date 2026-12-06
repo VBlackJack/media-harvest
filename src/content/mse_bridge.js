@@ -287,6 +287,10 @@
         pending.queueError = new Error('MSE_INVALID_TRACK');
         return;
       }
+      if (pending.videoOnly && chunkTrack === 'audio') {
+        // Video-only exports never forward audio: not counted against the cap, not sent.
+        return;
+      }
       // byteLength is readable through Xray wrappers: reject before allocating a local copy.
       const declaredBytes = payload.buffer.byteLength;
       if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
@@ -336,6 +340,9 @@
       const doneError = typeof payload.error === 'string' ? payload.error : '';
       const doneVideoMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
       const doneAudioMime = typeof payload.audioMime === 'string' ? payload.audioMime : '';
+      const doneVideoBytes = typeof payload.videoBytes === 'number' && Number.isFinite(payload.videoBytes)
+        ? payload.videoBytes
+        : 0;
       const pending = pendingExports.get(doneRequestId);
       if (!pending || pending.settled) {
         return;
@@ -358,12 +365,24 @@
             pending.resolve({ ok: false, error: errMsg });
             return;
           }
+          if (pending.videoOnly && !(doneVideoBytes > 0)) {
+            // A video-only export of a stream without a picture track has nothing to animate.
+            await sendRuntimeMessageSafe({
+              target: 'offscreen',
+              type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
+              action: 'abort',
+              requestId: doneRequestId
+            });
+            pending.resolve({ ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+            return;
+          }
           const result = await sendRuntimeMessageSafe({
             target: 'offscreen',
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
             action: 'finalize',
             requestId: doneRequestId,
             audioOnly: Boolean(pending.audioOnly),
+            videoOnly: Boolean(pending.videoOnly),
             audioFormat: pending.audioFormat || 'm4a',
             videoMime: doneVideoMime,
             audioMime: doneAudioMime
@@ -488,9 +507,17 @@
         return false;
       }
       const requestId = message.requestId || `mse_exp_${Date.now()}`;
+      const videoOnly = Boolean(message.videoOnly);
       new Promise((resolve) => {
         const timer = setTimeout(() => {
           cleanupPendingExport(requestId);
+          // Release whatever the offscreen document already buffered for this export.
+          sendRuntimeMessageSafe({
+            target: 'offscreen',
+            type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
+            action: 'abort',
+            requestId
+          });
           resolve({ ok: false, error: 'MSE_TIMEOUT' });
         }, BRIDGE_CONFIG.EXPORT_TIMEOUT_MS);
         pendingExports.set(requestId, {
@@ -500,13 +527,15 @@
           queueError: null,
           receivedBytes: 0,
           audioOnly: Boolean(message.audioOnly),
+          videoOnly,
           audioFormat: typeof message.audioFormat === 'string' ? message.audioFormat : 'm4a',
           queue: Promise.resolve()
         });
         postToHook(BRIDGE_CONFIG.EVENTS.EXPORT_REQUEST, {
           requestId,
           mseId: message.mseId,
-          sliceBytes: BRIDGE_CONFIG.DEFAULT_SLICE_BYTES
+          sliceBytes: BRIDGE_CONFIG.DEFAULT_SLICE_BYTES,
+          videoOnly
         });
       }).then((result) => {
         try {

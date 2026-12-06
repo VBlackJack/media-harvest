@@ -445,3 +445,60 @@ test('firefox a cancel after the download started clears its keep-alive interval
   assert.equal(clearedIntervals.length, clearedBefore + 1);
   assert.equal(activeIntervalCount(), activeBefore);
 });
+
+test('firefox MSE animated export stages through the tab then converts through the in-process offscreen module', async () => {
+  const originalTabSend = globalThis.chrome.tabs.sendMessage;
+  const originalRuntimeSend = globalThis.chrome.runtime.sendMessage;
+  const runtimeOffscreenSends = [];
+  const fetchCalls = [];
+  globalThis.fetch = async (...args) => {
+    fetchCalls.push(args);
+    throw new Error('UNEXPECTED_FETCH');
+  };
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    tabMessages.push({ tabId, msg, opts });
+    if (msg && msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM) {
+      return { ok: true, staged: true, byteLength: 0 };
+    }
+    return { ok: true };
+  };
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.target === 'offscreen') {
+      runtimeOffscreenSends.push(msg);
+    }
+    return originalRuntimeSend(msg);
+  };
+  let responses;
+  try {
+    ({ responses } = await deliver({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: {
+        url: 'mse://ff_mse_anim',
+        isMse: true,
+        mseId: 'ff_mse_anim',
+        videoMime: 'video/mp4; codecs="avc1.64001f"',
+        presetId: 'gif',
+        filename: 'clip',
+        tabId: 21,
+        requestId: 'ff-mse-anim-1'
+      }
+    }));
+  } finally {
+    globalThis.chrome.tabs.sendMessage = originalTabSend;
+    globalThis.chrome.runtime.sendMessage = originalRuntimeSend;
+  }
+  const exportMessages = tabMessages.filter((m) => m.msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM);
+  assert.equal(exportMessages.length, 1);
+  assert.equal(exportMessages[0].tabId, 21);
+  assert.equal(exportMessages[0].msg.videoOnly, true);
+  assert.equal(exportMessages[0].msg.audioOnly, false);
+  // Nothing was staged, so the in-process module refuses the convert with its own error code:
+  // the convert step reached it directly, never through runtime.sendMessage or getContexts.
+  assert.equal(responses[0].ok, false);
+  assert.equal(typeof responses[0].error, 'string');
+  assert.doesNotMatch(responses[0].error, /establish connection|Receiving end/);
+  assert.equal(runtimeOffscreenSends.length, 0);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(getContextsCalls, 0);
+  assert.equal(downloads.length, 0);
+});

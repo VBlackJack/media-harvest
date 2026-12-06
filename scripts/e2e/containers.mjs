@@ -290,6 +290,32 @@ export function describeGif(bytes) {
 }
 
 /**
+ * Checks that a buffer is a complete animated GIF: GIF89a signature, trailer block, a
+ * non-zero logical screen size and at least a minimum number of image frames.
+ * @param {Uint8Array} bytes
+ * @param {number} minFrames
+ * @param {string} label Prefix of the error messages.
+ * @returns {{ signature: string, width: number, height: number, frameCount: number, terminated: boolean }}
+ * @throws {Error} When any of the checks fails.
+ */
+export function checkAnimatedGif(bytes, minFrames, label) {
+  if (!bytes || bytes.length < GIF_HEADER_BYTES + GIF_LSD_BYTES) {
+    throw new Error(`${label}: ${bytes ? bytes.length : 0} B is too short for a GIF`);
+  }
+  const gif = describeGif(bytes);
+  if (!gif.terminated) {
+    throw new Error(`${label}: GIF has no trailer block`);
+  }
+  if (!(gif.width > 0 && gif.height > 0)) {
+    throw new Error(`${label}: GIF logical screen is ${gif.width}x${gif.height}`);
+  }
+  if (gif.frameCount < minFrames) {
+    throw new Error(`${label}: GIF has ${gif.frameCount} frame(s), expected at least ${minFrames}`);
+  }
+  return gif;
+}
+
+/**
  * Lists the chunks of a RIFF/WEBP file.
  * @param {Uint8Array} bytes
  * @returns {{ chunkTypes: Array<string>, declaredSize: number }}

@@ -1,0 +1,355 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * MSE animated export flows of the Chromium end-to-end run.
+ *
+ * A canvas animation is recorded inside Chromium itself with MediaRecorder, as WebM (VP8 or
+ * VP9; Chromium writes unknown-size Clusters, which is intended coverage) and as fragmented
+ * MP4 when the build can encode it. Each recording is fed to a SourceBuffer of the MSE page
+ * in its own tab, the extension MSE hook captures it, the stream is listed for the tab
+ * (GET_MEDIA_FOR_TAB) and exported with the GIF preset (EXPORT_ANIMATED_MEDIA with the MSE
+ * item), then the GIF written to the download directory is parsed.
+ *
+ * The fMP4 flow is reported as SKIPPED (never failed, also in strict mode) when MediaRecorder
+ * cannot record MP4 or MediaSource rejects the recorded type on this build. Every other
+ * problem fails the flow. Both flows always run; the failures are thrown together at the end.
+ */
+
+import path from 'node:path';
+import { checkAnimatedGif, describeWebm, hasEbmlHeader, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
+import {
+  evalInPage,
+  normalizePath,
+  pollUntil,
+  readFileWithRetry,
+  requireDownloadId,
+  sendAndWait,
+  sendShort,
+  waitDownloadComplete
+} from './flows.mjs';
+import { describeBoxTypes } from './fixtures.mjs';
+import {
+  buildMseAnimatedPayload,
+  findMseItem,
+  MIN_MSE_NOTIFY_BYTES,
+  MSE_PAGE_PATH,
+  MSE_PAGE_TITLE,
+  RECORDED_PATH_PREFIX,
+  RECORDED_VIDEO_MP4_NAME,
+  RECORDED_VIDEO_NAME,
+  RECORDER_PAGE_PATH,
+  RECORDER_PAGE_TITLE,
+  summarizeMseItem
+} from './recorded_media.mjs';
+
+const MSG_GET_MEDIA_FOR_TAB = 'GET_MEDIA_FOR_TAB';
+const MSG_EXPORT_ANIMATED_MEDIA = 'EXPORT_ANIMATED_MEDIA';
+const PRESET_GIF = 'gif';
+const EXT_GIF = 'gif';
+const GIF_MIN_FRAMES = 2;
+const MP4_FRAGMENT_BOX = 'moof';
+const MP4_REQUIRED_HEAD_BOXES = ['ftyp', 'moov'];
+
+const FLOW_WEBM = 'mse-gif-webm';
+const FLOW_FMP4 = 'mse-gif-fmp4';
+const FLOW_LABELS = Object.freeze({
+  [FLOW_WEBM]: 'MSE capture to GIF (WebM)',
+  [FLOW_FMP4]: 'MSE capture to GIF (fMP4)'
+});
+const RESPONSE_KEYS = Object.freeze({ [FLOW_WEBM]: 'msegifwebm', [FLOW_FMP4]: 'msegiffmp4' });
+const FILENAMES = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_webm', [FLOW_FMP4]: 'e2e_mse_fmp4' });
+const PAGE_QUERIES = Object.freeze({ [FLOW_WEBM]: '?case=webm', [FLOW_FMP4]: '?case=fmp4' });
+
+const PAGE_READY_TIMEOUT_MS = 20000;
+const RECORD_EVAL_TIMEOUT_MS = 60000;
+const MSE_FEED_TIMEOUT_MS = 30000;
+const MEDIA_LOOKUP_TIMEOUT_MS = 20000;
+const GIF_RESPONSE_TIMEOUT_MS = 120000;
+const DOWNLOAD_COMPLETE_TIMEOUT_MS = 30000;
+const SHORT_POLL_MS = 150;
+const MEDIA_LOOKUP_POLL_MS = 300;
+
+/**
+ * Evaluates an expression in a page session with its own CDP deadline (for operations longer
+ * than the default CDP request timeout, such as a recording).
+ * @param {{ cdp: object, sessionId: string }} pageCtx
+ * @param {string} expression
+ * @param {number} timeoutMs
+ * @returns {Promise<*>}
+ */
+async function evalLong(pageCtx, expression, timeoutMs) {
+  const res = await pageCtx.cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true
+  }, pageCtx.sessionId, timeoutMs);
+  if (res.exceptionDetails) {
+    const detail = res.exceptionDetails.exception && res.exceptionDetails.exception.description
+      ? res.exceptionDetails.exception.description
+      : res.exceptionDetails.text;
+    throw new Error(`Page evaluation failed: ${detail}`);
+  }
+  return res.result ? res.result.value : undefined;
+}
+
+/**
+ * Opens a fixture page in a new tab and waits until its title matches.
+ * @param {object} ctx
+ * @param {string} url
+ * @param {string} title
+ * @returns {Promise<{ targetId: string, pageCtx: { cdp: object, sessionId: string } }>}
+ */
+async function openFixturePage(ctx, url, title) {
+  const { targetId, sessionId } = await ctx.openPage(url);
+  const pageCtx = { cdp: ctx.cdp, sessionId };
+  const ready = await pollUntil(async () => {
+    try {
+      return await evalInPage(pageCtx, `document.readyState === "complete" && document.title === ${JSON.stringify(title)}`);
+    } catch {
+      return false;
+    }
+  }, PAGE_READY_TIMEOUT_MS, SHORT_POLL_MS);
+  if (!ready) {
+    await ctx.closePage(targetId);
+    throw new Error(`page ${url} did not load within ${PAGE_READY_TIMEOUT_MS}ms`);
+  }
+  return { targetId, pageCtx };
+}
+
+/**
+ * Records the WebM clip and, when the build can encode it, the MP4 clip in a page tab, and
+ * checks what the fixture server received.
+ * @param {object} ctx
+ * @returns {Promise<{ webmType: string, mp4Type: string, mp4SkipReason: string, mp4Error: string }>}
+ */
+async function recordClips(ctx) {
+  const { targetId, pageCtx } = await openFixturePage(ctx, `${ctx.baseUrl}${RECORDER_PAGE_PATH}`, RECORDER_PAGE_TITLE);
+  let webm;
+  let mp4;
+  try {
+    webm = await evalLong(pageCtx, 'window.recordVideo()', RECORD_EVAL_TIMEOUT_MS);
+    mp4 = await evalLong(pageCtx, 'window.recordVideoMp4()', RECORD_EVAL_TIMEOUT_MS);
+  } finally {
+    await ctx.closePage(targetId);
+  }
+
+  const webmFile = ctx.recorded.get(RECORDED_VIDEO_NAME);
+  if (!webmFile || webmFile.bytes.length <= MIN_MSE_NOTIFY_BYTES) {
+    throw new Error(`recorded WebM too small for the MSE hook (needs > ${MIN_MSE_NOTIFY_BYTES} B): ${JSON.stringify(webm)}`);
+  }
+  if (!hasEbmlHeader(webmFile.bytes)) {
+    throw new Error('recorded WebM has no EBML header');
+  }
+  const webmInfo = describeWebm(webmFile.bytes);
+  if (JSON.stringify(webmInfo.trackTypes) !== JSON.stringify([WEBM_TRACK_TYPE_VIDEO])) {
+    throw new Error(`recorded WebM track layout ${JSON.stringify(webmInfo.trackTypes)}, expected one video track`);
+  }
+  ctx.log(`  recorded WebM ${webmFile.bytes.length} B (${webm.type}, page ${webm.visibility}), ${webmInfo.clusterCount} cluster(s)`);
+
+  if (mp4 && mp4.unsupported) {
+    return {
+      webmType: webm.type,
+      mp4Type: '',
+      mp4SkipReason: `MediaRecorder.isTypeSupported is false for every MP4 candidate (${mp4.candidates.join(', ')})`,
+      mp4Error: ''
+    };
+  }
+  const mp4File = ctx.recorded.get(RECORDED_VIDEO_MP4_NAME);
+  let mp4Error = '';
+  if (!mp4File || mp4File.bytes.length <= MIN_MSE_NOTIFY_BYTES) {
+    mp4Error = `recorded MP4 too small for the MSE hook (needs > ${MIN_MSE_NOTIFY_BYTES} B): ${JSON.stringify(mp4)}`;
+  } else {
+    let boxes = [];
+    try {
+      boxes = describeBoxTypes(mp4File.bytes);
+    } catch (err) {
+      mp4Error = `recorded MP4 is not a valid box sequence: ${err.message}`;
+    }
+    if (!mp4Error && (!MP4_REQUIRED_HEAD_BOXES.every((type) => boxes.includes(type)) || !boxes.includes(MP4_FRAGMENT_BOX))) {
+      mp4Error = `recorded MP4 is not fragmented (top-level boxes ${JSON.stringify(boxes)})`;
+    }
+    if (!mp4Error) {
+      const fragments = boxes.filter((type) => type === MP4_FRAGMENT_BOX).length;
+      ctx.log(`  recorded MP4 ${mp4File.bytes.length} B (${mp4.type}), ${fragments} fragment(s), boxes ${boxes.slice(0, MP4_REQUIRED_HEAD_BOXES.length + 1).join(',')}...${boxes[boxes.length - 1]}`);
+    }
+  }
+  return { webmType: webm.type, mp4Type: mp4 ? mp4.type : '', mp4SkipReason: '', mp4Error };
+}
+
+/**
+ * Formats a GET_MEDIA_FOR_TAB response for a failure message, without bulky item fields.
+ * @param {*} listing
+ * @returns {string}
+ */
+function describeListing(listing) {
+  if (!listing || !Array.isArray(listing.items)) {
+    return JSON.stringify(listing);
+  }
+  return JSON.stringify({ ok: listing.ok, error: listing.error, items: listing.items.map((entry) => ({ url: entry && entry.url, isMse: entry && entry.isMse })) });
+}
+
+/**
+ * Resolves the id of the tab showing a URL from the extension page.
+ * @param {object} ctx
+ * @param {string} url
+ * @returns {Promise<number>}
+ */
+async function findTabId(ctx, url) {
+  const tabId = await evalInPage(
+    ctx,
+    `chrome.tabs.query({}).then((tabs) => { const tab = tabs.find((entry) => entry.url === ${JSON.stringify(url)}); return tab ? tab.id : -1; })`,
+    true
+  );
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    throw new Error(`no tab found for ${url}`);
+  }
+  return tabId;
+}
+
+/**
+ * Feeds a recorded clip to the MSE page, exports the captured stream with the GIF preset and
+ * checks the GIF on disk.
+ * @param {object} ctx
+ * @param {string} flow FLOW_WEBM or FLOW_FMP4.
+ * @param {string} clipName Recorded file served under RECORDED_PATH_PREFIX.
+ * @param {string} recordedType MediaRecorder type of the clip.
+ * @returns {Promise<{ skipped: string }|{ detail: string }>}
+ */
+async function runMseGifFlow(ctx, flow, clipName, recordedType) {
+  const pageUrl = `${ctx.baseUrl}${MSE_PAGE_PATH}${PAGE_QUERIES[flow]}`;
+  const { targetId, pageCtx } = await openFixturePage(ctx, pageUrl, MSE_PAGE_TITLE);
+  try {
+    const clipUrl = `${ctx.baseUrl}${RECORDED_PATH_PREFIX}${clipName}`;
+    const fed = await evalLong(
+      pageCtx,
+      `window.startMse(${JSON.stringify(clipUrl)}, ${JSON.stringify(recordedType)})`,
+      MSE_FEED_TIMEOUT_MS
+    );
+    if (fed && fed.unsupported) {
+      const reason = `MediaSource.isTypeSupported is false for ${JSON.stringify(fed.candidates)} (recorded as "${recordedType}")`;
+      if (flow === FLOW_FMP4) {
+        return { skipped: reason };
+      }
+      throw new Error(reason);
+    }
+    const tabId = await findTabId(ctx, pageUrl);
+    let lastListing = null;
+    const item = await pollUntil(async () => {
+      lastListing = await sendShort(ctx, { type: MSG_GET_MEDIA_FOR_TAB, tabId, tabUrl: pageUrl });
+      return findMseItem(lastListing);
+    }, MEDIA_LOOKUP_TIMEOUT_MS, MEDIA_LOOKUP_POLL_MS);
+    if (!item) {
+      throw new Error(`no MSE stream listed for tab ${tabId} (page fed ${JSON.stringify(fed)}; last listing ${describeListing(lastListing)})`);
+    }
+    const response = await sendAndWait(ctx, RESPONSE_KEYS[flow], {
+      type: MSG_EXPORT_ANIMATED_MEDIA,
+      payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: FILENAMES[flow] })
+    }, GIF_RESPONSE_TIMEOUT_MS);
+    let downloadId;
+    try {
+      downloadId = requireDownloadId(response);
+    } catch (err) {
+      throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}: ${err.message}`);
+    }
+    const done = await waitDownloadComplete(ctx, downloadId, DOWNLOAD_COMPLETE_TIMEOUT_MS);
+    const name = path.basename(done.filename);
+    if (path.extname(name).slice(1).toLowerCase() !== EXT_GIF) {
+      throw new Error(`unexpected output file name "${name}"`);
+    }
+    if (normalizePath(path.dirname(done.filename)) !== normalizePath(ctx.downloadDir)) {
+      throw new Error(`download written outside the download directory: ${done.filename}`);
+    }
+    const bytes = await readFileWithRetry(done.filename);
+    if (bytes.length !== done.fileSize) {
+      throw new Error(`on-disk size ${bytes.length} differs from the reported size ${done.fileSize} for "${name}"`);
+    }
+    const gif = checkAnimatedGif(bytes, GIF_MIN_FRAMES, `${FLOW_LABELS[flow]} "${name}"`);
+    return {
+      detail: `fed ${fed.bytes} B as ${fed.mime}, listed ${item.sizeBytes} B (${item.videoMime || item.mimeType}), ${name}: ${gif.signature} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`
+    };
+  } finally {
+    await ctx.closePage(targetId);
+  }
+}
+
+const STATUS_OK = 'ok';
+const STATUS_SKIPPED = 'skipped';
+const STATUS_FAILED = 'failed';
+
+/**
+ * Runs one MSE flow and logs its outcome. Never throws.
+ * @param {object} ctx
+ * @param {string} flow
+ * @param {() => Promise<{ skipped: string }|{ detail: string }>} body
+ * @returns {Promise<{ status: string, message: string }>}
+ */
+async function runLoggedFlow(ctx, flow, body) {
+  const started = Date.now();
+  try {
+    const outcome = await body();
+    if (outcome.skipped) {
+      ctx.log(`  flow ${flow}: SKIPPED (${FLOW_LABELS[flow]}: ${outcome.skipped}) (${Date.now() - started} ms)`);
+      return { status: STATUS_SKIPPED, message: outcome.skipped };
+    }
+    ctx.log(`  flow ${flow}: ok (${Date.now() - started} ms) - ${outcome.detail}`);
+    return { status: STATUS_OK, message: '' };
+  } catch (err) {
+    const message = `${FLOW_LABELS[flow]}: ${err && err.message ? err.message : err}`;
+    ctx.log(`  flow ${flow}: FAILED (${Date.now() - started} ms) - ${message}`);
+    return { status: STATUS_FAILED, message };
+  }
+}
+
+/**
+ * Runs the MSE animated export flows (WebM, then fMP4).
+ * @param {{
+ *   cdp: object,
+ *   sessionId: string,
+ *   baseUrl: string,
+ *   downloadDir: string,
+ *   recorded: { get: (name: string) => ({ type: string, bytes: Buffer }|undefined) },
+ *   openPage: (url: string) => Promise<{ targetId: string, sessionId: string }>,
+ *   closePage: (targetId: string) => Promise<void>,
+ *   log: (line: string) => void
+ * }} ctx The CDP session is the extension page one.
+ * @returns {Promise<{ passed: number, skipped: number }>}
+ * @throws {Error} When the recording or any flow failed (all flows still run).
+ */
+export async function runMseFlows(ctx) {
+  ctx.log('MSE animated export flows:');
+  const clips = await recordClips(ctx);
+  const results = [
+    await runLoggedFlow(ctx, FLOW_WEBM, () => runMseGifFlow(ctx, FLOW_WEBM, RECORDED_VIDEO_NAME, clips.webmType)),
+    await runLoggedFlow(ctx, FLOW_FMP4, async () => {
+      if (clips.mp4SkipReason) {
+        return { skipped: clips.mp4SkipReason };
+      }
+      if (clips.mp4Error) {
+        throw new Error(clips.mp4Error);
+      }
+      return runMseGifFlow(ctx, FLOW_FMP4, RECORDED_VIDEO_MP4_NAME, clips.mp4Type);
+    })
+  ];
+  const failures = results.filter((result) => result.status === STATUS_FAILED).map((result) => result.message);
+  if (failures.length > 0) {
+    throw new Error(`E2E MSE flows failed: ${failures.join(' | ')}`);
+  }
+  return {
+    passed: results.filter((result) => result.status === STATUS_OK).length,
+    skipped: results.filter((result) => result.status === STATUS_SKIPPED).length
+  };
+}

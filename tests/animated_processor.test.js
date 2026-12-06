@@ -44,7 +44,11 @@ after(() => {
   globalThis.document = prevDocument;
 });
 
-const { downscaleDecodedFrames, subsampleDecodedFrames } = await import('../src/offscreen/animated_processor.js');
+const {
+  convertSourceBlobToAnimated,
+  downscaleDecodedFrames,
+  subsampleDecodedFrames
+} = await import('../src/offscreen/animated_processor.js');
 
 const BASE_FRAME_MS = 83;
 const BASE_FRAME_COUNT = 120;
@@ -123,4 +127,171 @@ test('downscaleDecodedFrames scales every frame, keeps delays, and no-ops near f
 
   const tiny = downscaleDecodedFrames(makeDecoded([80, 80]), 0.01);
   assert.equal(tiny.width, 16, 'clamped to the minimum canvas size');
+});
+
+/** HTML MediaError codes used by the fake video elements below. */
+const MEDIA_ERR_DECODE = 3;
+const MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+/** GIF preset ladder: 3 scales x 3 fps x 1 quality for a video, 3 x 1 x 1 for a single frame. */
+const GIF_VIDEO_ENCODE_STEPS = 9;
+const GIF_STATIC_ENCODE_STEPS = 3;
+const GIF_DEFAULT_FPS = 12;
+
+function makeFakeCanvas() {
+  const canvas = { width: 0, height: 0 };
+  canvas.getContext = () => ({
+    clearRect: () => {},
+    drawImage: () => {},
+    getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) })
+  });
+  return canvas;
+}
+
+/**
+ * Installs a fake document whose <video> either loads (duration in seconds, seeks fire 'seeked')
+ * or fails with the given MediaError.
+ * @param {{ durationSec?: number, mediaError?: object | null }} options
+ * @returns {() => void} restore function
+ */
+function installFakeVideoDocument({ durationSec = 1, mediaError = null } = {}) {
+  const previous = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => {
+      if (tag !== 'video') {
+        return makeFakeCanvas();
+      }
+      const listeners = {};
+      let currentTime = 0;
+      const video = {
+        duration: durationSec,
+        videoWidth: 32,
+        videoHeight: 24,
+        error: null,
+        addEventListener: (name, fn) => { listeners[name] = fn; },
+        removeEventListener: (name) => { delete listeners[name]; },
+        removeAttribute: () => {},
+        pause: () => {},
+        load: () => {},
+        get currentTime() { return currentTime; },
+        set currentTime(value) {
+          currentTime = value;
+          queueMicrotask(() => { if (listeners.seeked) { listeners.seeked(); } });
+        },
+        set src(_value) {
+          queueMicrotask(() => {
+            if (mediaError) {
+              video.error = mediaError;
+              if (listeners.error) { listeners.error(); }
+            } else if (listeners.loadeddata) {
+              listeners.loadeddata();
+            }
+          });
+        }
+      };
+      return video;
+    }
+  };
+  return () => {
+    globalThis.document = previous;
+  };
+}
+
+test('an undecodable video source (MEDIA_ERR_SRC_NOT_SUPPORTED) maps to ANIMATED_SOURCE_UNAVAILABLE', async () => {
+  const withConstant = installFakeVideoDocument({
+    mediaError: { code: MEDIA_ERR_SRC_NOT_SUPPORTED, MEDIA_ERR_SRC_NOT_SUPPORTED }
+  });
+  try {
+    await assert.rejects(
+      convertSourceBlobToAnimated(new Blob([new Uint8Array([1])], { type: 'video/mp4' }), 'gif'),
+      { message: 'ANIMATED_SOURCE_UNAVAILABLE' }
+    );
+  } finally {
+    withConstant();
+  }
+
+  const withoutConstant = installFakeVideoDocument({ mediaError: { code: MEDIA_ERR_SRC_NOT_SUPPORTED } });
+  try {
+    await assert.rejects(
+      convertSourceBlobToAnimated(new Blob([new Uint8Array([1])], { type: 'video/webm' }), 'gif'),
+      { message: 'ANIMATED_SOURCE_UNAVAILABLE' }
+    );
+  } finally {
+    withoutConstant();
+  }
+});
+
+test('other video errors still fail with ANIMATED_CONVERT_FAILED', async () => {
+  const restoreDecode = installFakeVideoDocument({
+    mediaError: { code: MEDIA_ERR_DECODE, MEDIA_ERR_SRC_NOT_SUPPORTED }
+  });
+  try {
+    await assert.rejects(
+      convertSourceBlobToAnimated(new Blob([new Uint8Array([1])], { type: 'video/mp4' }), 'gif'),
+      { message: 'ANIMATED_CONVERT_FAILED' }
+    );
+  } finally {
+    restoreDecode();
+  }
+
+  const restoreNoError = installFakeVideoDocument({ mediaError: {} });
+  try {
+    await assert.rejects(
+      convertSourceBlobToAnimated(new Blob([new Uint8Array([1])], { type: 'video/mp4' }), 'gif'),
+      { message: 'ANIMATED_CONVERT_FAILED' }
+    );
+  } finally {
+    restoreNoError();
+  }
+});
+
+test('video decode reports one progress step per sampled frame before the encode steps, monotonically', async () => {
+  const restore = installFakeVideoDocument({ durationSec: 1 });
+  const events = [];
+  try {
+    const result = await convertSourceBlobToAnimated(
+      new Blob([new Uint8Array([1])], { type: 'video/mp4' }),
+      'gif',
+      { onProgress: (done, total) => events.push({ done, total }) }
+    );
+    assert.equal(result.ext, 'gif');
+    const frameCount = GIF_DEFAULT_FPS;
+    assert.equal(result.frameCount, frameCount);
+    const expectedTotal = frameCount + GIF_VIDEO_ENCODE_STEPS;
+    assert.ok(events.every((event) => event.total === expectedTotal), JSON.stringify(events));
+    // Decode steps 1..frameCount, then the first encode step (under the byte limit) ends the job.
+    assert.deepEqual(events.map((event) => event.done), Array.from({ length: frameCount + 1 }, (_, i) => i + 1));
+  } finally {
+    restore();
+  }
+});
+
+test('a static image reports its decode as a single step ahead of the encode steps', async () => {
+  const restoreDocument = installFakeVideoDocument();
+  const previousImage = globalThis.Image;
+  globalThis.Image = class {
+    constructor() {
+      this.naturalWidth = 20;
+      this.naturalHeight = 10;
+      this.onload = null;
+      this.onerror = null;
+    }
+
+    set src(_value) {
+      queueMicrotask(() => { if (this.onload) { this.onload(); } });
+    }
+  };
+  const events = [];
+  try {
+    const result = await convertSourceBlobToAnimated(
+      new Blob([new Uint8Array([1])], { type: 'image/png' }),
+      'gif',
+      { onProgress: (done, total) => events.push({ done, total }) }
+    );
+    assert.equal(result.frameCount, 1);
+    const expectedTotal = 1 + GIF_STATIC_ENCODE_STEPS;
+    assert.deepEqual(events, [{ done: 1, total: expectedTotal }, { done: 2, total: expectedTotal }]);
+  } finally {
+    globalThis.Image = previousImage;
+    restoreDocument();
+  }
 });

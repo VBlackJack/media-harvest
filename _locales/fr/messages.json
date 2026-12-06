@@ -1619,6 +1619,14 @@
     "message": "Impossible de convertir ce média en format animé.",
     "description": "Erreur quand la conversion vers un format d'image animée échoue."
   },
+  "popup_error_animated_source_unavailable": {
+    "message": "Aucune piste vidéo n'est disponible pour l'export animé.",
+    "description": "Erreur quand un export animé (GIF ou sticker) n'a aucune source vidéo exploitable."
+  },
+  "popup_error_mse_buffer_limit": {
+    "message": "Le flux capturé est trop volumineux pour être exporté depuis la page.",
+    "description": "Erreur quand un flux MSE capturé dépasse la limite de taille d'export dans la page."
+  },
   "saver_error_progressive_audio": {
     "message": "Ce flux a une piste audio séparée qui ne peut pas être fusionnée pendant l'enregistrement direct. Utilisez le téléchargement normal (jusqu'à $LIMIT_MB$ Mo).",
     "description": "Erreur quand un flux progressif à piste audio séparée ne peut pas être enregistré directement sur le disque.",

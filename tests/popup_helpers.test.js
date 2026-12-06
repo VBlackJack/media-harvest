@@ -66,6 +66,9 @@ test('localizeError maps all known internal error codes cleanly', () => {
   assert.equal(localizeError('HLS_ERROR', translate), 'popup_error_stream_failed');
   assert.equal(localizeError('DOWNLOAD_FAILED', translate), 'popup_error_generic_download');
   assert.equal(localizeError('OFFSCREEN_UNAVAILABLE', translate), 'popup_error_generic_download');
+  assert.equal(localizeError('ANIMATED_SOURCE_UNAVAILABLE', translate), 'popup_error_animated_source_unavailable');
+  assert.equal(localizeError('MSE_BUFFER_LIMIT', translate), 'popup_error_mse_buffer_limit');
+  assert.equal(describeErrorReason('MSE_BUFFER_LIMIT', translate), 'popup_error_mse_buffer_limit');
   const expectedMaxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
   assert.equal(localizeError('STREAM_TOO_LARGE', translate), `popup_error_stream_too_large:${expectedMaxMb}`);
   assert.equal(localizeError('HTTP 404', translate), 'popup_error_http_status:404');

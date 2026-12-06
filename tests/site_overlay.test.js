@@ -452,6 +452,17 @@ test('site_overlay uses the shared error labels, the best quality value, and tag
   await btn.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(btn.children[1].textContent, 'x_btn_animated_unavailable');
 
+  const mseLabels = [
+    ['MSE_TIMEOUT', 'x_btn_timeout'],
+    ['MSE_BUFFER_LIMIT', 'x_btn_too_large'],
+    ['MSE_NOT_FOUND', 'x_btn_play_first']
+  ];
+  for (const [code, label] of mseLabels) {
+    harness.setResponder(async () => ({ ok: false, error: code }));
+    await btn.dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+    assert.equal(btn.children[1].textContent, label, code);
+  }
+
   harness.setResponder(async () => ({ ok: true, downloadId: 1 }));
   await menu.children[0].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'best');
