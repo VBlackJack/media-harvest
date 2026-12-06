@@ -155,6 +155,21 @@ export function parseAdtsFrames(input) {
   };
 }
 
+// ISO/IEC 14496-12 version 0 mvhd/tkhd body offsets, counted after the 4-byte version/flags field.
+const FIXED_16_16_UNITY = 0x00010000;
+const FIXED_8_8_UNITY = 0x0100;
+const MATRIX_W_UNITY = 0x40000000;
+const MVHD_RATE_OFFSET = 16;
+const MVHD_VOLUME_OFFSET = 20;
+const MVHD_MATRIX_A_OFFSET = 32;
+const MVHD_MATRIX_D_OFFSET = 48;
+const MVHD_MATRIX_W_OFFSET = 64;
+const MVHD_NEXT_TRACK_ID_OFFSET = 92;
+const TKHD_VOLUME_OFFSET = 32;
+const TKHD_MATRIX_A_OFFSET = 36;
+const TKHD_MATRIX_D_OFFSET = 52;
+const TKHD_MATRIX_W_OFFSET = 68;
+
 export function buildFullIsoBox(type, version, flags, payload) {
   const full = new Uint8Array(4 + payload.byteLength);
   full[0] = version & 0xff;
@@ -193,21 +208,21 @@ export function buildSoundFmp4InitSegment({
   const mvhdBody = new Uint8Array(96);
   const mvhdView = new DataView(mvhdBody.buffer);
   mvhdView.setUint32(8, sampleRate, false);
-  mvhdView.setUint32(20, 0x00010000, false); // rate 1.0
-  mvhdView.setUint16(24, 0x0100, false); // volume 1.0
-  mvhdView.setUint32(36, 0x00010000, false);
-  mvhdView.setUint32(52, 0x00010000, false);
-  mvhdView.setUint32(68, 0x40000000, false);
-  mvhdView.setUint32(92, AUDIO_TRACK_ID + 1, false);
+  mvhdView.setUint32(MVHD_RATE_OFFSET, FIXED_16_16_UNITY, false); // rate 1.0
+  mvhdView.setUint16(MVHD_VOLUME_OFFSET, FIXED_8_8_UNITY, false); // volume 1.0
+  mvhdView.setUint32(MVHD_MATRIX_A_OFFSET, FIXED_16_16_UNITY, false);
+  mvhdView.setUint32(MVHD_MATRIX_D_OFFSET, FIXED_16_16_UNITY, false);
+  mvhdView.setUint32(MVHD_MATRIX_W_OFFSET, MATRIX_W_UNITY, false);
+  mvhdView.setUint32(MVHD_NEXT_TRACK_ID_OFFSET, AUDIO_TRACK_ID + 1, false);
   const mvhd = buildFullIsoBox('mvhd', 0, 0, mvhdBody);
 
   const tkhdBody = new Uint8Array(80);
   const tkhdView = new DataView(tkhdBody.buffer);
   tkhdView.setUint32(8, AUDIO_TRACK_ID, false);
-  tkhdView.setUint16(24, 0x0100, false); // audio volume 1.0
-  tkhdView.setUint32(28, 0x00010000, false);
-  tkhdView.setUint32(44, 0x00010000, false);
-  tkhdView.setUint32(60, 0x40000000, false);
+  tkhdView.setUint16(TKHD_VOLUME_OFFSET, FIXED_8_8_UNITY, false); // audio volume 1.0
+  tkhdView.setUint32(TKHD_MATRIX_A_OFFSET, FIXED_16_16_UNITY, false);
+  tkhdView.setUint32(TKHD_MATRIX_D_OFFSET, FIXED_16_16_UNITY, false);
+  tkhdView.setUint32(TKHD_MATRIX_W_OFFSET, MATRIX_W_UNITY, false);
   const tkhd = buildFullIsoBox('tkhd', 0, 0x07, tkhdBody);
 
   const mdhdBody = new Uint8Array(20);

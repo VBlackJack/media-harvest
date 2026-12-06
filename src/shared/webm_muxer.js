@@ -27,6 +27,7 @@ const ID_BLOCK_GROUP = 0xa0;
 const ID_BLOCK = 0xa1;
 const ID_SIMPLE_BLOCK = 0xa3;
 
+const TRUNCATION_TOLERANT_IDS = new Set([ID_SEGMENT, ID_CLUSTER]);
 const DEFAULT_TIMESTAMP_SCALE = 1000000;
 const SEGMENT_UNKNOWN_SIZE = new Uint8Array([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 
@@ -228,7 +229,7 @@ export function buildEbmlElement(id, children) {
  * @param {Uint8Array} bytes
  * @param {number} [start=0]
  * @param {number} [end=bytes.length]
- * @returns {Array<{ id: number, start: number, dataStart: number, end: number, unknownSize: boolean, data: Uint8Array }>}
+ * @returns {Array<{ id: number, start: number, dataStart: number, end: number, unknownSize: boolean, truncated: boolean, data: Uint8Array }>}
  */
 export function parseEbmlElements(bytes, start = 0, end = bytes.length) {
   const elements = [];
@@ -243,16 +244,24 @@ export function parseEbmlElements(bytes, start = 0, end = bytes.length) {
       break;
     }
     const dataStart = cursor + idInfo.length + sizeInfo.length;
-    const elemEnd = sizeInfo.unknown ? end : dataStart + sizeInfo.value;
-    if (elemEnd > end || elemEnd < dataStart) {
+    const declaredEnd = sizeInfo.unknown ? end : dataStart + sizeInfo.value;
+    if (declaredEnd < dataStart) {
       break;
     }
+    // A capture cut mid-stream leaves the last Segment/Cluster declaring more bytes than exist:
+    // keep what is present for those containers, but drop any other truncated element.
+    const isTruncatedContainer = declaredEnd > end && TRUNCATION_TOLERANT_IDS.has(idInfo.id);
+    if (declaredEnd > end && !isTruncatedContainer) {
+      break;
+    }
+    const elemEnd = isTruncatedContainer ? end : declaredEnd;
     elements.push({
       id: idInfo.id,
       start: cursor,
       dataStart,
       end: elemEnd,
       unknownSize: sizeInfo.unknown,
+      truncated: isTruncatedContainer,
       data: bytes.subarray(dataStart, elemEnd)
     });
     cursor = elemEnd;
@@ -354,9 +363,23 @@ export function splitWebmInitAndClusters(input) {
     throw new Error('INVALID_WEBM_TRACKS');
   }
 
-  const clusters = segmentChildren
-    .filter((el) => el.id === ID_CLUSTER)
-    .map((el) => bytes.subarray(el.start, el.end));
+  const clusters = [];
+  for (const el of segmentChildren) {
+    if (el.id !== ID_CLUSTER) {
+      continue;
+    }
+    if (!el.truncated) {
+      clusters.push(bytes.subarray(el.start, el.end));
+      continue;
+    }
+    // Clusters are copied as raw bytes, so a truncated one must not keep its oversized size header:
+    // rebuild it from its complete children, or drop it when no media block survived.
+    const intactChildren = parseEbmlElements(bytes, el.dataStart, el.end);
+    const hasBlocks = intactChildren.some((c) => c.id === ID_SIMPLE_BLOCK || c.id === ID_BLOCK_GROUP);
+    if (hasBlocks) {
+      clusters.push(buildEbmlElement(ID_CLUSTER, intactChildren.map((c) => bytes.subarray(c.start, c.end))));
+    }
+  }
 
   return {
     ebmlHeader: bytes.subarray(ebmlEl.start, ebmlEl.end),

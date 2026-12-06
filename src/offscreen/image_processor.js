@@ -150,6 +150,7 @@ export async function resolveSvgSourceText(targetUrl, symbolIdHint, cancelSignal
   const rawText = await fetchWithManagedTimeout(fetchUrl, {
     responseMode: 'text',
     cancelSignal,
+    maxBytes: LIMITS.MAX_SVG_FETCH_BYTES,
     retries: LIMITS.SEGMENT_FETCH_RETRIES
   });
   if (activeSymbolId) {
@@ -200,6 +201,7 @@ export async function rasterizeImageToBlob(
     const buf = await fetchWithManagedTimeout(targetUrl, {
       responseMode: 'buffer',
       cancelSignal,
+      maxBytes: LIMITS.MAX_RASTER_FETCH_BYTES,
       retries: LIMITS.SEGMENT_FETCH_RETRIES
     });
     sourceBlob = new Blob([buf]);

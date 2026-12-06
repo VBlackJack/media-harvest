@@ -42,7 +42,8 @@ export function getUiLanguage() {
 }
 
 /**
- * Hydrates all DOM nodes marked with data-i18n or data-i18n-title.
+ * Hydrates all DOM nodes marked with data-i18n, data-i18n-title (tooltip only), data-i18n-aria
+ * (accessible name) or data-i18n-placeholder.
  * @param {ParentNode} root
  */
 export function applyTranslations(root = document) {
@@ -56,9 +57,7 @@ export function applyTranslations(root = document) {
   for (const el of root.querySelectorAll('[data-i18n-title]')) {
     const key = el.getAttribute('data-i18n-title');
     if (key) {
-      const value = t(key);
-      el.setAttribute('title', value);
-      el.setAttribute('aria-label', value);
+      el.setAttribute('title', t(key));
     }
   }
 

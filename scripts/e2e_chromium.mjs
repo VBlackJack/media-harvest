@@ -14,6 +14,22 @@
  * limitations under the License.
  */
 
+/*
+ * Chromium end-to-end check for the unpacked extension.
+ *
+ * Usage:
+ *   node scripts/e2e_chromium.mjs [--strict]
+ *
+ * Strict mode (--strict flag or CI_E2E_STRICT=1): the run fails (non-zero exit)
+ * when no browser binary is found or when the extension could not be loaded.
+ * Outside strict mode these cases are reported as SKIPPED and exit 0.
+ *
+ * Browser binary lookup: the CHROME_PATH environment variable takes precedence
+ * over every built-in candidate path. Branded Google Chrome 137+ ignores
+ * --load-extension, so CI should point CHROME_PATH at a Chrome for Testing
+ * (or Chromium) binary.
+ */
+
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -327,7 +343,7 @@ async function runE2E() {
     if (strictMode) {
       throw new Error('STRICT_E2E_FAILED: Chrome/Edge binary not found.');
     }
-    console.log('SKIP: Chrome/Edge binary not found for E2E test.');
+    console.log('Chromium E2E SKIPPED (Chrome/Edge binary not found).');
     return;
   }
 
@@ -509,8 +525,10 @@ async function runE2E() {
       assert.equal(saverCheck.result.value.hasMuxjs, true);
 
       console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items).`);
+    } else if (strictMode) {
+      throw new Error('STRICT_E2E_FAILED: extension was not loaded (service worker target not found). The browser may ignore --load-extension; set CHROME_PATH to Chrome for Testing or Chromium.');
     } else {
-      console.log('Chromium E2E passed (DOM & Canvas checks OK; --load-extension disabled on branded Chrome build).');
+      console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
     }
   } finally {
     if (cdp) {

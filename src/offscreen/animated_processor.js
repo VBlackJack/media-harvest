@@ -54,6 +54,7 @@ const VIDEO_SEEK_TIMEOUT_MS = 4000;
 const MIN_CANVAS_PX = 16;
 const DEFAULT_SINGLE_FRAME_DELAY_MS = 100;
 const MAX_EXTRACTED_FRAMES = 120;
+const SUBSAMPLE_TOLERANCE_FRAME_RATIO = 0.5;
 
 /**
  * Resolves a preset specification object from a preset identifier, defaulting to GIF.
@@ -616,35 +617,49 @@ async function encodeFramesForPreset(frames, width, height, spec, quality, cance
 }
 
 /**
- * Downsamples an already-decoded frame list to a lower target FPS in memory by merging frame delays.
+ * Downsamples an already-decoded frame list to a lower target FPS in memory.
+ * Frames are picked on an absolute time grid (step = 1000 / targetFps) so the result tracks the
+ * target rate even when the base frame duration does not divide the step. Each kept frame's delay is
+ * the gap to the next kept frame, which preserves total duration for variable-delay sources.
  * @param {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }} baseDecoded
  * @param {number} targetFps
  * @returns {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }}
  */
-function subsampleDecodedFrames(baseDecoded, targetFps) {
+export function subsampleDecodedFrames(baseDecoded, targetFps) {
   if (!baseDecoded || baseDecoded.frames.length <= 1) {
     return baseDecoded;
   }
-  const minStepMs = Math.max(20, Math.round(1000 / Math.max(1, targetFps)));
-  const sampled = [];
-  let accumDelayMs = 0;
-  for (let i = 0; i < baseDecoded.frames.length; i += 1) {
-    const frame = baseDecoded.frames[i];
-    if (sampled.length === 0) {
-      sampled.push({ canvas: frame.canvas, delayMs: frame.delayMs });
-      accumDelayMs = 0;
-      continue;
-    }
-    accumDelayMs += frame.delayMs;
-    if (accumDelayMs >= minStepMs || i === baseDecoded.frames.length - 1) {
-      sampled[sampled.length - 1] = {
-        canvas: sampled[sampled.length - 1].canvas,
-        delayMs: sampled[sampled.length - 1].delayMs + (accumDelayMs - frame.delayMs)
-      };
-      sampled.push({ canvas: frame.canvas, delayMs: frame.delayMs });
-      accumDelayMs = 0;
+  const frames = baseDecoded.frames;
+  const stepMs = 1000 / Math.max(1, targetFps);
+  const startsMs = [];
+  let totalMs = 0;
+  for (const frame of frames) {
+    startsMs.push(totalMs);
+    totalMs += Math.max(0, Number(frame.delayMs) || 0);
+  }
+  const toleranceMs = (totalMs / frames.length) * SUBSAMPLE_TOLERANCE_FRAME_RATIO;
+
+  const keptIndexes = [];
+  let nextGridMs = 0;
+  for (let i = 0; i < frames.length; i += 1) {
+    const delayMs = Math.max(0, Number(frames[i].delayMs) || 0);
+    // A frame longer than one grid step must stay on screen even if it starts between two grid points.
+    const spansGridPoint = delayMs > stepMs && startsMs[i] + delayMs > nextGridMs;
+    if (startsMs[i] >= nextGridMs - toleranceMs || spansGridPoint) {
+      keptIndexes.push(i);
+      do {
+        nextGridMs += stepMs;
+      } while (nextGridMs - toleranceMs <= startsMs[i]);
     }
   }
+
+  const sampled = keptIndexes.map((frameIndex, position) => {
+    const endMs = position + 1 < keptIndexes.length ? startsMs[keptIndexes[position + 1]] : totalMs;
+    return {
+      canvas: frames[frameIndex].canvas,
+      delayMs: endMs - startsMs[frameIndex]
+    };
+  });
   return {
     frames: sampled,
     width: baseDecoded.width,
@@ -659,7 +674,7 @@ function subsampleDecodedFrames(baseDecoded, targetFps) {
  * @param {number} scaleFactor
  * @returns {{ frames: Array<{ canvas: HTMLCanvasElement, delayMs: number }>, width: number, height: number, durationSec: number }}
  */
-function downscaleDecodedFrames(decoded, scaleFactor) {
+export function downscaleDecodedFrames(decoded, scaleFactor) {
   if (!decoded || scaleFactor >= 0.999) {
     return decoded;
   }
@@ -728,6 +743,10 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
     baseDecoded = await decodeStaticImageFrame(sourceBlob, spec, spec.scaleLadder[0], options.fitMode, options.cancelSignal);
   }
 
+  if (!baseDecoded || baseDecoded.frames.length <= 1) {
+    treatedAsStatic = true;
+  }
+
   let bestResult = null;
   const fpsCandidates = treatedAsStatic ? [spec.fpsLadder[0]] : spec.fpsLadder;
   const totalSteps = spec.scaleLadder.length * fpsCandidates.length * spec.qualityLadder.length;
@@ -735,11 +754,21 @@ export async function convertSourceBlobToAnimated(sourceBlob, presetId, options 
 
   for (const scaleFactor of spec.scaleLadder) {
     const scaledBase = downscaleDecodedFrames(baseDecoded, scaleFactor / spec.scaleLadder[0]);
+    let previousFrameCount = -1;
     for (const fps of fpsCandidates) {
       throwIfAborted(options.cancelSignal);
       const decoded = fps < spec.fpsLadder[0]
         ? subsampleDecodedFrames(scaledBase, fps)
         : scaledBase;
+      if (decoded.frames.length === previousFrameCount) {
+        // Identical frame set to the previous step: re-encoding cannot change the size.
+        completedSteps += spec.qualityLadder.length;
+        if (onProgress) {
+          onProgress(completedSteps, totalSteps);
+        }
+        continue;
+      }
+      previousFrameCount = decoded.frames.length;
 
       for (const quality of spec.qualityLadder) {
         throwIfAborted(options.cancelSignal);

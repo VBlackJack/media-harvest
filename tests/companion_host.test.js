@@ -159,3 +159,34 @@ finally:
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.ok(result.stdout.includes('PY_TIMEOUT_OK'));
 });
+
+test('companion host builds the Signal sticker ffmpeg command with a transparent palettegen/paletteuse filter', (t) => {
+  const py = detectPythonCommand();
+  if (!py) {
+    t.skip('Python 3 runtime not available on test runner');
+    return;
+  }
+
+  const script = `
+import importlib.util
+spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.stringify(HOST_SCRIPT)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cmd = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.png', 'signal_sticker')
+vf = cmd[cmd.index('-vf') + 1]
+assert 'palettegen=stats_mode=diff:reserve_transparent=on' in vf, vf
+assert 'paletteuse=dither=bayer:bayer_scale=3' in vf, vf
+assert 'split[s0][s1]' in vf, vf
+assert cmd[cmd.index('-f') + 1] == 'apng', cmd
+assert cmd[-1] == 'out.png', cmd
+gif_cmd = mod.build_ffmpeg_animated_command('ffmpeg', 'in.mp4', 'out.gif', 'gif')
+gif_vf = gif_cmd[gif_cmd.index('-vf') + 1]
+assert 'reserve_transparent' not in gif_vf, gif_vf
+print('PY_SIGNAL_FILTER_OK')
+`;
+
+  const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(result.stdout.includes('PY_SIGNAL_FILTER_OK'));
+});

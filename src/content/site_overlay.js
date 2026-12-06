@@ -27,7 +27,6 @@
     QUALITY_WRAP_CLASS: 'mh-site-quality-wrap',
     QUALITY_MENU_CLASS: 'mh-site-quality-menu',
     BUTTON_ATTR: 'data-mh-site-attached',
-    ACTIVE_REQ_ATTR: 'data-mh-site-request-id',
     MIN_VIDEO_WIDTH_PX: 160,
     MIN_VIDEO_HEIGHT_PX: 90,
     GENERIC_MIN_VIDEO_WIDTH_PX: 220,
@@ -112,7 +111,7 @@
       hosts: ['giphy.com'],
       supportsAnimatedImages: true,
       imageSelectors: ['img[src*="giphy.com/media/"]', 'picture img'],
-      containerSelectors: ['picture', 'div[class*="giphy-gif"]', 'figure', 'main'],
+      containerSelectors: ['picture', 'div[class*="giphy-gif"]', 'figure'],
       titleSelectors: ['h1', 'h2']
     },
     {
@@ -120,7 +119,7 @@
       hosts: ['tenor.com'],
       supportsAnimatedImages: true,
       imageSelectors: ['img[src*="tenor.com/"]', 'img[src*="media.tenor.com/"]'],
-      containerSelectors: ['.Gif', 'figure', 'main'],
+      containerSelectors: ['.Gif', 'figure'],
       titleSelectors: ['h1', 'h2']
     }
   ]);
@@ -182,6 +181,9 @@
   }
 
   const resetTimers = new WeakMap();
+  // Pending request ids and idle labels live in script memory so the page cannot read or forge them
+  const pendingRequestIds = new WeakMap();
+  const idleLabels = new WeakMap();
   const activeButtonsByRequestId = new Map();
 
   function createDownloadIcon() {
@@ -237,7 +239,7 @@
     btn.classList.remove('mh-is-cancelable');
     btn.classList.toggle('mh-is-error', isError);
     const timerId = setTimeout(() => {
-      labelEl.textContent = msg('x_btn_download');
+      labelEl.textContent = idleLabels.get(btn) || msg('x_btn_download');
       btn.title = '';
       btn.classList.remove('mh-is-error');
       resetTimers.delete(btn);
@@ -249,8 +251,7 @@
     const key = SITE_ERROR_KEY_MAP[errorCode] || 'x_btn_error';
     const label = msg(key);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
-    const tooltip = key === 'x_btn_error' && errorCode ? `${label}: ${errorCode}` : label;
-    return { label, isError, tooltip };
+    return { label, isError, tooltip: label };
   }
 
   function isEligibleVideo(video) {
@@ -390,13 +391,17 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = SITE_OVERLAY_CONFIG.BUTTON_CLASS;
-      btn.title = msg('site_btn_aria_download');
+      const idleLabel = isAnimatedImage ? msg('overlay_gif_btn_download') : msg('x_btn_download');
+      const idleTitle = isAnimatedImage ? msg('overlay_gif_btn_aria') : msg('site_btn_aria_download');
+      btn.title = idleTitle;
+      // No fixed aria-label: the visible text (idle, progress, done, error) is the accessible name, like the video button.
       const labelEl = document.createElement('span');
-      labelEl.textContent = msg('x_btn_download');
+      labelEl.textContent = idleLabel;
+      idleLabels.set(btn, idleLabel);
       btn.append(createDownloadIcon(), labelEl);
 
       const triggerDownload = async (options = {}) => {
-        const activeReqId = btn.getAttribute(SITE_OVERLAY_CONFIG.ACTIVE_REQ_ATTR);
+        const activeReqId = pendingRequestIds.get(btn);
         if (activeReqId) {
           btn.disabled = true;
           try {
@@ -414,7 +419,7 @@
         }
 
         const requestId = `site_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        btn.setAttribute(SITE_OVERLAY_CONFIG.ACTIVE_REQ_ATTR, requestId);
+        pendingRequestIds.set(btn, requestId);
         activeButtonsByRequestId.set(requestId, { btn, labelEl });
         btn.disabled = true;
         btn.title = '';
@@ -432,6 +437,7 @@
             title: extractSiteTitle(host),
             directVideoUrl: rawSrc.startsWith('http') ? rawSrc : '',
             blobUrl: rawSrc.startsWith('blob:') ? rawSrc : '',
+            isAnimatedImage,
             poster: (!isAnimatedImage && typeof mediaEl.getAttribute === 'function' ? mediaEl.getAttribute('poster') : '') || ''
           };
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
@@ -459,13 +465,16 @@
           flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
         } finally {
           activeButtonsByRequestId.delete(requestId);
-          btn.removeAttribute(SITE_OVERLAY_CONFIG.ACTIVE_REQ_ATTR);
+          pendingRequestIds.delete(btn);
           btn.classList.remove('mh-is-cancelable');
           btn.disabled = false;
         }
       };
 
       btn.addEventListener('click', (event) => {
+        if (!event.isTrusted) {
+          return undefined;
+        }
         event.preventDefault();
         event.stopPropagation();
         return triggerDownload();
@@ -477,7 +486,7 @@
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'mh-site-quality-toggle';
-      toggleBtn.setAttribute('aria-label', msg('overlay_quality_menu_aria'));
+      toggleBtn.setAttribute('aria-label', msg(isAnimatedImage ? 'overlay_gif_menu_aria' : 'overlay_quality_menu_aria'));
       toggleBtn.setAttribute('aria-expanded', 'false');
       toggleBtn.appendChild(createChevronIcon());
 
@@ -485,7 +494,13 @@
       menu.className = SITE_OVERLAY_CONFIG.QUALITY_MENU_CLASS;
       menu.setAttribute('role', 'menu');
 
-      const presets = [
+      const animatedPresets = [
+        { key: 'overlay_gif_original', qualityPreference: '', audioOnly: false, animatedPreset: '' },
+        { key: 'overlay_preset_gif', qualityPreference: '', audioOnly: false, animatedPreset: 'gif' },
+        { key: 'overlay_preset_whatsapp', qualityPreference: '', audioOnly: false, animatedPreset: 'whatsapp_sticker' },
+        { key: 'overlay_preset_signal', qualityPreference: '', audioOnly: false, animatedPreset: 'signal_sticker' }
+      ];
+      const videoPresets = [
         { key: 'overlay_quality_best', qualityPreference: 'highest', audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_lowest', qualityPreference: 'lowest', audioOnly: false, animatedPreset: '' },
         { key: 'overlay_quality_audio', qualityPreference: '', audioOnly: true, animatedPreset: '' },
@@ -493,6 +508,7 @@
         { key: 'overlay_preset_whatsapp', qualityPreference: '', audioOnly: false, animatedPreset: 'whatsapp_sticker' },
         { key: 'overlay_preset_signal', qualityPreference: '', audioOnly: false, animatedPreset: 'signal_sticker' }
       ];
+      const presets = isAnimatedImage ? animatedPresets : videoPresets;
       for (const preset of presets) {
         const optionBtn = document.createElement('button');
         optionBtn.type = 'button';
@@ -505,6 +521,9 @@
         }
         optionBtn.textContent = msg(preset.key);
         optionBtn.addEventListener('click', (event) => {
+          if (!event.isTrusted) {
+            return undefined;
+          }
           event.preventDefault();
           event.stopPropagation();
           qualityWrap.classList.remove('mh-is-open');
@@ -528,6 +547,9 @@
       } else {
         toggleBtn.setAttribute('aria-haspopup', 'menu');
         toggleBtn.addEventListener('click', (event) => {
+          if (!event.isTrusted) {
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           const isOpen = qualityWrap.classList.toggle('mh-is-open');

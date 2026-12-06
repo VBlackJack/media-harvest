@@ -535,6 +535,11 @@ test('service_worker applies same-origin/CDN DNR rules, correlates multi-video b
   assert.ok(addEntry);
   assert.equal(addEntry.addRules[0].condition.urlFilter, '*://*/*');
   assert.deepEqual(addEntry.addRules[0].condition.initiatorDomains, ['test-ext-id']);
+  // The rule is scoped to the target host, its parent domain and the referer host only
+  assert.deepEqual(
+    [...addEntry.addRules[0].condition.requestDomains].sort(),
+    ['example.com', 'player.example.com']
+  );
 
   // Multi-video feed correlation via blobUrl must pick matching MSE item over unrelated network MP4 or larger MSE item
   sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}91`, [
@@ -1135,4 +1140,120 @@ test('service_worker forwards overlay qualityPreference/audioOnly and persists c
   assert.equal(cleared.ok, true);
   const histAfter = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
   assert.equal(histAfter.history.length, 0);
+});
+
+test('service_worker keeps folder templates in GET_MEDIA_FOR_TAB filenames and DOWNLOAD_SITE_VIDEO downloads', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER });
+
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+    tabId: 42,
+    tabUrl: 'https://www.example.com/watch'
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.items[0].suggestedFilename, 'example.com/clip.mp4');
+
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}140`, []);
+  const siteResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_folder_req',
+        siteId: 'generic',
+        title: 'My Clip',
+        pageUrl: 'https://www.example.com/watch',
+        directVideoUrl: 'https://cdn.example.com/media/clip.mp4'
+      }
+    },
+    { tab: { id: 140, url: 'https://www.example.com/watch' } }
+  );
+  assert.equal(siteResp.ok, true);
+  assert.ok(downloads.length > 0);
+  assert.match(downloads[downloads.length - 1].filename, /^example\.com\/.+\.mp4$/);
+});
+
+test('service_worker rejects audioOnly for animated image targets with NO_AUDIO_TRACK', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}141`, []);
+  const resp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_gif_audio_req',
+        siteId: 'giphy',
+        pageUrl: 'https://giphy.com/gifs/abc',
+        directVideoUrl: 'https://media.giphy.com/media/abc/giphy.gif',
+        isAnimatedImage: true,
+        audioOnly: true
+      }
+    },
+    { tab: { id: 141, url: 'https://giphy.com/gifs/abc' } }
+  );
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'NO_AUDIO_TRACK');
+  assert.equal(downloads.length, 0);
+
+  const original = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_gif_original_req',
+        siteId: 'giphy',
+        pageUrl: 'https://giphy.com/gifs/abc',
+        directVideoUrl: 'https://media.giphy.com/media/abc/giphy.webp',
+        isAnimatedImage: true
+      }
+    },
+    { tab: { id: 141, url: 'https://giphy.com/gifs/abc' } }
+  );
+  assert.equal(original.ok, true);
+  assert.equal(downloads[downloads.length - 1].url, 'https://media.giphy.com/media/abc/giphy.webp');
+  assert.match(downloads[downloads.length - 1].filename, /\.webp$/);
+});
+
+test('service_worker DOWNLOAD_TWEET_VIDEO falls back to the GIF thumbnail pattern and to MSE blobUrl matching', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}142`, []);
+  const gifResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+      payload: {
+        requestId: 'tweet_gif_thumb_req',
+        posterUrl: 'https://pbs.twimg.com/tweet_video_thumb/Ab-C_123xyz.jpg',
+        authorHandle: 'creator',
+        tweetId: '777'
+      }
+    },
+    { tab: { id: 142, url: 'https://x.com/creator/status/777' } }
+  );
+  assert.equal(gifResp.ok, true);
+  assert.equal(downloads[downloads.length - 1].url, 'https://video.twimg.com/tweet_video/Ab-C_123xyz.mp4');
+
+  tabMessages.length = 0;
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}143`, []);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}143`, [
+    {
+      url: 'mse://mse_blob_1',
+      mseId: 'mse_blob_1',
+      blobUrl: 'blob:https://x.com/blob-match',
+      isMse: true,
+      type: 'video',
+      ext: 'mp4',
+      mimeType: 'video/mp4'
+    }
+  ]);
+  const mseResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+      payload: {
+        requestId: 'tweet_blob_req',
+        blobUrl: 'blob:https://x.com/blob-match',
+        authorHandle: 'creator',
+        tweetId: '778'
+      }
+    },
+    { tab: { id: 143, url: 'https://x.com/creator/status/778' } }
+  );
+  assert.equal(mseResp.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.type, MESSAGE_TYPES.EXPORT_MSE_STREAM);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_blob_1');
 });

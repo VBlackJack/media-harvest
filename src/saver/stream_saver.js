@@ -20,7 +20,7 @@ import {
   QUALITY_PREFERENCES,
   STORAGE_KEYS
 } from '../config/constants.js';
-import { formatBytes, localizeError } from '../popup/popup_helpers.js';
+import { describeErrorReason, formatBytes } from '../popup/popup_helpers.js';
 import {
   decodeBase64DataUri,
   decryptAes128Segment,
@@ -49,6 +49,7 @@ import { clampInteger } from '../shared/settings.js';
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 429]);
 const MAX_PENDING_DUAL_PAIRS = 8;
+const ERROR_CODE_PATTERN = /^[A-Z0-9_ ]+$/;
 
 async function waitRetryBackoff(attempt, signal) {
   const baseMs = LIMITS.SEGMENT_RETRY_DELAY_MS || 250;
@@ -74,7 +75,62 @@ async function waitRetryBackoff(attempt, signal) {
   });
 }
 
-async function fetchWithRetry(fetchFn, url, options = {}) {
+/**
+ * Creates an error that must never be retried by fetchWithRetry.
+ * @param {string} message
+ * @returns {Error}
+ */
+function createFatalError(message) {
+  const err = new Error(message);
+  err.fatal = true;
+  return err;
+}
+
+function createAbortError() {
+  return new DOMException('Aborted', 'AbortError');
+}
+
+/**
+ * Races a pending read against an abort signal so a stalled body can be interrupted.
+ * @param {Promise<any>} promise
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<any>}
+ */
+function abortable(promise, signal) {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Fetches a URL with retries, an idle timeout and an abort link that stay active
+ * until the optional `consume` callback has fully read the body.
+ * @param {Function} fetchFn
+ * @param {string} url
+ * @param {{ headers?: object, signal?: AbortSignal }} [options={}]
+ * @param {((response: Response, touch: Function, ctl: { signal?: AbortSignal, pause: Function }) => Promise<any>) | null} [consume=null]
+ *   Reads the body. `touch()` resets the idle timer, `ctl.pause()` suspends it (for slow sinks).
+ *   Errors flagged `fatal` are never retried.
+ * @returns {Promise<any>} The consume result, or the Response when no consume callback is given.
+ */
+async function fetchWithRetry(fetchFn, url, options = {}, consume = null) {
   const maxRetries = LIMITS.SEGMENT_FETCH_RETRIES || 2;
   const timeoutMs = LIMITS.FETCH_TIMEOUT_MS || 20000;
   let lastError = null;
@@ -88,6 +144,22 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
     const attemptController = typeof AbortController === 'function' ? new AbortController() : null;
     let timedOut = false;
     let timer = null;
+    const clearIdleTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const touch = () => {
+      if (!attemptController) {
+        return;
+      }
+      clearIdleTimer();
+      timer = setTimeout(() => {
+        timedOut = true;
+        attemptController.abort();
+      }, timeoutMs);
+    };
     const onOuterAbort = () => {
       if (attemptController) {
         attemptController.abort();
@@ -97,10 +169,7 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
       if (options.signal && typeof options.signal.addEventListener === 'function') {
         options.signal.addEventListener('abort', onOuterAbort, { once: true });
       }
-      timer = setTimeout(() => {
-        timedOut = true;
-        attemptController.abort();
-      }, timeoutMs);
+      touch();
     }
     try {
       const fetchOpts = attemptController
@@ -108,7 +177,14 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
         : options;
       const response = await fetchFn(url, fetchOpts);
       if (response.ok) {
-        return response;
+        if (!consume) {
+          return response;
+        }
+        touch();
+        return await consume(response, touch, {
+          signal: attemptController ? attemptController.signal : undefined,
+          pause: clearIdleTimer
+        });
       }
       if (!RETRYABLE_HTTP_STATUS.has(response.status) && response.status < 500) {
         throw new Error(`HTTP_${response.status}`);
@@ -117,6 +193,9 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
     } catch (err) {
       if (options.signal && options.signal.aborted) {
         throw new Error('DOWNLOAD_CANCELLED');
+      }
+      if (err && err.fatal) {
+        throw (timedOut && err.name === 'AbortError') ? new Error('FETCH_TIMEOUT') : err;
       }
       if (timedOut) {
         lastError = new Error('FETCH_TIMEOUT');
@@ -128,15 +207,120 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
         lastError = err;
       }
     } finally {
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
+      clearIdleTimer();
       if (options.signal && typeof options.signal.removeEventListener === 'function') {
         options.signal.removeEventListener('abort', onOuterAbort);
       }
     }
   }
   throw lastError || new Error('DOWNLOAD_FAILED');
+}
+
+/**
+ * Normalizes a parsed `{ offset, length }` byte range; returns null for anything unusable.
+ * @param {any} byteRange
+ * @returns {{ offset: number, length: number } | null}
+ */
+function normalizeByteRange(byteRange) {
+  if (
+    byteRange &&
+    typeof byteRange === 'object' &&
+    Number.isFinite(byteRange.offset) &&
+    Number.isFinite(byteRange.length) &&
+    byteRange.offset >= 0 &&
+    byteRange.length > 0
+  ) {
+    return { offset: byteRange.offset, length: byteRange.length };
+  }
+  return null;
+}
+
+/**
+ * Builds the HTTP Range header value for a parsed byte range.
+ * @param {{ offset: number, length: number } | null | undefined | ''} byteRange
+ * @returns {string} Empty string when there is no usable range.
+ */
+export function formatRangeHeader(byteRange) {
+  const range = normalizeByteRange(byteRange);
+  return range ? `bytes=${range.offset}-${range.offset + range.length - 1}` : '';
+}
+
+function concatChunks(chunks, totalBytes) {
+  const out = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Reads a response body into memory with a hard size cap, an optional byte window
+ * (skip/take, for servers that ignore Range) and idle-timer / abort integration.
+ * @param {Response} response
+ * @param {{ maxBytes: number, skipBytes?: number, takeBytes?: number, touch?: Function, ctl?: { signal?: AbortSignal } }} opts
+ * @returns {Promise<Uint8Array>}
+ */
+async function readResponseBytes(response, opts) {
+  const { maxBytes, skipBytes = 0, takeBytes = Infinity, touch = () => {}, ctl = {} } = opts;
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const whole = new Uint8Array(await abortable(response.arrayBuffer(), ctl.signal));
+    const windowed = whole.subarray(skipBytes, Number.isFinite(takeBytes) ? skipBytes + takeBytes : undefined);
+    if (windowed.byteLength > maxBytes) {
+      throw createFatalError('STREAM_TOO_LARGE');
+    }
+    return windowed;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let seen = 0;
+  let kept = 0;
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await abortable(reader.read(), ctl.signal);
+      touch();
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const start = Math.max(0, skipBytes - seen);
+      seen += value.byteLength;
+      if (start >= value.byteLength) {
+        continue;
+      }
+      const slice = value.subarray(start, start + Math.min(value.byteLength - start, takeBytes - kept));
+      kept += slice.byteLength;
+      if (kept > maxBytes) {
+        throw createFatalError('STREAM_TOO_LARGE');
+      }
+      chunks.push(slice);
+      if (kept >= takeBytes) {
+        break;
+      }
+    }
+  } finally {
+    if (!finished) {
+      await Promise.resolve(reader.cancel()).catch(() => {});
+    }
+  }
+  return concatChunks(chunks, kept);
+}
+
+async function readResponseText(response, maxBytes, touch, ctl) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await abortable(response.text(), ctl.signal);
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw createFatalError('STREAM_TOO_LARGE');
+    }
+    return text;
+  }
+  const bytes = await readResponseBytes(response, { maxBytes, touch, ctl });
+  return new TextDecoder().decode(bytes);
 }
 
 /**
@@ -148,9 +332,20 @@ async function fetchWithRetry(fetchFn, url, options = {}) {
  * @returns {Promise<ArrayBuffer>}
  */
 async function fetchAndDecryptSegment(req, signal, fetchFn, keyCache) {
-  const headers = req.byteRange ? { Range: req.byteRange } : undefined;
-  const response = await fetchWithRetry(fetchFn, req.url, { headers, signal });
-  const rawBuf = await response.arrayBuffer();
+  const range = normalizeByteRange(req.byteRange);
+  const headers = range ? { Range: formatRangeHeader(range) } : undefined;
+  const rawBytes = await fetchWithRetry(fetchFn, req.url, { headers, signal }, async (response, touch, ctl) => {
+    // A 200 answer to a ranged request means the server ignored Range: slice the window out of the stream.
+    const sliceFromFullBody = Boolean(range) && response.status !== 206;
+    return readResponseBytes(response, {
+      maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
+      skipBytes: sliceFromFullBody ? range.offset : 0,
+      takeBytes: sliceFromFullBody ? range.length : Infinity,
+      touch,
+      ctl
+    });
+  });
+  const rawBuf = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
   const keyUri = req.key && (req.key.keyUrl || req.key.uri);
   if (!keyUri) {
     return rawBuf;
@@ -162,8 +357,12 @@ async function fetchAndDecryptSegment(req, signal, fetchFn, keyCache) {
       if (isBase64DataUri(keyUri)) {
         return importAes128Key(decodeBase64DataUri(keyUri));
       }
-      const keyRes = await fetchWithRetry(fetchFn, keyUri, { signal });
-      return importAes128Key(await keyRes.arrayBuffer());
+      const keyBytes = await fetchWithRetry(fetchFn, keyUri, { signal }, (response, touch, ctl) => readResponseBytes(response, {
+        maxBytes: LIMITS.MAX_KEY_FETCH_BYTES,
+        touch,
+        ctl
+      }));
+      return importAes128Key(keyBytes.buffer.slice(keyBytes.byteOffset, keyBytes.byteOffset + keyBytes.byteLength));
     })();
     keyCache.set(keyUri, keyPromise);
   }
@@ -174,6 +373,7 @@ async function fetchAndDecryptSegment(req, signal, fetchFn, keyCache) {
 
 /**
  * Streams a direct progressive HTTP body reader directly to a FileSystemWritableFileStream.
+ * A stall after bytes reached the disk fails with FETCH_TIMEOUT instead of retrying (a retry would duplicate data).
  * @param {string} targetUrl
  * @param {FileSystemWritableFileStream} writable
  * @param {{ fetchFn?: Function, signal?: AbortSignal, onProgress?: Function }} [options={}]
@@ -184,34 +384,71 @@ export async function streamProgressiveResponseToWritable(targetUrl, writable, o
   const signal = options.signal;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
 
-  const response = await fetchWithRetry(fetchFn, targetUrl, { signal });
+  return fetchWithRetry(fetchFn, targetUrl, { signal }, async (response, touch, ctl) => {
+    let totalWritten = 0;
+    try {
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        let finished = false;
+        try {
+          while (true) {
+            if (signal && signal.aborted) {
+              throw new Error('DOWNLOAD_CANCELLED');
+            }
+            const { value, done } = await abortable(reader.read(), ctl.signal);
+            touch();
+            if (done) {
+              finished = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              ctl.pause();
+              await writable.write(value);
+              totalWritten += value.byteLength;
+              touch();
+              onProgress(1, 1, totalWritten);
+            }
+          }
+        } finally {
+          if (!finished) {
+            await Promise.resolve(reader.cancel()).catch(() => {});
+          }
+        }
+        return totalWritten;
+      }
 
-  let totalWritten = 0;
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
-    while (true) {
-      if (signal && signal.aborted) {
-        await reader.cancel().catch(() => {});
-        throw new Error('DOWNLOAD_CANCELLED');
+      const fallbackBuf = await abortable(response.arrayBuffer(), ctl.signal);
+      ctl.pause();
+      await writable.write(fallbackBuf);
+      totalWritten = fallbackBuf.byteLength;
+      onProgress(1, 1, totalWritten);
+      return totalWritten;
+    } catch (err) {
+      if (totalWritten > 0 && err && typeof err === 'object') {
+        err.fatal = true;
       }
-      const { value, done } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        await writable.write(value);
-        totalWritten += value.byteLength;
-        onProgress(1, 1, totalWritten);
-      }
+      throw err;
     }
-    return totalWritten;
-  }
+  });
+}
 
-  const fallbackBuf = await response.arrayBuffer();
-  await writable.write(fallbackBuf);
-  totalWritten = fallbackBuf.byteLength;
-  onProgress(1, 1, totalWritten);
-  return totalWritten;
+/**
+ * Collects the indices of segments that start a new timeline (EXT-X-DISCONTINUITY).
+ * Indices match the segment request list built by buildPlaylistSegmentRequests.
+ * @param {object | null} playlist
+ * @returns {Set<number>}
+ */
+function collectDiscontinuityIndices(playlist) {
+  const indices = new Set();
+  if (!playlist || !Array.isArray(playlist.segments)) {
+    return indices;
+  }
+  for (let i = 0; i < playlist.segments.length; i += 1) {
+    if (playlist.segments[i] && playlist.segments[i].discontinuity) {
+      indices.add(i);
+    }
+  }
+  return indices;
 }
 
 function buildPlaylistSegmentRequests(playlist) {
@@ -453,8 +690,8 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
   }
   const hasVideoInit = Boolean(mediaPlaylist.initSegmentUrl);
   const hasAudioInit = Boolean(audioPlaylist.initSegmentUrl);
-  const videoDiscontinuities = new Set(Array.isArray(mediaPlaylist.discontinuityIndices) ? mediaPlaylist.discontinuityIndices : []);
-  const audioDiscontinuities = new Set(Array.isArray(audioPlaylist.discontinuityIndices) ? audioPlaylist.discontinuityIndices : []);
+  const videoDiscontinuities = collectDiscontinuityIndices(mediaPlaylist);
+  const audioDiscontinuities = collectDiscontinuityIndices(audioPlaylist);
   const videoCollector = !hasVideoInit && typeof TransmuxerCtor === 'function' ? createIncrementalTsCollector(TransmuxerCtor) : null;
   const audioCollector = !hasAudioInit && typeof TransmuxerCtor === 'function' ? createIncrementalTsCollector(TransmuxerCtor) : null;
 
@@ -623,8 +860,12 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
     allowLiveDash: true,
     encryptedErrorCode: 'DRM_PROTECTED',
     fetchText: async (url) => {
-      const res = await fetchWithRetry(fetchFn, url, { signal });
-      return res.text();
+      return fetchWithRetry(
+        fetchFn,
+        url,
+        { signal },
+        (response, touch, ctl) => readResponseText(response, LIMITS.MAX_TEXT_FETCH_BYTES, touch, ctl)
+      );
     }
   });
   const mediaPlaylist = plan.mediaPlaylist;
@@ -641,8 +882,24 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
     throw new Error('DRM_PROTECTED');
   }
 
-  if (mediaPlaylist.isProgressive && mediaPlaylist.progressiveUrl) {
-    return streamProgressiveResponseToWritable(mediaPlaylist.progressiveUrl, writable, options);
+  // Whole-file WebM video + WebM audio is muxed by the dual WebM path below (each file is split into init + clusters).
+  const isProgressiveWebmPair = Boolean(
+    mediaPlaylist.isProgressive &&
+    audioPlaylist &&
+    mediaPlaylist.mimeType === 'video/webm' &&
+    audioPlaylist.mimeType === 'audio/webm'
+  );
+  if (mediaPlaylist.isProgressive && !isProgressiveWebmPair) {
+    if (audioPlaylist) {
+      throw new Error('PROGRESSIVE_AUDIO_UNSUPPORTED');
+    }
+    const progressiveUrl = Array.isArray(mediaPlaylist.segments) && mediaPlaylist.segments[0]
+      ? mediaPlaylist.segments[0].url
+      : '';
+    if (!progressiveUrl) {
+      throw new Error('EMPTY_PLAYLIST');
+    }
+    return streamProgressiveResponseToWritable(progressiveUrl, writable, options);
   }
 
   const concurrency = clampInteger(
@@ -718,11 +975,10 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
   const shouldTransmuxTs = Boolean(
     typeof TransmuxerCtor === 'function'
     && !mediaPlaylist.initSegmentUrl
-    && mediaPlaylist.ext !== DEFAULT_FILENAMES.HLS_FMP4_EXT
+    && mediaPlaylist.outputExtension === DEFAULT_FILENAMES.HLS_TS_EXT
   );
-  const discontinuitySet = mediaPlaylist.discontinuityIndices instanceof Set
-    ? mediaPlaylist.discontinuityIndices
-    : new Set(Array.isArray(mediaPlaylist.discontinuityIndices) ? mediaPlaylist.discontinuityIndices : []);
+  // Transmuxing only happens without an init entry, so request indices equal segment indices here.
+  const discontinuitySet = collectDiscontinuityIndices(mediaPlaylist);
 
   let transmuxer = null;
   let wroteInitSegment = false;
@@ -785,6 +1041,16 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
   }
 
   return totalBytesWritten;
+}
+
+/**
+ * Reduces a thrown error to a machine error code; free-form (browser-localized) messages become STREAM_ERROR.
+ * @param {any} err
+ * @returns {string}
+ */
+function toErrorCode(err) {
+  const message = err && typeof err.message === 'string' ? err.message : '';
+  return ERROR_CODE_PATTERN.test(message) ? message : 'STREAM_ERROR';
 }
 
 /**
@@ -866,7 +1132,7 @@ export function createStreamSaverController(deps = {}) {
         setStatus(translateFn('saver_status_cancelled'));
         return;
       }
-      setStatus(translateFn('saver_error_failed', [localizeError((err && err.message) || 'PICKER_FAILED', translateFn)]), 'error');
+      setStatus(translateFn('saver_error_failed', [describeErrorReason('PICKER_FAILED', translateFn)]), 'error');
       return;
     }
 
@@ -906,7 +1172,7 @@ export function createStreamSaverController(deps = {}) {
       if (err && (err.name === 'AbortError' || err.message === 'DOWNLOAD_CANCELLED')) {
         setStatus(translateFn('saver_status_cancelled'));
       } else {
-        setStatus(translateFn('saver_error_failed', [localizeError((err && err.message) || 'STREAM_ERROR', translateFn)]), 'error');
+        setStatus(translateFn('saver_error_failed', [describeErrorReason(toErrorCode(err), translateFn)]), 'error');
       }
     } finally {
       activeAbortController = null;

@@ -14,10 +14,15 @@
  * limitations under the License.
  */
 
-import { LIMITS, STORAGE_KEYS } from '../config/constants.js';
+import { DNR_CCSLD_PATTERN, DNR_SHARED_DOMAIN_SUFFIXES, LIMITS, STORAGE_KEYS } from '../config/constants.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 
+const DNR_BASE_PRIORITY = 1;
+const MIN_LABELS_FOR_PARENT_DOMAIN = 3;
+const IPV4_HOST_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
 let dnrRuleCounter = 0;
+let dnrPriorityCounter = 0;
 let dnrCounterSeedPromise = null;
 const downloadDnrRules = new Map();
 const saverTabDnrRules = new Map();
@@ -64,6 +69,9 @@ async function ensureDnrCounterSeeded() {
       }
       let maxOffset = dnrRuleCounter;
       for (const rule of existing) {
+        if (rule && typeof rule.priority === 'number') {
+          dnrPriorityCounter = Math.max(dnrPriorityCounter, rule.priority - DNR_BASE_PRIORITY);
+        }
         if (rule && typeof rule.id === 'number' && rule.id >= LIMITS.DNR_RULE_BASE_ID) {
           const offset = rule.id - LIMITS.DNR_RULE_BASE_ID;
           if (offset < LIMITS.DNR_MAX_RULE_OFFSET && offset > maxOffset) {
@@ -77,6 +85,61 @@ async function ensureDnrCounterSeeded() {
     }
   })();
   return dnrCounterSeedPromise;
+}
+
+/**
+ * Returns a DNR-safe hostname (no IPv6 literal) or an empty string.
+ * @param {string} url
+ * @returns {string}
+ */
+function safeHostname(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.startsWith('[') || host.includes(':') ? '' : host;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Whether a domain is a shared/public suffix whose tenants must not share a DNR scope.
+ * @param {string} domain
+ * @returns {boolean}
+ */
+function isSharedDomainSuffix(domain) {
+  if (DNR_CCSLD_PATTERN.test(domain)) {
+    return true;
+  }
+  return DNR_SHARED_DOMAIN_SUFFIXES.some((suffix) => domain === suffix || domain.endsWith(`.${suffix}`));
+}
+
+/**
+ * Builds the requestDomains scope for an extension-initiator rule: target host, its parent domain
+ * (when the host has enough labels and is not an IP address) and the referer host.
+ * @param {string} targetUrl
+ * @param {string} refererUrl
+ * @returns {string[]}
+ */
+function buildRequestDomains(targetUrl, refererUrl) {
+  const domains = new Set();
+  const targetHost = safeHostname(targetUrl);
+  if (targetHost) {
+    domains.add(targetHost);
+    if (!IPV4_HOST_PATTERN.test(targetHost)) {
+      const labels = targetHost.split('.');
+      if (labels.length >= MIN_LABELS_FOR_PARENT_DOMAIN) {
+        const parentDomain = labels.slice(1).join('.');
+        if (!isSharedDomainSuffix(parentDomain)) {
+          domains.add(parentDomain);
+        }
+      }
+    }
+  }
+  const refererHost = safeHostname(refererUrl);
+  if (refererHost) {
+    domains.add(refererHost);
+  }
+  return [...domains];
 }
 
 /**
@@ -107,25 +170,36 @@ export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {
     const validTabIds = Array.isArray(options && options.tabIds)
       ? options.tabIds.filter((id) => typeof id === 'number' && id >= 0)
       : [];
-    const condition = extensionInitiatorOnly && runtimeId
-      ? {
-          urlFilter: '*://*/*',
-          initiatorDomains: [runtimeId],
-          resourceTypes: ['xmlhttprequest', 'media', 'other']
-        }
-      : {
-          urlFilter: targetUrl,
-          resourceTypes: ['xmlhttprequest', 'media', 'image', 'other']
-        };
-    if (validTabIds.length > 0) {
+    const hasTabScope = validTabIds.length > 0;
+    const requestDomains = extensionInitiatorOnly && runtimeId && !hasTabScope
+      ? buildRequestDomains(targetUrl, refererUrl)
+      : [];
+    let condition;
+    if (extensionInitiatorOnly && runtimeId) {
+      condition = {
+        urlFilter: requestDomains.length > 0 || hasTabScope ? '*://*/*' : targetUrl,
+        initiatorDomains: [runtimeId],
+        resourceTypes: ['xmlhttprequest', 'media', 'other']
+      };
+      if (requestDomains.length > 0) {
+        condition.requestDomains = requestDomains;
+      }
+    } else {
+      condition = {
+        urlFilter: targetUrl,
+        resourceTypes: ['xmlhttprequest', 'media', 'image', 'other']
+      };
+    }
+    if (hasTabScope) {
       condition.tabIds = validTabIds;
     }
     dnrRuleCounter = (dnrRuleCounter + 1) % LIMITS.DNR_MAX_RULE_OFFSET;
+    dnrPriorityCounter += 1;
     const ruleId = LIMITS.DNR_RULE_BASE_ID + dnrRuleCounter;
     await chrome.declarativeNetRequest.updateSessionRules({
       addRules: [{
         id: ruleId,
-        priority: 1,
+        priority: DNR_BASE_PRIORITY + dnrPriorityCounter,
         action: {
           type: 'modifyHeaders',
           requestHeaders: [
