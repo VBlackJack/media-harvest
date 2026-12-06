@@ -12,7 +12,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,4 +25,9 @@ jobs:
       - run: npm test
       - run: npm run package
       - run: npm run package:firefox
-      - run: npm run test:e2e
+      - name: Install Chrome for Testing
+        run: |
+          CHROME_PATH="$(npx --yes @puppeteer/browsers@3.3.1 install chrome@158.0.8127.107 --path "$RUNNER_TEMP/chrome-for-testing" | tail -n 1 | sed -E 's/^chrome@[^ ]+ //')"
+          test -x "$CHROME_PATH"
+          echo "CHROME_PATH=$CHROME_PATH" >> "$GITHUB_ENV"
+      - run: npm run test:e2e -- --strict
