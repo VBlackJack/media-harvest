@@ -8,9 +8,12 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Outdated companion detection:** the status check now returns `hostVersion`, `minHostVersion`, `recommendedHostVersion`, `outdated` and `updateRecommended`. The semver compare tolerates missing or invalid versions (treated as outdated). A minimum host of `1.2.0` blocks companion downloads with a localized `COMPANION_OUTDATED` error (a `1.1.0` host silently ignores animated presets), while the recommended `1.3.0` only warns. Options shows the installed and required versions with update steps for Windows and Linux/macOS (EN/FR). The popup pack export hides the companion option for a too-old host, and auto-routing falls back to in-browser encoding.
 
 ### Changed
+- **Reproducible release archives:** `scripts/package_extension.mjs` now lists and reads the packaged files from the git `HEAD` tree (`git ls-tree` and `git cat-file --batch`) instead of walking the working tree, so untracked files, uncommitted edits and local line endings can no longer change the ZIP. When git is unavailable it falls back to the working tree with a warning; `--require-git` makes that case an error, and the release workflow uses it.
+- **Popup and options colours:** every colour literal (hex, rgb, rgba) outside `:root` in `popup.css` and `options.css` now lives in a named custom property declared in that file's own `:root`; computed colours are unchanged, so there is no visual change.
 - **Companion downloads:** each download first checks the host version (one extra host ping, reused for 5 minutes while the host is compatible, never cached when outdated); Cancel also works during that check.
 
 ### Tests
+- `tests/css_tokens.test.js` guards both stylesheets: no colour literal outside `:root`, every `var(--x)` defined, no custom property declared outside `:root`, and WCAG contrast of the base text and control outline (both files) and of the new popup text tokens.
 - Cover outdated, missing, invalid, current and recommended-only host versions, the status cache, Cancel during the pre-check (with and without `connectNative`), Options warning rendering, auto-routing fallback, and locale coverage of the new error map entry.
 
 ## [1.7.1] - 2026-12-06

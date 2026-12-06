@@ -29,6 +29,16 @@
   --info-bg: rgba(56, 189, 248, 0.14);
   --danger: #fca5a5;
   --danger-bg: rgba(248, 113, 113, 0.14);
+  /* Values are per-file (popup.css has its own set) and intentionally differ. */
+  --on-accent: #ffffff;
+  --inset-bg: rgba(15, 23, 42, 0.45);
+  --accent-ring: rgba(56, 189, 248, 0.5);
+  --danger-border: rgba(248, 113, 113, 0.45);
+  --danger-border-soft: rgba(248, 113, 113, 0.4);
+  --danger-bg-hover: rgba(248, 113, 113, 0.24);
+  --warning: #fbbf24;
+  --warning-border: rgba(251, 191, 36, 0.4);
+  --warning-bg: rgba(251, 191, 36, 0.12);
   color-scheme: dark;
 }
 
@@ -190,17 +200,17 @@ input:focus-visible {
 .dirty-badge {
   font-size: 11px;
   font-weight: 500;
-  color: #fbbf24;
-  background: rgba(251, 191, 36, 0.12);
-  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: var(--warning);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
   padding: 3px 8px;
   border-radius: 999px;
   margin-right: auto;
 }
 
 .btn-primary.is-dirty {
-  background: #0369a1;
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.5);
+  background: var(--accent-strong);
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 .btn {
@@ -214,7 +224,7 @@ input:focus-visible {
 
 .btn-primary {
   background: var(--accent-strong);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover {
@@ -233,12 +243,12 @@ input:focus-visible {
 
 .btn-danger {
   background: var(--danger-bg);
-  border: 1px solid rgba(248, 113, 113, 0.45);
+  border: 1px solid var(--danger-border);
   color: var(--danger);
 }
 
 .btn-danger:hover {
-  background: rgba(248, 113, 113, 0.24);
+  background: var(--danger-bg-hover);
 }
 
 .reset-confirm {
@@ -247,7 +257,7 @@ input:focus-visible {
   justify-content: space-between;
   gap: 8px;
   padding: 9px 10px;
-  border: 1px solid rgba(248, 113, 113, 0.4);
+  border: 1px solid var(--danger-border-soft);
   border-radius: 6px;
   background: var(--danger-bg);
 }
@@ -330,7 +340,7 @@ input:focus-visible {
   display: block;
   padding: 6px 8px;
   border-radius: 4px;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--inset-bg);
   border: 1px solid var(--border);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
