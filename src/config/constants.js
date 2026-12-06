@@ -533,6 +533,12 @@ export const MSE_CONSTANTS = Object.freeze({
 
 export const NATIVE_HOST = Object.freeze({
   NAME: 'com.mediaharvest.companion',
+  // Hosts below MIN_HOST_VERSION are blocked (1.1.0 ignores animated presets and returns the raw video).
+  MIN_HOST_VERSION: '1.2.0',
+  // Hosts below RECOMMENDED_HOST_VERSION only trigger a warning in Options (1.3.0 resolves the real Downloads folder).
+  RECOMMENDED_HOST_VERSION: '1.3.0',
+  // How long a successful host status stays valid before the next download pings the host again.
+  STATUS_CACHE_TTL_MS: 5 * 60 * 1000,
   ACTION_PING: 'ping',
   ACTION_DOWNLOAD: 'download',
   ACTION_CANCEL: 'cancel',

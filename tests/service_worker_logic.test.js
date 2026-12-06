@@ -16,7 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../src/config/constants.js';
+import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -46,12 +46,13 @@ const nativeMessages = [];
 const runtimeBroadcasts = [];
 const nativePorts = [];
 const scriptInjections = [];
-let nativeResponder = async (msg) => {
+const defaultNativeResponder = async (msg) => {
   if (msg && msg.action === 'ping') {
-    return { ok: true, ytDlpVersion: '2026.01.01', ffmpegAvailable: true };
+    return { ok: true, hostVersion: '1.3.0', ytDlpVersion: '2026.01.01', ffmpegAvailable: true };
   }
   return { ok: true, outputDir: 'C:\\Users\\Test\\Downloads\\MediaHarvest' };
 };
+let nativeResponder = defaultNativeResponder;
 
 globalThis.chrome = {
   action: {
@@ -186,6 +187,7 @@ globalThis.chrome = {
 };
 
 await import('../src/background/service_worker.js');
+const { cancelCompanionDownload, resetCompanionStatusCache } = await import('../src/background/companion_client.js');
 
 function dispatchRuntimeMessage(message, sender = {}) {
   return new Promise((resolve) => {
@@ -214,6 +216,8 @@ beforeEach(() => {
   runtimeBroadcasts.length = 0;
   nativePorts.length = 0;
   delete globalThis.chrome.runtime.connectNative;
+  nativeResponder = defaultNativeResponder;
+  resetCompanionStatusCache();
   badgeText = '';
   downloadSearchState = 'complete';
   offscreenExists = false;
@@ -1736,13 +1740,15 @@ test('service_worker sends the detected cookie browser (edge, firefox, chrome) t
   try {
     for (const [userAgent, expected] of cases) {
       setUserAgent(userAgent);
-      const before = nativeMessages.length;
+      const downloadsBefore = nativeMessages.filter((entry) => entry.msg.action === 'download').length;
       const resp = await dispatchRuntimeMessage({
         type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
         payload: { url: 'https://vimeo.com/123456', referer: 'https://vimeo.com/' }
       });
       assert.equal(resp.ok, true);
-      assert.equal(nativeMessages.length, before + 1);
+      // The first download also pings the host (version pre-check); the compatible status is then cached.
+      assert.equal(nativeMessages.filter((entry) => entry.msg.action === 'download').length, downloadsBefore + 1);
+      assert.equal(nativeMessages.at(-1).msg.action, 'download');
       assert.equal(nativeMessages.at(-1).msg.cookiesBrowser, expected);
     }
   } finally {
@@ -1752,4 +1758,192 @@ test('service_worker sends the detected cookie browser (edge, firefox, chrome) t
       delete globalThis.navigator;
     }
   }
+});
+
+const companionDownloadMessage = () => ({
+  type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
+  payload: { url: 'https://vimeo.com/123456', referer: 'https://vimeo.com/' }
+});
+const nativeActions = () => nativeMessages.map((entry) => entry.msg.action);
+
+test('service_worker CHECK_COMPANION reports host version, thresholds, outdated and updateRecommended', async () => {
+  const cases = [
+    ['1.3.0', { outdated: false, updateRecommended: false }],
+    ['1.10.0', { outdated: false, updateRecommended: false }],
+    ['1.3.1-dev', { outdated: false, updateRecommended: false }],
+    ['1.2.0', { outdated: false, updateRecommended: true }],
+    ['1.1.0', { outdated: true, updateRecommended: false }],
+    ['', { outdated: true, updateRecommended: false }],
+    [undefined, { outdated: true, updateRecommended: false }],
+    ['not-a-version', { outdated: true, updateRecommended: false }],
+    [130, { outdated: true, updateRecommended: false }]
+  ];
+  for (const [hostVersion, expected] of cases) {
+    resetCompanionStatusCache();
+    nativeResponder = async () => ({ ok: true, hostVersion, ytDlpVersion: '2026.01.01', ffmpegAvailable: true });
+    const status = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
+    assert.equal(status.ok, true, String(hostVersion));
+    assert.equal(status.available, true, String(hostVersion));
+    assert.equal(status.outdated, expected.outdated, String(hostVersion));
+    assert.equal(status.updateRecommended, expected.updateRecommended, String(hostVersion));
+    assert.equal(status.hostVersion, typeof hostVersion === 'string' ? hostVersion : '');
+    assert.equal(status.minHostVersion, NATIVE_HOST.MIN_HOST_VERSION);
+    assert.equal(status.recommendedHostVersion, NATIVE_HOST.RECOMMENDED_HOST_VERSION);
+  }
+});
+
+test('service_worker CHECK_COMPANION does not flag an absent host as outdated, and flags an old host without yt-dlp', async () => {
+  nativeResponder = async () => {
+    throw new Error('Specified native messaging host not found.');
+  };
+  const missing = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
+  assert.equal(missing.available, false);
+  assert.equal(missing.outdated, false);
+  assert.equal(missing.updateRecommended, false);
+  assert.equal(missing.hostVersion, '');
+
+  nativeResponder = async () => ({ ok: false, hostVersion: '1.1.0', error: 'YTDLP_NOT_FOUND' });
+  const oldNoYtDlp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
+  assert.equal(oldNoYtDlp.available, false);
+  assert.equal(oldNoYtDlp.outdated, true);
+  assert.equal(oldNoYtDlp.error, 'YTDLP_NOT_FOUND');
+});
+
+test('service_worker companion downloads fail with COMPANION_OUTDATED for old, missing and invalid host versions', async () => {
+  for (const hostVersion of ['1.1.0', undefined, 'garbage', '']) {
+    resetCompanionStatusCache();
+    nativeMessages.length = 0;
+    nativeResponder = async (msg) => (msg.action === 'ping'
+      ? { ok: true, hostVersion, ytDlpVersion: '2026.01.01', ffmpegAvailable: true }
+      : { ok: true });
+    const resp = await dispatchRuntimeMessage(companionDownloadMessage());
+    assert.equal(resp.ok, false, String(hostVersion));
+    assert.equal(resp.error, 'COMPANION_OUTDATED', String(hostVersion));
+    assert.deepEqual(nativeActions(), ['ping']);
+  }
+});
+
+test('service_worker companion downloads run on a current host and on a recommended-update host', async () => {
+  for (const hostVersion of ['1.3.0', '1.2.0']) {
+    resetCompanionStatusCache();
+    nativeMessages.length = 0;
+    nativeResponder = async (msg) => (msg.action === 'ping'
+      ? { ok: true, hostVersion, ytDlpVersion: '2026.01.01', ffmpegAvailable: true }
+      : { ok: true, outputDir: 'C:\\Downloads\\MediaHarvest' });
+    const resp = await dispatchRuntimeMessage(companionDownloadMessage());
+    assert.equal(resp.ok, true, hostVersion);
+    assert.deepEqual(nativeActions(), ['ping', 'download']);
+  }
+});
+
+test('service_worker reuses a fresh compatible host status but never caches an outdated one', async () => {
+  nativeMessages.length = 0;
+  await dispatchRuntimeMessage(companionDownloadMessage());
+  await dispatchRuntimeMessage(companionDownloadMessage());
+  assert.deepEqual(nativeActions(), ['ping', 'download', 'download']);
+
+  resetCompanionStatusCache();
+  nativeMessages.length = 0;
+  nativeResponder = async (msg) => (msg.action === 'ping'
+    ? { ok: true, hostVersion: '1.1.0', ffmpegAvailable: true }
+    : { ok: true });
+  const blocked = await dispatchRuntimeMessage(companionDownloadMessage());
+  assert.equal(blocked.error, 'COMPANION_OUTDATED');
+
+  // The user updates the host files: the next download pings again and goes through.
+  nativeResponder = defaultNativeResponder;
+  const allowed = await dispatchRuntimeMessage(companionDownloadMessage());
+  assert.equal(allowed.ok, true);
+  assert.deepEqual(nativeActions(), ['ping', 'ping', 'download']);
+});
+
+test('service_worker proceeds to the download when the version pre-check cannot reach the host', async () => {
+  nativeResponder = async (msg) => {
+    if (msg.action === 'ping') {
+      throw new Error('Native host has exited.');
+    }
+    return { ok: false, error: 'YTDLP_NOT_FOUND' };
+  };
+  const resp = await dispatchRuntimeMessage(companionDownloadMessage());
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'YTDLP_NOT_FOUND');
+});
+
+test('service_worker cancel during the version pre-check aborts before the download starts', async () => {
+  nativeMessages.length = 0;
+  let releasePing;
+  nativeResponder = (msg) => (msg.action === 'ping'
+    ? new Promise((resolve) => {
+        releasePing = () => resolve({ ok: true, hostVersion: '1.3.0', ffmpegAvailable: true });
+      })
+    : Promise.resolve({ ok: true }));
+  const pendingResp = dispatchRuntimeMessage(companionDownloadMessage());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  cancelCompanionDownload('https://vimeo.com/123456');
+  releasePing();
+  const resp = await pendingResp;
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.deepEqual(nativeActions(), ['ping']);
+});
+
+test('service_worker auto-routed animated exports skip an outdated companion and encode in the browser', async () => {
+  const exportPayload = {
+    url: 'https://cdn.example.com/clip.mp4',
+    filename: 'clip',
+    presetId: 'gif',
+    autoCompanion: true
+  };
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/gif', outputExtension: 'gif' });
+
+  nativeResponder = async (msg) => (msg.action === 'ping'
+    ? { ok: true, hostVersion: '1.1.0', ytDlpVersion: '2026.01.01', ffmpegAvailable: true }
+    : { ok: true });
+  nativeMessages.length = 0;
+  const outdated = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA, payload: exportPayload });
+  assert.equal(outdated.ok, true);
+  assert.deepEqual(nativeActions(), ['ping']);
+  assert.ok(offscreenMessages.length > 0);
+
+  resetCompanionStatusCache();
+  nativeResponder = defaultNativeResponder;
+  nativeMessages.length = 0;
+  offscreenMessages.length = 0;
+  const current = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA, payload: exportPayload });
+  assert.equal(current.ok, true);
+  assert.ok(nativeActions().includes('download'));
+  assert.equal(offscreenMessages.length, 0);
+});
+
+test('service_worker cancel during the pre-check also works with connectNative, and leaves no pending entry behind', async () => {
+  nativeMessages.length = 0;
+  let connected = 0;
+  globalThis.chrome.runtime.connectNative = () => {
+    connected += 1;
+    const messageListeners = [];
+    return {
+      onMessage: { addListener: (fn) => messageListeners.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      disconnect: () => {},
+      postMessage: () => queueMicrotask(() => messageListeners.forEach((fn) => fn({ event: 'done', ok: true })))
+    };
+  };
+  let releasePing;
+  nativeResponder = (msg) => (msg.action === 'ping'
+    ? new Promise((resolve) => {
+        releasePing = () => resolve({ ok: true, hostVersion: '1.3.0', ffmpegAvailable: true });
+      })
+    : Promise.resolve({ ok: true }));
+  const cancelled = dispatchRuntimeMessage(companionDownloadMessage());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  cancelCompanionDownload('https://vimeo.com/123456');
+  releasePing();
+  assert.equal((await cancelled).error, 'DOWNLOAD_CANCELLED');
+  assert.equal(connected, 0);
+
+  // A stale Cancel must not poison the next download of the same URL.
+  nativeResponder = defaultNativeResponder;
+  const next = await dispatchRuntimeMessage(companionDownloadMessage());
+  assert.equal(next.ok, true);
+  assert.equal(connected, 1);
 });

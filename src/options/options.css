@@ -310,6 +310,23 @@ input:focus-visible {
   color: var(--accent);
 }
 
+.companion-update {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.companion-update-msg {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.companion-update-msg.is-blocking {
+  color: var(--danger);
+}
+
 .companion-cmd-row {
   display: flex;
   align-items: center;
