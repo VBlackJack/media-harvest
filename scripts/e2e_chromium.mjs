@@ -37,6 +37,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runDownloadFlows } from './e2e/flows.mjs';
+import { createMediaRoutes } from './e2e/fixtures.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHROME_CANDIDATES = [
@@ -53,6 +55,12 @@ const CHROME_CANDIDATES = [
 const SAMPLE_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAYAAACOEfKtAAAAPElEQVR4nO3BMQEAAADCoPVPbQ0PoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADg3w0AAf8BAAE0AAH4sAAAAABJRU5ErkJggg==';
 const DEVTOOLS_STARTUP_TIMEOUT_MS = 45000;
 const EXTENSION_TARGET_TIMEOUT_MS = 8000;
+const EXTENSION_STARTUP_TIMEOUT_MS = 30000;
+const EXTENSION_PROBE_TIMEOUT_MS = 8000;
+const DOWNLOAD_DIR_PREFIX = 'media-harvest-e2e-dl-';
+const USER_DATA_DIR_PREFIX = 'media-harvest-e2e-';
+const PROFILE_DIR_NAME = 'Default';
+const PREFERENCES_FILE_NAME = 'Preferences';
 
 function findChromeBinary() {
   for (const candidate of CHROME_CANDIDATES) {
@@ -63,7 +71,27 @@ function findChromeBinary() {
   return '';
 }
 
+/**
+ * Seeds the Chrome profile so downloads land in a known directory without a prompt.
+ * @param {string} userDataDir Chrome user data directory.
+ * @param {string} downloadDir Absolute download directory.
+ */
+function seedProfilePreferences(userDataDir, downloadDir) {
+  const profileDir = path.join(userDataDir, PROFILE_DIR_NAME);
+  fs.mkdirSync(profileDir, { recursive: true });
+  const preferences = {
+    download: {
+      default_directory: downloadDir,
+      prompt_for_download: false,
+      directory_upgrade: true
+    },
+    safebrowsing: { enabled: false }
+  };
+  fs.writeFileSync(path.join(profileDir, PREFERENCES_FILE_NAME), JSON.stringify(preferences));
+}
+
 function createFixtureServer() {
+  const routes = createMediaRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -100,6 +128,9 @@ function createFixtureServer() {
 </html>`;
 
   const server = http.createServer((req, res) => {
+    if (routes.handle(req, res)) {
+      return;
+    }
     const reqUrl = String(req.url || '/');
     if (reqUrl.startsWith('/media/banner.png')) {
       res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': pngBuffer.length });
@@ -114,7 +145,7 @@ function createFixtureServer() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes });
     });
   });
 }
@@ -220,6 +251,9 @@ async function launchChromeWithExtension(chromePath, userDataDir) {
     '--password-store=basic',
     '--use-mock-keychain',
     '--disable-gpu',
+    // Without this, tabs hang on about:blank on Windows hosts whose proxy auto-detection stalls
+    // (measured with Chrome for Testing 143); the fixture is served from 127.0.0.1 anyway.
+    '--no-proxy-server',
     `--disable-extensions-except=${ROOT_DIR}`,
     `--load-extension=${ROOT_DIR}`
   ];
@@ -347,8 +381,10 @@ async function runE2E() {
     return;
   }
 
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'media-harvest-e2e-'));
-  const { server, baseUrl } = await createFixtureServer();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), USER_DATA_DIR_PREFIX));
+  const downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), DOWNLOAD_DIR_PREFIX));
+  seedProfilePreferences(userDataDir, downloadDir);
+  const { server, baseUrl, routes } = await createFixtureServer();
   let proc = null;
   let cdp = null;
 
@@ -357,6 +393,16 @@ async function runE2E() {
     proc = launched.proc;
     cdp = new CdpClient(launched.wsUrl);
     await cdp.connect();
+
+    // 0. Wait for the extension service worker BEFORE opening the fixture tab, so the browser
+    // has finished starting the extension before any page is created.
+    const { extensionId } = await waitForExtensionId(
+      cdp,
+      strictMode ? EXTENSION_STARTUP_TIMEOUT_MS : EXTENSION_PROBE_TIMEOUT_MS
+    );
+    if (!extensionId && strictMode) {
+      throw new Error('STRICT_E2E_FAILED: extension was not loaded (service worker target not found). The browser may ignore --load-extension; set CHROME_PATH to Chrome for Testing or Chromium.');
+    }
 
     // 1. Navigate real page tab to local test fixture
     const { sessionId: pageSessionId } = await createTargetSession(cdp, `${baseUrl}/page.html`);
@@ -420,7 +466,6 @@ async function runE2E() {
     assert.equal(canvasCheck.result.value.roundTripOk, true);
 
     // 3. Verify unpacked MV3 extension target / popup UI if allowed by browser build
-    const { extensionId } = await waitForExtensionId(cdp, 5000);
     if (extensionId) {
       const { sessionId: popupSessionId } = await createTargetSession(
         cdp,
@@ -524,9 +569,17 @@ async function runE2E() {
       assert.equal(saverCheck.result.value.hasStart, true);
       assert.equal(saverCheck.result.value.hasMuxjs, true);
 
-      console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items).`);
-    } else if (strictMode) {
-      throw new Error('STRICT_E2E_FAILED: extension was not loaded (service worker target not found). The browser may ignore --load-extension; set CHROME_PATH to Chrome for Testing or Chromium.');
+      // 5. Real download flows driven through the extension message API
+      await runDownloadFlows({
+        cdp,
+        sessionId: popupSessionId,
+        baseUrl,
+        downloadDir,
+        routes,
+        log: (line) => console.log(line)
+      });
+
+      console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified).`);
     } else {
       console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
     }
@@ -547,6 +600,11 @@ async function runE2E() {
       fs.rmSync(userDataDir, { recursive: true, force: true });
     } catch {
       // Windows may briefly hold Chrome temp lock files
+    }
+    try {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    } catch {
+      // Windows may briefly hold downloaded files (antivirus scan)
     }
   }
 }
