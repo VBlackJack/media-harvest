@@ -1711,6 +1711,118 @@ test('progressiveMux fMP4 video and audio files still merge into a two-track .mp
   assert.equal(countTracksInInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
 });
 
+/**
+ * Builds a minimal EBML file declaring the given track types and DocType.
+ * @param {Array<number>} trackTypes
+ * @param {string} docType
+ * @returns {Uint8Array}
+ */
+function buildTestEbmlWithTracks(trackTypes, docType) {
+  const ebml = buildEbmlElement(0x1a45dfa3, [
+    buildEbmlElement(0x4282, [new Uint8Array(Buffer.from(docType, 'ascii'))])
+  ]);
+  const info = buildEbmlElement(0x1549a966, [buildEbmlElement(0x2ad7b1, [new Uint8Array([0x0f, 0x42, 0x40])])]);
+  const tracks = buildEbmlElement(0x1654ae6b, trackTypes.map((trackType, index) => buildEbmlElement(0xae, [
+    buildEbmlElement(0xd7, [new Uint8Array([index + 1])]),
+    buildEbmlElement(0x83, [new Uint8Array([trackType])])
+  ])));
+  const cluster = buildEbmlElement(0x1f43b675, [
+    buildEbmlElement(0xe7, [new Uint8Array([0])]),
+    buildEbmlElement(0xa3, [new Uint8Array([0x81, 0x00, 0x00, 0x80, 0xaa])])
+  ]);
+  return new Uint8Array(Buffer.concat([ebml, buildEbmlElement(0x18538067, [info, tracks, cluster])]));
+}
+
+test('progressiveMux returns a WebM video that already has an audio track untouched as .webm', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'webm');
+  const resp = await runProgressiveMuxBuild('prog-webm-muxed', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/webm');
+  const saved = new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+  assert.deepEqual(Array.from(saved), Array.from(video));
+});
+
+test('progressiveMux names a Matroska DocType progressive video .mkv', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'matroska');
+  const resp = await runProgressiveMuxBuild('prog-mkv-muxed', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/x-matroska');
+});
+
+test('progressiveMux maps a NUL-padded Matroska DocType to .mkv', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'matroska\0');
+  const resp = await runProgressiveMuxBuild('prog-mkv-nul-doctype', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/x-matroska');
+});
+
+test('progressiveMux saves a WebM video without a track list as-is when the audio cannot be merged', async () => {
+  const ebmlOnly = buildEbmlElement(0x1a45dfa3, [
+    buildEbmlElement(0x4282, [new Uint8Array(Buffer.from('webm', 'ascii'))])
+  ]);
+  const video = new Uint8Array(ebmlOnly);
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const resp = await runProgressiveMuxBuild('prog-webm-no-tracks', video, garbageAudio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/webm');
+  const saved = new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+  assert.deepEqual(Array.from(saved), Array.from(video));
+});
+
+test('progressiveMux saves an MP4 video whose audio cannot be detected because parsing fails', async () => {
+  const unparsableVideo = new Uint8Array(32);
+  unparsableVideo.set([0x66, 0x74, 0x79, 0x70], 4);
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const resp = await runProgressiveMuxBuild('prog-mp4-unparsable', unparsableVideo, garbageAudio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+});
+
+test('DASH BaseURL-only MP4 video with unmergeable audio still saves the video', async () => {
+  const mpdXml = `
+    <MPD type="static" mediaPresentationDuration="PT4S">
+      <Period>
+        <AdaptationSet mimeType="video/mp4">
+          <Representation id="v720" bandwidth="1500000" width="1280" height="720">
+            <BaseURL>video.bin</BaseURL>
+            <SegmentBase indexRange="0-1"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet mimeType="audio/mp4" lang="en">
+          <Representation id="a128" bandwidth="128000">
+            <BaseURL>audio.bin</BaseURL>
+            <SegmentBase indexRange="0-1"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+  const video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith('.mpd')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpdXml };
+    }
+    const body = target.endsWith('video.bin') ? video : garbageAudio;
+    return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => toExactArrayBuffer(body) };
+  };
+  const resp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId: 'dash-segmentbase-bad-audio',
+    playlistUrl: 'https://cdn.example.com/dash/vod.mpd#dash-video-v720',
+    originalUrl: 'https://cdn.example.com/dash/vod.mpd',
+    audioUrl: 'https://cdn.example.com/dash/vod.mpd#dash-audio-a128',
+    concurrency: 1
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+});
+
 test('live DASH refresh falls back to pickStreamVariant when the representation id changes between polls', async () => {
   const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]);
   const moov = buildIsoBox('moov', [new Uint8Array(12)]);

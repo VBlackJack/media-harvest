@@ -589,6 +589,7 @@ export const DEFAULT_FILENAMES = Object.freeze({
   SVG_EXT: 'svg',
   ZIP_EXT: 'zip',
   WEBM_EXT: 'webm',
+  MKV_EXT: 'mkv',
   GIF_EXT: 'gif',
   WEBP_EXT: 'webp',
   PNG_EXT: 'png',

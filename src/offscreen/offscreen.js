@@ -50,6 +50,7 @@ import {
   extractAudioOnlyFromFmp4Parts,
   hasAudioTrackInInit,
   mergeFmp4VideoAndAudioParts,
+  parseIsoBoxes,
   splitFmp4InitAndFragments
 } from '../shared/fmp4_muxer.js';
 import {
@@ -60,7 +61,12 @@ import {
   mergeWebmVideoAndFmp4AacParts,
   transmuxWebmOpusToFmp4Parts
 } from '../shared/mixed_mse_muxer.js';
-import { countTracksInWebmInit, mergeWebmVideoAndAudioParts } from '../shared/webm_muxer.js';
+import {
+  mergeWebmVideoAndAudioParts,
+  parseEbmlElements,
+  readUintPayload,
+  splitWebmInitAndClusters
+} from '../shared/webm_muxer.js';
 import { parseHlsPlaylist } from '../shared/hls_parser.js';
 import {
   isBlockedPlaylistEncryption,
@@ -104,9 +110,12 @@ const activeBlobUrls = new Set();
 const blobCleanupByUrl = new Map();
 const BUILD_FINISHED_REASON = 'BUILD_FINISHED';
 const WEBM_VIDEO_MIME = 'video/webm';
-const MATROSKA_EXT = 'mkv';
 const MATROSKA_MIME = 'video/x-matroska';
-const PROGRESSIVE_MUXED_MIN_TRACKS = 2;
+const EBML_ID_HEADER = 0x1a45dfa3;
+const EBML_ID_DOC_TYPE = 0x4282;
+const EBML_ID_TRACK_TYPE = 0x83;
+const EBML_DOC_TYPE_MATROSKA = 'matroska';
+const EBML_TRACK_TYPE_AUDIO = 2;
 const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
@@ -539,6 +548,50 @@ function tryAssembleProgressiveParts(videoBuffers, audioBuffers) {
 }
 
 /**
+ * Reads the EBML DocType of a WebM or Matroska buffer.
+ * @param {ArrayBuffer | Uint8Array | Array<ArrayBuffer | Uint8Array>} input
+ * @returns {string} Lowercase DocType, or an empty string when it cannot be read.
+ */
+function readEbmlDocType(input) {
+  try {
+    const first = Array.isArray(input) ? input[0] : input;
+    const bytes = first instanceof Uint8Array ? first : new Uint8Array(first);
+    const header = parseEbmlElements(bytes).find((el) => el.id === EBML_ID_HEADER);
+    const docType = header && parseEbmlElements(header.data).find((el) => el.id === EBML_ID_DOC_TYPE);
+    return docType ? String.fromCharCode(...docType.data).replace(/\0+$/, '').toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Picks the container extension and mime for a progressive EBML video from its DocType.
+ * @param {ArrayBuffer | Uint8Array | Array<ArrayBuffer | Uint8Array>} input
+ * @returns {{ outputExtension: string, mimeType: string }}
+ */
+function resolveEbmlOutputType(input) {
+  return readEbmlDocType(input) === EBML_DOC_TYPE_MATROSKA
+    ? { outputExtension: DEFAULT_FILENAMES.MKV_EXT, mimeType: MATROSKA_MIME }
+    : { outputExtension: DEFAULT_FILENAMES.WEBM_EXT, mimeType: WEBM_VIDEO_MIME };
+}
+
+/**
+ * Reports whether a WebM or Matroska buffer declares an audio TrackEntry.
+ * @param {ArrayBuffer | Uint8Array | Array<ArrayBuffer | Uint8Array>} input
+ * @returns {boolean | null} null when the track list cannot be parsed.
+ */
+function webmHasAudioTrack(input) {
+  try {
+    return splitWebmInitAndClusters(input).trackEntries.some((entry) => {
+      const typeEl = parseEbmlElements(entry.data).find((el) => el.id === EBML_ID_TRACK_TYPE);
+      return Boolean(typeEl) && readUintPayload(typeEl.data, 0, typeEl.data.byteLength) === EBML_TRACK_TYPE_AUDIO;
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Muxes a progressive single-file WebM video with its separate audio file.
  * WebM audio gives a two-track WebM; fMP4 AAC audio gives a Matroska file. A video that already
  * carries audio is returned untouched.
@@ -547,20 +600,19 @@ function tryAssembleProgressiveParts(videoBuffers, audioBuffers) {
  * @returns {{ outputParts: Array<ArrayBuffer | Uint8Array>, outputExtension: string, mimeType: string } | null}
  */
 function tryAssembleProgressiveWebmParts(videoBuffers, audioBuffers) {
-  if (countTracksInWebmInit(videoBuffers) >= PROGRESSIVE_MUXED_MIN_TRACKS) {
-    return { outputParts: videoBuffers, outputExtension: DEFAULT_FILENAMES.WEBM_EXT, mimeType: WEBM_VIDEO_MIME };
+  if (webmHasAudioTrack(videoBuffers) === true) {
+    return { outputParts: videoBuffers, ...resolveEbmlOutputType(videoBuffers) };
   }
   try {
     if (looksLikeWebmBuffer(audioBuffers[0])) {
       return {
         outputParts: mergeWebmVideoAndAudioParts(videoBuffers, audioBuffers),
-        outputExtension: DEFAULT_FILENAMES.WEBM_EXT,
-        mimeType: WEBM_VIDEO_MIME
+        ...resolveEbmlOutputType(videoBuffers)
       };
     }
     return {
       outputParts: mergeWebmVideoAndFmp4AacParts(videoBuffers, audioBuffers),
-      outputExtension: MATROSKA_EXT,
+      outputExtension: DEFAULT_FILENAMES.MKV_EXT,
       mimeType: MATROSKA_MIME
     };
   } catch {
@@ -571,15 +623,20 @@ function tryAssembleProgressiveWebmParts(videoBuffers, audioBuffers) {
 /**
  * Reports whether a progressive video file already carries an audio track.
  * @param {ArrayBuffer | Uint8Array} videoBuffer
- * @returns {boolean}
+ * @returns {boolean | null} null when the container cannot be parsed, so absence is not proven.
  */
 function progressiveVideoHasAudio(videoBuffer) {
   try {
-    return looksLikeWebmBuffer(videoBuffer)
-      ? countTracksInWebmInit(videoBuffer) >= PROGRESSIVE_MUXED_MIN_TRACKS
-      : hasAudioTrackInInit(videoBuffer);
+    if (looksLikeWebmBuffer(videoBuffer)) {
+      return webmHasAudioTrack(videoBuffer);
+    }
+    const bytes = videoBuffer instanceof Uint8Array ? videoBuffer : new Uint8Array(videoBuffer);
+    if (!parseIsoBoxes(bytes).some((box) => box.type === 'moov')) {
+      return null;
+    }
+    return hasAudioTrackInInit(bytes);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -677,19 +734,19 @@ function assembleOutputParts(mediaPlaylist, audioPlaylist, videoBuffers, audioBu
   const hasInitVideo = Boolean(mediaPlaylist.initSegmentUrl && videoBuffers.length > 1);
   const hasInitAudio = Boolean(audioPlaylist && audioPlaylist.initSegmentUrl && audioBuffers.length > 1);
   const hasAudioBuffers = Boolean(audioPlaylist && audioBuffers.length > 0);
-  const videoIsWebm = mediaPlaylist.outputExtension === 'webm' || mediaPlaylist.mimeType === 'video/webm';
+  const videoIsWebm = mediaPlaylist.outputExtension === DEFAULT_FILENAMES.WEBM_EXT || mediaPlaylist.mimeType === WEBM_VIDEO_MIME;
 
   if (videoIsWebm) {
     const audioLooksWebm = hasAudioBuffers && (
-      (audioPlaylist && (audioPlaylist.mimeType === 'audio/webm' || audioPlaylist.outputExtension === 'webm')) ||
+      (audioPlaylist && (audioPlaylist.mimeType === 'audio/webm' || audioPlaylist.outputExtension === DEFAULT_FILENAMES.WEBM_EXT)) ||
       looksLikeWebmBuffer(audioBuffers[0])
     );
     if (audioLooksWebm) {
       try {
         return {
           outputParts: mergeWebmVideoAndAudioParts(videoBuffers, audioBuffers),
-          outputExtension: 'webm',
-          mimeType: 'video/webm'
+          outputExtension: DEFAULT_FILENAMES.WEBM_EXT,
+          mimeType: WEBM_VIDEO_MIME
         };
       } catch {
         // Fall back to video-only WebM if dual-track EBML headers are malformed
@@ -697,8 +754,8 @@ function assembleOutputParts(mediaPlaylist, audioPlaylist, videoBuffers, audioBu
     }
     return {
       outputParts: videoBuffers,
-      outputExtension: 'webm',
-      mimeType: 'video/webm'
+      outputExtension: DEFAULT_FILENAMES.WEBM_EXT,
+      mimeType: WEBM_VIDEO_MIME
     };
   }
 
@@ -745,9 +802,12 @@ function assembleOutputParts(mediaPlaylist, audioPlaylist, videoBuffers, audioBu
     if (progressiveResult) {
       return progressiveResult;
     }
-    if (!progressiveVideoHasAudio(videoBuffers[0])) {
+    if (mediaPlaylist.requireAudioMerge && progressiveVideoHasAudio(videoBuffers[0]) === false) {
       // A separate audio track was requested but cannot be merged: fail instead of dropping it silently
       throw new Error('MISSING_AUDIO_TRACK');
+    }
+    if (looksLikeWebmBuffer(videoBuffers[0])) {
+      return { outputParts: videoBuffers, ...resolveEbmlOutputType(videoBuffers) };
     }
   }
 
@@ -781,11 +841,11 @@ function assembleOutputParts(mediaPlaylist, audioPlaylist, videoBuffers, audioBu
  * @returns {{ outputParts: Array<ArrayBuffer | Uint8Array>, outputExtension: string, mimeType: string }}
  */
 function assembleAudioOnlyParts(audioPlaylist, audioBuffers) {
-  const isWebm = audioPlaylist.mimeType === 'audio/webm' || audioPlaylist.outputExtension === 'webm';
+  const isWebm = audioPlaylist.mimeType === 'audio/webm' || audioPlaylist.outputExtension === DEFAULT_FILENAMES.WEBM_EXT;
   if (isWebm) {
     return {
       outputParts: audioBuffers,
-      outputExtension: 'webm',
+      outputExtension: DEFAULT_FILENAMES.WEBM_EXT,
       mimeType: 'audio/webm'
     };
   }
@@ -817,7 +877,7 @@ function assembleAudioOnlyParts(audioPlaylist, audioBuffers) {
  * @returns {{ outputParts: Array<Uint8Array>, outputExtension: string, mimeType: string }}
  */
 function assembleMuxedAudioOnlyParts(mediaPlaylist, videoBuffers) {
-  if (mediaPlaylist.outputExtension === 'webm') {
+  if (mediaPlaylist.outputExtension === DEFAULT_FILENAMES.WEBM_EXT) {
     throw new Error('NO_AUDIO_TRACK');
   }
   if (!mediaPlaylist.initSegmentUrl && !mediaPlaylist.isProgressive) {
@@ -926,6 +986,7 @@ async function buildStreamBlob(payload) {
       ? {
           mediaPlaylist: {
             isProgressive: true,
+            requireAudioMerge: true,
             initSegmentUrl: null,
             initSegmentByteRange: null,
             outputExtension: DEFAULT_FILENAMES.HLS_FMP4_EXT,
@@ -1306,12 +1367,12 @@ async function recordLiveHlsBlob(payload) {
           if (!matchedVariant || matchedVariant.segments.length === 0) {
             throw new Error('EMPTY_PLAYLIST');
           }
-          const isWebm = matchedVariant.mimeType === 'video/webm';
+          const isWebm = matchedVariant.mimeType === WEBM_VIDEO_MIME;
           latestMediaPlaylist = {
             ...matchedVariant,
             isDynamic: Boolean(dashParsed.isDynamic),
             initSegmentByteRange: null,
-            outputExtension: isWebm ? 'webm' : DEFAULT_FILENAMES.HLS_FMP4_EXT
+            outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.HLS_FMP4_EXT
           };
           const matchedAudio = resolveDashAudioTrack(
             dashParsed.audioTracks,
@@ -1320,7 +1381,7 @@ async function recordLiveHlsBlob(payload) {
             initialPlan.selectedAudioId
           );
           latestAudioPlaylist = matchedAudio
-            ? { ...matchedAudio, initSegmentByteRange: null, outputExtension: isWebm ? 'webm' : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
+            ? { ...matchedAudio, initSegmentByteRange: null, outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
             : null;
         } else {
           const videoText = await fetchWithManagedTimeout(videoPlaylistUrl, {
@@ -1728,11 +1789,11 @@ function handleMseBlobMessage(message, sender = null) {
       try {
         outputParts = mergeWebmVideoAndAudioParts(session.videoChunks, session.audioChunks, { alignAbr: true });
         outputExtension = DEFAULT_FILENAMES.WEBM_EXT;
-        mimeType = 'video/webm';
+        mimeType = WEBM_VIDEO_MIME;
       } catch {
         outputParts = session.videoChunks;
         outputExtension = DEFAULT_FILENAMES.WEBM_EXT;
-        mimeType = 'video/webm';
+        mimeType = WEBM_VIDEO_MIME;
       }
     } else if (hasVideo && hasAudio && !videoIsWebm && audioIsWebm) {
       const videoBuf = concatUint8Arrays(session.videoChunks);
@@ -1757,12 +1818,12 @@ function handleMseBlobMessage(message, sender = null) {
     } else if (hasVideo && hasAudio && videoIsWebm && !audioIsWebm) {
       try {
         outputParts = mergeWebmVideoAndFmp4AacParts(session.videoChunks, session.audioChunks);
-        outputExtension = 'mkv';
-        mimeType = 'video/x-matroska';
+        outputExtension = DEFAULT_FILENAMES.MKV_EXT;
+        mimeType = MATROSKA_MIME;
       } catch {
         outputParts = session.videoChunks;
         outputExtension = DEFAULT_FILENAMES.WEBM_EXT;
-        mimeType = 'video/webm';
+        mimeType = WEBM_VIDEO_MIME;
       }
     } else if (hasVideo && hasAudio && !videoIsWebm && !audioIsWebm) {
       const videoBuf = concatUint8Arrays(session.videoChunks);
@@ -1795,7 +1856,7 @@ function handleMseBlobMessage(message, sender = null) {
       outputParts = session.videoChunks;
       const info = classifyMseMime(videoMime);
       outputExtension = videoIsWebm ? DEFAULT_FILENAMES.WEBM_EXT : info.ext;
-      mimeType = videoIsWebm ? 'video/webm' : 'video/mp4';
+      mimeType = videoIsWebm ? WEBM_VIDEO_MIME : 'video/mp4';
     } else {
       outputParts = session.audioChunks;
       const info = classifyMseMime(audioMime);
