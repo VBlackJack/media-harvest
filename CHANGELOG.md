@@ -2,6 +2,24 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Giphy and Tenor inline overlay:** download button and GIF/WhatsApp/Signal preset menu on GIF and sticker images (`src/content/site_overlay.js`).
+
+### Fixed
+- **Stream Saver:** `#EXT-X-BYTERANGE` segments now send a valid `Range: bytes=` header and slice bounded bodies when a server ignores it (previously the whole source was written once per segment); DASH on-demand playlists stream `segments[0].url`; `#EXT-X-DISCONTINUITY` reaches the TS transmuxer; stalled bodies honour Cancel and an idle timeout; manifest and key reads are capped; progressive video with separate non-WebM audio is refused with `PROGRESSIVE_AUDIO_UNSUPPORTED` (`src/saver/stream_saver.js`).
+- **Offscreen pipeline:** idle fetch timeout instead of a 20 s total-transfer deadline and capped text/key/raster/SVG reads (`src/shared/fetch_utils.js`); failed builds stop their worker pool and abort in-flight fetches (`src/offscreen/offscreen.js`); animated FPS ladder sampled on an absolute time grid (regression from 1.6.1); correct `mvhd`/`tkhd` fields in audio init segments (`src/shared/adts_transmuxer.js`); truncated WebM Segment/Cluster captures keep their audio (`src/shared/webm_muxer.js`); stream-to-animated exports fetch only the needed TS segments of the smallest sufficient variant, without audio (`src/shared/stream_planner.js`).
+- **Security:** inline overlay buttons ignore synthetic (`!event.isTrusted`) clicks and no longer expose raw error codes or request IDs in page-readable attributes; extension-initiated Referer rules are scoped with `requestDomains` and per-job priority (`src/background/dnr_manager.js`).
+- **Downloads:** host and date folder filename templates are honoured for popup, batch and overlay downloads; `audioOnly` on image targets is rejected with `NO_AUDIO_TRACK` (`src/background/service_worker.js`).
+- **UI, accessibility and i18n:** localized byte units (`popup_unit_kb/mb/gb`); bare localized reasons for Stream Saver errors (`describeErrorReason`); `data-i18n-title` no longer overrides visible accessible names; lightbox copy/download feedback inside the lightbox; leaf file names on cards; Stream Saver dark hover and site overlay resting contrast.
+
+### Changed
+- CI installs a pinned Chrome for Testing and runs the Chromium E2E in strict mode; a non-strict run without the extension now reports `SKIPPED` instead of `passed` (`scripts/e2e_chromium.mjs`, `.github/workflows/ci.yml`).
+
+### Removed
+- Unused `tsconfig.check.json` (never wired into a script or CI).
+
 ## [1.6.1] - 2026-11-29
 
 ### Fixed
