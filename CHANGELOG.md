@@ -6,6 +6,10 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Changed
 - **Reproducible release archives:** `scripts/package_extension.mjs` now lists and reads the packaged files from the git `HEAD` tree (`git ls-tree` and `git cat-file --batch`) instead of walking the working tree, so untracked files, uncommitted edits and local line endings can no longer change the ZIP. When git is unavailable it falls back to the working tree with a warning; `--require-git` makes that case an error, and the release workflow uses it.
+- **Popup and options colours:** every colour literal (hex, rgb, rgba) outside `:root` in `popup.css` and `options.css` now lives in a named custom property declared in that file's own `:root`; computed colours are unchanged, so there is no visual change.
+
+### Tests
+- `tests/css_tokens.test.js` guards both stylesheets: no colour literal outside `:root`, every `var(--x)` defined, no custom property declared outside `:root`, and WCAG contrast of the base text and control outline (both files) and of the new popup text tokens.
 
 ## [1.7.1] - 2026-12-06
 

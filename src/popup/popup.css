@@ -29,6 +29,36 @@
   --danger: #f87171;
   --info-bg: rgba(56, 189, 248, 0.12);
   --danger-bg: rgba(248, 113, 113, 0.14);
+  /* Values are per-file (options.css has its own set) and intentionally differ. */
+  /* Text on filled accent controls. */
+  --on-accent: #ffffff;
+  /* Inset and overlay surfaces. */
+  --inset-bg: rgba(15, 23, 42, 0.45);
+  --media-bg: #000000;
+  --lightbox-backdrop: rgba(2, 6, 23, 0.84);
+  --thumb-play-bg: rgba(15, 23, 42, 0.78);
+  --thumb-play-border: rgba(255, 255, 255, 0.3);
+  --swatch-border: rgba(15, 23, 42, 0.25);
+  /* Preview stage backgrounds and checkerboard. */
+  --checker-tint: rgba(148, 163, 184, 0.14);
+  --stage-light: #f8fafc;
+  --stage-dark: #020617;
+  /* Info banner and accent badge. */
+  --info-border: rgba(56, 189, 248, 0.35);
+  --info-text: #bae6fd;
+  --accent-border: rgba(56, 189, 248, 0.4);
+  /* Danger: --danger-text is the text colour of danger buttons (cancel, delete, recording). */
+  --danger-border: rgba(248, 113, 113, 0.45);
+  --danger-border-soft: rgba(248, 113, 113, 0.4);
+  --danger-bg-hover: rgba(248, 113, 113, 0.24);
+  --danger-text: #fca5a5;
+  --danger-text-soft: #fecaca;
+  --recording-bg: rgba(220, 38, 38, 0.18);
+  /* Warning and success. */
+  --warning: #fbbf24;
+  --warning-border: rgba(251, 191, 36, 0.45);
+  --warning-bg: rgba(251, 191, 36, 0.1);
+  --success: #4ade80;
   color-scheme: dark;
 }
 
@@ -208,13 +238,13 @@ input:focus-visible {
 .filter-btn.active {
   background: var(--accent-strong);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .filter-btn .count {
   padding: 1px 5px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--inset-bg);
   font-size: 11px;
 }
 
@@ -264,8 +294,8 @@ input:focus-visible {
 
 .banner-info {
   background: var(--info-bg);
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  color: #bae6fd;
+  border: 1px solid var(--info-border);
+  color: var(--info-text);
 }
 
 .banner-status {
@@ -276,8 +306,8 @@ input:focus-visible {
 
 .banner-error {
   background: var(--danger-bg);
-  border: 1px solid rgba(248, 113, 113, 0.4);
-  color: #fecaca;
+  border: 1px solid var(--danger-border-soft);
+  color: var(--danger-text-soft);
 }
 
 .toolbar {
@@ -376,12 +406,12 @@ input:focus-visible {
 }
 
 .thumb.thumb-svg {
-  background-color: #1e293b;
+  background-color: var(--surface);
   background-image:
-    linear-gradient(45deg, rgba(148, 163, 184, 0.14) 25%, transparent 25%),
-    linear-gradient(-45deg, rgba(148, 163, 184, 0.14) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, rgba(148, 163, 184, 0.14) 75%),
-    linear-gradient(-45deg, transparent 75%, rgba(148, 163, 184, 0.14) 75%);
+    linear-gradient(45deg, var(--checker-tint) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--checker-tint) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--checker-tint) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--checker-tint) 75%);
   background-size: 12px 12px;
   background-position: 0 0, 0 6px, 6px -6px, -6px 0;
   padding: 4px;
@@ -485,9 +515,9 @@ input:focus-visible {
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.3);
-  color: #ffffff;
+  background: var(--thumb-play-bg);
+  border: 1px solid var(--thumb-play-border);
+  color: var(--on-accent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -498,14 +528,14 @@ input:focus-visible {
   border-radius: 6px;
   overflow: hidden;
   border: 1px solid var(--border);
-  background: #000000;
+  background: var(--media-bg);
 }
 
 .preview-video {
   display: block;
   width: 100%;
   max-height: 210px;
-  background: #000000;
+  background: var(--media-bg);
 }
 
 .preview-note {
@@ -545,13 +575,13 @@ input:focus-visible {
 
 .badge-accent {
   color: var(--accent);
-  border-color: rgba(56, 189, 248, 0.4);
+  border-color: var(--accent-border);
 }
 
 .badge-warning {
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(251, 191, 36, 0.1);
+  color: var(--warning);
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
 }
 
 .controls {
@@ -601,7 +631,7 @@ input:focus-visible {
 
 .btn-primary {
   background: var(--accent-strong);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -630,23 +660,23 @@ input:focus-visible {
 
 .btn-cancel {
   background: var(--danger-bg);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fca5a5;
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
 }
 
 .btn-cancel:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.24);
+  background: var(--danger-bg-hover);
 }
 
 /* Armed (confirm) state of destructive buttons, toggled from JS. */
 .btn-danger {
   background: var(--danger-bg);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fca5a5;
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.24);
+  background: var(--danger-bg-hover);
 }
 
 /* Active (pressed / open / armed) state of header toggles and chips, toggled from JS. */
@@ -701,7 +731,7 @@ input:focus-visible {
 .lightbox-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(2, 6, 23, 0.84);
+  background: var(--lightbox-backdrop);
 }
 
 .lightbox-panel {
@@ -729,8 +759,8 @@ input:focus-visible {
 
 .lightbox-status.is-error {
   background: var(--danger-bg);
-  border-color: rgba(248, 113, 113, 0.4);
-  color: #fecaca;
+  border-color: var(--danger-border-soft);
+  color: var(--danger-text-soft);
 }
 
 .lightbox-status.hidden {
@@ -766,22 +796,22 @@ input:focus-visible {
 }
 
 .lightbox-stage.is-bg-checker {
-  background-color: #1e293b;
+  background-color: var(--surface);
   background-image:
-    linear-gradient(45deg, #334155 25%, transparent 25%),
-    linear-gradient(-45deg, #334155 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #334155 75%),
-    linear-gradient(-45deg, transparent 75%, #334155 75%);
+    linear-gradient(45deg, var(--border) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--border) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--border) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--border) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
 .lightbox-stage.is-bg-light {
-  background: #f8fafc;
+  background: var(--stage-light);
 }
 
 .lightbox-stage.is-bg-dark {
-  background: #020617;
+  background: var(--stage-dark);
 }
 
 .lightbox-toolbar {
@@ -800,9 +830,9 @@ input:focus-visible {
 }
 
 .action-capture.is-recording {
-  border-color: #f87171;
-  color: #fca5a5;
-  background: rgba(220, 38, 38, 0.18);
+  border-color: var(--danger);
+  color: var(--danger-text);
+  background: var(--recording-bg);
 }
 
 .lightbox-img {
@@ -862,7 +892,7 @@ input:focus-visible {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 1px solid rgba(15, 23, 42, 0.25);
+  border: 1px solid var(--swatch-border);
   display: inline-block;
 }
 
@@ -940,7 +970,7 @@ input:focus-visible {
 }
 
 .history-item-status.is-done {
-  color: #4ade80;
+  color: var(--success);
 }
 
 .history-item-status.is-error {
@@ -965,8 +995,8 @@ input:focus-visible {
   height: 15px;
   padding: 0 3px;
   border-radius: 999px;
-  background: var(--accent-strong, #0369a1);
-  color: #ffffff;
+  background: var(--accent-strong);
+  color: var(--on-accent);
   font-size: 10px;
   font-weight: 700;
   line-height: 15px;
@@ -986,8 +1016,8 @@ input:focus-visible {
 }
 
 .pack-add-btn.is-active {
-  border-color: var(--accent, #0369a1);
-  color: var(--accent, #0369a1);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .pack-options-row {
@@ -1028,9 +1058,9 @@ input:focus-visible {
   width: 72px;
   min-height: 24px;
   padding: 2px 5px;
-  border: 1px solid var(--border-control, #6b7d96);
+  border: 1px solid var(--border-control);
   border-radius: 4px;
-  background: var(--surface, #ffffff);
+  background: var(--surface);
   color: inherit;
   font-size: 11px;
 }
