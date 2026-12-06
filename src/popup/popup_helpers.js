@@ -55,6 +55,7 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   TAB_CAPTURE_FAILED: 'popup_error_tab_capture_failed',
   COMPANION_UNAVAILABLE: 'popup_error_companion_unavailable',
   COMPANION_FAILED: 'popup_error_companion_failed',
+  COMPANION_OUTDATED: 'popup_error_companion_outdated',
   DOWNLOAD_FAILED: 'popup_error_generic_download',
   OFFSCREEN_UNAVAILABLE: 'popup_error_generic_download',
   DRM_PROTECTED: 'popup_error_encrypted_stream',

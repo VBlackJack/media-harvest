@@ -29,6 +29,7 @@ const ERROR_ELEMENT_SUFFIX = 'Error';
 const ARIA_INVALID_ATTRIBUTE = 'aria-invalid';
 const ARIA_INVALID_TRUE = 'true';
 const HIDDEN_CLASS = 'hidden';
+const EXTENSION_ID_PLACEHOLDER = '<EXTENSION_ID>';
 
 /**
  * Builds the id of the inline error element paired with a download folder input.
@@ -98,6 +99,10 @@ export function collectOptionElements(doc) {
     disabledOverlayHosts: doc.getElementById('disabledOverlayHosts'),
     checkCompanionBtn: doc.getElementById('checkCompanionBtn'),
     companionStatus: doc.getElementById('companionStatus'),
+    companionUpdate: doc.getElementById('companionUpdate'),
+    companionUpdateMsg: doc.getElementById('companionUpdateMsg'),
+    companionUpdateWindows: doc.getElementById('companionUpdateWindows'),
+    companionUpdateUnix: doc.getElementById('companionUpdateUnix'),
     resetBtn: doc.getElementById('resetBtn'),
     resetConfirmBar: doc.getElementById('resetConfirmBar'),
     resetConfirmBtn: doc.getElementById('resetConfirmBtn'),
@@ -464,9 +469,46 @@ export function createOptionsController(deps = {}) {
       } else {
         els.companionStatus.textContent = translateFn('options_companion_not_connected');
       }
+      renderCompanionUpdateNotice(res);
     } catch {
       els.companionStatus.classList.remove('is-connected');
       els.companionStatus.textContent = translateFn('options_companion_not_connected');
+      renderCompanionUpdateNotice(null);
+    }
+  }
+
+  /**
+   * Shows or hides the outdated-companion warning with installed and required versions and update steps.
+   * Only an explicit `outdated` or `updateRecommended` true from the status payload triggers it.
+   * @param {{ ok?: boolean, outdated?: boolean, updateRecommended?: boolean, hostVersion?: string, minHostVersion?: string, recommendedHostVersion?: string } | null} res
+   */
+  function renderCompanionUpdateNotice(res) {
+    if (!els.companionUpdate) {
+      return;
+    }
+    const blocking = Boolean(res && res.ok && res.outdated === true);
+    const recommended = Boolean(res && res.ok && !blocking && res.updateRecommended === true);
+    els.companionUpdate.classList.toggle('hidden', !blocking && !recommended);
+    if (!blocking && !recommended) {
+      return;
+    }
+    const installed = res.hostVersion || translateFn('options_companion_version_unknown');
+    const target = blocking ? res.minHostVersion : res.recommendedHostVersion;
+    if (els.companionUpdateMsg) {
+      els.companionUpdateMsg.classList.toggle('is-blocking', blocking);
+      els.companionUpdateMsg.textContent = translateFn(
+        blocking ? 'options_companion_outdated' : 'options_companion_update_recommended',
+        [installed, target || '']
+      );
+    }
+    if (els.companionUpdateWindows) {
+      els.companionUpdateWindows.textContent = translateFn('options_companion_update_steps_windows');
+    }
+    if (els.companionUpdateUnix) {
+      els.companionUpdateUnix.textContent = translateFn(
+        'options_companion_update_steps_unix',
+        [chromeRuntimeId || EXTENSION_ID_PLACEHOLDER]
+      );
     }
   }
 

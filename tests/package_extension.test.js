@@ -16,6 +16,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -86,5 +88,231 @@ test('packageExtension builds valid isolated Chromium and Firefox MV3 archives',
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function readZipEntries(zipBuf) {
+  const entries = new Map();
+  let offset = 0;
+  while (offset + 30 <= zipBuf.length && zipBuf.readUInt32LE(offset) === 0x04034b50) {
+    const method = zipBuf.readUInt16LE(offset + 8);
+    const compSize = zipBuf.readUInt32LE(offset + 18);
+    const nameLen = zipBuf.readUInt16LE(offset + 26);
+    const extraLen = zipBuf.readUInt16LE(offset + 28);
+    const name = zipBuf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const payload = zipBuf.subarray(dataStart, dataStart + compSize);
+    entries.set(name, method === 8 ? zlib.inflateRawSync(payload) : Buffer.from(payload));
+    offset = dataStart + compSize;
+  }
+  return entries;
+}
+
+function listZipEntryNames(zipBuf) {
+  return [...readZipEntries(zipBuf).keys()];
+}
+
+function readZipEntryBuffer(zipBuf, targetName) {
+  const entry = readZipEntries(zipBuf).get(targetName);
+  if (!entry) {
+    throw new Error(`Missing ZIP entry: ${targetName}`);
+  }
+  return entry;
+}
+
+const FIXTURE_MANIFEST = {
+  manifest_version: 3,
+  name: 'Fixture',
+  version: '9.9.9',
+  minimum_chrome_version: '116',
+  permissions: ['sidePanel', 'storage'],
+  background: { service_worker: 'src/background/sw.js' },
+  side_panel: { default_path: 'src/sidepanel/index.html' }
+};
+
+const FIXTURE_FILES = {
+  'manifest.json': `${JSON.stringify(FIXTURE_MANIFEST, null, 2)}\n`,
+  '_locales/en/messages.json': '{\n  "name": { "message": "Fixture" }\n}\n',
+  'assets/a.txt': 'asset\n',
+  'src/a.js': 'export const a = 1;\nexport const b = 2;\n'
+};
+
+function writeFixtureFiles(dir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+}
+
+function makeGitEnv(emptyConfigPath) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) {
+      delete env[key];
+    }
+  }
+  return {
+    ...env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: emptyConfigPath,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid'
+  };
+}
+
+/**
+ * Creates a hermetic temp repository with one commit built from plumbing
+ * (no `git commit`, so no global hook can run).
+ */
+function createTempRepo(cleanups) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-repo-'));
+  cleanups.push(base);
+  const emptyConfig = path.join(base, 'empty.gitconfig');
+  fs.writeFileSync(emptyConfig, '');
+  const rootDir = path.join(base, 'repo');
+  fs.mkdirSync(rootDir);
+  const env = makeGitEnv(emptyConfig);
+  const git = (...args) => execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
+    cwd: rootDir,
+    env,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim();
+  git('init', '-q');
+  writeFixtureFiles(rootDir, FIXTURE_FILES);
+  git('add', '-A');
+  const tree = git('write-tree');
+  const commit = git('commit-tree', tree, '-m', 'fixture');
+  git('update-ref', 'HEAD', commit);
+  return { rootDir, outDir: path.join(base, 'out'), git };
+}
+
+function cleanupAll(cleanups) {
+  for (const dir of cleanups) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function sha256Of(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+test('git mode: untracked files are not archived', () => {
+  const cleanups = [];
+  try {
+    const { rootDir, outDir } = createTempRepo(cleanups);
+    writeFixtureFiles(rootDir, { 'src/untracked.js': 'export const x = 1;\n' });
+    const result = packageExtension({ rootDir, outDir, requireGit: true });
+    const names = listZipEntryNames(fs.readFileSync(result.zipFilePath));
+    assert.deepEqual(names, ['_locales/en/messages.json', 'assets/a.txt', 'manifest.json', 'src/a.js']);
+    assert.equal(result.version, '9.9.9');
+  } finally {
+    cleanupAll(cleanups);
+  }
+});
+
+test('git mode: CRLF rewrite of a tracked file does not change the archive', () => {
+  const cleanups = [];
+  try {
+    const { rootDir, outDir } = createTempRepo(cleanups);
+    const before = packageExtension({ rootDir, outDir, requireGit: true });
+    const beforeBytes = fs.readFileSync(before.zipFilePath);
+
+    const crlf = FIXTURE_FILES['src/a.js'].replace(/\n/g, '\r\n');
+    fs.writeFileSync(path.join(rootDir, 'src', 'a.js'), crlf);
+    fs.writeFileSync(path.join(rootDir, 'manifest.json'), FIXTURE_FILES['manifest.json'].replace(/\n/g, '\r\n'));
+
+    const after = packageExtension({ rootDir, outDir, requireGit: true });
+    const afterBytes = fs.readFileSync(after.zipFilePath);
+
+    assert.equal(readZipEntryBuffer(afterBytes, 'src/a.js').toString('utf8'), FIXTURE_FILES['src/a.js']);
+    assert.equal(readZipEntryBuffer(afterBytes, 'manifest.json').toString('utf8'), FIXTURE_FILES['manifest.json']);
+    assert.ok(beforeBytes.equals(afterBytes));
+    assert.equal(sha256Of(beforeBytes), sha256Of(afterBytes));
+    assert.equal(before.sha256, after.sha256);
+  } finally {
+    cleanupAll(cleanups);
+  }
+});
+
+test('git mode: unstaged and staged-but-uncommitted changes are ignored', () => {
+  const cleanups = [];
+  try {
+    const { rootDir, outDir, git } = createTempRepo(cleanups);
+
+    fs.writeFileSync(path.join(rootDir, 'src', 'a.js'), 'unstaged change\n');
+    let archive = fs.readFileSync(packageExtension({ rootDir, outDir, requireGit: true }).zipFilePath);
+    assert.equal(readZipEntryBuffer(archive, 'src/a.js').toString('utf8'), FIXTURE_FILES['src/a.js']);
+
+    fs.writeFileSync(path.join(rootDir, 'assets', 'a.txt'), 'staged change\n');
+    git('add', 'assets/a.txt');
+    archive = fs.readFileSync(packageExtension({ rootDir, outDir, requireGit: true }).zipFilePath);
+    assert.equal(readZipEntryBuffer(archive, 'assets/a.txt').toString('utf8'), FIXTURE_FILES['assets/a.txt']);
+    assert.equal(readZipEntryBuffer(archive, 'src/a.js').toString('utf8'), FIXTURE_FILES['src/a.js']);
+  } finally {
+    cleanupAll(cleanups);
+  }
+});
+
+test('git mode: Firefox target transforms the HEAD manifest', () => {
+  const cleanups = [];
+  try {
+    const { rootDir, outDir } = createTempRepo(cleanups);
+    const result = packageExtension({ rootDir, outDir, target: 'firefox', requireGit: true });
+    assert.equal(result.target, 'firefox');
+    assert.equal(result.version, '9.9.9');
+    const manifest = JSON.parse(readZipEntryUtf8(fs.readFileSync(result.zipFilePath), 'manifest.json'));
+    assert.deepEqual(manifest.permissions, ['storage']);
+    assert.equal(Object.hasOwn(manifest, 'side_panel'), false);
+    assert.equal(Object.hasOwn(manifest, 'minimum_chrome_version'), false);
+    assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, '128.0');
+    assert.deepEqual(manifest.background, { page: 'src/background/background.html' });
+  } finally {
+    cleanupAll(cleanups);
+  }
+});
+
+test('fallback: non-git directory is packaged from disk with a warning', () => {
+  const cleanups = [];
+  const originalWarn = console.warn;
+  const warnings = [];
+  try {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-nogit-'));
+    cleanups.push(base);
+    const rootDir = path.join(base, 'plain');
+    fs.mkdirSync(rootDir);
+    writeFixtureFiles(rootDir, FIXTURE_FILES);
+
+    console.warn = (...args) => { warnings.push(args.join(' ')); };
+    const result = packageExtension({ rootDir, outDir: path.join(base, 'out') });
+    console.warn = originalWarn;
+
+    assert.ok(warnings.some((line) => line.includes('git')), `Expected a git warning, got: ${warnings.join('|')}`);
+    const archive = fs.readFileSync(result.zipFilePath);
+    assert.deepEqual(listZipEntryNames(archive), ['_locales/en/messages.json', 'assets/a.txt', 'manifest.json', 'src/a.js']);
+    assert.equal(readZipEntryBuffer(archive, 'src/a.js').toString('utf8'), FIXTURE_FILES['src/a.js']);
+  } finally {
+    console.warn = originalWarn;
+    cleanupAll(cleanups);
+  }
+});
+
+test('requireGit: true throws when git is unavailable', () => {
+  const cleanups = [];
+  try {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-nogit-'));
+    cleanups.push(base);
+    const rootDir = path.join(base, 'plain');
+    fs.mkdirSync(rootDir);
+    writeFixtureFiles(rootDir, FIXTURE_FILES);
+    assert.throws(
+      () => packageExtension({ rootDir, outDir: path.join(base, 'out'), requireGit: true }),
+      /git is required/
+    );
+  } finally {
+    cleanupAll(cleanups);
   }
 });

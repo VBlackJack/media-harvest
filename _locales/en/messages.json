@@ -781,6 +781,56 @@
     "message": "Run in PowerShell from the extension folder (requires Python 3, yt-dlp, and optionally ffmpeg):",
     "description": "Instruction before the PowerShell companion install command."
   },
+  "popup_error_companion_outdated": {
+    "message": "The local companion is too old. Update the companion files (see Options), then try again.",
+    "description": "Error shown in the popup when the installed companion host is older than the minimum supported version and companion downloads are blocked."
+  },
+  "options_companion_outdated": {
+    "message": "Companion too old: installed $INSTALLED$, required $REQUIRED$. Companion downloads are blocked until you update it.",
+    "description": "Status shown in Options when the installed companion host version is below the minimum supported version.",
+    "placeholders": {
+      "installed": {
+        "content": "$1",
+        "example": "1.1.0"
+      },
+      "required": {
+        "content": "$2",
+        "example": "1.2.0"
+      }
+    }
+  },
+  "options_companion_update_recommended": {
+    "message": "Companion update available: installed $INSTALLED$, recommended $RECOMMENDED$.",
+    "description": "Warning shown in Options when the companion host works but is older than the recommended version.",
+    "placeholders": {
+      "installed": {
+        "content": "$1",
+        "example": "1.2.0"
+      },
+      "recommended": {
+        "content": "$2",
+        "example": "1.3.0"
+      }
+    }
+  },
+  "options_companion_version_unknown": {
+    "message": "unknown",
+    "description": "Label shown in place of the companion host version when it is missing or invalid."
+  },
+  "options_companion_update_steps_windows": {
+    "message": "Windows: replace the files in the companion folder you installed from, or run install_companion.ps1 again from the new folder.",
+    "description": "Instruction to update the companion on Windows, shown when the companion is outdated."
+  },
+  "options_companion_update_steps_unix": {
+    "message": "Linux/macOS: replace the files in the companion folder, then re-run ./companion/install_companion.sh $EXTENSION_ID$.",
+    "description": "Instruction to update the companion on Linux and macOS, shown when the companion is outdated.",
+    "placeholders": {
+      "extension_id": {
+        "content": "$1",
+        "example": "abcdefghijklmnopabcdefghijklmnop"
+      }
+    }
+  },
   "options_enable_generic_overlay": {
     "message": "Show video download button on other websites (any embedded HTML5 player)",
     "description": "Toggle in options to enable or disable the inline video download button on non-social sites."

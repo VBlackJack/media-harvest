@@ -1783,7 +1783,10 @@ async function handleExportAnimatedMedia(payload) {
   let shouldUseCompanion = Boolean(payload.useCompanion);
   if (!shouldUseCompanion && payload.autoCompanion && isHttpUrl(payload.url)) {
     const companionStatus = await checkCompanionStatus().catch(() => ({ available: false, ffmpegAvailable: false }));
-    shouldUseCompanion = Boolean(companionStatus && companionStatus.available && companionStatus.ffmpegAvailable);
+    // An outdated host is skipped here so the export falls back to in-browser encoding instead of failing.
+    shouldUseCompanion = Boolean(
+      companionStatus && companionStatus.available && companionStatus.ffmpegAvailable && !companionStatus.outdated
+    );
   }
 
   if (shouldUseCompanion && isHttpUrl(payload.url)) {

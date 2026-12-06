@@ -6,7 +6,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 
 ## Automated smoke test
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) packages the Firefox archive into a temporary folder, starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and sends runtime messages from an extension page:
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it, starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and sends runtime messages from an extension page:
 
 | Case | Path exercised |
 |---|---|

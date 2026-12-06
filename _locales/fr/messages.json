@@ -781,6 +781,56 @@
     "message": "Exécuter dans PowerShell depuis le dossier de l'extension (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
     "description": "Instruction affichée avant la commande d'installation PowerShell du compagnon."
   },
+  "popup_error_companion_outdated": {
+    "message": "Le compagnon local est trop ancien. Mettez à jour les fichiers du compagnon (voir Options), puis réessayez.",
+    "description": "Erreur affichée dans la popup lorsque l'hôte compagnon installé est plus ancien que la version minimale prise en charge et que les téléchargements compagnon sont bloqués."
+  },
+  "options_companion_outdated": {
+    "message": "Compagnon trop ancien : version installée $INSTALLED$, version requise $REQUIRED$. Les téléchargements compagnon sont bloqués tant qu'il n'est pas mis à jour.",
+    "description": "Statut affiché dans les Options lorsque la version installée de l'hôte compagnon est inférieure à la version minimale prise en charge.",
+    "placeholders": {
+      "installed": {
+        "content": "$1",
+        "example": "1.1.0"
+      },
+      "required": {
+        "content": "$2",
+        "example": "1.2.0"
+      }
+    }
+  },
+  "options_companion_update_recommended": {
+    "message": "Mise à jour du compagnon disponible : version installée $INSTALLED$, version recommandée $RECOMMENDED$.",
+    "description": "Avertissement affiché dans les Options lorsque l'hôte compagnon fonctionne mais est plus ancien que la version recommandée.",
+    "placeholders": {
+      "installed": {
+        "content": "$1",
+        "example": "1.2.0"
+      },
+      "recommended": {
+        "content": "$2",
+        "example": "1.3.0"
+      }
+    }
+  },
+  "options_companion_version_unknown": {
+    "message": "inconnue",
+    "description": "Libellé affiché à la place de la version de l'hôte compagnon lorsqu'elle est absente ou invalide."
+  },
+  "options_companion_update_steps_windows": {
+    "message": "Windows : remplacez les fichiers du dossier compagnon depuis lequel vous avez installé, ou relancez install_companion.ps1 depuis le nouveau dossier.",
+    "description": "Instruction pour mettre à jour le compagnon sous Windows, affichée lorsque le compagnon est obsolète."
+  },
+  "options_companion_update_steps_unix": {
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh $EXTENSION_ID$.",
+    "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS, affichée lorsque le compagnon est obsolète.",
+    "placeholders": {
+      "extension_id": {
+        "content": "$1",
+        "example": "abcdefghijklmnopabcdefghijklmnop"
+      }
+    }
+  },
   "options_enable_generic_overlay": {
     "message": "Afficher le bouton de téléchargement vidéo sur tous les autres sites (lecteurs HTML5)",
     "description": "Option pour activer ou désactiver le bouton vidéo intégré hors des réseaux sociaux."

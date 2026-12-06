@@ -81,6 +81,10 @@ function createFakeDocument() {
     ]),
     ['checkCompanionBtn', createFakeElement()],
     ['companionStatus', createFakeElement()],
+    ['companionUpdate', createFakeElement({ classes: ['hidden'] })],
+    ['companionUpdateMsg', createFakeElement()],
+    ['companionUpdateWindows', createFakeElement()],
+    ['companionUpdateUnix', createFakeElement()],
     ['resetBtn', createFakeElement()],
     ['resetConfirmBar', createFakeElement({ classes: ['hidden'] })],
     ['resetConfirmBtn', createFakeElement()],
@@ -281,4 +285,107 @@ test('options controller saves a valid nested folder and reset clears the folder
     assert.equal(state.stored[key], '');
     assert.equal(controller.els[key].value, '');
   }
+});
+
+function createCompanionNoticeController(status) {
+  const doc = createFakeDocument();
+  const calls = [];
+  const { controller } = createController(doc, {
+    translateFn: (key, args) => {
+      calls.push({ key, args });
+      return args ? `${key}|${args.join('|')}` : key;
+    },
+    sendMessageFn: async () => status
+  });
+  return { controller, doc, calls };
+}
+
+test('options companion check shows installed and required versions with update steps for an outdated host', async () => {
+  const { controller, calls } = createCompanionNoticeController({
+    ok: true,
+    available: true,
+    ytDlpVersion: '2026.01.01',
+    hostVersion: '1.1.0',
+    minHostVersion: '1.2.0',
+    recommendedHostVersion: '1.3.0',
+    outdated: true,
+    updateRecommended: false
+  });
+  await controller.init();
+  const { els } = controller;
+  assert.equal(els.companionUpdate.classList.contains('hidden'), false);
+  assert.equal(els.companionUpdateMsg.textContent, 'options_companion_outdated|1.1.0|1.2.0');
+  assert.equal(els.companionUpdateMsg.classList.contains('is-blocking'), true);
+  assert.equal(els.companionUpdateWindows.textContent, 'options_companion_update_steps_windows');
+  assert.equal(els.companionUpdateUnix.textContent, 'options_companion_update_steps_unix|test-extension-id');
+  assert.ok(calls.some((call) => call.key === 'options_companion_connected'));
+});
+
+test('options companion check shows an unknown installed version when the host reports none', async () => {
+  const { controller } = createCompanionNoticeController({
+    ok: true,
+    available: true,
+    hostVersion: '',
+    minHostVersion: '1.2.0',
+    recommendedHostVersion: '1.3.0',
+    outdated: true,
+    updateRecommended: false
+  });
+  await controller.init();
+  assert.equal(
+    controller.els.companionUpdateMsg.textContent,
+    'options_companion_outdated|options_companion_version_unknown|1.2.0'
+  );
+});
+
+test('options companion check shows a non-blocking warning for a compatible host below the recommended version', async () => {
+  const { controller } = createCompanionNoticeController({
+    ok: true,
+    available: true,
+    hostVersion: '1.2.0',
+    minHostVersion: '1.2.0',
+    recommendedHostVersion: '1.3.0',
+    outdated: false,
+    updateRecommended: true
+  });
+  await controller.init();
+  const { els } = controller;
+  assert.equal(els.companionUpdate.classList.contains('hidden'), false);
+  assert.equal(els.companionUpdateMsg.textContent, 'options_companion_update_recommended|1.2.0|1.3.0');
+  assert.equal(els.companionUpdateMsg.classList.contains('is-blocking'), false);
+});
+
+test('options companion check keeps the warning hidden for a current host, a legacy payload, and an absent host', async () => {
+  const payloads = [
+    { ok: true, available: true, hostVersion: '1.3.0', outdated: false, updateRecommended: false },
+    { ok: true, available: true },
+    { ok: true, available: false, hostVersion: '', outdated: false, updateRecommended: false }
+  ];
+  for (const payload of payloads) {
+    const { controller } = createCompanionNoticeController(payload);
+    await controller.init();
+    assert.equal(controller.els.companionUpdate.classList.contains('hidden'), true);
+  }
+});
+
+test('options companion check shows the update warning even when yt-dlp is missing, and clears it on recheck', async () => {
+  let status = {
+    ok: true,
+    available: false,
+    hostVersion: '1.1.0',
+    minHostVersion: '1.2.0',
+    recommendedHostVersion: '1.3.0',
+    outdated: true,
+    updateRecommended: false,
+    error: 'YTDLP_NOT_FOUND'
+  };
+  const doc = createFakeDocument();
+  const { controller } = createController(doc, { sendMessageFn: async () => status });
+  await controller.init();
+  assert.equal(controller.els.companionStatus.textContent, 'options_companion_not_connected');
+  assert.equal(controller.els.companionUpdate.classList.contains('hidden'), false);
+
+  status = { ok: true, available: true, hostVersion: '1.3.0', outdated: false, updateRecommended: false };
+  await controller.checkCompanion();
+  assert.equal(controller.els.companionUpdate.classList.contains('hidden'), true);
 });

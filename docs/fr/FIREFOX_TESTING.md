@@ -6,7 +6,7 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 
 ## Test de fumée automatisé
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) empaquette l'archive Firefox dans un dossier temporaire, lance Firefox sans interface avec un profil jetable, installe l'archive comme module temporaire via WebDriver BiDi (`webExtension.install`, Firefox `138` ou plus récent) et envoie des messages d'exécution depuis une page de l'extension :
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) empaquette l'archive Firefox à partir des fichiers commités (`HEAD`, comme tout empaquetage) dans un dossier temporaire, il faut donc commiter avant de le lancer, lance Firefox sans interface avec un profil jetable, installe l'archive comme module temporaire via WebDriver BiDi (`webExtension.install`, Firefox `138` ou plus récent) et envoie des messages d'exécution depuis une page de l'extension :
 
 | Cas | Chemin exercé |
 |---|---|

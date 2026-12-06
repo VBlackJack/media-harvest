@@ -55,6 +55,11 @@ Pour les vidéos dépassant la limite mémoire navigateur (`512` Mo) ou les form
 
 Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond. Les téléchargements compagnon sont enregistrés dans un dossier `MediaHarvest` du dossier Téléchargements du système (dossier connu Windows, `user-dirs.dirs` XDG sous Linux, `~/Downloads` sinon). Un dossier de téléchargement personnalisé dans le navigateur n'est pas détecté.
 
+**Mettre à jour le compagnon :** les fichiers de `companion/` ne font pas partie du paquet de l'extension : après une mise à jour de l'extension, il faut les mettre à jour depuis le dépôt. **Tester la connexion** dans les Options compare la version de l'hôte installé avec l'extension : en dessous de `1.2.0`, les téléchargements compagnon sont bloqués avec une erreur "compagnon trop ancien" ; en dessous de `1.3.0`, seul un avertissement s'affiche et les téléchargements continuent de fonctionner.
+
+- **Windows :** remplacer les fichiers du dossier `companion/` depuis lequel vous avez installé, ou relancer `.\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>` depuis le nouveau dossier.
+- **Linux / macOS :** remplacer les fichiers, puis relancer `./companion/install_companion.sh <ID_DE_L_EXTENSION>`.
+
 ## Raccourcis et contrôles
 
 - `Alt+Shift+M` (ou `Option+Shift+M` sous macOS) : ouvre instantanément le popup Media Harvest depuis n'importe où dans Chrome.
@@ -114,7 +119,7 @@ L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus
 
 ## Tests, intégration continue et distribution
 
-Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`378` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) et un test de fumée Firefox sans interface (`npm run test:e2e:firefox`) :
+Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe des fichiers commités (`HEAD`, Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`415` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) et un test de fumée Firefox sans interface (`npm run test:e2e:firefox`) :
 
 ```powershell
 npm run check
