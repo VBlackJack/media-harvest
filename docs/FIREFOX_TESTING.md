@@ -49,4 +49,5 @@ What the automated run cannot judge. Install the archive as described in the REA
 - [ ] Do not open **Inspect** on the add-on during the checks.
 - [ ] On a real site, download a stream and a live recording, and check that the files play with sound.
 - [ ] On a real site whose player feeds separate fMP4 video and audio `SourceBuffer`s, run an MSE capture and check that the file plays with sound (the automated MSE case uses a single WebM track).
+- [ ] On the same kind of site (fMP4 `SourceBuffer`s), export the capture as a GIF from the overlay and check that the GIF follows the video for the preset length instead of freezing on one frame (the automated MSE to GIF case in Firefox uses WebM; fMP4 is automated in Chromium only).
 - [ ] Open the popup: no **Stream >512 MB to disk** or Side Panel button is shown, and **Capture tab** shows the localized "unavailable" message.

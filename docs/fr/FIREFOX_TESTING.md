@@ -49,4 +49,5 @@ Ce que l'exécution automatisée ne peut pas juger. Installer l'archive comme in
 - [ ] Ne pas ouvrir **Examiner** sur le module pendant les vérifications.
 - [ ] Sur un site réel, télécharger un flux et un enregistrement en direct, et vérifier que les fichiers se lisent avec le son.
 - [ ] Sur un site réel dont le lecteur alimente des `SourceBuffer` fMP4 séparés pour la vidéo et l'audio, lancer une capture MSE et vérifier que le fichier se lit avec le son (le cas MSE automatisé utilise une seule piste WebM).
+- [ ] Sur le même genre de site (`SourceBuffer` fMP4), exporter la capture en GIF depuis l'overlay et vérifier que le GIF suit la vidéo sur la durée du preset au lieu de rester figé sur une image (le cas automatisé capture MSE vers GIF sous Firefox utilise du WebM ; le fMP4 n'est automatisé que sous Chromium).
 - [ ] Ouvrir la fenêtre : aucun bouton **Flux >512 Mo sur disque** ni de panneau latéral n'apparaît, et **Capturer onglet** affiche le message traduit "indisponible".
