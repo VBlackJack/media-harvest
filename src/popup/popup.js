@@ -617,7 +617,15 @@ export function createPopupController(deps = {}) {
     }
     const active = Boolean(state.activeZipRequestId);
     if (!active) {
-      moveFocusOutOf(els.cancelZipBtn, els.searchInput);
+      // Return focus to the control that started the export when it is usable, else to search.
+      const zipBtn = els.downloadZipBtn;
+      const zipBtnUsable = Boolean(
+        zipBtn
+        && !zipBtn.disabled
+        && !zipBtn.classList.contains('hidden')
+        && !(els.selectionBar && els.selectionBar.classList.contains('hidden'))
+      );
+      moveFocusOutOf(els.cancelZipBtn, zipBtnUsable ? zipBtn : els.searchInput);
       els.cancelZipBtn.disabled = false;
     }
     els.cancelZipBtn.classList.toggle('hidden', !active);
@@ -646,7 +654,16 @@ export function createPopupController(deps = {}) {
    * @param {Array<object>} visible
    */
   function updateSelectionControls(visible) {
+    renderSelectionControls(visible);
+    // Runs last so the ZIP button already reflects its enabled state when focus returns to it.
     updateZipCancelUi();
+  }
+
+  /**
+   * Renders the selection bar and its buttons.
+   * @param {Array<object>} visible
+   */
+  function renderSelectionControls(visible) {
     if (els.imageConvertSelect) {
       const hasImages = visible.some((item) => item.type === MEDIA_TYPES.IMAGE);
       els.imageConvertSelect.classList.toggle('hidden', !hasImages);

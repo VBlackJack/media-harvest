@@ -435,6 +435,10 @@
     "message": "Play the video once before downloading.",
     "description": "Shown when a video stream has not yet been captured on the page."
   },
+  "popup_error_palette": {
+    "message": "Could not read the SVG colours.",
+    "description": "Shown when the SVG source needed to build the colour palette cannot be loaded."
+  },
   "popup_error_clear_failed": {
     "message": "Could not clear captured media.",
     "description": "Shown when clearing the tab media list fails."
