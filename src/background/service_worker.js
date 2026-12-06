@@ -32,7 +32,9 @@ import {
   MESSAGE_TYPES,
   MSE_CONSTANTS,
   NATIVE_HOST,
+  FIREFOX_BACKGROUND_PAGE_PATH,
   OFFSCREEN_DOCUMENT_PATH,
+  OFFSCREEN_MESSAGE_TARGET,
   STORAGE_KEYS,
   STREAM_SAVER_PATH,
   SUBTITLE_EXTENSIONS,
@@ -102,6 +104,7 @@ import {
   updateStickerPackItem
 } from './sticker_pack_store.js';
 import { createBackgroundBatchQueue } from './batch_queue.js';
+import { createOffscreenTransport } from './offscreen_transport.js';
 import {
   applyFilenameTemplate,
   isFolderFilenameTemplate,
@@ -115,6 +118,25 @@ const tabWriteQueues = new Map();
 const activeBuilds = new Map();
 let offscreenLifecycleQueue = Promise.resolve();
 let activeOffscreenBuilds = 0;
+const downloadKeepAliveReleases = new Map();
+
+/**
+ * Single gateway to the offscreen handlers: a real offscreen document on Chrome, in-process
+ * dispatch inside the background page on Firefox. The offscreen module is only loaded lazily
+ * (dynamic import) so Chrome service workers never evaluate it.
+ */
+const offscreenTransport = createOffscreenTransport({
+  documentPath: OFFSCREEN_DOCUMENT_PATH,
+  loadInProcessModule: () => import('../offscreen/offscreen.js'),
+  inProcessSenderPath: FIREFOX_BACKGROUND_PAGE_PATH,
+  onLocalMessage: (message) => {
+    if (message && message.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS) {
+      handleDownloadProgressMessage(message);
+    }
+  },
+  keepAliveIntervalMs: LIMITS.EVENT_PAGE_KEEPALIVE_INTERVAL_MS
+});
+offscreenTransport.registerBridgeListener();
 
 const backgroundBatchQueue = createBackgroundBatchQueue({
   executeItem: (item) => handleDownloadMedia(item),
@@ -526,19 +548,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
  * @returns {Promise<void>}
  */
 async function ensureOffscreenDocument() {
-  const existingContexts = await chrome.runtime.getContexts({
-    contextTypes: ['OFFSCREEN_DOCUMENT'],
-    documentUrls: [chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)]
-  });
-  if (existingContexts.length > 0) {
-    return;
-  }
-
-  await chrome.offscreen.createDocument({
-    url: OFFSCREEN_DOCUMENT_PATH,
-    reasons: ['BLOBS'],
-    justification: 'Assemble non-DRM HLS segments into a downloadable Blob URL.'
-  });
+  await offscreenTransport.ensureReady();
 }
 
 /**
@@ -548,8 +558,8 @@ async function ensureOffscreenDocument() {
 async function queryOffscreenActiveBuilds() {
   let timeoutId = null;
   try {
-    const queryPromise = chrome.runtime.sendMessage({
-      target: 'offscreen',
+    const queryPromise = offscreenTransport.sendIfAlive({
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS
     });
     const timeoutPromise = new Promise((resolve) => {
@@ -592,16 +602,12 @@ async function maybeCloseOffscreenDocument() {
     return;
   }
 
-  const existingContexts = await chrome.runtime.getContexts({
-    contextTypes: ['OFFSCREEN_DOCUMENT'],
-    documentUrls: [chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)]
-  });
-  if (existingContexts.length > 0) {
+  if (await offscreenTransport.isAlive()) {
     const offscreenState = await queryOffscreenActiveBuilds();
     if (offscreenState && (offscreenState.activeCount > 0 || offscreenState.activeBlobCount > 0)) {
       return;
     }
-    await chrome.offscreen.closeDocument();
+    await offscreenTransport.close();
   }
 }
 
@@ -614,8 +620,8 @@ async function revokeOffscreenBlob(blobUrl) {
   if (!blobUrl) {
     return;
   }
-  await chrome.runtime.sendMessage({
-    target: 'offscreen',
+  await offscreenTransport.sendIfAlive({
+    target: OFFSCREEN_MESSAGE_TARGET,
     type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB,
     blobUrl
   }).catch(() => {
@@ -625,12 +631,37 @@ async function revokeOffscreenBlob(blobUrl) {
 }
 
 /**
+ * Keeps the background page alive while a stored Blob URL may still be read by its download.
+ * No-op on Chrome; replaces any previous hold for the same download.
+ * @param {number} downloadId
+ * @returns {void}
+ */
+function holdDownloadKeepAlive(downloadId) {
+  releaseDownloadKeepAlive(downloadId);
+  downloadKeepAliveReleases.set(downloadId, offscreenTransport.holdKeepAlive());
+}
+
+/**
+ * Releases the per-download keep-alive hold; a missing entry is harmless.
+ * @param {number} downloadId
+ * @returns {void}
+ */
+function releaseDownloadKeepAlive(downloadId) {
+  const release = downloadKeepAliveReleases.get(downloadId);
+  if (release) {
+    downloadKeepAliveReleases.delete(downloadId);
+    release();
+  }
+}
+
+/**
  * Removes persisted download Blob mapping and revokes its offscreen Blob URL.
  * @param {number} downloadId
  * @param {string} [knownBlobUrl='']
  * @returns {Promise<void>}
  */
 async function cleanupDownloadBlob(downloadId, knownBlobUrl = '') {
+  releaseDownloadKeepAlive(downloadId);
   const key = downloadBlobKey(downloadId);
   let blobUrl = knownBlobUrl;
   if (!blobUrl) {
@@ -1026,8 +1057,8 @@ async function cancelDownloadBuild(requestId) {
     }
   }
 
-  await chrome.runtime.sendMessage({
-    target: 'offscreen',
+  await offscreenTransport.sendIfAlive({
+    target: OFFSCREEN_MESSAGE_TARGET,
     type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
     requestId
   }).catch(() => {
@@ -1042,13 +1073,13 @@ async function cancelDownloadBuild(requestId) {
  */
 async function stopLiveRecording(requestId) {
   await Promise.all([
-    chrome.runtime.sendMessage({
-      target: 'offscreen',
+    offscreenTransport.sendIfAlive({
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
       requestId
     }).catch(() => {}),
-    chrome.runtime.sendMessage({
-      target: 'offscreen',
+    offscreenTransport.sendIfAlive({
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_STOP_TAB_CAPTURE,
       requestId
     }).catch(() => {})
@@ -1181,6 +1212,7 @@ async function executeOffscreenBlobDownload({
   buildOffscreenMessage,
   runOffscreenBuild
 }) {
+  const releaseBuildKeepAlive = offscreenTransport.holdKeepAlive();
   const buildState = {
     cancelled: false,
     downloadId: null,
@@ -1210,7 +1242,7 @@ async function executeOffscreenBlobDownload({
 
     const executeBuild = typeof runOffscreenBuild === 'function'
       ? () => runOffscreenBuild(settings)
-      : () => chrome.runtime.sendMessage(buildOffscreenMessage(settings));
+      : () => offscreenTransport.send(buildOffscreenMessage(settings));
     const result = await withTemporaryRefererRule(targetUrl, referer, executeBuild);
 
     if (buildState.cancelled) {
@@ -1260,8 +1292,11 @@ async function executeOffscreenBlobDownload({
     }
 
     await chrome.storage.session.set({ [downloadBlobKey(downloadId)]: blobUrl });
+    holdDownloadKeepAlive(downloadId);
     const [dlItem] = await chrome.downloads.search({ id: downloadId });
-    if (dlItem && dlItem.state !== 'in_progress') {
+    if (!dlItem) {
+      releaseDownloadKeepAlive(downloadId);
+    } else if (dlItem.state !== 'in_progress') {
       await cleanupDownloadBlob(downloadId, blobUrl);
     }
     notifyStreamFinished(requestId, targetUrl, true);
@@ -1269,6 +1304,9 @@ async function executeOffscreenBlobDownload({
   } catch (err) {
     if (typeof buildState.downloadId === 'number' && chrome.storage && chrome.storage.session) {
       await chrome.storage.session.remove(downloadBlobKey(buildState.downloadId)).catch(() => {});
+    }
+    if (typeof buildState.downloadId === 'number') {
+      releaseDownloadKeepAlive(buildState.downloadId);
     }
     if (blobUrl) {
       await revokeOffscreenBlob(blobUrl);
@@ -1284,6 +1322,7 @@ async function executeOffscreenBlobDownload({
     const wasLiveRecord = Boolean(buildState.isLiveRecord);
     activeBuilds.delete(requestId);
     activeOffscreenBuilds -= 1;
+    releaseBuildKeepAlive();
     if (wasLiveRecord && tabId >= 0) {
       refreshTabBadge(tabId).catch(() => {});
     }
@@ -1318,7 +1357,7 @@ async function startStreamDownload(payload, rawStem, requestId) {
     audioOnly: Boolean(payload.audioOnly),
     mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
     buildOffscreenMessage: (settings) => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: payload.recordLive
         ? MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE
         : MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
@@ -1425,7 +1464,7 @@ async function handleDownloadHlsSubtitle(payload) {
     tabId: -1,
     downloadCategory: DOWNLOAD_CATEGORIES.SUBTITLE,
     buildOffscreenMessage: (settings) => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
       requestId,
       subtitleUrl: payload.subtitleUrl,
@@ -1592,7 +1631,7 @@ async function startImageConversionDownload(payload, rawStem, requestId) {
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     downloadCategory: DOWNLOAD_CATEGORIES.IMAGE,
     buildOffscreenMessage: (settings) => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_CONVERT_IMAGE,
       requestId,
       targetUrl: payload.url,
@@ -1626,7 +1665,7 @@ async function startSvgSymbolDownload(payload, rawStem, requestId) {
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     downloadCategory: DOWNLOAD_CATEGORIES.IMAGE,
     buildOffscreenMessage: () => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_EXTRACT_SVG_SYMBOL,
       requestId,
       targetUrl: payload.url,
@@ -1654,7 +1693,7 @@ async function startDirectAudioWavDownload(payload, rawStem, requestId) {
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     downloadCategory: DOWNLOAD_CATEGORIES.AUDIO,
     buildOffscreenMessage: (settings) => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_DECODE_WAV,
       requestId,
       targetUrl: payload.url,
@@ -1713,7 +1752,7 @@ async function handleStartTabCapture(payload) {
     isTabCapture: true,
     downloadCategory: DOWNLOAD_CATEGORIES.VIDEO,
     buildOffscreenMessage: () => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_START_TAB_CAPTURE,
       requestId,
       streamId,
@@ -1774,7 +1813,7 @@ async function handleExportAnimatedMedia(payload) {
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     buildOffscreenMessage: () => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
       requestId,
       targetUrl: payload.url,
@@ -1832,7 +1871,7 @@ async function handleExportStickerPack(payload) {
       || '',
     downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     buildOffscreenMessage: () => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
       requestId,
       items,
@@ -1900,7 +1939,7 @@ async function handleExportBatchZip(payload) {
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     buildOffscreenMessage: (settings) => ({
-      target: 'offscreen',
+      target: OFFSCREEN_MESSAGE_TARGET,
       type: MESSAGE_TYPES.OFFSCREEN_BUILD_ZIP_BLOB,
       requestId,
       items,
@@ -2050,6 +2089,41 @@ async function handleDownloadMedia(payload) {
   }
 }
 
+/**
+ * Applies an offscreen DOWNLOAD_PROGRESS message to its active build and forwards it to the tab overlay.
+ * Shared by the runtime onMessage listener and the in-process (Firefox) local sink.
+ * @param {{ requestId?: string, done?: number, total?: number, isLiveRecord?: boolean, isTabCapture?: boolean, bytes?: number }} message
+ * @returns {void}
+ */
+function handleDownloadProgressMessage(message) {
+  if (!message || !message.requestId) {
+    return;
+  }
+  const buildState = activeBuilds.get(message.requestId);
+  if (buildState) {
+    const wasLive = Boolean(buildState.isLiveRecord);
+    buildState.done = message.done || 0;
+    buildState.total = message.total || 0;
+    buildState.isLiveRecord = Boolean(message.isLiveRecord);
+    buildState.isTabCapture = Boolean(buildState.isTabCapture || message.isTabCapture);
+    buildState.bytes = Number.isFinite(message.bytes) ? message.bytes : 0;
+    if (buildState.tabId >= 0 && buildState.isLiveRecord && !wasLive) {
+      refreshTabBadge(buildState.tabId).catch(() => {});
+    }
+    if (buildState.tabId >= 0 && chrome.tabs && typeof chrome.tabs.sendMessage === 'function') {
+      chrome.tabs.sendMessage(buildState.tabId, {
+        type: MESSAGE_TYPES.DOWNLOAD_PROGRESS,
+        requestId: message.requestId,
+        done: buildState.done,
+        total: buildState.total,
+        isLiveRecord: buildState.isLiveRecord,
+        isTabCapture: Boolean(buildState.isTabCapture),
+        bytes: buildState.bytes
+      }).catch(() => {});
+    }
+  }
+}
+
 const CONTENT_SCRIPT_ALLOWED_MESSAGES = new Set([
   MESSAGE_TYPES.MSE_STREAM_UPDATED,
   MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
@@ -2058,7 +2132,7 @@ const CONTENT_SCRIPT_ALLOWED_MESSAGES = new Set([
 ]);
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.target === 'offscreen') {
+  if (!message || message.target === OFFSCREEN_MESSAGE_TARGET) {
     return false;
   }
 
@@ -2069,29 +2143,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && message.requestId) {
-    const buildState = activeBuilds.get(message.requestId);
-    if (buildState) {
-      const wasLive = Boolean(buildState.isLiveRecord);
-      buildState.done = message.done || 0;
-      buildState.total = message.total || 0;
-      buildState.isLiveRecord = Boolean(message.isLiveRecord);
-      buildState.isTabCapture = Boolean(buildState.isTabCapture || message.isTabCapture);
-      buildState.bytes = Number.isFinite(message.bytes) ? message.bytes : 0;
-      if (buildState.tabId >= 0 && buildState.isLiveRecord && !wasLive) {
-        refreshTabBadge(buildState.tabId).catch(() => {});
-      }
-      if (buildState.tabId >= 0 && chrome.tabs && typeof chrome.tabs.sendMessage === 'function') {
-        chrome.tabs.sendMessage(buildState.tabId, {
-          type: MESSAGE_TYPES.DOWNLOAD_PROGRESS,
-          requestId: message.requestId,
-          done: buildState.done,
-          total: buildState.total,
-          isLiveRecord: buildState.isLiveRecord,
-          isTabCapture: Boolean(buildState.isTabCapture),
-          bytes: buildState.bytes
-        }).catch(() => {});
-      }
-    }
+    handleDownloadProgressMessage(message);
     return false;
   }
 
@@ -2109,12 +2161,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, builds });
       return false;
     }
-    chrome.runtime.getContexts({
-      contextTypes: ['OFFSCREEN_DOCUMENT'],
-      documentUrls: [chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)]
-    })
-      .then(async (existingContexts) => {
-        if (!existingContexts || existingContexts.length === 0) {
+    offscreenTransport.isAlive()
+      .then(async (isAlive) => {
+        if (!isAlive) {
           sendResponse({ ok: true, builds: [] });
           return;
         }

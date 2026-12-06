@@ -55,7 +55,8 @@ URL.revokeObjectURL = (url) => {
   revokedUrls.push(url);
 };
 
-await import('../src/offscreen/offscreen.js');
+await import('../src/offscreen/offscreen_entry.js');
+const offscreenModule = await import('../src/offscreen/offscreen.js');
 
 function dispatchOffscreenMessage(msg) {
   return new Promise((resolve) => {
@@ -2975,5 +2976,143 @@ test('without OPFS a failed dual TS attempt surfaces its own error, not the cons
     }
     globalThis.muxjs = prevMux;
     globalThis.fetch = prevFetch;
+  }
+});
+
+function installSimpleHlsFetch() {
+  const fullData = new Uint8Array(40);
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-MAP:URI="combined.mp4",BYTERANGE="20@0"',
+          '#EXTINF:2.0,',
+          '#EXT-X-BYTERANGE:20@20',
+          'combined.mp4',
+          '#EXT-X-ENDLIST'
+        ].join('\n')
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => String(fullData.byteLength) },
+      arrayBuffer: async () => fullData.slice().buffer
+    };
+  };
+}
+
+function buildSimpleHlsViaModule(requestId) {
+  return new Promise((resolve) => {
+    offscreenModule.dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId,
+      playlistUrl: 'https://cdn.example.com/hls/sink.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/sink.m3u8',
+      concurrency: 1
+    }, {}, resolve);
+  });
+}
+
+test('initOffscreenRuntime returns the same cached promise', async () => {
+  const first = offscreenModule.initOffscreenRuntime();
+  const second = offscreenModule.initOffscreenRuntime();
+  assert.equal(first, second);
+  await first;
+});
+
+test('dispatchOffscreenMessage answers GET_ACTIVE_BUILDS synchronously', () => {
+  let response = null;
+  const handled = offscreenModule.dispatchOffscreenMessage(
+    { target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS },
+    {},
+    (resp) => { response = resp; }
+  );
+  assert.equal(handled, false);
+  assert.equal(response.ok, true);
+  assert.equal(response.activeCount, 0);
+});
+
+test('dispatchOffscreenMessage ignores messages not targeted at offscreen', () => {
+  let called = false;
+  const handled = offscreenModule.dispatchOffscreenMessage(
+    { type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS },
+    {},
+    () => { called = true; }
+  );
+  assert.equal(handled, false);
+  assert.equal(called, false);
+});
+
+test('dispatchOffscreenMessage handles async message types by returning true', async () => {
+  globalThis.fetch = async () => {
+    throw new Error('network down');
+  };
+  const result = await new Promise((resolve) => {
+    const handled = offscreenModule.dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
+      requestId: 'sub-async-test',
+      subtitleUrl: 'https://cdn.example.com/sub.vtt',
+      subtitleFormat: 'vtt'
+    }, {}, (resp) => resolve({ handled, resp }));
+  });
+  assert.equal(result.handled, true);
+  assert.equal(result.resp.ok, false);
+});
+
+test('local message sink receives progress while runtime.sendMessage still does', async () => {
+  installSimpleHlsFetch();
+  const runtimeMessages = [];
+  const sinkMessages = [];
+  const prevSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    runtimeMessages.push(msg);
+    return { ok: true };
+  };
+  offscreenModule.setLocalMessageSink((msg) => sinkMessages.push(msg));
+  try {
+    const resp = await buildSimpleHlsViaModule('sink-test');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resp.ok, true);
+    const progressRuntime = runtimeMessages.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS);
+    assert.ok(progressRuntime.length > 0);
+    assert.deepEqual(sinkMessages, progressRuntime);
+  } finally {
+    offscreenModule.setLocalMessageSink(null);
+    globalThis.chrome.runtime.sendMessage = prevSend;
+  }
+});
+
+test('clearing the local message sink stops delivery', async () => {
+  installSimpleHlsFetch();
+  const sinkMessages = [];
+  offscreenModule.setLocalMessageSink((msg) => sinkMessages.push(msg));
+  offscreenModule.setLocalMessageSink(null);
+  const resp = await buildSimpleHlsViaModule('sink-cleared-test');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(resp.ok, true);
+  assert.equal(sinkMessages.length, 0);
+});
+
+test('a throwing local message sink does not break the build', async () => {
+  installSimpleHlsFetch();
+  let calls = 0;
+  offscreenModule.setLocalMessageSink(() => {
+    calls += 1;
+    throw new Error('sink failure');
+  });
+  try {
+    const resp = await buildSimpleHlsViaModule('sink-throws-test');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resp.ok, true);
+    assert.ok(calls > 0);
+  } finally {
+    offscreenModule.setLocalMessageSink(null);
   }
 });

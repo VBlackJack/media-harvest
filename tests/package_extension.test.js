@@ -62,6 +62,8 @@ test('packageExtension builds valid isolated Chromium and Firefox MV3 archives',
 
     const chromeManifest = JSON.parse(readZipEntryUtf8(buffer, 'manifest.json'));
     assert.equal(chromeManifest.minimum_chrome_version, '116');
+    assert.equal(typeof chromeManifest.background.service_worker, 'string');
+    assert.equal(Object.hasOwn(chromeManifest.background, 'page'), false);
 
     const ffResult = packageExtension({ target: 'firefox', outDir: tmpDir });
     assert.equal(ffResult.target, 'firefox');
@@ -73,6 +75,15 @@ test('packageExtension builds valid isolated Chromium and Firefox MV3 archives',
     assert.equal(ffManifest.permissions.includes('sidePanel'), false);
     assert.equal(ffManifest.permissions.includes('offscreen'), false);
     assert.equal(ffManifest.permissions.includes('tabCapture'), false);
+    assert.deepEqual(ffManifest.background, { page: 'src/background/background.html' });
+    const ffZip = fs.readFileSync(ffResult.zipFilePath);
+    const bgHtml = readZipEntryUtf8(ffZip, 'src/background/background.html');
+    const srcAttrs = [...bgHtml.matchAll(/\ssrc="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(srcAttrs.length > 0);
+    for (const src of srcAttrs) {
+      const resolved = path.posix.normalize(path.posix.join('src/background', src));
+      assert.doesNotThrow(() => readZipEntryUtf8(ffZip, resolved), `Missing ${resolved} referenced by background.html`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -24,6 +24,7 @@ import {
   LIMITS,
   LIVE_SPOOL_ROLES,
   MESSAGE_TYPES,
+  OFFSCREEN_MESSAGE_TARGET,
   QUALITY_PREFERENCES,
   ZIP_RENAME_MODES
 } from '../config/constants.js';
@@ -107,7 +108,30 @@ const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
 const activeMseAssemblies = new Map();
 
-pruneOrphanedOpfsSpools().catch(() => {});
+let localMessageSink = null;
+let runtimeInitPromise = null;
+
+/**
+ * Sets (or clears) a local sink that also receives offscreen-to-background
+ * progress messages. Used when the offscreen logic runs in-process and
+ * runtime.sendMessage cannot loop back to the same context.
+ * @param {((message: object) => void) | null | undefined} fn
+ */
+export function setLocalMessageSink(fn) {
+  localMessageSink = typeof fn === 'function' ? fn : null;
+}
+
+/**
+ * Runs one-time runtime initialization (orphaned OPFS spool pruning).
+ * Safe to call repeatedly: the same promise is returned and never rejects.
+ * @returns {Promise<void>}
+ */
+export function initOffscreenRuntime() {
+  if (!runtimeInitPromise) {
+    runtimeInitPromise = pruneOrphanedOpfsSpools().catch(() => {});
+  }
+  return runtimeInitPromise;
+}
 
 /**
  * Fetches a segment URL with optional HTTP Range support, enforcing the memory cap.
@@ -294,6 +318,24 @@ function notifyProgress(requestId, itemUrl, done, total, extra = {}) {
   }).catch(() => {
     // Popup may be closed during background download
   });
+  const sink = localMessageSink;
+  if (typeof sink === 'function') {
+    const localMessage = {
+      type: MESSAGE_TYPES.DOWNLOAD_PROGRESS,
+      requestId,
+      url: itemUrl,
+      done,
+      total,
+      ...extra
+    };
+    queueMicrotask(() => {
+      try {
+        sink(localMessage);
+      } catch {
+        // A faulty sink must never break a build
+      }
+    });
+  }
 }
 
 async function resolveStreamPlan(
@@ -2375,8 +2417,17 @@ function isOffscreenExtensionSender(sender) {
   return true;
 }
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.target !== 'offscreen') {
+/**
+ * Handles one message addressed to the offscreen runtime. Registered as a
+ * runtime.onMessage listener by offscreen_entry.js (Chrome offscreen document)
+ * or called directly by the in-process transport (Firefox background page).
+ * @param {object} message
+ * @param {object} sender
+ * @param {(response?: any) => void} sendResponse
+ * @returns {boolean} True when sendResponse will be called asynchronously.
+ */
+export function dispatchOffscreenMessage(message, sender, sendResponse) {
+  if (!message || message.target !== OFFSCREEN_MESSAGE_TARGET) {
     return false;
   }
 
@@ -2656,4 +2707,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   return false;
-});
+}

@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { FIREFOX_BACKGROUND_PAGE_PATH } from '../src/config/constants.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -180,8 +181,7 @@ export function packageExtension(options = {}) {
         }
       },
       background: {
-        scripts: [manifest.background.service_worker],
-        type: 'module'
+        page: FIREFOX_BACKGROUND_PAGE_PATH
       }
     };
     delete ffManifest.side_panel;
