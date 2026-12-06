@@ -30,19 +30,10 @@ import {
   resolveSegmentIv
 } from '../shared/hls_crypto.js';
 import {
-  looksLikeAdtsAudio,
-  transmuxAdtsSegmentsToFmp4Parts
-} from '../shared/adts_transmuxer.js';
-import { transmuxWebmOpusToFmp4Parts } from '../shared/mixed_mse_muxer.js';
-import {
-  mergeFmp4InitSegments,
-  normalizeFmp4Fragment
-} from '../shared/fmp4_muxer.js';
-import {
-  buildDualWebmStreamInit,
-  rewriteAudioClusterForMux,
-  splitWebmInitAndClusters
-} from '../shared/webm_muxer.js';
+  createDualFmp4StreamMuxer,
+  createDualWebmStreamMuxer,
+  createIncrementalTsTransmuxer
+} from '../shared/streaming_mux.js';
 import { resolveStreamPlan } from '../shared/stream_planner.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
@@ -50,7 +41,6 @@ import { isHttpUrl } from '../shared/media_classifier.js';
 import { clampInteger } from '../shared/settings.js';
 
 const RETRYABLE_HTTP_STATUS = new Set(RETRYABLE_HTTP_STATUSES);
-const MAX_PENDING_DUAL_PAIRS = LIMITS.STREAM_SAVER_MAX_PENDING_DUAL_PAIRS;
 const ERROR_CODE_PATTERN = /^[A-Z0-9_ ]+$/;
 
 async function waitRetryBackoff(attempt, signal) {
@@ -500,12 +490,11 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
     )
   ]);
 
-  const { initParts, audioTrackId } = mergeFmp4InitSegments(videoInitBuf, audioInitBuf);
-  let totalBytesWritten = 0;
-  for (const part of initParts) {
-    await writable.write(part);
-    totalBytesWritten += part.byteLength;
-  }
+  const muxer = createDualFmp4StreamMuxer({
+    videoInit: new Uint8Array(videoInitBuf),
+    audioInit: new Uint8Array(audioInitBuf)
+  });
+  let totalBytesWritten = await writeParts(writable, muxer.start());
   let completedCount = 2;
   onProgress(completedCount, totalUnits, totalBytesWritten, true);
 
@@ -539,16 +528,11 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
         throw new Error(CANCEL_REASON);
       }
       const [vBuf, aBuf] = pairBuffers[i];
+      totalBytesWritten += await writeParts(writable, muxer.pushPair(start + i, vBuf, aBuf));
       if (vBuf) {
-        const normalizedVideo = normalizeFmp4Fragment(new Uint8Array(vBuf), 0);
-        await writable.write(normalizedVideo);
-        totalBytesWritten += normalizedVideo.byteLength;
         completedCount += 1;
       }
       if (aBuf) {
-        const rewrittenAudio = normalizeFmp4Fragment(new Uint8Array(aBuf), audioTrackId);
-        await writable.write(rewrittenAudio);
-        totalBytesWritten += rewrittenAudio.byteLength;
         completedCount += 1;
       }
       pairBuffers[i] = null;
@@ -559,33 +543,19 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
   return totalBytesWritten;
 }
 
-function createIncrementalTsCollector(TransmuxerCtor) {
-  const transmuxer = new TransmuxerCtor({ keepOriginalTimestamps: false });
-  const initHolder = { initSegment: null };
-  const chunks = [];
-  transmuxer.on('data', (segment) => {
-    if (!initHolder.initSegment && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
-      initHolder.initSegment = new Uint8Array(segment.initSegment);
-    }
-    if (segment && segment.data && segment.data.byteLength > 0) {
-      chunks.push(new Uint8Array(segment.data));
-    }
-  });
-  return {
-    pushSegment: (buf, isDiscontinuity, isLast) => {
-      if (isDiscontinuity && typeof transmuxer.endTimeline === 'function') {
-        transmuxer.endTimeline();
-        transmuxer.flush();
-      }
-      transmuxer.push(buf instanceof Uint8Array ? buf : new Uint8Array(buf));
-      transmuxer.flush();
-      if (isLast && typeof transmuxer.endTimeline === 'function') {
-        transmuxer.endTimeline();
-      }
-      const out = chunks.splice(0, chunks.length);
-      return { initSegment: initHolder.initSegment, fragments: out };
-    }
-  };
+/**
+ * Writes muxer output parts in order.
+ * @param {FileSystemWritableFileStream} writable
+ * @param {Array<Uint8Array>} parts
+ * @returns {Promise<number>} bytes written
+ */
+async function writeParts(writable, parts) {
+  let bytes = 0;
+  for (const part of parts) {
+    await writable.write(part);
+    bytes += part.byteLength;
+  }
+  return bytes;
 }
 
 /**
@@ -614,28 +584,13 @@ async function streamDualWebmToWritable(mediaPlaylist, audioPlaylist, writable, 
     fetchAndDecryptSegment(videoInitReq, signal, fetchFn, keyCache),
     fetchAndDecryptSegment(audioInitReq, signal, fetchFn, keyCache)
   ]);
-  const { prefixParts, audioTrackNumber, videoScale, audioScale } = buildDualWebmStreamInit(
-    videoInitBuf,
-    audioInitBuf
-  );
-  let totalBytesWritten = 0;
-  for (const part of prefixParts) {
-    await writable.write(part);
-    totalBytesWritten += part.byteLength;
-  }
-  if (!mediaPlaylist.initSegmentUrl) {
-    for (const cluster of splitWebmInitAndClusters(videoInitBuf).clusters) {
-      await writable.write(cluster);
-      totalBytesWritten += cluster.byteLength;
-    }
-  }
-  if (!audioPlaylist.initSegmentUrl) {
-    for (const cluster of splitWebmInitAndClusters(audioInitBuf).clusters) {
-      const muxed = rewriteAudioClusterForMux(cluster, audioTrackNumber, audioScale, videoScale);
-      await writable.write(muxed);
-      totalBytesWritten += muxed.byteLength;
-    }
-  }
+  const muxer = createDualWebmStreamMuxer({
+    videoInit: videoInitBuf,
+    audioInit: audioInitBuf,
+    emitVideoInitClusters: !mediaPlaylist.initSegmentUrl,
+    emitAudioInitClusters: !audioPlaylist.initSegmentUrl
+  });
+  let totalBytesWritten = await writeParts(writable, muxer.start());
   let completedCount = 2;
   onProgress(completedCount, totalUnits, totalBytesWritten, true);
 
@@ -655,16 +610,11 @@ async function streamDualWebmToWritable(mediaPlaylist, audioPlaylist, writable, 
     );
     for (let i = 0; i < pairBuffers.length; i += 1) {
       const [vBuf, aBuf] = pairBuffers[i];
+      totalBytesWritten += await writeParts(writable, muxer.pushPair(start + i, vBuf, aBuf));
       if (vBuf) {
-        const vBytes = new Uint8Array(vBuf);
-        await writable.write(vBytes);
-        totalBytesWritten += vBytes.byteLength;
         completedCount += 1;
       }
       if (aBuf) {
-        const rewritten = rewriteAudioClusterForMux(aBuf, audioTrackNumber, audioScale, videoScale);
-        await writable.write(rewritten);
-        totalBytesWritten += rewritten.byteLength;
         completedCount += 1;
       }
       pairBuffers[i] = null;
@@ -692,45 +642,26 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
   }
   const hasVideoInit = Boolean(mediaPlaylist.initSegmentUrl);
   const hasAudioInit = Boolean(audioPlaylist.initSegmentUrl);
-  const videoDiscontinuities = collectDiscontinuityIndices(mediaPlaylist);
-  const audioDiscontinuities = collectDiscontinuityIndices(audioPlaylist);
-  const videoCollector = !hasVideoInit && typeof TransmuxerCtor === 'function' ? createIncrementalTsCollector(TransmuxerCtor) : null;
-  const audioCollector = !hasAudioInit && typeof TransmuxerCtor === 'function' ? createIncrementalTsCollector(TransmuxerCtor) : null;
-
-  let videoInitBytes = hasVideoInit
+  const videoInitBytes = hasVideoInit
     ? new Uint8Array(await fetchAndDecryptSegment({ url: mediaPlaylist.initSegmentUrl, byteRange: mediaPlaylist.initSegmentByteRange || '', key: null, sequenceNumber: 0 }, signal, fetchFn, keyCache))
     : null;
-  let audioInitBytes = hasAudioInit
+  const audioInitBytes = hasAudioInit
     ? new Uint8Array(await fetchAndDecryptSegment({ url: audioPlaylist.initSegmentUrl, byteRange: audioPlaylist.initSegmentByteRange || '', key: null, sequenceNumber: 0 }, signal, fetchFn, keyCache))
     : null;
-  const audioIsWebmOpus = Boolean(hasAudioInit && (audioPlaylist.mimeType === 'audio/webm' || (audioInitBytes && audioInitBytes[0] === 0x1a)));
+  const muxer = createDualFmp4StreamMuxer({
+    TransmuxerCtor,
+    videoInit: videoInitBytes,
+    audioInit: audioInitBytes,
+    audioMimeType: audioPlaylist.mimeType,
+    videoDiscontinuities: collectDiscontinuityIndices(mediaPlaylist),
+    audioDiscontinuities: collectDiscontinuityIndices(audioPlaylist),
+    videoSegmentCount: videoSegReqs.length,
+    audioSegmentCount: audioSegReqs.length
+  });
 
-  let mergedTrackId = 0;
-  let wroteHeader = false;
   let totalBytesWritten = 0;
   let completedCount = (hasVideoInit ? 1 : 0) + (hasAudioInit ? 1 : 0);
   const totalUnits = completedCount + videoSegReqs.length + audioSegReqs.length;
-  const pendingPairs = [];
-
-  const flushHeaderAndPending = async () => {
-    while (pendingPairs.length > 0 && pendingPairs[0].ready) {
-      const pair = pendingPairs.shift();
-      for (const vf of pair.vFrags) {
-        const out = normalizeFmp4Fragment(vf, 0);
-        await writable.write(out);
-        totalBytesWritten += out.byteLength;
-      }
-      for (const af of pair.aFrags) {
-        const out = normalizeFmp4Fragment(af, mergedTrackId);
-        await writable.write(out);
-        totalBytesWritten += out.byteLength;
-      }
-    }
-  };
-
-  let convertedAudioInit = null;
-  let audioDecodeTimeTicks = 0;
-  let audioSeqNum = 1;
   const pairCount = Math.max(videoSegReqs.length, audioSegReqs.length);
   const stepWindow = Math.max(1, Math.floor(concurrency / 2));
   for (let start = 0; start < pairCount; start += stepWindow) {
@@ -747,84 +678,19 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
     );
 
     for (let i = 0; i < pairBuffers.length; i += 1) {
-      const idx = pairIndices[i];
       const [vBuf, aBuf] = pairBuffers[i];
-      let vFrags = [];
-      let aFrags = [];
-
+      totalBytesWritten += await writeParts(writable, muxer.pushPair(pairIndices[i], vBuf, aBuf));
       if (vBuf) {
-        if (hasVideoInit) {
-          vFrags = [new Uint8Array(vBuf)];
-        } else if (videoCollector) {
-          const pushed = videoCollector.pushSegment(vBuf, idx > 0 && videoDiscontinuities.has(idx), idx === videoSegReqs.length - 1);
-          if (!videoInitBytes && pushed.initSegment) {
-            videoInitBytes = pushed.initSegment;
-          }
-          vFrags = pushed.fragments;
-        }
         completedCount += 1;
       }
-
       if (aBuf) {
-        if (audioIsWebmOpus && audioInitBytes) {
-          const opusFmp4 = transmuxWebmOpusToFmp4Parts([audioInitBytes, aBuf], {
-            baseMediaDecodeTime: audioDecodeTimeTicks,
-            startSequenceNumber: audioSeqNum
-          });
-          if (!convertedAudioInit) {
-            convertedAudioInit = opusFmp4.initSegment;
-          }
-          aFrags = opusFmp4.dataChunks;
-          audioDecodeTimeTicks = opusFmp4.nextMediaDecodeTime;
-          audioSeqNum = opusFmp4.nextSequenceNumber;
-        } else if (hasAudioInit) {
-          aFrags = [new Uint8Array(aBuf)];
-        } else if (looksLikeAdtsAudio(aBuf)) {
-          const adtsParts = transmuxAdtsSegmentsToFmp4Parts([aBuf], {
-            baseMediaDecodeTime: audioDecodeTimeTicks,
-            startSequenceNumber: audioSeqNum
-          });
-          if (!convertedAudioInit) {
-            convertedAudioInit = adtsParts.initSegment;
-          }
-          aFrags = adtsParts.dataChunks;
-          audioDecodeTimeTicks = adtsParts.nextMediaDecodeTime;
-          audioSeqNum = adtsParts.nextSequenceNumber;
-        } else if (audioCollector) {
-          const pushed = audioCollector.pushSegment(aBuf, idx > 0 && audioDiscontinuities.has(idx), idx === audioSegReqs.length - 1);
-          if (!audioInitBytes && pushed.initSegment) {
-            convertedAudioInit = pushed.initSegment;
-          }
-          aFrags = pushed.fragments;
-        }
         completedCount += 1;
-      }
-
-      if (!wroteHeader && videoInitBytes && (convertedAudioInit || (!audioIsWebmOpus && audioInitBytes))) {
-        const effAudioInit = convertedAudioInit || audioInitBytes;
-        const { initParts, audioTrackId } = mergeFmp4InitSegments(videoInitBytes, effAudioInit);
-        mergedTrackId = audioTrackId;
-        for (const part of initParts) {
-          await writable.write(part);
-          totalBytesWritten += part.byteLength;
-        }
-        wroteHeader = true;
-      }
-
-      pendingPairs.push({ vFrags, aFrags, ready: true });
-      if (wroteHeader) {
-        await flushHeaderAndPending();
-      } else if (pendingPairs.length > MAX_PENDING_DUAL_PAIRS) {
-        pendingPairs.length = 0;
-        throw new Error('HLS_EMPTY');
       }
       pairBuffers[i] = null;
       onProgress(completedCount, totalUnits, totalBytesWritten, true);
     }
   }
-  if (!wroteHeader || totalBytesWritten === 0) {
-    throw new Error('HLS_EMPTY');
-  }
+  totalBytesWritten += await writeParts(writable, muxer.finish());
   return totalBytesWritten;
 }
 
@@ -982,21 +848,8 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
   // Transmuxing only happens without an init entry, so request indices equal segment indices here.
   const discontinuitySet = collectDiscontinuityIndices(mediaPlaylist);
 
-  let transmuxer = null;
+  const transmuxer = shouldTransmuxTs ? createIncrementalTsTransmuxer(TransmuxerCtor) : null;
   let wroteInitSegment = false;
-  const queuedMp4Parts = [];
-  if (shouldTransmuxTs) {
-    transmuxer = new TransmuxerCtor({ keepOriginalTimestamps: false });
-    transmuxer.on('data', (segment) => {
-      if (!wroteInitSegment && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
-        wroteInitSegment = true;
-        queuedMp4Parts.push(new Uint8Array(segment.initSegment));
-      }
-      if (segment && segment.data && segment.data.byteLength > 0) {
-        queuedMp4Parts.push(new Uint8Array(segment.data));
-      }
-    });
-  }
 
   let totalBytesWritten = 0;
   let completedCount = 0;
@@ -1017,20 +870,16 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
       const chunk = buffers[i];
       if (transmuxer) {
         const segIdx = start + i;
-        if (segIdx > 0 && discontinuitySet.has(segIdx)) {
-          if (typeof transmuxer.endTimeline === 'function') {
-            transmuxer.endTimeline();
-          }
-          transmuxer.flush();
-        }
-        transmuxer.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+        transmuxer.push(chunk, { discontinuity: segIdx > 0 && discontinuitySet.has(segIdx) });
         if (segIdx === requests.length - 1 || i === buffers.length - 1) {
-          transmuxer.flush();
-        }
-        while (queuedMp4Parts.length > 0) {
-          const part = queuedMp4Parts.shift();
-          await writable.write(part);
-          totalBytesWritten += part.byteLength;
+          const flushed = transmuxer.flush();
+          const outParts = !wroteInitSegment && flushed.initSegment
+            ? [flushed.initSegment, ...flushed.fragments]
+            : flushed.fragments;
+          if (flushed.initSegment) {
+            wroteInitSegment = true;
+          }
+          totalBytesWritten += await writeParts(writable, outParts);
         }
       } else {
         await writable.write(chunk);
