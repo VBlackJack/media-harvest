@@ -4,7 +4,7 @@
 
 ## Vue d'ensemble
 
-Media Harvest est une extension Chrome et Firefox Manifest V3 écrite en modules ES natifs (zéro dépendance npm à l'exécution) avec une seule bibliothèque UMD intégrée localement (`src/vendor/mux-mp4.min.js`).
+Media Harvest est une extension Chrome Manifest V3 (avec une version Firefox expérimentale, voir le README) écrite en modules ES natifs (zéro dépendance npm à l'exécution) avec une seule bibliothèque UMD intégrée localement (`src/vendor/mux-mp4.min.js`).
 
 ## Composants d'exécution
 

@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Extension Chrome et Firefox Manifest V3 (`v1.7.0`) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
+Extension Chrome Manifest V3 (`v1.7.0`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
 
 ## Fonctionnalités
 
@@ -99,6 +99,14 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 2. Activer le **Mode développeur** en haut à droite.
 3. Cliquer sur **Charger l'extension non empaquetée** et sélectionner ce dossier.
 4. Ouvrir une page ou un post (par exemple sur X), lancer ou recharger la vidéo, puis cliquer sur l'icône Media Harvest ou le bouton du post.
+
+## Version Firefox (expérimentale)
+
+L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus récent) est publiée avec chaque version mais reste **expérimentale** : Firefox ne fournit ni les API `offscreen`, `tabCapture` et `sidePanel`, ni le sélecteur d'enregistrement File System Access, et le test de bout en bout de la CI ne tourne que sous Chromium.
+
+- **Indisponible dans le navigateur sous Firefox :** téléchargement des flux HLS/DASH et enregistrement en direct, captures MSE (MediaSource), vidéos à piste audio séparée, écriture directe sur disque (`>512` Mo), pistes de sous-titres HLS (VTT/SRT), conversion et redimensionnement d'images (PNG/JPG, symboles SVG), export audio (WAV et autres formats), exports GIF/WebP/APNG et stickers, exports Pack Stickers & GIF et ZIP par lot, **Capturer onglet** et panneau latéral. Le compagnon local optionnel prend toujours en charge les flux, l'audio MP3 et les exports GIF/stickers unitaires (hors packs) via `yt-dlp` et `ffmpeg`.
+- **Censé fonctionner :** détection et aperçu des médias, téléchargement direct des fichiers d'origine (y compris les fichiers de sous-titres autonomes), historique, réglages et compagnon local optionnel.
+- **Installation (temporaire) :** ouvrir `about:debugging#/runtime/this-firefox`, cliquer sur **Charger un module complémentaire temporaire...** et sélectionner l'archive Firefox. L'archive n'est pas signée par Mozilla : le module est retiré au redémarrage de Firefox.
 
 ## Tests, intégration continue et distribution
 
