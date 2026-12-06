@@ -31,7 +31,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { describeGif, describeWebm, describeWebp, hasEbmlHeader, WEBM_TRACK_TYPE_AUDIO, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
+import { describeGif, describeWebm, describeWebp, GIF_SIGNATURE, hasEbmlHeader, WEBM_TRACK_TYPE_AUDIO, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
 import { PATH_IMAGE_A } from './fixtures.mjs';
 import { runDownloadFlows } from './flows.mjs';
 import { readZipEntries } from './zip_reader.mjs';
@@ -112,6 +112,26 @@ const TRAY_ICON_SIZE_PX = 96;
 const PNG_IHDR_WIDTH_OFFSET = 16;
 const PNG_IHDR_HEIGHT_OFFSET = 20;
 const RIFF_SIZE_FIELD_OFFSET = 8;
+const MIN_BLOCKS_PER_TRACK = 1;
+const MERGED_FILENAME = 'e2e-merged';
+const GIF_EXPORT_FILENAME = 'e2e-video-gif';
+const MSE_EXPORT_FILENAME = 'e2e-mse';
+const STICKER_EXPORT_FILENAME = 'e2e-video-sticker';
+const EXT_WEBM = 'webm';
+const EXT_PNG = 'png';
+const MIME_PNG = 'image/png';
+const MEDIA_TYPE_VIDEO = 'video';
+const MEDIA_TYPE_IMAGE = 'image';
+const STICKER_ENTRY_TITLE = WASTICKERS_EXPECTED[2];
+const STICKER_ENTRY_AUTHOR = WASTICKERS_EXPECTED[3];
+
+// In-browser recorder page: tone, moving marker and its geometry.
+const TONE_FREQUENCY_HZ = 440;
+const MARKER_STEP_PX = 9;
+const MARKER_TOP_PX = 40;
+const MARKER_WIDTH_PX = 30;
+const MARKER_HEIGHT_PX = 30;
+const MARKER_COLOR = '#fff';
 
 /**
  * Pauses for a number of milliseconds.
@@ -136,6 +156,9 @@ function buildRecorderPage() {
 <script>
 const FPS = ${CANVAS_FPS};
 const BLOCK = ${NOISE_BLOCK_PX};
+const TONE_HZ = ${TONE_FREQUENCY_HZ};
+const MARKER_STEP = ${MARKER_STEP_PX};
+const MARKER_COLOR = '${MARKER_COLOR}';
 const VIDEO_BPS = ${VIDEO_BITS_PER_SECOND};
 const DURATION_MS = ${RECORD_DURATION_MS};
 const TIMESLICE_MS = ${RECORD_TIMESLICE_MS};
@@ -174,8 +197,8 @@ window.recordVideo = async () => {
         g.fillRect(x, y, BLOCK, BLOCK);
       }
     }
-    g.fillStyle = '#fff';
-    g.fillRect((frame * 9) % canvas.width, 40, 30, 30);
+    g.fillStyle = MARKER_COLOR;
+    g.fillRect((frame * MARKER_STEP) % canvas.width, ${MARKER_TOP_PX}, ${MARKER_WIDTH_PX}, ${MARKER_HEIGHT_PX});
     frame += 1;
   };
   return record(stream, type, '${RECORDED_VIDEO_NAME}', () => new Promise((resolve) => {
@@ -190,7 +213,7 @@ window.recordAudio = async () => {
   const audio = new AudioContext();
   await audio.resume();
   const osc = audio.createOscillator();
-  osc.frequency.value = 440;
+  osc.frequency.value = TONE_HZ;
   const dest = audio.createMediaStreamDestination();
   osc.connect(dest);
   osc.start();
@@ -591,9 +614,9 @@ async function caseMseCapture(env) {
         mediaType: item.type,
         tabId,
         referer: pageUrl,
-        filename: 'e2e-mse'
+        filename: MSE_EXPORT_FILENAME
       }
-    }, 'webm');
+    }, EXT_WEBM);
     assert.ok(hasEbmlHeader(bytes), 'MSE output has no EBML header');
     const info = describeWebm(bytes);
     assert.deepEqual(info.trackTypes, [WEBM_TRACK_TYPE_VIDEO], 'MSE output track layout');
@@ -615,9 +638,9 @@ async function caseProgressiveMerge(env) {
     payload: {
       url: `${env.baseUrl}${RECORDED_PATH_PREFIX}${RECORDED_VIDEO_NAME}`,
       audioUrl: `${env.baseUrl}${RECORDED_PATH_PREFIX}${RECORDED_AUDIO_NAME}`,
-      filename: 'e2e-merged',
-      ext: 'webm',
-      mediaType: 'video'
+      filename: MERGED_FILENAME,
+      ext: EXT_WEBM,
+      mediaType: MEDIA_TYPE_VIDEO
     }
   });
   assert.ok(hasEbmlHeader(bytes), `merged output "${name}" has no EBML header`);
@@ -627,7 +650,11 @@ async function caseProgressiveMerge(env) {
     [WEBM_TRACK_TYPE_VIDEO, WEBM_TRACK_TYPE_AUDIO],
     `merged output "${name}" (${bytes.length} B) must carry one video and one audio track, found track types ${JSON.stringify(info.trackTypes)}`
   );
-  assert.equal(path.extname(name).slice(1).toLowerCase(), 'webm', `merged WebM written as "${name}"`);
+  for (const trackType of [WEBM_TRACK_TYPE_VIDEO, WEBM_TRACK_TYPE_AUDIO]) {
+    const track = info.tracks.find((entry) => entry.type === trackType);
+    assert.ok(track && track.blockCount >= MIN_BLOCKS_PER_TRACK, `merged output "${name}" has no media block for track type ${trackType}: ${JSON.stringify(info.tracks)}`);
+  }
+  assert.equal(path.extname(name).slice(1).toLowerCase(), EXT_WEBM, `merged WebM written as "${name}"`);
   return `merged ${name} ${bytes.length} B with video + audio tracks, ${info.clusterCount} cluster(s)`;
 }
 
@@ -645,14 +672,14 @@ async function caseGifExport(env) {
       useCompanion: false,
       autoCompanion: false,
       mimeType: MIME_WEBM_VIDEO,
-      filename: 'e2e-video-gif'
+      filename: GIF_EXPORT_FILENAME
     }
-  }, 'gif');
+  }, PRESET_GIF);
   const gif = describeGif(bytes);
-  assert.equal(gif.signature, 'GIF89a');
+  assert.equal(gif.signature, GIF_SIGNATURE);
   assert.ok(gif.terminated, 'GIF has no trailer block');
   assert.ok(gif.frameCount >= GIF_MIN_FRAMES, `GIF has ${gif.frameCount} frame(s), expected an animation`);
-  return `GIF89a ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`;
+  return `${GIF_SIGNATURE} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`;
 }
 
 /**
@@ -684,7 +711,7 @@ async function caseWhatsappSticker(env) {
       useCompanion: false,
       autoCompanion: false,
       mimeType: MIME_WEBM_VIDEO,
-      filename: 'e2e-video-sticker'
+      filename: STICKER_EXPORT_FILENAME
     }
   }, 'webp');
   const { frames } = assertAnimatedWebp(bytes, 'WhatsApp sticker');
@@ -713,8 +740,8 @@ async function caseStickerPacks(env) {
   const videoUrl = `${env.baseUrl}${RECORDED_PATH_PREFIX}${RECORDED_VIDEO_NAME}`;
   await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
   for (const item of [
-    { url: imageUrl, filename: STICKER_ENTRY_PNG, ext: 'png', mimeType: 'image/png', type: 'image' },
-    { url: videoUrl, filename: STICKER_ENTRY_VIDEO, ext: 'webm', mimeType: MIME_WEBM_VIDEO, type: 'video' }
+    { url: imageUrl, filename: STICKER_ENTRY_PNG, ext: EXT_PNG, mimeType: MIME_PNG, type: MEDIA_TYPE_IMAGE },
+    { url: videoUrl, filename: STICKER_ENTRY_VIDEO, ext: EXT_WEBM, mimeType: MIME_WEBM_VIDEO, type: MEDIA_TYPE_VIDEO }
   ]) {
     const added = await sendWithTimeout(env, { type: MSG_ADD_TO_STICKER_PACK, item });
     assert.ok(added && added.ok === true && added.added === true, `ADD_TO_STICKER_PACK answered ${JSON.stringify(added)}`);
@@ -753,10 +780,10 @@ async function caseStickerPacks(env) {
   }
   assert.ok(waNames.includes(WASTICKERS_TRAY_ICON), `.wastickers has no ${WASTICKERS_TRAY_ICON}: ${JSON.stringify(waNames)}`);
   assertTrayIcon(waEntries.find((entry) => entry.name === WASTICKERS_TRAY_ICON).data, '.wastickers tray icon');
-  const title = Buffer.from(waEntries.find((entry) => entry.name === 'title.txt').data).toString('utf8');
-  const author = Buffer.from(waEntries.find((entry) => entry.name === 'author.txt').data).toString('utf8');
-  assert.equal(title, PACK_NAME_WASTICKERS, 'title.txt');
-  assert.equal(author, PACK_AUTHOR, 'author.txt');
+  const title = Buffer.from(waEntries.find((entry) => entry.name === STICKER_ENTRY_TITLE).data).toString('utf8');
+  const author = Buffer.from(waEntries.find((entry) => entry.name === STICKER_ENTRY_AUTHOR).data).toString('utf8');
+  assert.equal(title, PACK_NAME_WASTICKERS, STICKER_ENTRY_TITLE);
+  assert.equal(author, PACK_AUTHOR, STICKER_ENTRY_AUTHOR);
   await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
   return `zip entries ${JSON.stringify(zipNames)}; .wastickers entries ${JSON.stringify(waNames)}`;
 }

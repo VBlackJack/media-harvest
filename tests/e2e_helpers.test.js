@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { boxPayload, parseTopLevelBoxes } from '../scripts/e2e/mp4_boxes.mjs';
+import { describeWebm } from '../scripts/e2e/containers.mjs';
 import {
   LIVE_END_AFTER_GETS,
   SEGMENT_PAYLOAD_BYTES,
@@ -408,5 +409,31 @@ describe('flows helpers', () => {
     assert.equal(findBuild({ builds: 'nope' }, 'a'), undefined);
     assert.equal(findBuild(null, 'a'), undefined);
     assert.equal(findBuild(undefined, 'a'), undefined);
+  });
+});
+
+describe('describeWebm per-track block counting', () => {
+  const UNKNOWN_SIZE = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+  const element = (id, payload) => [...id, 0x80 | payload.length, ...payload];
+  const trackEntry = (number, type) => element([0xae], [...element([0xd7], [number]), ...element([0x83], [type])]);
+  const simpleBlock = (track) => element([0xa3], [0x80 | track, 0x00, 0x00, 0x80, 0xaa]);
+  const buildWebm = (clusterBody) => Uint8Array.from([
+    ...element([0x1a, 0x45, 0xdf, 0xa3], []),
+    0x18, 0x53, 0x80, 0x67, ...UNKNOWN_SIZE,
+    ...element([0x16, 0x54, 0xae, 0x6b], [...trackEntry(1, 1), ...trackEntry(2, 2)]),
+    0x1f, 0x43, 0xb6, 0x75, ...UNKNOWN_SIZE,
+    ...clusterBody
+  ]);
+
+  it('counts blocks per track inside an unknown-size cluster', () => {
+    const info = describeWebm(buildWebm([...simpleBlock(1), ...simpleBlock(1), ...simpleBlock(2)]));
+    assert.deepEqual(info.trackTypes, [1, 2]);
+    assert.equal(info.clusterCount, 1);
+    assert.deepEqual(info.tracks.map((track) => track.blockCount), [2, 1]);
+  });
+
+  it('reports zero blocks for a track that declares an entry but writes no block', () => {
+    const info = describeWebm(buildWebm(simpleBlock(1)));
+    assert.deepEqual(info.tracks.map((track) => track.blockCount), [1, 0]);
   });
 });

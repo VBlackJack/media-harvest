@@ -35,7 +35,7 @@
  *
  * Strict mode (--strict flag or CI_E2E_STRICT=1): the run fails (non-zero exit)
  * when no Firefox binary is found. Outside strict mode that case is reported as
- * SKIPPED and exits 0. Any failed smoke case always fails the run.
+ * SKIPPED and exits 0. Any failed case always fails the run.
  *
  * Set E2E_FIREFOX_SKIP_SMOKE=1 to skip the six smoke cases (the slow subtitle case lasts
  * about a minute) while iterating on the extended cases.
@@ -696,8 +696,12 @@ async function runE2E() {
      */
     const evaluateInExtension = async (expression, awaitPromise) => {
       const wrapped = awaitPromise
-        ? `(async () => { const v = await (${expression}); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`
-        : `(() => { const v = (${expression}); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`;
+        ? `(async () => { const v = await (
+${expression}
+); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`
+        : `(() => { const v = (
+${expression}
+); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`;
       const res = await bidi.send('script.evaluate', {
         expression: wrapped,
         target: { context: extContext },

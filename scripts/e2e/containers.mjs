@@ -25,18 +25,23 @@ const EBML_SEGMENT_ID = 0x18538067;
 const EBML_TRACKS_ID = 0x1654ae6b;
 const EBML_TRACK_ENTRY_ID = 0xae;
 const EBML_TRACK_TYPE_ID = 0x83;
+const EBML_TRACK_NUMBER_ID = 0xd7;
+const EBML_SIMPLE_BLOCK_ID = 0xa3;
+const EBML_BLOCK_GROUP_ID = 0xa0;
+const EBML_BLOCK_ID = 0xa1;
 const EBML_CLUSTER_ID = 0x1f43b675;
 const EBML_MAX_VINT_BYTES = 8;
 const EBML_FIRST_BYTE_MASK = 0x80;
 const EBML_UNKNOWN_SIZE_FLAG = -1;
-const EBML_MAGIC_BYTES = 4;
+const EBML_MAX_ID_LENGTH = 4;
 
 /** Matroska TrackType value of a video track. */
 export const WEBM_TRACK_TYPE_VIDEO = 1;
 /** Matroska TrackType value of an audio track. */
 export const WEBM_TRACK_TYPE_AUDIO = 2;
 
-const GIF_SIGNATURE = 'GIF89a';
+/** Signature of the GIF89a files written by the extension encoder. */
+export const GIF_SIGNATURE = 'GIF89a';
 const GIF_HEADER_BYTES = 6;
 const GIF_LSD_BYTES = 7;
 const GIF_LSD_FLAGS_OFFSET = 4;
@@ -68,11 +73,11 @@ function readEbmlId(bytes, offset) {
   const first = bytes[offset];
   let length = 1;
   let mask = EBML_FIRST_BYTE_MASK;
-  while (length <= EBML_MAGIC_BYTES && !(first & mask)) {
+  while (length <= EBML_MAX_ID_LENGTH && !(first & mask)) {
     length += 1;
     mask >>= 1;
   }
-  if (length > EBML_MAGIC_BYTES || offset + length > bytes.length) {
+  if (length > EBML_MAX_ID_LENGTH || offset + length > bytes.length) {
     return null;
   }
   let id = 0;
@@ -122,18 +127,29 @@ export function hasEbmlHeader(bytes) {
 }
 
 /**
- * Walks a WebM file and reports its tracks and clusters. Segment and Tracks are descended
- * into, an unknown-size Segment or Cluster is read as if its children were siblings.
+ * Walks a WebM file and reports its tracks, clusters and the blocks of each track. Segment,
+ * Tracks, Cluster and BlockGroup are descended into. An unknown-size Segment or Cluster (as
+ * written by MediaRecorder) is read as if its children were siblings.
  * @param {Uint8Array} bytes
- * @returns {{ trackTypes: Array<number>, clusterCount: number }}
+ * @returns {{ trackTypes: Array<number>, clusterCount: number, tracks: Array<{ number: number, type: number, blockCount: number }> }}
+ *   `tracks` follows the TrackEntry order; `blockCount` counts the SimpleBlock and Block
+ *   elements whose track number matches the entry.
  * @throws {Error} When the buffer is not an EBML file.
  */
 export function describeWebm(bytes) {
   if (!hasEbmlHeader(bytes)) {
     throw new Error('missing EBML header');
   }
-  const trackTypes = [];
+  const entries = [];
+  const blockCounts = new Map();
   let clusterCount = 0;
+
+  const countBlock = (start, end) => {
+    const trackNumber = readEbmlSize(bytes, start);
+    if (trackNumber && start + trackNumber.length <= end) {
+      blockCounts.set(trackNumber.size, (blockCounts.get(trackNumber.size) || 0) + 1);
+    }
+  };
 
   const walk = (start, end) => {
     let offset = start;
@@ -149,15 +165,23 @@ export function describeWebm(bytes) {
       const dataStart = offset + idInfo.length + sizeInfo.length;
       const known = sizeInfo.size !== EBML_UNKNOWN_SIZE_FLAG;
       const dataEnd = known ? Math.min(end, dataStart + sizeInfo.size) : end;
-      if (idInfo.id === EBML_SEGMENT_ID || idInfo.id === EBML_TRACKS_ID) {
+      if (idInfo.id === EBML_CLUSTER_ID) {
+        clusterCount += 1;
+        if (known) {
+          walk(dataStart, dataEnd);
+          offset = dataEnd;
+        } else {
+          offset = dataStart;
+        }
+      } else if (idInfo.id === EBML_SEGMENT_ID || idInfo.id === EBML_TRACKS_ID || idInfo.id === EBML_BLOCK_GROUP_ID) {
         walk(dataStart, dataEnd);
         offset = dataEnd;
       } else if (idInfo.id === EBML_TRACK_ENTRY_ID) {
-        trackTypes.push(readTrackType(bytes, dataStart, dataEnd));
+        entries.push(readTrackEntry(bytes, dataStart, dataEnd));
         offset = dataEnd;
-      } else if (idInfo.id === EBML_CLUSTER_ID) {
-        clusterCount += 1;
-        offset = known ? dataEnd : dataStart;
+      } else if (idInfo.id === EBML_SIMPLE_BLOCK_ID || idInfo.id === EBML_BLOCK_ID) {
+        countBlock(dataStart, dataEnd);
+        offset = dataEnd;
       } else if (!known) {
         return;
       } else {
@@ -166,35 +190,50 @@ export function describeWebm(bytes) {
     }
   };
   walk(0, bytes.length);
-  return { trackTypes, clusterCount };
+  const tracks = entries.map((entry) => ({ ...entry, blockCount: blockCounts.get(entry.number) || 0 }));
+  return { trackTypes: tracks.map((track) => track.type), clusterCount, tracks };
 }
 
 /**
- * Reads the TrackType child of a TrackEntry.
+ * Reads an unsigned big-endian integer element payload.
+ * @param {Uint8Array} bytes
+ * @param {number} start
+ * @param {number} size
+ * @returns {number}
+ */
+function readUint(bytes, start, size) {
+  let value = 0;
+  for (let i = 0; i < size; i += 1) {
+    value = value * 256 + bytes[start + i];
+  }
+  return value;
+}
+
+/**
+ * Reads the TrackNumber and TrackType children of a TrackEntry.
  * @param {Uint8Array} bytes
  * @param {number} start
  * @param {number} end
- * @returns {number} The track type, or 0 when the entry carries none.
+ * @returns {{ number: number, type: number }} Each field is 0 when the entry carries none.
  */
-function readTrackType(bytes, start, end) {
+function readTrackEntry(bytes, start, end) {
+  const entry = { number: 0, type: 0 };
   let offset = start;
   while (offset < end) {
     const idInfo = readEbmlId(bytes, offset);
     const sizeInfo = idInfo ? readEbmlSize(bytes, offset + idInfo.length) : null;
     if (!idInfo || !sizeInfo || sizeInfo.size === EBML_UNKNOWN_SIZE_FLAG) {
-      return 0;
+      return entry;
     }
     const dataStart = offset + idInfo.length + sizeInfo.length;
     if (idInfo.id === EBML_TRACK_TYPE_ID) {
-      let value = 0;
-      for (let i = 0; i < sizeInfo.size; i += 1) {
-        value = value * 256 + bytes[dataStart + i];
-      }
-      return value;
+      entry.type = readUint(bytes, dataStart, sizeInfo.size);
+    } else if (idInfo.id === EBML_TRACK_NUMBER_ID) {
+      entry.number = readUint(bytes, dataStart, sizeInfo.size);
     }
     offset = dataStart + sizeInfo.size;
   }
-  return 0;
+  return entry;
 }
 
 /**
