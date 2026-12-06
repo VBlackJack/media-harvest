@@ -409,3 +409,38 @@ test('dom_scanner captures non-tainted canvas, CSS mask-image, and external <use
     mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
   }
 });
+
+test('dom_scanner honours the injected maxShadowScanRoots and maxCssBgElements limits', () => {
+  const shadowImg = withAttrs(
+    { src: 'https://cdn.example.com/limited-shadow.png', alt: 'Shadow' },
+    { naturalWidth: 320, naturalHeight: 240 }
+  );
+  const shadowHost = {
+    shadowRoot: {
+      querySelectorAll: (sel) => (sel === 'img' ? [shadowImg] : [])
+    }
+  };
+  const bgElement = {
+    getBoundingClientRect: () => ({ width: 400, height: 300 }),
+    __bg: 'url("https://cdn.example.com/limited-bg.webp")'
+  };
+  const prevGetComputedStyle = globalThis.window.getComputedStyle;
+  globalThis.window.getComputedStyle = (el) => ({ backgroundImage: el.__bg || 'none' });
+  mockElementsBySelector['*'] = [shadowHost];
+  mockElementsBySelector['div, section, article, figure, span, a'] = [bgElement];
+
+  try {
+    const limited = globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, maxShadowScanRoots: 1, maxCssBgElements: 0 });
+    const limitedUrls = limited.items.map((item) => item.url);
+    assert.equal(limitedUrls.includes('https://cdn.example.com/limited-shadow.png'), false);
+    assert.equal(limitedUrls.includes('https://cdn.example.com/limited-bg.webp'), false);
+
+    const open = globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, maxShadowScanRoots: 5, maxCssBgElements: 5 });
+    const openUrls = open.items.map((item) => item.url);
+    assert.ok(openUrls.includes('https://cdn.example.com/limited-shadow.png'));
+    assert.ok(openUrls.includes('https://cdn.example.com/limited-bg.webp'));
+  } finally {
+    globalThis.window.getComputedStyle = prevGetComputedStyle;
+    mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
+  }
+});

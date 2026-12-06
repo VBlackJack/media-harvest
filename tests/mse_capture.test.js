@@ -19,10 +19,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOOK_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_hook.js'), 'utf8');
 const BRIDGE_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_bridge.js'), 'utf8');
+const HOOK_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_hook.js')).href;
+const BRIDGE_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_bridge.js')).href;
 
 function createFakeMessageChannel() {
   class FakeMessagePort {
@@ -169,11 +172,11 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first' 
   fakeWindow.window = fakeWindow;
 
   if (loadOrder === 'hook-first') {
-    vm.runInNewContext(HOOK_CODE, sandbox, { filename: 'mse_hook.js' });
-    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: 'mse_bridge.js' });
+    vm.runInNewContext(HOOK_CODE, sandbox, { filename: HOOK_FILENAME });
+    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: BRIDGE_FILENAME });
   } else {
-    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: 'mse_bridge.js' });
-    vm.runInNewContext(HOOK_CODE, sandbox, { filename: 'mse_hook.js' });
+    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: BRIDGE_FILENAME });
+    vm.runInNewContext(HOOK_CODE, sandbox, { filename: HOOK_FILENAME });
   }
 
   const dispatchExport = (msg) => new Promise((resolve) => {

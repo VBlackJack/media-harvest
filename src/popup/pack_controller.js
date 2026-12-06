@@ -14,7 +14,13 @@
  * limitations under the License.
  */
 
-import { ANIMATED_EXPORT_PRESETS, ANIMATED_FIT_MODES, MEDIA_TYPES, MESSAGE_TYPES } from '../config/constants.js';
+import {
+  ANIMATED_EXPORT_PRESETS,
+  ANIMATED_FIT_MODES,
+  LIMITS,
+  MEDIA_TYPES,
+  MESSAGE_TYPES
+} from '../config/constants.js';
 import { localizeError } from './popup_helpers.js';
 
 function formatPackItemLabel(item) {
@@ -64,6 +70,12 @@ export function createPackController({
     if (els.packCountBadge) {
       els.packCountBadge.textContent = String(packItems.length);
       els.packCountBadge.classList.toggle('hidden', packItems.length === 0);
+    }
+    if (els.packToggleBtn) {
+      // The visible badge is inside the button, so the accessible name must carry the count.
+      els.packToggleBtn.setAttribute('aria-label', packItems.length > 0
+        ? translateFn('popup_header_pack_title_count', [String(packItems.length)])
+        : translateFn('popup_header_pack_title'));
     }
     if (els.packClearBtn) {
       els.packClearBtn.disabled = packItems.length === 0 || exporting;
@@ -248,8 +260,14 @@ export function createPackController({
   let pendingClearConfirm = false;
   let activeExportRequestId = '';
 
+  let clearConfirmTimer = null;
+
   function resetClearConfirm() {
     pendingClearConfirm = false;
+    if (clearConfirmTimer !== null) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
+    }
     if (els.packClearBtn) {
       els.packClearBtn.textContent = translateFn('popup_pack_clear');
       els.packClearBtn.classList.remove('btn-danger');
@@ -265,6 +283,11 @@ export function createPackController({
       if (els.packClearBtn) {
         els.packClearBtn.textContent = translateFn('popup_confirm_clear_action');
         els.packClearBtn.classList.add('btn-danger');
+      }
+      // An armed confirmation must not wait forever for a second click.
+      clearConfirmTimer = setTimeout(resetClearConfirm, LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+      if (clearConfirmTimer && typeof clearConfirmTimer.unref === 'function') {
+        clearConfirmTimer.unref();
       }
       setStatusBanner(translateFn('popup_status_confirm_clear'));
       return;
@@ -367,6 +390,7 @@ export function createPackController({
     addItem,
     removeItem,
     clearPack,
+    resetClearConfirm,
     exportPack,
     toggleDrawer,
     syncPresetOptionsVisibility,

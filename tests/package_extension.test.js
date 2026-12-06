@@ -60,11 +60,16 @@ test('packageExtension builds valid isolated Chromium and Firefox MV3 archives',
     assert.equal(buffer[2], 0x03);
     assert.equal(buffer[3], 0x04);
 
+    const chromeManifest = JSON.parse(readZipEntryUtf8(buffer, 'manifest.json'));
+    assert.equal(chromeManifest.minimum_chrome_version, '116');
+
     const ffResult = packageExtension({ target: 'firefox', outDir: tmpDir });
     assert.equal(ffResult.target, 'firefox');
     assert.ok(fs.existsSync(ffResult.zipFilePath));
     const ffManifest = JSON.parse(readZipEntryUtf8(fs.readFileSync(ffResult.zipFilePath), 'manifest.json'));
     assert.equal(ffManifest.browser_specific_settings.gecko.strict_min_version, '128.0');
+    assert.deepEqual(ffManifest.browser_specific_settings.gecko.data_collection_permissions, { required: ['none'] });
+    assert.equal(Object.hasOwn(ffManifest, 'minimum_chrome_version'), false);
     assert.equal(ffManifest.permissions.includes('sidePanel'), false);
     assert.equal(ffManifest.permissions.includes('offscreen'), false);
     assert.equal(ffManifest.permissions.includes('tabCapture'), false);

@@ -33,6 +33,7 @@ import {
   VIDEO_EXTENSIONS,
   X_INTEGRATION
 } from '../config/constants.js';
+import { isWindowsReservedName } from './settings.js';
 
 const EXTENSION_TYPE_TABLE = [
   { extensions: STREAM_EXTENSIONS, type: MEDIA_TYPES.STREAM, isStream: true },
@@ -252,6 +253,9 @@ export function classifyMedia(rawUrl, mimeHeader = '') {
   return null;
 }
 
+// Separators, Windows-forbidden characters, '~' (Chrome rejects it), control characters, DEL and Unicode format characters such as ZWJ
+const UNSAFE_PATH_CHARS_PATTERN = /[<>:"/\\|?*~\x00-\x1f\x7f\p{Cf}]/gu;
+
 /**
  * Sanitizes a single path segment for safe cross-platform Chrome download paths.
  * @param {string} rawSegment
@@ -259,12 +263,14 @@ export function classifyMedia(rawUrl, mimeHeader = '') {
  * @returns {string}
  */
 function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH) {
-  return String(rawSegment || '')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+  const cleaned = String(rawSegment || '')
+    .replace(UNSAFE_PATH_CHARS_PATTERN, '_')
+    .replace(/^[.\s]+/, '')
     .replace(/[\s_]+/g, '_')
     .replace(/\.+$/g, '')
     .slice(0, maxLength)
     .replace(/^_+|_+$/g, '');
+  return isWindowsReservedName(cleaned) ? `_${cleaned}`.slice(0, maxLength) : cleaned;
 }
 
 /**

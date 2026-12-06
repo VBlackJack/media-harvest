@@ -18,6 +18,7 @@ import {
   DEFAULT_FILENAMES,
   LIMITS,
   QUALITY_PREFERENCES,
+  RETRYABLE_HTTP_STATUSES,
   STORAGE_KEYS
 } from '../config/constants.js';
 import { describeErrorReason, formatBytes } from '../popup/popup_helpers.js';
@@ -44,24 +45,25 @@ import {
 } from '../shared/webm_muxer.js';
 import { resolveStreamPlan } from '../shared/stream_planner.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
+import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 import { clampInteger } from '../shared/settings.js';
 
-const RETRYABLE_HTTP_STATUS = new Set([408, 429]);
-const MAX_PENDING_DUAL_PAIRS = 8;
+const RETRYABLE_HTTP_STATUS = new Set(RETRYABLE_HTTP_STATUSES);
+const MAX_PENDING_DUAL_PAIRS = LIMITS.STREAM_SAVER_MAX_PENDING_DUAL_PAIRS;
 const ERROR_CODE_PATTERN = /^[A-Z0-9_ ]+$/;
 
 async function waitRetryBackoff(attempt, signal) {
-  const baseMs = LIMITS.SEGMENT_RETRY_DELAY_MS || 250;
+  const baseMs = LIMITS.SEGMENT_RETRY_DELAY_MS;
   const delayMs = baseMs * (2 ** attempt);
   await new Promise((resolve, reject) => {
     if (signal && signal.aborted) {
-      reject(new Error('DOWNLOAD_CANCELLED'));
+      reject(new Error(CANCEL_REASON));
       return;
     }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new Error('DOWNLOAD_CANCELLED'));
+      reject(new Error(CANCEL_REASON));
     };
     const timer = setTimeout(() => {
       if (signal && typeof signal.removeEventListener === 'function') {
@@ -136,7 +138,7 @@ async function fetchWithRetry(fetchFn, url, options = {}, consume = null) {
   let lastError = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (options.signal && options.signal.aborted) {
-      throw new Error('DOWNLOAD_CANCELLED');
+      throw new Error(CANCEL_REASON);
     }
     if (attempt > 0) {
       await waitRetryBackoff(attempt - 1, options.signal);
@@ -192,15 +194,15 @@ async function fetchWithRetry(fetchFn, url, options = {}, consume = null) {
       lastError = new Error(`HTTP_${response.status}`);
     } catch (err) {
       if (options.signal && options.signal.aborted) {
-        throw new Error('DOWNLOAD_CANCELLED');
+        throw new Error(CANCEL_REASON);
       }
       if (err && err.fatal) {
         throw (timedOut && err.name === 'AbortError') ? new Error('FETCH_TIMEOUT') : err;
       }
       if (timedOut) {
         lastError = new Error('FETCH_TIMEOUT');
-      } else if (err && (err.name === 'AbortError' || err.message === 'DOWNLOAD_CANCELLED')) {
-        throw new Error('DOWNLOAD_CANCELLED');
+      } else if (err && (err.name === 'AbortError' || err.message === CANCEL_REASON)) {
+        throw new Error(CANCEL_REASON);
       } else if (err && typeof err.message === 'string' && /^HTTP_4\d\d$/.test(err.message)) {
         throw err;
       } else {
@@ -393,7 +395,7 @@ export async function streamProgressiveResponseToWritable(targetUrl, writable, o
         try {
           while (true) {
             if (signal && signal.aborted) {
-              throw new Error('DOWNLOAD_CANCELLED');
+              throw new Error(CANCEL_REASON);
             }
             const { value, done } = await abortable(reader.read(), ctl.signal);
             touch();
@@ -512,7 +514,7 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
 
   for (let start = 0; start < pairCount; start += stepWindow) {
     if (signal && signal.aborted) {
-      throw new Error('DOWNLOAD_CANCELLED');
+      throw new Error(CANCEL_REASON);
     }
     const end = Math.min(start + stepWindow, pairCount);
     const pairIndices = [];
@@ -534,7 +536,7 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
 
     for (let i = 0; i < pairBuffers.length; i += 1) {
       if (signal && signal.aborted) {
-        throw new Error('DOWNLOAD_CANCELLED');
+        throw new Error(CANCEL_REASON);
       }
       const [vBuf, aBuf] = pairBuffers[i];
       if (vBuf) {
@@ -641,7 +643,7 @@ async function streamDualWebmToWritable(mediaPlaylist, audioPlaylist, writable, 
   const stepWindow = Math.max(1, Math.floor(concurrency / 2));
   for (let start = 0; start < pairCount; start += stepWindow) {
     if (signal && signal.aborted) {
-      throw new Error('DOWNLOAD_CANCELLED');
+      throw new Error(CANCEL_REASON);
     }
     const end = Math.min(start + stepWindow, pairCount);
     const pairIndices = Array.from({ length: end - start }, (_, k) => start + k);
@@ -733,7 +735,7 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
   const stepWindow = Math.max(1, Math.floor(concurrency / 2));
   for (let start = 0; start < pairCount; start += stepWindow) {
     if (signal && signal.aborted) {
-      throw new Error('DOWNLOAD_CANCELLED');
+      throw new Error(CANCEL_REASON);
     }
     const end = Math.min(start + stepWindow, pairCount);
     const pairIndices = Array.from({ length: end - start }, (_, k) => start + k);
@@ -1002,7 +1004,7 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
   // Fetch in ordered windows of `concurrency` size so memory stays bounded to one window.
   for (let start = 0; start < requests.length; start += concurrency) {
     if (signal && signal.aborted) {
-      throw new Error('DOWNLOAD_CANCELLED');
+      throw new Error(CANCEL_REASON);
     }
     const batch = requests.slice(start, start + concurrency);
     const buffers = await Promise.all(
@@ -1010,7 +1012,7 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
     );
     for (let i = 0; i < buffers.length; i += 1) {
       if (signal && signal.aborted) {
-        throw new Error('DOWNLOAD_CANCELLED');
+        throw new Error(CANCEL_REASON);
       }
       const chunk = buffers[i];
       if (transmuxer) {
@@ -1190,7 +1192,7 @@ export function createStreamSaverController(deps = {}) {
       if (writable && typeof writable.abort === 'function') {
         await writable.abort().catch(() => {});
       }
-      if (err && (err.name === 'AbortError' || err.message === 'DOWNLOAD_CANCELLED')) {
+      if (err && (err.name === 'AbortError' || err.message === CANCEL_REASON)) {
         setStatus(translateFn('saver_status_cancelled'));
       } else {
         setStatus(translateFn('saver_error_failed', [describeErrorReason(toErrorCode(err), translateFn)]), 'error');

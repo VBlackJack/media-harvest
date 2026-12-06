@@ -31,7 +31,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
-HOST_VERSION = '1.2.0'
+HOST_VERSION = '1.3.0'
 HOST_NAME = 'com.mediaharvest.companion'
 MAX_MESSAGE_BYTES = 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 600
@@ -41,6 +41,15 @@ STREAM_POLL_INTERVAL_SECONDS = 0.25
 MAX_OUTPUT_STEM_LENGTH = 96
 DEFAULT_TITLE_MAX_BYTES = 100
 DOWNLOAD_SUBFOLDER = 'MediaHarvest'
+DEFAULT_DOWNLOADS_DIRNAME = 'Downloads'
+XDG_USER_DIRS_RELATIVE_PATH = Path('user-dirs.dirs')
+XDG_DEFAULT_CONFIG_DIRNAME = '.config'
+XDG_DOWNLOAD_DIR_RE = re.compile(r'^\s*XDG_DOWNLOAD_DIR\s*=\s*"(.*)"\s*$')
+XDG_HOME_TOKENS = ('${HOME}', '$HOME')
+PLATFORM_WINDOWS = 'win32'
+PLATFORM_LINUX_PREFIX = 'linux'
+# FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+WINDOWS_DOWNLOADS_FOLDER_ID = (0x374DE290, 0x123F, 0x4565, (0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
 ALLOWED_COOKIE_BROWSERS = frozenset({'chrome', 'edge', 'firefox'})
 ALLOWED_AUDIO_FORMATS = frozenset({'mp3', 'm4a', 'opus', 'wav'})
 ALLOWED_ANIMATED_PRESETS = frozenset({'gif', 'whatsapp_sticker', 'signal_sticker'})
@@ -102,9 +111,73 @@ def sanitize_output_stem(raw_name):
     return cleaned[:MAX_OUTPUT_STEM_LENGTH]
 
 
+def _windows_downloads_dir():
+    """Returns the Windows Downloads known folder (honours relocated folders), or None on failure."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Guid(ctypes.Structure):
+            _fields_ = [
+                ('Data1', ctypes.c_ulong),
+                ('Data2', ctypes.c_ushort),
+                ('Data3', ctypes.c_ushort),
+                ('Data4', ctypes.c_ubyte * 8),
+            ]
+
+        data1, data2, data3, data4 = WINDOWS_DOWNLOADS_FOLDER_ID
+        folder_id = Guid(data1, data2, data3, (ctypes.c_ubyte * 8)(*data4))
+        path_ptr = ctypes.c_wchar_p()
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(Guid), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)
+        ]
+        result = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(path_ptr))
+        try:
+            if result == 0 and path_ptr.value:
+                return Path(path_ptr.value)
+        finally:
+            ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+    except Exception:
+        return None
+    return None
+
+
+def _xdg_downloads_dir(env, home):
+    """Reads XDG_DOWNLOAD_DIR from user-dirs.dirs; returns None when absent or unsafe."""
+    config_home = env.get('XDG_CONFIG_HOME') or str(Path(home) / XDG_DEFAULT_CONFIG_DIRNAME)
+    try:
+        lines = (Path(config_home) / XDG_USER_DIRS_RELATIVE_PATH).read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        match = XDG_DOWNLOAD_DIR_RE.match(line)
+        if not match:
+            continue
+        value = match.group(1)
+        for token in XDG_HOME_TOKENS:
+            value = value.replace(token, str(home))
+        candidate = Path(value)
+        if not candidate.is_absolute() or candidate == Path(home) or not candidate.is_dir():
+            return None
+        return candidate
+    return None
+
+
+def resolve_downloads_root(platform=sys.platform, env=os.environ, home=None):
+    """Resolves the user's Downloads folder, honouring relocated Windows and XDG locations."""
+    home_dir = Path(home) if home else Path.home()
+    resolved = None
+    if platform == PLATFORM_WINDOWS:
+        resolved = _windows_downloads_dir()
+    elif platform.startswith(PLATFORM_LINUX_PREFIX):
+        resolved = _xdg_downloads_dir(env, home_dir)
+    return resolved or (home_dir / DEFAULT_DOWNLOADS_DIRNAME)
+
+
 def resolve_output_dir(base_dir=None):
-    """Ensures the destination directory exists inside Downloads/MediaHarvest."""
-    root = Path(base_dir) if base_dir else (Path.home() / 'Downloads' / DOWNLOAD_SUBFOLDER)
+    """Ensures the destination directory exists inside <Downloads>/MediaHarvest."""
+    root = Path(base_dir) if base_dir else (resolve_downloads_root() / DOWNLOAD_SUBFOLDER)
     root.mkdir(parents=True, exist_ok=True)
     return root
 

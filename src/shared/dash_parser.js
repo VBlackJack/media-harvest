@@ -14,9 +14,13 @@
  * limitations under the License.
  */
 
-import { DEFAULT_FILENAMES } from '../config/constants.js';
+import { DEFAULT_FILENAMES, LIMITS } from '../config/constants.js';
 
 const MAX_TIMELINE_SEGMENTS = 10000;
+// Absorbs float noise so an exact multiple (6.0 / 2) is not bumped up by Math.ceil.
+const SEGMENT_COUNT_EPSILON = 1e-9;
+const DECIMAL_RADIX = 10;
+const LEADING_INTEGER_PATTERN = /^\s*([+-]?\d+)/;
 
 /**
  * Decodes standard XML entities in attribute values and text nodes.
@@ -48,11 +52,11 @@ export function decodeXmlEntities(raw) {
 }
 
 /**
- * Parses an ISO-8601 duration (e.g. PT1M30.5S) into seconds.
+ * Parses an ISO-8601 duration (e.g. PT1M30.5S) into exact (fractional) seconds.
  * @param {string} iso
  * @returns {number}
  */
-export function parseIsoDurationSec(iso) {
+export function parseIsoDurationSecExact(iso) {
   if (typeof iso !== 'string' || !iso) {
     return 0;
   }
@@ -69,15 +73,33 @@ export function parseIsoDurationSec(iso) {
   const hours = Number.parseFloat(match[5] || '0');
   const minutes = Number.parseFloat(match[6] || '0');
   const seconds = Number.parseFloat(match[7] || '0');
-  return Math.round(
-    (years * 365 * 86400) +
+  return (years * 365 * 86400) +
     (months * 30 * 86400) +
     (weeks * 7 * 86400) +
     (days * 86400) +
     (hours * 3600) +
     (minutes * 60) +
-    seconds
-  );
+    seconds;
+}
+
+/**
+ * Parses an ISO-8601 duration (e.g. PT1M30.5S) into whole seconds (rounded, for display).
+ * @param {string} iso
+ * @returns {number}
+ */
+export function parseIsoDurationSec(iso) {
+  return Math.round(parseIsoDurationSecExact(iso));
+}
+
+/**
+ * Parses the leading integer of a timeline attribute as a BigInt so values above
+ * Number.MAX_SAFE_INTEGER keep full precision.
+ * @param {string | undefined} raw
+ * @returns {bigint}
+ */
+function parseTimelineTicks(raw) {
+  const match = typeof raw === 'string' ? raw.match(LEADING_INTEGER_PATTERN) : null;
+  return match ? BigInt(match[1]) : 0n;
 }
 
 /**
@@ -223,7 +245,9 @@ export function expandDashTemplate(template, vars) {
         ? vars.bandwidth
         : (name === 'Number' ? vars.number : vars.time);
       const str = String(rawValue ?? 0);
-      const width = widthStr ? Number.parseInt(widthStr, 10) : 0;
+      const width = widthStr
+        ? Math.min(Number.parseInt(widthStr, DECIMAL_RADIX), LIMITS.DASH_TEMPLATE_MAX_PAD_WIDTH)
+        : 0;
       return width > 0 ? str.padStart(width, '0') : str;
     }
   );
@@ -270,18 +294,20 @@ function mergeSegmentConfigs(node, inheritedTemplate, inheritedList) {
 function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
   const { repId, bandwidth, startNumber, timescale } = ctx;
   const segments = [];
-  let currentTime = 0;
+  // The running time is a BigInt: live epoch timestamps exceed Number.MAX_SAFE_INTEGER.
+  let currentTime = 0n;
   let segNumber = startNumber;
 
   for (const sNode of findChildren(template.timeline, 'S')) {
     if (sNode.attrs.t !== undefined) {
-      currentTime = Number.parseInt(sNode.attrs.t, 10) || 0;
+      currentTime = parseTimelineTicks(sNode.attrs.t);
     }
-    const d = Number.parseInt(sNode.attrs.d, 10) || 0;
+    const dTicks = parseTimelineTicks(sNode.attrs.d);
+    const d = Number(dTicks);
     let r = sNode.attrs.r !== undefined ? Number.parseInt(sNode.attrs.r, 10) : 0;
     if (r < 0) {
       if (d > 0 && periodDurationSec > 0) {
-        const totalTicks = Math.ceil((periodDurationSec * timescale - currentTime) / d);
+        const totalTicks = Math.ceil(((periodDurationSec * timescale) - Number(currentTime)) / d);
         r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, totalTicks - 1));
       } else {
         r = 0;
@@ -293,13 +319,13 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
         repId,
         bandwidth,
         number: segNumber,
-        time: currentTime
+        time: String(currentTime)
       });
       const url = mediaPath ? resolveUrlSafe(mediaPath, repBaseUrl) : '';
       if (url) {
         segments.push({ url, duration: d / timescale, byteRange: null });
       }
-      currentTime += d;
+      currentTime += dTicks;
       segNumber += 1;
     }
     if (segments.length >= MAX_TIMELINE_SEGMENTS) {
@@ -326,7 +352,7 @@ function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
   }
 
   const segments = [];
-  const count = Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil(periodDurationSec / segDurationSec));
+  const count = Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil((periodDurationSec / segDurationSec) - SEGMENT_COUNT_EPSILON));
   for (let i = 0; i < count; i += 1) {
     const mediaPath = expandDashTemplate(attrs.media, {
       repId,
@@ -529,7 +555,8 @@ export function parseDashManifest(xmlText, baseUrl) {
   }
 
   const isDynamic = (mpd.attrs.type || 'static').toLowerCase() === 'dynamic';
-  const mpdDurationSec = parseIsoDurationSec(mpd.attrs.mediaPresentationDuration);
+  // Exact seconds drive segment counts; totalDurationSec stays rounded for display.
+  const mpdDurationSec = parseIsoDurationSecExact(mpd.attrs.mediaPresentationDuration);
   const mpdBaseUrl = resolveElementBaseUrl(mpd, baseUrl);
   const mpdConfig = mergeSegmentConfigs(mpd, null, null);
 
@@ -537,7 +564,7 @@ export function parseDashManifest(xmlText, baseUrl) {
   let encryptionMethod = 'NONE';
   const variants = [];
   const audioTracks = [];
-  let totalDurationSec = mpdDurationSec;
+  let totalDurationSec = Math.round(mpdDurationSec);
 
   const markProtection = (node) => {
     const method = readContentProtectionMethod(node);
@@ -553,9 +580,9 @@ export function parseDashManifest(xmlText, baseUrl) {
   if (periods.length <= 1) {
     for (const period of periods) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
-      const periodDurationSec = parseIsoDurationSec(period.attrs.duration) || mpdDurationSec;
+      const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration) || mpdDurationSec;
       if (!totalDurationSec && periodDurationSec) {
-        totalDurationSec = periodDurationSec;
+        totalDurationSec = Math.round(periodDurationSec);
       }
       const periodConfig = mergeSegmentConfigs(period, mpdConfig.template, mpdConfig.list);
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
@@ -571,7 +598,7 @@ export function parseDashManifest(xmlText, baseUrl) {
     const mergedAudioByKey = new Map();
     for (const period of periods) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
-      const periodDurationSec = parseIsoDurationSec(period.attrs.duration) || 0;
+      const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration) || 0;
       summedPeriodDurationSec += periodDurationSec;
       const periodConfig = mergeSegmentConfigs(period, mpdConfig.template, mpdConfig.list);
       const periodOut = { variants: [], audioTracks: [], markProtection };
@@ -606,7 +633,7 @@ export function parseDashManifest(xmlText, baseUrl) {
     variants.push(...mergedVideoByKey.values());
     audioTracks.push(...mergedAudioByKey.values());
     if (!totalDurationSec && summedPeriodDurationSec > 0) {
-      totalDurationSec = summedPeriodDurationSec;
+      totalDurationSec = Math.round(summedPeriodDurationSec);
     }
   }
 

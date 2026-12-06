@@ -14,24 +14,14 @@
  * limitations under the License.
  */
 
+import { crc32 } from './zip_builder.js';
+
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const GIF_TRANSPARENT_INDEX = 255;
 const GIF_ALPHA_THRESHOLD = 128;
 const GIF_MIN_DELAY_CS = 2;
 const WEBP_MIN_DELAY_MS = 10;
 const APNG_MIN_DELAY_MS = 10;
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
 
 /**
  * Computes IEEE 802.3 CRC-32 checksum over a byte slice.
@@ -41,11 +31,7 @@ const CRC32_TABLE = (() => {
  * @returns {number}
  */
 export function computeCrc32(bytes, start = 0, end = bytes.length) {
-  let crc = 0xffffffff;
-  for (let i = start; i < end; i += 1) {
-    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  return crc32(bytes.subarray(start, end));
 }
 
 /**

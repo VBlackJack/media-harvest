@@ -27,7 +27,8 @@
    *   directExtensions: Array<string>,
    *   subtitleExtensions?: Array<string>,
    *   maxJsonLdNodes?: number,
-   *   maxCssBgElements?: number
+   *   maxCssBgElements?: number,
+   *   maxShadowScanRoots?: number
    * }} config
    * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object> }}
    */
@@ -42,6 +43,7 @@
       subtitleExtensions = [],
       maxJsonLdNodes = 50,
       maxCssBgElements = 250,
+      maxShadowScanRoots = 250,
       maxSvgItems = 80,
       minSvgDimensionPx = 12,
       minRasterDataUriLength = 200
@@ -191,13 +193,13 @@
     const collectRoots = () => {
       const roots = [document];
       const visited = new Set([document]);
-      for (let i = 0; i < roots.length && roots.length < 250; i += 1) {
+      for (let i = 0; i < roots.length && roots.length < maxShadowScanRoots; i += 1) {
         const root = roots[i];
         if (!root || typeof root.querySelectorAll !== 'function') {
           continue;
         }
         const candidates = root.querySelectorAll('*') || [];
-        for (let j = 0; j < candidates.length && roots.length < 250; j += 1) {
+        for (let j = 0; j < candidates.length && roots.length < maxShadowScanRoots; j += 1) {
           const sr = candidates[j].shadowRoot;
           if (sr && !visited.has(sr)) {
             visited.add(sr);

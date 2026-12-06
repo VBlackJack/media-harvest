@@ -64,9 +64,31 @@
         return translateFn('x_btn_cancelled');
       case 'NO_AUDIO_TRACK':
         return translateFn('popup_error_no_audio_track');
+      case 'ANIMATED_SOURCE_UNAVAILABLE':
+        return translateFn('x_btn_animated_unavailable');
       default:
         return translateFn('x_btn_error');
     }
+  }
+
+  /**
+   * Tags an overlay element with the browser UI language so assistive tech reads its text correctly.
+   * @param {Element} element
+   * @returns {Element}
+   */
+  function applyOverlayLang(element) {
+    try {
+      if (element && typeof element.setAttribute === 'function'
+        && typeof chrome !== 'undefined' && chrome.i18n && typeof chrome.i18n.getUILanguage === 'function') {
+        const lang = chrome.i18n.getUILanguage();
+        if (lang) {
+          element.setAttribute('lang', lang);
+        }
+      }
+    } catch {
+      // Ignore invalidated extension context errors
+    }
+    return element;
   }
 
   /**
@@ -160,6 +182,9 @@
    */
   function bindQualityMenu({ qualityWrap, toggleBtn, menu, openClass = 'mh-is-open' }) {
     ensureGlobalMenuDismissal();
+    applyOverlayLang(qualityWrap);
+    applyOverlayLang(toggleBtn);
+    applyOverlayLang(menu);
     toggleBtn.setAttribute('aria-haspopup', 'menu');
     toggleBtn.setAttribute('aria-expanded', 'false');
 
@@ -260,6 +285,7 @@
     formatOverlayError,
     createDownloadIcon,
     createChevronIcon,
+    applyOverlayLang,
     bindQualityMenu,
     closeAllMenus,
     isHostDisabledInSettings

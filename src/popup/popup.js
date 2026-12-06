@@ -17,6 +17,7 @@
 import {
   ANIMATED_EXPORT_PRESETS,
   AUDIO_EXPORT_FORMATS,
+  COMPANION_DEFAULT_AUDIO_FORMAT,
   DEFAULT_FILENAMES,
   DEFAULT_SETTINGS,
   IMAGE_CONVERT_FORMATS,
@@ -71,6 +72,8 @@ export function collectPopupElements(doc) {
     mediaList: doc.getElementById('mediaList'),
     hintBanner: doc.getElementById('hintBanner'),
     statusBanner: doc.getElementById('statusBanner'),
+    statusAnnouncer: doc.getElementById('statusAnnouncer'),
+    cancelZipBtn: doc.getElementById('cancelZipBtn'),
     searchInput: doc.getElementById('searchInput'),
     sortSelect: doc.getElementById('sortSelect'),
     viewModeBtn: doc.getElementById('viewModeBtn'),
@@ -186,6 +189,7 @@ export function createPopupController(deps = {}) {
     imageOrientation: IMAGE_ORIENTATION_FILTERS.ALL,
     imageScalePx: LIMITS.DEFAULT_SVG_RASTER_SIZE_PX,
     activeZipRequestId: '',
+    zipCancelRequested: false,
     activeTabCapture: null,
     lightboxEntry: null,
     lightboxBg: LIGHTBOX_BG_MODES.CHECKER,
@@ -226,8 +230,10 @@ export function createPopupController(deps = {}) {
    * Displays a status or error message in the popup banner.
    * @param {string} text
    * @param {boolean} [isError=false]
+   * @param {{ announce?: boolean }} [options={}] announce=false updates the visible banner only,
+   *   for high-frequency progress ticks that are announced at milestones instead
    */
-  function setStatusBanner(text, isError = false) {
+  function setStatusBanner(text, isError = false, options = {}) {
     if (!text) {
       els.statusBanner.classList.add('hidden');
       els.statusBanner.classList.remove('banner-error');
@@ -238,7 +244,105 @@ export function createPopupController(deps = {}) {
     els.statusBanner.textContent = text;
     els.statusBanner.classList.remove('hidden');
     els.statusBanner.classList.toggle('banner-error', isError);
+    if (options.announce !== false) {
+      announceStatus(text);
+    }
     mirrorStatusToLightbox(text, isError);
+  }
+
+  /**
+   * Pushes a message to the visually hidden live region read by screen readers.
+   * @param {string} text
+   */
+  function announceStatus(text) {
+    if (els.statusAnnouncer) {
+      els.statusAnnouncer.textContent = text || '';
+    }
+  }
+
+  const announcedProgressBuckets = new Map();
+
+  /**
+   * Announces a progress message only when it enters a new milestone bucket
+   * (every LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT percent). A non-finite percent
+   * (unknown total) announces once per key.
+   * @param {string} key
+   * @param {number} percent
+   * @param {string} text
+   */
+  function announceProgress(key, percent, text) {
+    if (!key) {
+      return;
+    }
+    const bucket = Number.isFinite(percent)
+      ? Math.floor(Math.max(0, Math.min(100, percent)) / LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT)
+      : 0;
+    if (announcedProgressBuckets.get(key) === bucket) {
+      return;
+    }
+    announcedProgressBuckets.set(key, bucket);
+    announceStatus(text);
+  }
+
+  /**
+   * Forgets the milestone state of a finished progress key.
+   * @param {string} key
+   */
+  function resetProgressAnnouncement(key) {
+    announcedProgressBuckets.delete(key);
+  }
+
+  /**
+   * Computes a completion percentage, or NaN when the total is unknown.
+   * @param {number} done
+   * @param {number} total
+   * @returns {number}
+   */
+  function progressPercent(done, total) {
+    return total > 0 ? ((Number(done) || 0) * 100) / total : Number.NaN;
+  }
+
+  /**
+   * Moves keyboard focus to a stable control before the element holding it is hidden,
+   * so focus is not dropped to the document body.
+   * @param {HTMLElement | null} container
+   * @param {HTMLElement | null} fallback
+   */
+  function moveFocusOutOf(container, fallback) {
+    if (!container || !fallback || typeof fallback.focus !== 'function') {
+      return;
+    }
+    const active = doc.activeElement;
+    if (
+      active
+      && active !== fallback
+      && (active === container || (typeof container.contains === 'function' && container.contains(active)))
+    ) {
+      fallback.focus();
+    }
+  }
+
+  let clearConfirmTimer = null;
+
+  /**
+   * Disarms the armed "clear detected media" confirmation and cancels its expiry timer.
+   * @param {{ clearBanner?: boolean }} [options={}]
+   */
+  function disarmClearConfirm(options = {}) {
+    if (clearConfirmTimer !== null) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
+    }
+    if (!state.pendingClearConfirm) {
+      return;
+    }
+    state.pendingClearConfirm = false;
+    if (els.clearBtn) {
+      els.clearBtn.classList.remove('is-active');
+    }
+    if (options.clearBanner) {
+      setStatusBanner('');
+    }
   }
 
   /**
@@ -298,6 +402,7 @@ export function createPopupController(deps = {}) {
   function hideBatchConfirm() {
     state.pendingBatchItems = null;
     if (els.batchConfirmBar) {
+      moveFocusOutOf(els.batchConfirmBar, els.searchInput);
       els.batchConfirmBar.classList.add('hidden');
     }
   }
@@ -488,7 +593,6 @@ export function createPopupController(deps = {}) {
     }
     if (els.viewModeBtn) {
       els.viewModeBtn.classList.toggle('is-active', isGrid);
-      els.viewModeBtn.setAttribute('aria-pressed', String(isGrid));
       const key = isGrid ? 'popup_action_view_list' : 'popup_action_view_grid';
       els.viewModeBtn.title = translateFn(key);
       els.viewModeBtn.setAttribute('aria-label', translateFn(key));
@@ -505,10 +609,44 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Shows the ZIP cancel button only while a ZIP export is in progress.
+   */
+  function updateZipCancelUi() {
+    if (!els.cancelZipBtn) {
+      return;
+    }
+    const active = Boolean(state.activeZipRequestId);
+    if (!active) {
+      moveFocusOutOf(els.cancelZipBtn, els.searchInput);
+      els.cancelZipBtn.disabled = false;
+    }
+    els.cancelZipBtn.classList.toggle('hidden', !active);
+  }
+
+  /**
+   * Requests cancellation of the ZIP export in progress.
+   */
+  function cancelActiveZip() {
+    const requestId = state.activeZipRequestId;
+    if (!requestId) {
+      return;
+    }
+    state.zipCancelRequested = true;
+    if (els.cancelZipBtn) {
+      els.cancelZipBtn.disabled = true;
+    }
+    Promise.resolve(chromeApi.runtime.sendMessage({
+      type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
+      requestId
+    })).catch(() => {});
+  }
+
+  /**
    * Updates multi-select bar labels and button states from current selection and visible items.
    * @param {Array<object>} visible
    */
   function updateSelectionControls(visible) {
+    updateZipCancelUi();
     if (els.imageConvertSelect) {
       const hasImages = visible.some((item) => item.type === MEDIA_TYPES.IMAGE);
       els.imageConvertSelect.classList.toggle('hidden', !hasImages);
@@ -519,6 +657,7 @@ export function createPopupController(deps = {}) {
     }
     const selectableVisible = visible.filter(isItemSelectable);
     if (state.batchRunning || state.pendingBatchItems || selectableVisible.length === 0) {
+      moveFocusOutOf(els.selectionBar, els.searchInput);
       els.selectionBar.classList.add('hidden');
       return;
     }
@@ -564,11 +703,14 @@ export function createPopupController(deps = {}) {
   function updateBatchControls(directVisible, visible = directVisible) {
     updateSelectionControls(visible);
     if (state.batchRunning) {
+      els.stopBatchBtn.classList.remove('hidden');
+      moveFocusOutOf(els.downloadAllBtn, els.stopBatchBtn);
+      moveFocusOutOf(els.batchConfirmBar, els.stopBatchBtn);
       els.downloadAllBtn.classList.add('hidden');
       els.batchConfirmBar.classList.add('hidden');
-      els.stopBatchBtn.classList.remove('hidden');
       return;
     }
+    moveFocusOutOf(els.stopBatchBtn, els.searchInput);
     els.stopBatchBtn.classList.add('hidden');
     els.stopBatchBtn.disabled = false;
 
@@ -634,7 +776,7 @@ export function createPopupController(deps = {}) {
    * Formats segment download or muxing progress text.
    * @param {number} done
    * @param {number} total
-   * @param {{ isLiveRecord?: boolean, bytes?: number }} [opts={}]
+   * @param {{ isLiveRecord?: boolean, bytes?: number, isHls?: boolean }} [opts={}]
    * @returns {string}
    */
   function formatProgressText(done, total, opts = {}) {
@@ -648,7 +790,19 @@ export function createPopupController(deps = {}) {
     if (total > 0) {
       return translateFn('popup_status_hls_segments', [String(done), String(total)]);
     }
-    return translateFn('popup_status_hls_preparing');
+    return translateFn(opts.isHls ? 'popup_status_hls_preparing' : 'popup_status_preparing');
+  }
+
+  /**
+   * Returns true when an item is an HLS playlist, so HLS specific wording can be used.
+   * @param {object} item
+   * @returns {boolean}
+   */
+  function isHlsItem(item) {
+    if (!item) {
+      return false;
+    }
+    return (item.ext || '').toLowerCase() === 'm3u8' || /\.m3u8(?:$|[?#])/i.test(item.url || '');
   }
 
   /**
@@ -675,9 +829,11 @@ export function createPopupController(deps = {}) {
     entry.progressEl.className = 'progress-line';
     entry.progressEl.textContent = formatProgressText(build.done || 0, build.total || 0, {
       isLiveRecord: Boolean(build.isLiveRecord),
-      bytes: build.bytes || 0
+      bytes: build.bytes || 0,
+      isHls: isHlsItem(entry.item)
     });
     entry.progressEl.classList.remove('hidden');
+    announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
   }
 
   /**
@@ -737,9 +893,14 @@ export function createPopupController(deps = {}) {
     }
     progressEl.className = 'progress-line';
     progressEl.textContent = isOffscreenBuild
-      ? (recordLive ? formatProgressText(0, 0, { isLiveRecord: true, bytes: 0 }) : translateFn('popup_status_hls_preparing'))
+      ? (recordLive
+        ? formatProgressText(0, 0, { isLiveRecord: true, bytes: 0 })
+        : translateFn(isHlsItem(item) ? 'popup_status_hls_preparing' : 'popup_status_preparing'))
       : '';
     progressEl.classList.toggle('hidden', !isOffscreenBuild);
+    if (isOffscreenBuild) {
+      announceProgress(requestId, 0, progressEl.textContent);
+    }
 
     let failed = false;
     try {
@@ -790,12 +951,17 @@ export function createPopupController(deps = {}) {
         progressEl.className = 'error-line';
         progressEl.textContent = localizeError(err.message, translateFn);
         progressEl.classList.remove('hidden');
+        announceStatus(progressEl.textContent);
       }
     } finally {
       state.localPendingRequestIds.delete(requestId);
+      resetProgressAnnouncement(requestId);
       if (entry.activeRequestId === requestId) {
         entry.activeRequestId = '';
       }
+      downloadBtn.disabled = false;
+      moveFocusOutOf(cancelBtn, downloadBtn);
+      moveFocusOutOf(stopRecordBtn, downloadBtn);
       if (stopRecordBtn) {
         stopRecordBtn.classList.add('hidden');
         stopRecordBtn.disabled = false;
@@ -906,6 +1072,7 @@ export function createPopupController(deps = {}) {
     if (els.companionPageBtn && !entry) {
       els.companionPageBtn.textContent = translateFn('popup_action_cancel');
     }
+    resetProgressAnnouncement('companion');
     setStatusBanner(translateFn('popup_status_companion_started'));
     try {
       const baseFilename = entry && entry.item ? entry.item.suggestedFilename : '';
@@ -920,7 +1087,7 @@ export function createPopupController(deps = {}) {
           filename: targetFilename,
           quality: state.settings.defaultQuality,
           audioOnly: Boolean(options.audioOnly),
-          audioFormat: typeof options.audioFormat === 'string' ? options.audioFormat : 'mp3'
+          audioFormat: typeof options.audioFormat === 'string' ? options.audioFormat : COMPANION_DEFAULT_AUDIO_FORMAT
         }
       });
       if (!response || !response.ok) {
@@ -1578,10 +1745,13 @@ export function createPopupController(deps = {}) {
     }
     const requestId = `zip_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     state.activeZipRequestId = requestId;
+    state.zipCancelRequested = false;
     state.localPendingRequestIds.add(requestId);
     const visibleNow = getVisibleItems();
     updateSelectionControls(visibleNow);
-    setStatusBanner(translateFn('popup_status_zip_preparing', ['0', String(zipCandidates.length)]));
+    const zipStartText = translateFn('popup_status_zip_preparing', ['0', String(zipCandidates.length)]);
+    setStatusBanner(zipStartText);
+    announceProgress(requestId, 0, zipStartText);
 
     const requestedConvert = state.imageConvertFormat;
     const rasterSizePx = Number(state.imageScalePx) || LIMITS.DEFAULT_SVG_RASTER_SIZE_PX;
@@ -1628,12 +1798,18 @@ export function createPopupController(deps = {}) {
       setStatusBanner(translateFn('popup_status_download_started'));
       return response;
     } catch (err) {
-      setStatusBanner(localizeError(err && err.message, translateFn), true);
+      if (state.zipCancelRequested || (err && err.message === 'DOWNLOAD_CANCELLED')) {
+        setStatusBanner(translateFn('popup_status_download_cancelled'));
+      } else {
+        setStatusBanner(localizeError(err && err.message, translateFn), true);
+      }
       return null;
     } finally {
       state.localPendingRequestIds.delete(requestId);
+      resetProgressAnnouncement(requestId);
       if (state.activeZipRequestId === requestId) {
         state.activeZipRequestId = '';
+        state.zipCancelRequested = false;
       }
       updateSelectionControls(getVisibleItems());
     }
@@ -1763,10 +1939,12 @@ export function createPopupController(deps = {}) {
 
     if (message.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS) {
       if (message.requestId && message.requestId === state.activeZipRequestId) {
-        setStatusBanner(translateFn('popup_status_zip_preparing', [
+        const zipText = translateFn('popup_status_zip_preparing', [
           String(message.done || 0),
           String(message.total || 0)
-        ]));
+        ]);
+        setStatusBanner(zipText, false, { announce: false });
+        announceProgress(message.requestId, progressPercent(message.done, message.total), zipText);
         return;
       }
       if (
@@ -1779,7 +1957,9 @@ export function createPopupController(deps = {}) {
           bytes: Number.isFinite(message.bytes) ? message.bytes : 0
         };
         updateTabCaptureUi();
-        setStatusBanner(formatTabCaptureStatus(state.activeTabCapture.done, state.activeTabCapture.bytes));
+        const captureText = formatTabCaptureStatus(state.activeTabCapture.done, state.activeTabCapture.bytes);
+        setStatusBanner(captureText, false, { announce: false });
+        announceProgress(`capture_${state.activeTabCapture.requestId}`, Number.NaN, captureText);
         return;
       }
       const progressOpts = {
@@ -1811,8 +1991,16 @@ export function createPopupController(deps = {}) {
         return;
       }
       entry.progressEl.className = 'progress-line';
-      entry.progressEl.textContent = formatProgressText(message.done || 0, message.total || 0, progressOpts);
+      entry.progressEl.textContent = formatProgressText(message.done || 0, message.total || 0, {
+        ...progressOpts,
+        isHls: isHlsItem(entry.item)
+      });
       entry.progressEl.classList.remove('hidden');
+      announceProgress(
+        message.requestId || entry.activeRequestId,
+        progressPercent(message.done, message.total),
+        entry.progressEl.textContent
+      );
       return;
     }
 
@@ -1850,6 +2038,10 @@ export function createPopupController(deps = {}) {
       if (entry.activeRequestId === message.requestId) {
         entry.activeRequestId = '';
       }
+      resetProgressAnnouncement(message.requestId);
+      entry.downloadBtn.disabled = false;
+      moveFocusOutOf(entry.stopRecordBtn, entry.downloadBtn);
+      moveFocusOutOf(entry.cancelBtn, entry.downloadBtn);
       if (entry.stopRecordBtn) {
         entry.stopRecordBtn.classList.add('hidden');
         entry.stopRecordBtn.disabled = false;
@@ -1858,7 +2050,6 @@ export function createPopupController(deps = {}) {
         entry.cancelBtn.classList.add('hidden');
         entry.cancelBtn.disabled = false;
       }
-      entry.downloadBtn.disabled = false;
       if (message.ok) {
         entry.progressEl.classList.add('hidden');
         setStatusBanner(translateFn('popup_status_download_started'));
@@ -1872,13 +2063,16 @@ export function createPopupController(deps = {}) {
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
+        announceStatus(entry.progressEl.textContent);
       }
       return;
     }
 
     if (message.type === MESSAGE_TYPES.COMPANION_PROGRESS) {
       const pct = Number.isFinite(message.percent) ? Math.max(0, Math.min(100, Math.round(message.percent))) : 0;
-      setStatusBanner(translateFn('popup_status_companion_progress', [String(pct)]));
+      const companionText = translateFn('popup_status_companion_progress', [String(pct)]);
+      setStatusBanner(companionText, false, { announce: false });
+      announceProgress('companion', pct, companionText);
       return;
     }
 
@@ -1927,14 +2121,19 @@ export function createPopupController(deps = {}) {
         return;
       }
       if (els.packDrawer && !els.packDrawer.classList.contains('hidden')) {
+        moveFocusOutOf(els.packDrawer, els.packToggleBtn);
         els.packDrawer.classList.add('hidden');
         if (els.packToggleBtn) {
           els.packToggleBtn.setAttribute('aria-expanded', 'false');
           els.packToggleBtn.classList.remove('is-active');
         }
+        if (typeof packCtrl.resetClearConfirm === 'function') {
+          packCtrl.resetClearConfirm();
+        }
         return;
       }
       if (els.historyDrawer && !els.historyDrawer.classList.contains('hidden')) {
+        moveFocusOutOf(els.historyDrawer, els.historyToggleBtn);
         els.historyDrawer.classList.add('hidden');
         if (els.historyToggleBtn) {
           els.historyToggleBtn.setAttribute('aria-expanded', 'false');
@@ -1946,11 +2145,7 @@ export function createPopupController(deps = {}) {
         return;
       }
       if (state.pendingClearConfirm) {
-        state.pendingClearConfirm = false;
-        if (els.clearBtn) {
-          els.clearBtn.classList.remove('is-active');
-        }
-        setStatusBanner('');
+        disarmClearConfirm({ clearBanner: true });
         return;
       }
       let hadActivePreview = false;
@@ -1970,7 +2165,14 @@ export function createPopupController(deps = {}) {
       }
       if (els.searchInput && doc.activeElement === els.searchInput) {
         if (els.searchInput.value) {
-          resetFilters();
+          // Escape clears only the search text; category and quick filters stay as they are.
+          els.searchInput.value = '';
+          state.searchQuery = '';
+          state.renderLimit = renderPageSize;
+          clearTimeout(state.searchDebounceTimer);
+          state.searchDebounceTimer = null;
+          hideBatchConfirm();
+          renderList();
         } else if (typeof els.searchInput.blur === 'function') {
           els.searchInput.blur();
         }
@@ -2131,10 +2333,17 @@ export function createPopupController(deps = {}) {
         state.pendingClearConfirm = true;
         els.clearBtn.classList.add('is-active');
         setStatusBanner(translateFn('popup_status_confirm_clear'));
+        // An armed confirmation must not wait forever for a second click.
+        clearTimeout(clearConfirmTimer);
+        clearConfirmTimer = setTimeout(() => {
+          clearConfirmTimer = null;
+          // Only wipe the banner when it still shows the confirm prompt.
+          const promptStillShown = els.statusBanner.textContent === translateFn('popup_status_confirm_clear');
+          disarmClearConfirm({ clearBanner: promptStillShown });
+        }, LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
         return;
       }
-      state.pendingClearConfirm = false;
-      els.clearBtn.classList.remove('is-active');
+      disarmClearConfirm();
       try {
         const response = await chromeApi.runtime.sendMessage({
           type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,
@@ -2245,6 +2454,10 @@ export function createPopupController(deps = {}) {
       renderList();
     });
 
+    if (els.cancelZipBtn) {
+      els.cancelZipBtn.addEventListener('click', cancelActiveZip);
+    }
+
     els.stopBatchBtn.addEventListener('click', () => {
       state.batchAbortRequested = true;
       els.stopBatchBtn.disabled = true;
@@ -2320,7 +2533,10 @@ export function createPopupController(deps = {}) {
       });
     }
 
-    win.addEventListener('pagehide', revokeAllPreviewBlobs);
+    win.addEventListener('pagehide', () => {
+      revokeAllPreviewBlobs();
+      disarmClearConfirm();
+    });
     if (doc && typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', handleGlobalKeyDown);
     }

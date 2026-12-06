@@ -37,7 +37,7 @@ Open Settings from the gear button in the popup or via Chrome's Extension Detail
 | MSE buffer capture | Enabled | `true` / `false` | Captures non-DRM `MediaSource` buffers as an offscreen MP4/WebM fallback (`150` MB cap) |
 | Companion Chrome cookies | Disabled | `true` / `false` | Passes `--cookies-from-browser chrome` to the local `yt-dlp` companion for logged-in sessions |
 | Save As prompt | Disabled | `true` / `false` | Prompts where to save individual downloads |
-| Default folder per media type | Empty (5 fields) | Subfolder of Downloads, max `3` levels and `64` characters (e.g. `Media/Videos`) | Optional folders for Videos and streams, Images, Audio, GIF and stickers, and Subtitles. Empty keeps files in Downloads. Absolute paths (`C:\...`, `/...`, `~`), `..`, reserved Windows names, and invalid characters are refused with an error in Options. Combines with the filename template (host-folder template: `Downloads/Videos/example.com/clip.mp4`). The folder follows the final output (a video exported as GIF goes to the GIF folder, audio extracted from a video goes to Audio). A ZIP batch goes to a type folder only when all its files share the same type; mixed batches go to the Downloads root. If the browser refuses the folder, the download is retried without it. Not affected: the disk saver for streams over `512` MB (system file picker; when a video folder is set it starts in Downloads and remembers the last folder, otherwise its behavior is unchanged) and the `yt-dlp` companion (always writes to `Downloads/MediaHarvest`) |
+| Default folder per media type | Empty (5 fields) | Subfolder of Downloads, max `3` levels and `64` characters (e.g. `Media/Videos`) | Optional folders for Videos and streams, Images, Audio, GIF and stickers, and Subtitles. Empty keeps files in Downloads. Absolute paths (`C:\...`, `/...`, `~`), `..`, reserved Windows names, and invalid characters are refused with an error in Options. Combines with the filename template (host-folder template: `Downloads/Videos/example.com/clip.mp4`). The folder follows the final output (a video exported as GIF goes to the GIF folder, audio extracted from a video goes to Audio). A ZIP batch goes to a type folder only when all its files share the same type; mixed batches go to the Downloads root. If the browser refuses the folder, the download is retried without it. Not affected: the disk saver for streams over `512` MB (system file picker; when a video folder is set it starts in Downloads and remembers the last folder, otherwise its behavior is unchanged) and the `yt-dlp` companion (always writes to `MediaHarvest` in the system Downloads folder) |
 | Excluded overlay domains | `[]` | Comma-separated hostnames (max `100`) | Disables inline overlay buttons on listed domains and their subdomains |
 
 ## Optional Local Companion (`companion/`)
@@ -53,7 +53,7 @@ For streams exceeding browser memory limits (`512` MB) or complex platform forma
   ./companion/install_companion.sh <YOUR_EXTENSION_ID>
   ```
 
-Use **Check status** in Extension Options to verify the connection. Downloads triggered via the companion save into `Downloads\MediaHarvest`.
+Use **Check status** in Extension Options to verify the connection. Downloads triggered via the companion save into a `MediaHarvest` folder inside the system Downloads folder (Windows Known Folder, Linux XDG `user-dirs.dirs`, `~/Downloads` otherwise). A custom download folder set in the browser is not detected.
 
 ## Shortcuts & Controls
 
@@ -95,6 +95,8 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 ## Installation in Chrome
 
+Requires Chrome `116` or later.
+
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select this folder.
@@ -110,7 +112,7 @@ The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or la
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`264` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`295` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
 
 ```powershell
 npm run check

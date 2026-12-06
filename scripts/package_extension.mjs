@@ -175,7 +175,8 @@ export function packageExtension(options = {}) {
       browser_specific_settings: {
         gecko: {
           id: 'media-harvest@julienbombled.dev',
-          strict_min_version: '128.0'
+          strict_min_version: '128.0',
+          data_collection_permissions: { required: ['none'] }
         }
       },
       background: {
@@ -184,6 +185,7 @@ export function packageExtension(options = {}) {
       }
     };
     delete ffManifest.side_panel;
+    delete ffManifest.minimum_chrome_version;
     manifestBytes = Buffer.from(`${JSON.stringify(ffManifest, null, 2)}\n`, 'utf8');
   }
 

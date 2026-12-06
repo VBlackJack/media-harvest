@@ -145,6 +145,14 @@ export const HLS_ENCRYPTION_METHODS = Object.freeze({
   AES_128: 'AES-128'
 });
 
+export const COOKIE_BROWSERS = Object.freeze({
+  CHROME: 'chrome',
+  EDGE: 'edge',
+  FIREFOX: 'firefox'
+});
+
+export const COMPANION_DEFAULT_AUDIO_FORMAT = 'mp3';
+
 export const COMPANION_AUDIO_FORMATS = Object.freeze([
   'mp3',
   'm4a',
@@ -178,6 +186,20 @@ export const LIMITS = Object.freeze({
   MAX_HLS_CONCURRENCY: 8,
   INSPECT_CONCURRENCY: 3,
   MAX_HLS_BUFFER_BYTES: 512 * 1024 * 1024,
+  MAX_AUDIO_DECODE_INPUT_BYTES: 512 * 1024 * 1024,
+  // RIFF/WAV stores the data size in a 32-bit field; the 44-byte header counts against the same limit.
+  MAX_WAV_OUTPUT_BYTES: 0xFFFFFFFF - 44,
+  DASH_TEMPLATE_MAX_PAD_WIDTH: 20,
+  ANIMATED_MIN_FRAME_DELAY_MS: 20,
+  ANIMATED_MIN_DECODE_STEP_MS: 10,
+  ANIMATED_DEFAULT_FRAME_DURATION_US: 80000,
+  RASTER_RESIZE_MIN_PX: 64,
+  RASTER_RESIZE_MAX_PX: 4096,
+  STREAM_SAVER_MAX_PENDING_DUAL_PAIRS: 8,
+  MAX_CSS_BG_ELEMENTS: 250,
+  MAX_SHADOW_SCAN_ROOTS: 250,
+  CLEAR_CONFIRM_TIMEOUT_MS: 4000,
+  PROGRESS_ANNOUNCE_STEP_PERCENT: 25,
   MAX_TEXT_FETCH_BYTES: 32 * 1024 * 1024,
   MAX_KEY_FETCH_BYTES: 4 * 1024,
   MAX_RASTER_FETCH_BYTES: 64 * 1024 * 1024,
@@ -217,8 +239,6 @@ export const LIMITS = Object.freeze({
   JPEG_EXPORT_QUALITY: 0.92,
   LIVE_RECORD_POLL_MIN_MS: 1500,
   LIVE_RECORD_POLL_MAX_MS: 5000,
-  MSE_BUFFER_CAP_BYTES: 150 * 1024 * 1024,
-  MSE_CHUNK_SLICE_BYTES: 2 * 1024 * 1024,
   MSE_ASSEMBLY_TTL_MS: 5 * 60 * 1000,
   DNR_RULE_BASE_ID: 9000,
   DNR_MAX_RULE_OFFSET: 4000,
@@ -256,11 +276,13 @@ export const DNR_SHARED_DOMAIN_SUFFIXES = Object.freeze([
 /** Two-label country-code second-level domains (co.uk, com.au, ...) that are public suffixes. */
 export const DNR_CCSLD_PATTERN = /^(co|com|net|org|gov|edu|ac|ne|or|go)\.[a-z]{2}$/;
 
+/** HTTP statuses worth retrying on a segment or manifest fetch. */
+export const RETRYABLE_HTTP_STATUSES = Object.freeze([408, 429]);
+
 export const STORAGE_KEYS = Object.freeze({
   TAB_MEDIA_PREFIX: 'tab_media_',
   TAB_ROUTE_PREFIX: 'tab_route_',
   TAB_MSE_PREFIX: 'tab_mse_',
-  TAB_REFERER_PREFIX: 'tab_referer_',
   DOWNLOAD_BLOB_PREFIX: 'download_blob_',
   DNR_DOWNLOAD_PREFIX: 'dnr_download_',
   DNR_SAVER_TAB_PREFIX: 'dnr_saver_tab_',
@@ -271,6 +293,7 @@ export const STORAGE_KEYS = Object.freeze({
   STICKER_PACK: 'sticker_pack_items'
 });
 
+export const DOM_SCANNER_SCRIPT_PATH = 'src/content/dom_scanner.js';
 export const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
 export const STREAM_SAVER_PATH = 'src/saver/stream_saver.html';
 
@@ -516,9 +539,7 @@ export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],
   TWEET_PATH_PATTERN: /^\/([A-Za-z0-9_]+)\/status\/(\d+)/,
   GIF_THUMB_PATTERN: /tweet_video_thumb\/([A-Za-z0-9_-]+)/i,
-  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/',
-  DEBOUNCE_MS: 300,
-  BUTTON_ATTR: 'data-media-harvest-attached'
+  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/'
 });
 
 export const DEFAULT_FILENAMES = Object.freeze({
@@ -539,6 +560,7 @@ export const DEFAULT_FILENAMES = Object.freeze({
   PNG_EXT: 'png',
   WASTICKERS_EXT: 'wastickers',
   STICKER_PACK_BASE: 'sticker-pack',
+  STICKER_PACK_INFO: 'pack_info.json',
   WHATSAPP_TRAY_ICON: 'tray_icon.png',
   WASTICKERS_TRAY_ICON: 'tray.png',
   WASTICKERS_TITLE_FILE: 'title.txt',

@@ -40,6 +40,17 @@ const FOLDER_DOT = '.';
 const FOLDER_PARENT = '..';
 
 /**
+ * Checks whether a path segment is a Windows reserved device name (CON, NUL, COM1, ... with or without an extension).
+ * The pattern also covers the legacy CLOCK$ device and COM0, which is harmless for filenames because the
+ * only effect of a false positive is a leading underscore.
+ * @param {string} segment
+ * @returns {boolean}
+ */
+export function isWindowsReservedName(segment) {
+  return typeof segment === 'string' && FOLDER_RESERVED_NAME_PATTERN.test(segment);
+}
+
+/**
  * Validates a user-entered download subfolder (relative to the browser Downloads folder).
  * @param {unknown} raw
  * @returns {{ value: string, error: string | null }}
@@ -68,7 +79,7 @@ export function validateDownloadFolder(raw) {
     || part.startsWith(FOLDER_DOT) || part.endsWith(FOLDER_DOT))) {
     return fail(DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
   }
-  if (segments.some((part) => FOLDER_RESERVED_NAME_PATTERN.test(part))) {
+  if (segments.some((part) => isWindowsReservedName(part))) {
     return fail(DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
   }
   if (segments.length > LIMITS.DOWNLOAD_FOLDER_MAX_DEPTH) {

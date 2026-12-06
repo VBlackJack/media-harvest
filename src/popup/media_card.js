@@ -613,8 +613,15 @@ function createCopyButton(entry, onStatus, doc, translate, context = {}) {
         || (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
           ? (text) => navigator.clipboard.writeText(text)
           : null);
-      if (writeFn) {
+      if (!writeFn) {
+        onStatus(translate('popup_error_clipboard'), true);
+        return;
+      }
+      try {
         await writeFn(targetUrl);
+      } catch {
+        onStatus(translate('popup_error_clipboard'), true);
+        return;
       }
       copyBtn.title = translate('popup_action_copied');
       copyBtn.classList.add('is-copied');
@@ -688,8 +695,15 @@ function createCopySvgButton(entry, onStatus, doc, translate, context = {}) {
         || (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
           ? (text) => navigator.clipboard.writeText(text)
           : null);
-      if (writeFn) {
+      if (!writeFn) {
+        onStatus(translate('popup_error_clipboard'), true);
+        return;
+      }
+      try {
         await writeFn(markup);
+      } catch {
+        onStatus(translate('popup_error_clipboard'), true);
+        return;
       }
       svgBtn.textContent = translate('popup_action_copied');
       svgBtn.classList.add('is-copied');
@@ -1101,7 +1115,8 @@ export function createMediaCard(item, context = {}) {
 
   const progressEl = doc.createElement('div');
   progressEl.className = 'progress-line hidden';
-  progressEl.setAttribute('aria-live', 'polite');
+  // Not a live region: it is rewritten on every tick. The popup announces milestones
+  // through its dedicated status announcer instead.
   card.appendChild(progressEl);
 
   entry.downloadBtn = downloadBtn;
@@ -1143,6 +1158,12 @@ export function updateCardEntry(entry, nextItem, context = {}) {
   if (prevBlocked) {
     entry.item.isBlocked = prevBlocked;
   }
+  const hasRecolor = Boolean(entry.recoloredSvgUrl) && typeof entry._recoloredSvgMarkup === 'string';
+  if (hasRecolor) {
+    // The refreshed item carries the original markup; keep the user's recolor in sync.
+    entry.item.svgMarkup = entry._recoloredSvgMarkup;
+    entry.item.svgSymbolId = '';
+  }
   entry.nameEl.textContent = getLeafFileName(nextItem.suggestedFilename) || nextItem.url;
   const nextFullName = nextItem.suggestedFilename || '';
   entry.nameEl.title = nextFullName && nextFullName !== nextItem.url
@@ -1155,6 +1176,14 @@ export function updateCardEntry(entry, nextItem, context = {}) {
     }
   }
   renderThumbnailContent(entry.thumbEl, nextItem, doc);
+  if (hasRecolor) {
+    const thumbImg = entry.thumbEl.tagName === 'IMG'
+      ? entry.thumbEl
+      : (typeof entry.thumbEl.querySelector === 'function' ? entry.thumbEl.querySelector('img') : null);
+    if (thumbImg) {
+      thumbImg.src = entry.recoloredSvgUrl;
+    }
+  }
   renderBadges(entry.badgesEl, nextItem, entry, context);
   updateStreamLimitWarning(entry, context);
   if (entry.companionBtn && context.isCompanionAvailable) {

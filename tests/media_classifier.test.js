@@ -290,3 +290,30 @@ test('isRasterImageDataUrl, extractRasterDataUrlExtension, and classifyMedia han
   assert.equal(extractUrlExtension(webpUri), 'webp');
   assert.equal(deriveFilenameStem(pngUri, 'Snapshot', 'https://example.com/art'), 'Snapshot');
 });
+
+test('sanitizeFilename keeps a reserved stem within the length cap after the underscore prefix', () => {
+  const capped = sanitizeFilename('con.'.padEnd(200, 'x'), 'mp4');
+  const stem = capped.slice(0, -'.mp4'.length);
+  assert.ok(stem.startsWith('_con.'), stem);
+  assert.equal(stem.length, 96);
+  const reserved = sanitizeFilename('con', 'mp4');
+  assert.equal(reserved, '_con.mp4');
+});
+
+test('sanitizeFilename neutralizes Windows reserved names, leading dots, tilde, and Unicode format characters', () => {
+  assert.equal(sanitizeFilename('CON.txt', 'mp4'), '_CON.txt.mp4');
+  assert.equal(sanitizeFilename('nul', 'mp4'), '_nul.mp4');
+  assert.equal(sanitizeFilename('Console', 'mp4'), 'Console.mp4');
+  assert.equal(sanitizeFilename('.hidden', 'mp4'), 'hidden.mp4');
+  assert.equal(sanitizeFilename('..  . spaced', 'mp4'), 'spaced.mp4');
+  assert.equal(sanitizeFilename('a~b', 'mp4'), 'a_b.mp4');
+  // Zero-width joiner inside an emoji sequence must not reach Chrome as a raw format character
+  const zwjName = sanitizeFilename('clip \u{1F468}\u200D\u{1F469} end', 'mp4');
+  assert.ok(!/\p{Cf}/u.test(zwjName), zwjName);
+  assert.ok(!zwjName.includes('\u200D'));
+  assert.equal(sanitizeFilename('del\x7Fchar', 'mp4'), 'del_char.mp4');
+  assert.equal(
+    sanitizeFilename('CON/clip', 'mp4', { allowFolders: true }),
+    '_CON/clip.mp4'
+  );
+});

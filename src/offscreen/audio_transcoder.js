@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { AUDIO_EXPORT_FORMATS, DEFAULT_FILENAMES } from '../config/constants.js';
+import { AUDIO_EXPORT_FORMATS, DEFAULT_FILENAMES, LIMITS } from '../config/constants.js';
 import { muxOpusPacketsToOgg } from '../shared/ogg_opus_muxer.js';
 import { encodePcmWav } from '../shared/wav_encoder.js';
 
@@ -23,6 +23,8 @@ const OPUS_DEFAULT_BITRATE_BPS = 128000;
 const OPUS_CHUNK_FRAMES = 4800;
 const OPUS_DEFAULT_FRAME_DURATION_US = 20000;
 const MICROSECONDS_PER_SECOND = 1000000;
+const WAV_BYTES_PER_SAMPLE = 2;
+const WAV_HEADER_BYTES = 44;
 
 /**
  * Resamples a decoded AudioBuffer to 48 kHz when needed for Opus WebCodecs encoding.
@@ -113,6 +115,16 @@ export async function encodeDecodedAudioToOpusBlob(audioBuffer) {
 }
 
 /**
+ * Estimates the size of the PCM 16-bit WAV file produced for a decoded buffer.
+ * @param {AudioBuffer} decoded
+ * @returns {number}
+ */
+function estimateWavOutputBytes(decoded) {
+  const channels = Math.max(1, decoded.numberOfChannels || 1);
+  return decoded.length * channels * WAV_BYTES_PER_SAMPLE + WAV_HEADER_BYTES;
+}
+
+/**
  * Decodes assembled or fetched media bytes via Web Audio into either Ogg/Opus or PCM 16-bit WAV.
  * Falls back transparently to PCM WAV if Opus WebCodecs encoding is unavailable.
  * @param {Array<ArrayBuffer | Uint8Array>} mediaParts
@@ -124,11 +136,19 @@ export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUD
   if (typeof AudioCtx !== 'function') {
     throw new Error('NO_AUDIO_TRACK');
   }
+  // Check the declared size before copying the parts into a Blob
+  const totalInputBytes = mediaParts.reduce((sum, part) => sum + (part.byteLength || 0), 0);
+  if (totalInputBytes > LIMITS.MAX_AUDIO_DECODE_INPUT_BYTES) {
+    throw new Error('STREAM_TOO_LARGE');
+  }
   const sourceBlob = new Blob(mediaParts);
   const rawBuffer = await sourceBlob.arrayBuffer();
   const audioCtx = new AudioCtx();
   try {
     const decoded = await audioCtx.decodeAudioData(rawBuffer);
+    if (estimateWavOutputBytes(decoded) > LIMITS.MAX_WAV_OUTPUT_BYTES) {
+      throw new Error('STREAM_TOO_LARGE');
+    }
     if (targetFormat === AUDIO_EXPORT_FORMATS.OPUS) {
       try {
         const opusBlob = await encodeDecodedAudioToOpusBlob(decoded);
@@ -139,7 +159,10 @@ export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUD
     }
     const wavBytes = encodePcmWav(decoded);
     return { blob: new Blob([wavBytes], { type: 'audio/wav' }), extension: DEFAULT_FILENAMES.AUDIO_WAV_EXT };
-  } catch {
+  } catch (err) {
+    if (err && err.message === 'STREAM_TOO_LARGE') {
+      throw err;
+    }
     throw new Error('NO_AUDIO_TRACK');
   } finally {
     if (typeof audioCtx.close === 'function') {

@@ -19,6 +19,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const OVERLAY_COMMON_CODE = fs.readFileSync(path.join(ROOT, 'src/content/overlay_common.js'), 'utf8');
@@ -233,7 +234,8 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {
     clearTimeout,
     chrome: {
       i18n: {
-        getMessage: (key, subs) => (Array.isArray(subs) && subs.length ? `${key}:${subs.join(',')}` : key)
+        getMessage: (key, subs) => (Array.isArray(subs) && subs.length ? `${key}:${subs.join(',')}` : key),
+        getUILanguage: () => 'fr'
       },
       runtime: {
         onMessage: {
@@ -254,8 +256,8 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {
     }
   };
 
-  vm.runInNewContext(OVERLAY_COMMON_CODE, context, { filename: 'overlay_common.js' });
-  vm.runInNewContext(OVERLAY_CODE, context, { filename: 'x_overlay.js' });
+  vm.runInNewContext(OVERLAY_COMMON_CODE, context, { filename: pathToFileURL(path.join(ROOT, 'src/content/overlay_common.js')).href });
+  vm.runInNewContext(OVERLAY_CODE, context, { filename: pathToFileURL(path.join(ROOT, 'src/content/x_overlay.js')).href });
   return {
     body,
     actionBar,
@@ -437,4 +439,33 @@ test('x_overlay extracts alphanumeric tweet_video ids from the poster, the <sour
   assert.equal(blobOnly.sentMessages[0].payload.blobUrl, 'blob:https://x.com/abc-123');
   assert.equal(blobOnly.sentMessages[0].payload.directSrc, '');
   assert.equal(blobOnly.sentMessages[0].payload.mediaId, '');
+});
+
+test('x_overlay shares the common error labels, best quality value, lang attribute, and icon', async () => {
+  const harness = createDomHarness({ initialEnableXOverlay: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+  assert.equal(btn.getAttribute('lang'), 'fr');
+  assert.equal(btn.children[0].getAttribute('width'), '13');
+
+  harness.setResponder(async () => ({ ok: false, error: 'DRM_PROTECTED' }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'x_btn_encrypted');
+
+  harness.setResponder(async () => ({ ok: false, error: 'NO_AUDIO_TRACK' }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'popup_error_no_audio_track');
+
+  harness.setResponder(async () => ({ ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'x_btn_animated_unavailable');
+
+  harness.setResponder(async (msg) => {
+    harness.sentMessages.push(msg);
+    return { ok: true };
+  });
+  const options = harness.body.querySelectorAll('.mh-x-quality-option');
+  await options[0].trigger('click');
+  assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'best');
 });

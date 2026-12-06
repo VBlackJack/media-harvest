@@ -31,6 +31,7 @@ import { parseHlsPlaylist, selectBestVariant } from '../shared/hls_parser.js';
 import { t } from '../shared/i18n.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 import { transmuxTsSegmentsToMp4 } from '../shared/ts_transmuxer.js';
+import { getLeafFileName } from './popup_helpers.js';
 
 /**
  * Fetches a single preview segment buffer, honoring byte ranges when specified.
@@ -51,6 +52,20 @@ async function fetchPreviewSegmentBuffer(url, byteRange) {
     return buffer.slice(byteRange.offset, byteRange.offset + byteRange.length);
   }
   return buffer;
+}
+
+/**
+ * Builds the accessible label of a preview trigger, keeping the file name so
+ * the label stays unique after a card is re-rendered.
+ * @param {object} entry
+ * @param {boolean} expanded
+ * @returns {string}
+ */
+function buildPreviewAriaLabel(entry, expanded) {
+  const item = entry && entry.item ? entry.item : {};
+  const name = getLeafFileName(item.suggestedFilename) || item.url || '';
+  const labelKey = expanded ? 'popup_action_hide_preview' : 'popup_action_preview';
+  return name ? t(`${labelKey}_named`, [name]) : t(labelKey);
 }
 
 /**
@@ -84,7 +99,7 @@ export function closeCardPreview(entry) {
     entry.previewBtn.textContent = t('popup_action_preview');
   }
   if (entry.thumbEl && entry.thumbEl.tagName === 'BUTTON') {
-    entry.thumbEl.setAttribute('aria-label', t('popup_action_preview'));
+    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, false));
     entry.thumbEl.setAttribute('aria-expanded', 'false');
   }
 }
@@ -230,7 +245,7 @@ function setPreviewExpandedState(entry, expanded) {
     entry.previewBtn.textContent = label;
   }
   if (entry.thumbEl && entry.thumbEl.tagName === 'BUTTON') {
-    entry.thumbEl.setAttribute('aria-label', label);
+    entry.thumbEl.setAttribute('aria-label', buildPreviewAriaLabel(entry, expanded));
     entry.thumbEl.setAttribute('aria-expanded', String(expanded));
   }
 }

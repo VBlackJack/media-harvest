@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { MESSAGE_TYPES } from '../config/constants.js';
+import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
 import { localizeError } from './popup_helpers.js';
 
 /**
@@ -150,16 +150,27 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     }
     try {
       const response = await sendMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
-      renderHistoryEntries(response && response.ok ? response.history : []);
+      if (!response || !response.ok) {
+        throw new Error('HISTORY_LOAD_FAILED');
+      }
+      renderHistoryEntries(response.history);
     } catch {
+      // An empty list would read as "no history"; tell the user the load failed instead.
       renderHistoryEntries([]);
+      setStatusBanner(translateFn('popup_error_history_load'), true);
     }
   }
 
   let pendingClearConfirm = false;
 
+  let clearConfirmTimer = null;
+
   function resetClearConfirm() {
     pendingClearConfirm = false;
+    if (clearConfirmTimer !== null) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
+    }
     if (els.historyClearBtn) {
       els.historyClearBtn.textContent = translateFn('popup_history_clear');
       els.historyClearBtn.classList.remove('btn-danger');
@@ -188,6 +199,11 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           pendingClearConfirm = true;
           els.historyClearBtn.textContent = translateFn('popup_confirm_clear_action');
           els.historyClearBtn.classList.add('btn-danger');
+          // An armed confirmation must not wait forever for a second click.
+          clearConfirmTimer = setTimeout(resetClearConfirm, LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+          if (clearConfirmTimer && typeof clearConfirmTimer.unref === 'function') {
+            clearConfirmTimer.unref();
+          }
           return;
         }
         resetClearConfirm();

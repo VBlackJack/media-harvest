@@ -18,6 +18,8 @@ import {
   ANIMATED_EXPORT_PRESETS,
   ANIMATED_FIT_MODES,
   COMPANION_AUDIO_FORMATS,
+  COMPANION_DEFAULT_AUDIO_FORMAT,
+  COOKIE_BROWSERS,
   MESSAGE_TYPES,
   NATIVE_HOST,
   QUALITY_PREFERENCES
@@ -31,6 +33,9 @@ const ALLOWED_AUDIO_FORMATS = new Set(COMPANION_AUDIO_FORMATS);
 const ALLOWED_ANIMATED_PRESETS = new Set(Object.values(ANIMATED_EXPORT_PRESETS));
 const ALLOWED_FIT_MODES = new Set(Object.values(ANIMATED_FIT_MODES));
 let companionSeq = 0;
+
+const FIREFOX_USER_AGENT_PATTERN = /Firefox\//i;
+const EDGE_USER_AGENT_PATTERN = /Edg\//i;
 
 /**
  * Probes the local Native Messaging companion host and reports yt-dlp/ffmpeg availability.
@@ -86,6 +91,18 @@ export function cancelCompanionDownload(targetKeyOrUrl) {
 }
 
 /**
+ * Detects which browser's cookie store the companion should read.
+ * @returns {string} One of COOKIE_BROWSERS
+ */
+function detectCookieBrowser() {
+  const userAgent = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  if (typeof globalThis.browser?.runtime?.getBrowserInfo === 'function' || FIREFOX_USER_AGENT_PATTERN.test(userAgent)) {
+    return COOKIE_BROWSERS.FIREFOX;
+  }
+  return EDGE_USER_AGENT_PATTERN.test(userAgent) ? COOKIE_BROWSERS.EDGE : COOKIE_BROWSERS.CHROME;
+}
+
+/**
  * Delegates a URL or page URL download to the local yt-dlp/ffmpeg Native Messaging companion.
  * Uses connectNative for live progress streaming when available, with sendNativeMessage fallback.
  * @param {{ url: string, referer?: string, filename?: string, quality?: string, audioOnly?: boolean, audioFormat?: string }} payload
@@ -101,9 +118,7 @@ export async function downloadWithCompanion(payload) {
     throw new Error('COMPANION_UNAVAILABLE');
   }
   const settings = await loadSettings().catch(() => ({}));
-  const detectedCookieBrowser = typeof navigator !== 'undefined' && /Edg\//i.test(navigator.userAgent || '')
-    ? 'edge'
-    : 'chrome';
+  const detectedCookieBrowser = detectCookieBrowser();
   const safeReferer = typeof payload.referer === 'string' && isHttpUrl(payload.referer.trim())
     ? payload.referer.trim()
     : '';
@@ -113,7 +128,7 @@ export async function downloadWithCompanion(payload) {
   const rawQuality = typeof payload.quality === 'string' ? payload.quality.trim().toLowerCase() : '';
   const safeQuality = ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : QUALITY_PREFERENCES.BEST;
   const rawAudioFmt = typeof payload.audioFormat === 'string' ? payload.audioFormat.trim().toLowerCase() : '';
-  const safeAudioFmt = ALLOWED_AUDIO_FORMATS.has(rawAudioFmt) ? rawAudioFmt : 'mp3';
+  const safeAudioFmt = ALLOWED_AUDIO_FORMATS.has(rawAudioFmt) ? rawAudioFmt : COMPANION_DEFAULT_AUDIO_FORMAT;
   const rawPreset = typeof payload.animatedPreset === 'string' ? payload.animatedPreset.trim().toLowerCase() : '';
   const safePreset = ALLOWED_ANIMATED_PRESETS.has(rawPreset) ? rawPreset : '';
   const rawFit = typeof payload.fitMode === 'string' ? payload.fitMode.trim().toLowerCase() : '';

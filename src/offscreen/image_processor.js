@@ -19,7 +19,7 @@ import {
   IMAGE_CONVERT_FORMATS,
   LIMITS
 } from '../config/constants.js';
-import { fetchWithManagedTimeout } from '../shared/fetch_utils.js';
+import { CANCEL_REASON, fetchWithManagedTimeout } from '../shared/fetch_utils.js';
 import { decodeBase64ToBytes } from '../shared/hls_crypto.js';
 import {
   extractUrlExtension,
@@ -34,7 +34,6 @@ import {
   splitSvgSpriteUrl
 } from '../shared/svg_utils.js';
 
-const CANCEL_REASON = 'DOWNLOAD_CANCELLED';
 
 /**
  * Decodes an SVG or raster image `data:image/...` URI into a Blob.
@@ -82,7 +81,7 @@ function resolveRasterSizePx(rawSize) {
   if (!Number.isFinite(num) || num <= 0) {
     return 0;
   }
-  return Math.max(64, Math.min(4096, Math.round(num)));
+  return Math.max(LIMITS.RASTER_RESIZE_MIN_PX, Math.min(LIMITS.RASTER_RESIZE_MAX_PX, Math.round(num)));
 }
 
 /**
