@@ -97,6 +97,26 @@
     "message": "Vidéo en streaming (blob:) détectée. Lancez la lecture ou rechargez le post pour capturer le flux (.m3u8 / .mp4).",
     "description": "Conseil affiché quand une balise vidéo blob est détectée sans flux capturé."
   },
+  "popup_host_access_message": {
+    "message": "Media Harvest n'a pas encore accès aux sites web et ne peut donc pas détecter les médias. Cliquez sur Autoriser l'accès, puis rechargez la page (rouvrez Media Harvest s'il s'est fermé).",
+    "description": "Bandeau affiché quand la permission d'accès aux sites web est absente."
+  },
+  "popup_host_access_grant": {
+    "message": "Autoriser l'accès",
+    "description": "Bouton du bandeau d'accès aux sites qui demande la permission."
+  },
+  "popup_status_host_access_granted": {
+    "message": "Accès aux sites accordé. Rechargez la page pour capturer ses médias.",
+    "description": "Statut affiché après l'octroi de la permission d'accès aux sites."
+  },
+  "popup_status_host_access_denied": {
+    "message": "L'accès aux sites n'a pas été accordé. La détection des médias reste limitée tant que vous ne l'autorisez pas.",
+    "description": "Statut affiché quand l'utilisateur a refusé la demande de permission."
+  },
+  "popup_status_host_access_error": {
+    "message": "Impossible de demander l'accès aux sites. Autorisez-le plutôt depuis les réglages des extensions du navigateur.",
+    "description": "Statut affiché quand la demande de permission a échoué."
+  },
   "popup_status_hls_preparing": {
     "message": "Récupération de la playlist HLS...",
     "description": "Progression lors de la lecture de la playlist HLS."

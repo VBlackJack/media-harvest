@@ -16,7 +16,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 | Animated GIF from a PNG | `OFFSCREEN_CONVERT_ANIMATED` | non-empty `.gif` |
 | ZIP batch | `OFFSCREEN_BUILD_ZIP_BLOB` | non-empty `.zip` |
 | Tab capture | no `tabCapture` | `TAB_CAPTURE_UNAVAILABLE` |
-| Site access grant | `permissions.request` from a real click | granted (`permissions.contains`); content script injection is proven by the MSE case |
+| Site access grant | `permissions.remove`, then a real click on the popup **Allow access** button (`permissions.request`) | banner shown before and hidden after, granted (`permissions.contains`), the fixture tab URL visible to `tabs.query`; content script injection is proven by the MSE case |
 | Direct MP4, HLS VOD (fMP4), ZIP | shared flows from the Chromium run | exact bytes, box structure, ZIP entries and CRCs |
 | Live HLS: refused without Record, **Record** then **Stop & Save**, stream that ends by itself | `OFFSCREEN_RECORD_HLS_LIVE`, OPFS live spool | growing byte count while live, spool file, contiguous segments, exact bytes, spool cleaned up |
 | MSE capture | MAIN-world hook -> content bridge -> background bridge listener | WebM output from a `MediaSource` fed with a clip recorded in the browser |
@@ -30,6 +30,8 @@ The profile sets `extensions.background.idle.timeout` to the keep-alive ping per
 
 Firefox-specific harness details: Firefox is started with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` (otherwise BiDi refuses to open `moz-extension://` pages), and the site access grant uses `extensions.webextOptionalPermissionPrompts` set to `false` plus a real click through `input.performActions` (`userActivation` on `script.callFunction` is not accepted by `permissions.request`).
 
+The site access case first revokes `<all_urls>` with `permissions.remove` (on Firefox `161` the temporary add-on already has it at install), opens `popup.html` in a tab, checks that the banner is visible, clicks **Allow access** at the button's position, waits until `permissions.contains` is true and the banner is hidden, then checks that `tabs.query({})` returns a tab whose URL is exactly the fixture page (a `{ url }` query with the fixture URL found nothing: the URL carries a port, which a match pattern does not accept); the extended cases run on that grant. `npm run test:e2e` (Chromium, which also packages `HEAD`) asserts the opposite: the banner stays hidden.
+
 - `FIREFOX_PATH` overrides the Firefox binary lookup.
 - `E2E_FIREFOX_SKIP_SMOKE=1` skips the first six cases (including the slow subtitle build) while iterating.
 - Without Firefox the script prints `SKIPPED` and exits `0`; `--strict` (or `CI_E2E_STRICT=1`) turns that into a failure.
@@ -38,7 +40,11 @@ Firefox-specific harness details: Firefox is started with `MOZ_REMOTE_ALLOW_SYST
 
 What the automated run cannot judge. Install the archive as described in the README, then:
 
-- [ ] Open `about:addons`, select Media Harvest, **Permissions**, and turn on access to all websites (a temporary add-on gets no host permissions; without them, content scripts do not run and cross-origin media fetches fail).
+- [ ] Open the popup on a web page: the warning banner ("Media Harvest cannot access websites yet...") and the **Allow access** button are shown. If access is already granted (a temporary add-on on Firefox `161` already has it), revoke it first from the Extensions menu or `about:addons` to see the banner.
+- [ ] Click **Allow access** and accept the Firefox prompt: the popup closes.
+- [ ] Reopen the popup: the banner is gone.
+- [ ] Reload the page: its media is detected (media loaded before the grant is not captured).
+- [ ] Fallback if the button fails: open `about:addons`, select Media Harvest, **Permissions**, and turn on access to all websites.
 - [ ] Do not open **Inspect** on the add-on during the checks.
 - [ ] On a real site, download a stream and a live recording, and check that the files play with sound.
 - [ ] On a real site whose player feeds separate fMP4 video and audio `SourceBuffer`s, run an MSE capture and check that the file plays with sound (the automated MSE case uses a single WebM track).

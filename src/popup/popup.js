@@ -20,6 +20,7 @@ import {
   COMPANION_DEFAULT_AUDIO_FORMAT,
   DEFAULT_FILENAMES,
   DEFAULT_SETTINGS,
+  HOST_ACCESS_ORIGINS,
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
   IMAGE_ORIENTATION_FILTERS,
@@ -72,6 +73,8 @@ export function collectPopupElements(doc) {
   return {
     mediaList: doc.getElementById('mediaList'),
     hintBanner: doc.getElementById('hintBanner'),
+    hostAccessBanner: doc.getElementById('hostAccessBanner'),
+    hostAccessGrantBtn: doc.getElementById('hostAccessGrantBtn'),
     statusBanner: doc.getElementById('statusBanner'),
     statusAnnouncer: doc.getElementById('statusAnnouncer'),
     cancelZipBtn: doc.getElementById('cancelZipBtn'),
@@ -213,7 +216,9 @@ export function createPopupController(deps = {}) {
     batchRunning: false,
     batchAbortRequested: false,
     pendingBatchItems: null,
-    companionAvailable: false
+    companionAvailable: false,
+    hostAccessGranted: true,
+    hostAccessCheckGeneration: 0
   };
 
   const els = collectPopupElements(doc);
@@ -1683,6 +1688,96 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Re-checks whether the extension holds the host permission and updates the banner.
+   * Never rejects: a missing API or a failing check counts as granted (banner hidden).
+   * On a missing-to-granted transition it reloads the media list and reports the grant.
+   * @returns {Promise<boolean>} true when host access is available
+   */
+  async function refreshHostAccess() {
+    let granted = true;
+    state.hostAccessCheckGeneration += 1;
+    const generation = state.hostAccessCheckGeneration;
+    try {
+      const permissionsApi = chromeApi.permissions;
+      if (permissionsApi && typeof permissionsApi.contains === 'function') {
+        granted = Boolean(await permissionsApi.contains({ origins: [...HOST_ACCESS_ORIGINS] }));
+      }
+    } catch {
+      granted = true;
+    }
+
+    // A newer check started while this one was pending: its result wins
+    if (generation !== state.hostAccessCheckGeneration) {
+      return state.hostAccessGranted;
+    }
+
+    const wasGranted = state.hostAccessGranted;
+    state.hostAccessGranted = granted;
+    if (els.hostAccessBanner) {
+      els.hostAccessBanner.classList.toggle('hidden', granted);
+    }
+
+    if (!granted && wasGranted) {
+      announceStatus(translateFn('popup_host_access_message'));
+    } else if (granted && !wasGranted) {
+      try {
+        await loadActiveTabMedia({ showLoading: false });
+        if (!state.lastLoadError) {
+          setStatusBanner(translateFn('popup_status_host_access_granted'));
+        }
+      } catch {
+        // The reload is best-effort; the permission state is already applied
+      }
+    }
+    return granted;
+  }
+
+  /**
+   * Asks the browser for the host permission. Must stay non-async up to the request call so
+   * the user gesture is still valid; the popup may be closed by the browser prompt afterwards.
+   * @returns {Promise<void>|undefined}
+   */
+  function requestHostAccess() {
+    const permissionsApi = chromeApi.permissions;
+    if (!permissionsApi || typeof permissionsApi.request !== 'function') {
+      return undefined;
+    }
+    if (els.hostAccessGrantBtn) {
+      els.hostAccessGrantBtn.disabled = true;
+    }
+    let pending;
+    try {
+      pending = permissionsApi.request({ origins: [...HOST_ACCESS_ORIGINS] });
+    } catch (err) {
+      pending = Promise.reject(err);
+    }
+    return Promise.resolve(pending)
+      .then(async (granted) => {
+        if (granted) {
+          const ok = await refreshHostAccess();
+          if (ok && els.reloadTabBtn && typeof els.reloadTabBtn.focus === 'function') {
+            els.reloadTabBtn.focus();
+          }
+        } else {
+          setStatusBanner(translateFn('popup_status_host_access_denied'), true);
+        }
+      })
+      .catch(() => {
+        setStatusBanner(translateFn('popup_status_host_access_error'), true);
+      })
+      .finally(() => {
+        if (els.hostAccessGrantBtn) {
+          els.hostAccessGrantBtn.disabled = false;
+          const bannerHidden = els.hostAccessBanner
+            && els.hostAccessBanner.classList.contains('hidden');
+          if (!bannerHidden && typeof els.hostAccessGrantBtn.focus === 'function') {
+            els.hostAccessGrantBtn.focus();
+          }
+        }
+      });
+  }
+
+  /**
    * Clears captured streams and reloads the active tab so streams are captured cleanly.
    */
   async function reloadActiveTabAndCapture() {
@@ -2536,6 +2631,19 @@ export function createPopupController(deps = {}) {
         chromeApi.runtime.openOptionsPage();
       });
     }
+
+    if (els.hostAccessGrantBtn) {
+      els.hostAccessGrantBtn.addEventListener('click', requestHostAccess);
+    }
+    const permissionsApi = chromeApi.permissions;
+    for (const eventName of ['onAdded', 'onRemoved']) {
+      const permissionsEvent = permissionsApi && permissionsApi[eventName];
+      if (permissionsEvent && typeof permissionsEvent.addListener === 'function') {
+        permissionsEvent.addListener(() => {
+          refreshHostAccess();
+        });
+      }
+    }
     historyCtrl.bindHistoryEvents();
     if (els.packToggleBtn) {
       els.packToggleBtn.addEventListener('click', () => packCtrl.toggleDrawer());
@@ -2586,6 +2694,8 @@ export function createPopupController(deps = {}) {
     applyViewModeUi();
     applyImageFiltersUi();
     refreshCompanionAvailability();
+    // Fire and forget: refreshHostAccess never rejects and must not delay the media load.
+    refreshHostAccess();
     await loadActiveTabMedia();
   }
 
@@ -2594,6 +2704,8 @@ export function createPopupController(deps = {}) {
     els,
     init,
     loadActiveTabMedia,
+    refreshHostAccess,
+    requestHostAccess,
     renderList,
     triggerDownload,
     executeBatchDownloads,

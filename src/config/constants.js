@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+/** Host permission patterns the popup checks and requests when site access is missing. */
+export const HOST_ACCESS_ORIGINS = Object.freeze(['<all_urls>']);
+
 export const MEDIA_TYPES = Object.freeze({
   VIDEO: 'video',
   STREAM: 'stream',
