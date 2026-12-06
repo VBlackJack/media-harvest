@@ -356,13 +356,49 @@ test('fMP4: sorts out-of-order fragments and drops exact duplicates (first copy 
 
 test('fMP4: an ABR re-init (new ftyp/moov) ends the kept media', () => {
   const first = makeFmp4Stream({ keyframes: [true, true, true] });
-  const second = makeFmp4Stream({ keyframes: [true, true, true] });
+  const second = concat([
+    makeInit({ version: 1 }),
+    ...[3, 4, 5].map((index) => makeFragment({ tfdt: BASE_TFDT + (index * 1000) }, index, index + 1))
+  ]);
   const result = buildMseAnimatedSource(concat([first, second]), { windowSec: 10 });
   assertValidResult(result);
   const { top, fragments } = parseFmp4Output(result.parts);
   assert.equal(top.filter((box) => box.type === 'moov').length, 1);
   assert.equal(fragments.length, 3);
   assert.ok(Math.abs(result.spanSec - 3) < EPSILON);
+});
+
+test('fMP4: a byte-identical init re-append before the first fragment is skipped', () => {
+  const init = makeInit();
+  const fragments = [0, 1, 2].map((index) => makeFragment({ tfdt: BASE_TFDT + (index * 1000) }, index, index + 1));
+  const result = buildMseAnimatedSource(concat([init, init, ...fragments]), { windowSec: 10 });
+  assertValidResult(result);
+  const { top, fragments: parsed } = parseFmp4Output(result.parts);
+  assert.equal(top.filter((box) => box.type === 'moov').length, 1);
+  assert.equal(top.filter((box) => box.type === 'ftyp').length, 1);
+  assert.deepEqual(parsed.map((fragment) => fragment.marker), [0, 1, 2]);
+  assert.ok(Math.abs(result.spanSec - 3) < EPSILON);
+});
+
+test('fMP4: a byte-identical init re-append between fragments keeps the run going', () => {
+  const init = makeInit();
+  const fragments = [0, 1, 2, 3, 4, 5].map((index) => makeFragment(
+    { tfdt: BASE_TFDT + (index * 1000) },
+    index,
+    index + 1
+  ));
+  const stream = concat([init, ...fragments.slice(0, 2), init, ...fragments.slice(2, 4), init, ...fragments.slice(4)]);
+  const result = buildMseAnimatedSource(stream, { windowSec: 10 });
+  assertValidResult(result);
+  const { top, fragments: parsed } = parseFmp4Output(result.parts);
+  assert.equal(top.filter((box) => box.type === 'moov').length, 1);
+  assert.deepEqual(parsed.map((fragment) => fragment.marker), [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(parsed.map((fragment) => fragment.tfdts.get(1)), [0, 1000, 2000, 3000, 4000, 5000]);
+  assert.ok(Math.abs(result.spanSec - 6) < EPSILON);
+
+  const withSwitch = concat([init, ...fragments.slice(0, 2), init, fragments[2], makeInit({ version: 1 }), ...fragments.slice(3)]);
+  const cut = buildMseAnimatedSource(withSwitch, { windowSec: 10 });
+  assert.deepEqual(parseFmp4Output(cut.parts).fragments.map((fragment) => fragment.marker), [0, 1, 2], 'a different moov still cuts');
 });
 
 test('fMP4: input split across chunks at arbitrary offsets gives the same output', () => {
@@ -419,7 +455,7 @@ test('fMP4: unknown durations fall back to the spacing between fragments', () =>
   assert.ok(Math.abs(result.spanSec - 6) < EPSILON);
 });
 
-test('fMP4: a missing tfdt or a base-data-offset keeps every fragment as-is', () => {
+test('fMP4: a missing tfdt keeps every fragment as-is', () => {
   const init = makeInit();
   const missingTfdt = [0, 1, 2].map((index) => makeFragment({
     tfdt: index === 1 ? null : BASE_TFDT + (index * 1000)
@@ -434,15 +470,28 @@ test('fMP4: a missing tfdt or a base-data-offset keeps every fragment as-is', ()
   assert.deepEqual(outTop.map((box) => box.type), ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat']);
   assert.ok(!childrenOf(outTop[1]).some((box) => box.type === 'mvex' && childrenOf(box).some((c) => c.type === 'mehd')));
 
+  const noDurations = [0, 1].map((index) => makeFragment({ tfdt: null, durationMode: 'none' }, index));
+  const fallback = buildMseAnimatedSource(concat([init, ...noDurations]), { windowSec: 4 });
+  assertValidResult(fallback);
+  assert.deepEqual(fallback.parts.slice(2), noDurations);
+  assert.equal(fallback.spanSec, 4, 'no durations: spanSec is the window');
+});
+
+test('fMP4: a base-data-offset is ANIMATED_SOURCE_UNAVAILABLE (absolute offsets cannot survive the rebuild)', () => {
+  const init = makeInit();
   const baseOffset = [0, 1].map((index) => makeFragment({
     tfdt: BASE_TFDT + (index * 1000),
     baseDataOffset: true,
     durationMode: 'none'
   }, index));
-  const fallback = buildMseAnimatedSource(concat([init, ...baseOffset]), { windowSec: 4 });
-  assertValidResult(fallback);
-  assert.deepEqual(fallback.parts.slice(2), baseOffset);
-  assert.equal(fallback.spanSec, 4, 'no durations: spanSec is the window');
+  assert.throws(() => buildMseAnimatedSource(concat([init, ...baseOffset]), { windowSec: 4 }), UNAVAILABLE);
+  const missingTfdt = [0, 1].map((index) => makeFragment({ tfdt: null, baseDataOffset: true }, index));
+  assert.throws(() => buildMseAnimatedSource(concat([init, ...missingTfdt]), { windowSec: 4 }), UNAVAILABLE);
+  const oneTraf = [
+    makeFragment({ tfdt: BASE_TFDT }, 0),
+    makeFragment({ tfdt: BASE_TFDT + 1000, baseDataOffset: true }, 1)
+  ];
+  assert.throws(() => buildMseAnimatedSource(concat([init, ...oneTraf]), { windowSec: 4 }), UNAVAILABLE);
 });
 
 test('fMP4: a truncated trailing fragment is dropped, complete ones are kept', () => {
@@ -576,11 +625,11 @@ function makeEbmlHeader() {
   ]);
 }
 
-function makeTracks({ trackType = 1, encrypted = false } = {}) {
+function makeTracks({ trackType = 1, encrypted = false, codec } = {}) {
   const fields = [
     buildEbmlElement(0xd7, [new Uint8Array([1])]),
     buildEbmlElement(0x83, [new Uint8Array([trackType])]),
-    buildEbmlElement(0x86, [ascii(trackType === 1 ? 'V_VP8' : 'A_OPUS')])
+    buildEbmlElement(0x86, [ascii(codec ?? (trackType === 1 ? 'V_VP8' : 'A_OPUS'))])
   ];
   if (encrypted) {
     fields.push(buildEbmlElement(0x6d80, [buildEbmlElement(0x6240, [buildEbmlElement(0x5031, [new Uint8Array([0])])])]));
@@ -772,10 +821,50 @@ test('WebM: a truncated unknown-size last Cluster keeps only its complete blocks
 test('WebM: a second EBML header (ABR re-init) ends the kept media', () => {
   for (const unknownSegment of [true, false]) {
     const first = makeWebmStream({ unknownSegment, unknownClusters: unknownSegment, clusterOptions: [{}, {}, {}] });
-    const second = makeWebmStream({ unknownSegment, clusterOptions: [{}, {}, {}, {}] });
+    const second = makeWebmStream({
+      unknownSegment,
+      tracks: makeTracks({ codec: 'V_VP9' }),
+      clusters: [3, 4, 5, 6].map((index) => makeCluster(WEBM_BASE_TIMESTAMP + (index * 1000), { payload: index }))
+    });
     const result = buildMseAnimatedSource(concat([first, second]), { windowSec: 10 });
     assertValidResult(result);
     assert.equal(parseWebmOutput(result.parts).clusters.length, 3, `unknownSegment=${unknownSegment}`);
+  }
+  const first = makeWebmStream({ clusterOptions: [{}, {}, {}] });
+  const otherScale = makeWebmStream({ timestampScale: 100000, clusterOptions: [{}, {}, {}, {}] });
+  const result = buildMseAnimatedSource(concat([first, otherScale]), { windowSec: 10 });
+  assert.equal(parseWebmOutput(result.parts).clusters.length, 3, 'a different TimestampScale cuts too');
+});
+
+test('WebM: a byte-identical init re-append (same Tracks) keeps the run going', () => {
+  const clustersFor = (indexes, unknownSize) => indexes.map((index) => makeCluster(
+    WEBM_BASE_TIMESTAMP + (index * 1000),
+    { payload: index, unknownSize }
+  ));
+  for (const unknownSegment of [true, false]) {
+    const label = `unknownSegment=${unknownSegment}`;
+    const run = (indexes) => makeWebmStream({ unknownSegment, clusters: clustersFor(indexes, unknownSegment) });
+
+    const beforeFirst = buildMseAnimatedSource(concat([run([]), run([0, 1, 2])]), { windowSec: 10 });
+    assertValidResult(beforeFirst);
+    const beforeParsed = parseWebmOutput(beforeFirst.parts);
+    assert.deepEqual(beforeParsed.clusters.map((c) => c.payload), [0, 1, 2], label);
+    assert.ok(Math.abs(beforeFirst.spanSec - 3) < EPSILON, label);
+
+    const between = buildMseAnimatedSource(concat([run([0, 1]), run([2, 3]), run([4, 5])]), { windowSec: 10 });
+    assertValidResult(between);
+    const betweenParsed = parseWebmOutput(between.parts);
+    assert.deepEqual(betweenParsed.clusters.map((c) => c.payload), [0, 1, 2, 3, 4, 5], label);
+    assert.deepEqual(betweenParsed.clusters.map((c) => c.timestamp), [0, 1000, 2000, 3000, 4000, 5000], label);
+    assert.ok(Math.abs(between.spanSec - 6) < EPSILON, label);
+
+    const switched = makeWebmStream({
+      unknownSegment,
+      tracks: makeTracks({ codec: 'V_VP9' }),
+      clusters: clustersFor([4, 5], unknownSegment)
+    });
+    const cut = buildMseAnimatedSource(concat([run([0, 1]), run([2, 3]), switched]), { windowSec: 10 });
+    assert.deepEqual(parseWebmOutput(cut.parts).clusters.map((c) => c.payload), [0, 1, 2, 3], `${label}: different Tracks cut`);
   }
 });
 
@@ -829,6 +918,46 @@ test('WebM: audio-only, malformed and out-of-range inputs are ANIMATED_SOURCE_UN
 test('WebM: ContentEncodings on the video track is DRM_PROTECTED', () => {
   const encrypted = makeWebmStream({ tracks: makeTracks({ encrypted: true }) });
   assert.throws(() => buildMseAnimatedSource(encrypted, { windowSec: 5 }), DRM);
+});
+
+/* ------------------------------------------------------------ output ownership and scale */
+
+test('no output part is a view into the input buffer', () => {
+  const inputs = [
+    makeFmp4Stream(),
+    concat([makeInit(), ...[0, 1, 2].map((index) => makeFragment({ tfdt: index === 1 ? null : BASE_TFDT + (index * 1000) }, index))]),
+    makeWebmStream(),
+    makeWebmStream({ unknownSegment: true, unknownClusters: true })
+  ];
+  for (const input of inputs) {
+    const result = buildMseAnimatedSource(input, { windowSec: 10 });
+    assertValidResult(result);
+    for (const part of result.parts) {
+      assert.notEqual(part.buffer, input.buffer);
+    }
+  }
+});
+
+test('WebM: a capture with more blocks and clusters than the call-argument limit', () => {
+  const blockCount = 200000;
+  const blocks = new Array(blockCount);
+  for (let i = 0; i < blockCount; i += 1) {
+    blocks[i] = makeSimpleBlock(1, i % 0x8000, i === 0);
+  }
+  const bigCluster = buildEbmlElement(0x1f43b675, [buildEbmlElement(0xe7, [uintBytes(WEBM_BASE_TIMESTAMP)]), ...blocks]);
+  const oneBig = buildMseAnimatedSource(makeWebmStream({ clusters: [bigCluster] }), { windowSec: 100 });
+  assertValidResult(oneBig);
+  assert.ok(Math.abs(oneBig.spanSec - 32.768) < EPSILON);
+
+  const clusterCount = 150000;
+  const clusters = new Array(clusterCount);
+  for (let i = 0; i < clusterCount; i += 1) {
+    clusters[i] = buildEbmlElement(0x1f43b675, [buildEbmlElement(0xe7, [uintBytes(i)]), makeSimpleBlock(1, 0, true)]);
+  }
+  const many = buildMseAnimatedSource(makeWebmStream({ clusters }), { windowSec: 1000 });
+  assertValidResult(many);
+  assert.equal(many.parts.length, 4 + clusterCount, 'EBML header, Segment header, Info, Tracks, then every Cluster');
+  assert.ok(Math.abs(many.spanSec - (clusterCount / 1000)) < EPSILON, 'clusters 1 ms apart');
 });
 
 /* ------------------------------------------------------------ extractVideoCodecMime */

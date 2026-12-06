@@ -1884,18 +1884,21 @@ async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
     referer: '',
     downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     runOffscreenBuild: async () => {
+      // Drops a staged (or partially staged) source now instead of waiting for its offscreen TTL.
+      const dropStagedCapture = () => offscreenTransport.send({
+        target: OFFSCREEN_MESSAGE_TARGET,
+        type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+        requestId
+      }).catch(() => {});
       const staged = await stageCapture();
       if (!staged.ok) {
+        // A bridge timeout or failure can leave the capture staged in offscreen.
+        await dropStagedCapture();
         return staged;
       }
       const buildState = activeBuilds.get(requestId);
       if (buildState && buildState.cancelled) {
-        // Drop the staged source now instead of waiting for its offscreen TTL.
-        await offscreenTransport.send({
-          target: OFFSCREEN_MESSAGE_TARGET,
-          type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
-          requestId
-        }).catch(() => {});
+        await dropStagedCapture();
         return { ok: false, error: 'DOWNLOAD_CANCELLED' };
       }
       return offscreenTransport.send({

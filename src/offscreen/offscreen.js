@@ -127,6 +127,13 @@ const activeMseAssemblies = new Map();
  */
 const mseAnimatedSources = new Map();
 /**
+ * Bytes of staged MSE captures taken by an animated conversion that has not settled yet. They
+ * still count toward LIMITS.MAX_HLS_BUFFER_BYTES: the conversion holds a copy of the capture
+ * for the whole encode.
+ * @type {number}
+ */
+let mseConvertReservedBytes = 0;
+/**
  * Request ids cancelled recently, mapped to their expiry timestamp, so a second build step that
  * starts after the cancel (such as the animated conversion of a staged MSE capture) is refused.
  * @type {Map<string, number>}
@@ -1713,12 +1720,12 @@ function pruneStaleMseAssemblies() {
 const MAX_CONCURRENT_MSE_ASSEMBLIES = 8;
 
 /**
- * Sums the bytes held by MSE assemblies and by staged animated sources, checked against
- * LIMITS.MAX_HLS_BUFFER_BYTES before each append.
+ * Sums the bytes held by MSE assemblies, by staged animated sources, and by animated conversions
+ * still running, checked against LIMITS.MAX_HLS_BUFFER_BYTES before each append.
  * @returns {number}
  */
 function getTotalActiveMseBytes() {
-  let total = 0;
+  let total = mseConvertReservedBytes;
   for (const session of activeMseAssemblies.values()) {
     if (session && typeof session.totalBytes === 'number') {
       total += session.totalBytes;
@@ -1819,6 +1826,15 @@ function handleMseBlobMessage(message, sender = null) {
       return { ok: false, error: 'FORBIDDEN_SENDER' };
     }
     activeMseAssemblies.delete(requestId);
+    // The bridge aborts on its own timeout, possibly after finalize already staged the capture.
+    const staged = mseAnimatedSources.get(requestId);
+    if (staged) {
+      if (staged.ownerTabId !== senderTabId) {
+        return { ok: false, error: 'FORBIDDEN_SENDER' };
+      }
+      staged.chunks = null;
+      mseAnimatedSources.delete(requestId);
+    }
     return { ok: true };
   }
 
@@ -2314,6 +2330,9 @@ async function convertMseCaptureToAnimated(payload) {
     throw new Error('FORBIDDEN_SENDER');
   }
 
+  // The bytes left mseAnimatedSources but stay in memory until the conversion settles.
+  const reservedBytes = Number.isFinite(entry.byteLength) && entry.byteLength > 0 ? entry.byteLength : 0;
+  mseConvertReservedBytes += reservedBytes;
   const buildController = new AbortController();
   activeBuildControllers.set(requestId, buildController);
   const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
@@ -2323,26 +2342,21 @@ async function convertMseCaptureToAnimated(payload) {
   try {
     const probe = extractVideoCodecMime(payload.codecMime || entry.videoMime);
     if (probe && !canProbablyDecodeVideo(probe)) {
+      entry.chunks = null;
       throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
     }
     const spec = resolvePresetSpec(payload.presetId);
     const requestedSec = Number(payload.durationSec);
     const windowSec = Math.min(requestedSec > 0 ? requestedSec : spec.maxDurationSec, spec.maxDurationSec);
-    let built;
-    try {
-      built = buildMseAnimatedSource(entry.chunks, {
-        startSec: Math.max(0, Number(payload.startSec) || 0),
-        windowSec
-      });
-    } finally {
-      entry.chunks = null;
-    }
-    const sourceBlob = new Blob(built.parts, { type: built.mimeType });
-    const spanSec = Number.isFinite(built.spanSec) && built.spanSec > 0 ? built.spanSec : windowSec;
-    const result = await convertSourceBlobToAnimated(sourceBlob, payload.presetId, {
-      mimeType: built.mimeType,
+    const source = buildMseSourceBlob(entry, {
+      startSec: Math.max(0, Number(payload.startSec) || 0),
+      windowSec
+    });
+    const spanSec = Number.isFinite(source.spanSec) && source.spanSec > 0 ? source.spanSec : windowSec;
+    const result = await convertSourceBlobToAnimated(source.sourceBlob, payload.presetId, {
+      mimeType: source.mimeType,
       fitMode,
-      startSec: built.startOffsetSec,
+      startSec: source.startOffsetSec,
       durationSec: Math.min(windowSec, spanSec),
       cancelSignal: buildController.signal,
       onProgress: (done, total) => notifyProgress(requestId, targetUrl, done, total)
@@ -2358,9 +2372,33 @@ async function convertMseCaptureToAnimated(payload) {
       presetId: result.presetId
     };
   } finally {
+    mseConvertReservedBytes = Math.max(0, mseConvertReservedBytes - reservedBytes);
     buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
+}
+
+/**
+ * Builds the source Blob of a staged MSE capture and releases the staged chunks. Only the Blob and
+ * the scalar fields the encoder needs leave this scope, so neither the chunks nor the built parts
+ * stay reachable during the long encode.
+ * @param {{ chunks: Uint8Array[] | null }} entry staged source; its chunks are cleared in every path
+ * @param {{ startSec: number, windowSec: number }} timeWindow
+ * @returns {{ sourceBlob: Blob, mimeType: string, startOffsetSec: number, spanSec: number }}
+ */
+function buildMseSourceBlob(entry, timeWindow) {
+  let built;
+  try {
+    built = buildMseAnimatedSource(entry.chunks, timeWindow);
+  } finally {
+    entry.chunks = null;
+  }
+  return {
+    sourceBlob: new Blob(built.parts, { type: built.mimeType }),
+    mimeType: built.mimeType,
+    startOffsetSec: built.startOffsetSec,
+    spanSec: built.spanSec
+  };
 }
 
 /**

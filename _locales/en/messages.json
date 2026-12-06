@@ -1620,8 +1620,8 @@
     "description": "Error when conversion to an animated image format fails."
   },
   "popup_error_animated_source_unavailable": {
-    "message": "No video track is available for an animated export.",
-    "description": "Error when an animated export (GIF or sticker) has no usable video source."
+    "message": "This media cannot be converted to an animated export (no decodable video track).",
+    "description": "Error when an animated export (GIF or sticker) has no video track, or its video cannot be decoded (corrupt or unsupported container or codec)."
   },
   "popup_error_mse_buffer_limit": {
     "message": "The captured stream is too large to export from the page.",

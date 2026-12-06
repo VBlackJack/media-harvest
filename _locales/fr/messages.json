@@ -1620,8 +1620,8 @@
     "description": "Erreur quand la conversion vers un format d'image animée échoue."
   },
   "popup_error_animated_source_unavailable": {
-    "message": "Aucune piste vidéo n'est disponible pour l'export animé.",
-    "description": "Erreur quand un export animé (GIF ou sticker) n'a aucune source vidéo exploitable."
+    "message": "Ce média ne peut pas être converti en export animé (aucune piste vidéo décodable).",
+    "description": "Erreur quand un export animé (GIF ou sticker) n'a aucune piste vidéo, ou que sa vidéo ne peut pas être décodée (conteneur ou codec corrompu ou non pris en charge)."
   },
   "popup_error_mse_buffer_limit": {
     "message": "Le flux capturé est trop volumineux pour être exporté depuis la page.",

@@ -3491,9 +3491,10 @@ function convertStagedCapture(requestId, extra = {}) {
 
 /**
  * Installs a fake DOM whose <video> elements answer canPlayType with `canPlay`, decode any source
- * at `durationSec` and record the Blob they were given plus their seek targets.
+ * at `durationSec` and record the Blob they were given plus their seek targets. When `loadGate`
+ * is given, a source only finishes loading once that promise resolves.
  */
-function installMseAnimDom({ canPlay = 'maybe', durationSec = 3 } = {}) {
+function installMseAnimDom({ canPlay = 'maybe', durationSec = 3, loadGate = null } = {}) {
   const previous = globalThis.document;
   const state = { canPlayQueries: [], sourceBlobs: [], seekTargets: [] };
   globalThis.document = {
@@ -3530,7 +3531,12 @@ function installMseAnimDom({ canPlay = 'maybe', durationSec = 3 } = {}) {
         },
         set src(value) {
           state.sourceBlobs.push(createdBlobs.get(value));
-          queueMicrotask(() => { if (listeners.loadeddata) { listeners.loadeddata(); } });
+          const fireLoaded = () => { if (listeners.loadeddata) { listeners.loadeddata(); } };
+          if (loadGate) {
+            loadGate.then(fireLoaded);
+          } else {
+            queueMicrotask(fireLoaded);
+          }
         }
       };
     }
@@ -3593,6 +3599,50 @@ test('finalize with videoOnly from another tab is refused', async () => {
   }, senderForTab(MSE_ANIM_TAB_ID));
   assert.equal(abort.ok, true);
   assert.equal(getActiveBuildCount(), baseline);
+});
+
+function abortMseCapture(requestId, tabId) {
+  return sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+    action: 'abort',
+    requestId
+  }, senderForTab(tabId));
+}
+
+test('a bridge abort after finalize drops the staged capture of the same tab', async () => {
+  const dom = installMseAnimDom();
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-abort-staged');
+    assert.equal(getActiveBuildCount(), baseline + 1);
+
+    const abort = await abortMseCapture('mse-anim-abort-staged', MSE_ANIM_TAB_ID);
+    assert.deepEqual(abort, { ok: true });
+    assert.equal(getActiveBuildCount(), baseline, 'staged entry dropped by the abort');
+    const resp = await convertStagedCapture('mse-anim-abort-staged');
+    assert.deepEqual(resp, { ok: false, error: 'MSE_NOT_FOUND' });
+    assert.equal(dom.sourceBlobs.length, 0);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a bridge abort from another tab keeps the staged capture', async () => {
+  const dom = installMseAnimDom({ durationSec: 1 });
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-abort-foreign');
+
+    const foreign = await abortMseCapture('mse-anim-abort-foreign', MSE_ANIM_OTHER_TAB_ID);
+    assert.deepEqual(foreign, { ok: false, error: 'FORBIDDEN_SENDER' });
+    assert.equal(getActiveBuildCount(), baseline + 1, 'staged entry kept');
+
+    const resp = await convertStagedCapture('mse-anim-abort-foreign');
+    await assertGifResponse(resp);
+    assert.equal(getActiveBuildCount(), baseline);
+  } finally {
+    dom.restore();
+  }
 });
 
 test('a staged fMP4 capture converts to a GIF from the trimmed, rebased window and is consumed', async () => {
@@ -3839,4 +3889,92 @@ test('staged captures count toward the concurrent MSE capture limit', async () =
     await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
   }
   assert.equal(getActiveBuildCount(), 0);
+});
+
+/**
+ * Makes MSE appends carrying `marker` decode into `byteCount()` zero bytes without building a
+ * base64 string that large: the fake binary string reports its size once, for the allocation in
+ * decodeBase64ToBytes, then reads as empty so the copy loop does not walk hundreds of megabytes.
+ * @param {string} marker
+ * @param {() => number} byteCount
+ * @returns {{ append: (requestId: string) => Promise<object>, restore: () => void }}
+ */
+function installBigMseChunk(marker, byteCount) {
+  const realAtob = globalThis.atob;
+  globalThis.atob = (value) => {
+    if (value !== marker) {
+      return realAtob(value);
+    }
+    let lengthReads = 0;
+    return {
+      get length() {
+        lengthReads += 1;
+        return lengthReads === 1 ? byteCount() : 0;
+      },
+      charCodeAt: () => 0
+    };
+  };
+  return {
+    append: (requestId) => sendToOffscreen({
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'append',
+      requestId,
+      track: 'video',
+      chunkBase64: marker
+    }, senderForTab(MSE_ANIM_TAB_ID)),
+    restore: () => {
+      globalThis.atob = realAtob;
+    }
+  };
+}
+
+test('a running conversion keeps its capture bytes reserved against the MSE memory cap until it settles', async () => {
+  let bigChunkBytes = 0;
+  const bigChunk = installBigMseChunk('mse-anim-big-chunk', () => bigChunkBytes);
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+  const dom = installMseAnimDom({ durationSec: 1, loadGate });
+  // Start from a clean slate: earlier tests may leave unfinished assemblies behind.
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  try {
+    const staged = await stageMseCapture('mse-anim-reserve');
+    // Fits the cap on its own, exceeds it by one byte with the reserved capture.
+    bigChunkBytes = LIMITS.MAX_HLS_BUFFER_BYTES - staged.byteLength + 1;
+
+    const pending = convertStagedCapture('mse-anim-reserve');
+    const during = await bigChunk.append('mse-anim-reserve-during');
+    assert.deepEqual(during, { ok: false, error: 'STREAM_TOO_LARGE' }, 'reserved bytes count toward the cap');
+
+    releaseLoad();
+    await assertGifResponse(await pending);
+
+    const after = await bigChunk.append('mse-anim-reserve-after');
+    assert.deepEqual(after, { ok: true }, 'reservation released once the conversion settled');
+  } finally {
+    bigChunk.restore();
+    releaseLoad();
+    dom.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+  assert.equal(getActiveBuildCount(), 0);
+});
+
+test('a refused conversion of a staged capture releases its reservation', async () => {
+  let bigChunkBytes = 0;
+  const bigChunk = installBigMseChunk('mse-anim-big-chunk-refused', () => bigChunkBytes);
+  const dom = installMseAnimDom({ canPlay: '' });
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  try {
+    const staged = await stageMseCapture('mse-anim-reserve-refused');
+    bigChunkBytes = LIMITS.MAX_HLS_BUFFER_BYTES - staged.byteLength + 1;
+    const resp = await convertStagedCapture('mse-anim-reserve-refused');
+    assert.deepEqual(resp, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+
+    const after = await bigChunk.append('mse-anim-reserve-refused-after');
+    assert.deepEqual(after, { ok: true }, 'reservation released after the refusal');
+  } finally {
+    bigChunk.restore();
+    dom.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
 });

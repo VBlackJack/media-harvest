@@ -1882,6 +1882,47 @@ test('service_worker maps a missing or failing bridge answer to MSE_NOT_FOUND an
   assert.equal(downloads.length, 0);
 });
 
+test('service_worker drops a possibly staged source in offscreen when the staging step fails', async () => {
+  const failures = [
+    { requestId: 'mse_stage_timeout_req', respond: () => ({ ok: false, error: 'MSE_EXPORT_TIMEOUT' }) },
+    { requestId: 'mse_stage_gone_req', respond: () => Promise.reject(new Error('Receiving end does not exist.')) }
+  ];
+  for (const { requestId, respond } of failures) {
+    let resp;
+    await runMseAnimatedScenario(respond, async () => {
+      resp = await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+        payload: { url: 'mse://mse_stage_fail', isMse: true, mseId: 'mse_stage_fail', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 166, requestId }
+      });
+    });
+    assert.equal(resp.ok, false);
+    const cancels = offscreenMessages.filter(
+      (msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD && msg.requestId === requestId
+    );
+    assert.ok(cancels.length >= 1, `expected OFFSCREEN_CANCEL_BUILD for ${requestId}`);
+  }
+  assert.equal(convertMessages().length, 0);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker still reports the staging error when dropping the staged source fails', async () => {
+  let resp;
+  await runMseAnimatedScenario(() => ({ ok: false, error: 'MSE_EXPORT_TIMEOUT' }), async () => {
+    offscreenResponder = async (msg) => {
+      if (msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD) {
+        throw new Error('OFFSCREEN_UNAVAILABLE');
+      }
+      return { ok: true };
+    };
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: { url: 'mse://mse_stage_fail', isMse: true, mseId: 'mse_stage_fail', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 167, requestId: 'mse_stage_drop_fail_req' }
+    });
+  });
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'MSE_EXPORT_TIMEOUT');
+});
+
 test('service_worker cancel between the staging and convert steps drops the staged source and skips the convert', async () => {
   let resp;
   await runMseAnimatedScenario(async (_tabId, msg) => {

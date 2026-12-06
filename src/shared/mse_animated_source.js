@@ -58,6 +58,8 @@ const CODECS_PARAM_PATTERN = /(?:^|;)\s*codecs\s*=\s*(?:"([^"]*)"|([^;]*))/i;
 const BOX_HEADER_SIZE = 8;
 const FULL_BOX_VERSION_OFFSET = 8;
 const FULL_BOX_FLAGS_OFFSET = 9;
+const FULL_BOX_FLAGS_BYTES = 3;
+const FULL_BOX_VERSION_64 = 1;
 const UINT32_BYTES = 4;
 const UINT64_BYTES = 8;
 const UINT32_RANGE = 0x100000000;
@@ -84,7 +86,6 @@ const TFHD_DEFAULT_SIZE_FLAG = 0x000010;
 const TFHD_DEFAULT_FLAGS_FLAG = 0x000020;
 
 const TFDT_VALUE_OFFSET = 12;
-const TFDT_VERSION_64 = 1;
 
 const TRUN_SAMPLE_COUNT_OFFSET = 12;
 const TRUN_OPTIONAL_FIELDS_OFFSET = 16;
@@ -194,12 +195,14 @@ function readU64(bytes, offset) {
  * @returns {number}
  */
 function readFullBoxFlags(boxData) {
-  if (boxData.byteLength < FULL_BOX_FLAGS_OFFSET + 3) {
+  if (boxData.byteLength < FULL_BOX_FLAGS_OFFSET + FULL_BOX_FLAGS_BYTES) {
     throw new RangeError('FULL_BOX_TOO_SHORT');
   }
-  return (boxData[FULL_BOX_FLAGS_OFFSET] << (BYTE_SHIFT * 2))
-    | (boxData[FULL_BOX_FLAGS_OFFSET + 1] << BYTE_SHIFT)
-    | boxData[FULL_BOX_FLAGS_OFFSET + 2];
+  let flags = 0;
+  for (let i = 0; i < FULL_BOX_FLAGS_BYTES; i += 1) {
+    flags = (flags << BYTE_SHIFT) | boxData[FULL_BOX_FLAGS_OFFSET + i];
+  }
+  return flags;
 }
 
 /**
@@ -254,6 +257,40 @@ function median(values) {
   return sorted.length % MEDIAN_DIVISOR === 1
     ? sorted[mid]
     : (sorted[mid - 1] + sorted[mid]) / MEDIAN_DIVISOR;
+}
+
+/**
+ * Largest value of a non-empty list. A loop, not Math.max(...values): spreading a long list into
+ * call arguments throws a RangeError past the engine argument limit.
+ * @param {Array<number>} values
+ * @returns {number}
+ */
+function maxOf(values) {
+  let max = -Infinity;
+  for (const value of values) {
+    if (value > max) {
+      max = value;
+    }
+  }
+  return max;
+}
+
+/**
+ * Byte-for-byte equality of two ranges.
+ * @param {Uint8Array} a
+ * @param {Uint8Array} b
+ * @returns {boolean}
+ */
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -363,7 +400,7 @@ function readTrakTimescale(trakData) {
   if (!mdhd) {
     return 0;
   }
-  const offset = mdhd.data[FULL_BOX_VERSION_OFFSET] === 1
+  const offset = mdhd.data[FULL_BOX_VERSION_OFFSET] === FULL_BOX_VERSION_64
     ? MVHD_MDHD_V1_TIMESCALE_OFFSET
     : MVHD_MDHD_V0_TIMESCALE_OFFSET;
   return readU32(mdhd.data, offset);
@@ -401,7 +438,7 @@ function readTrexDefaults(moovChildren) {
  * @param {number} v1Offset
  */
 function zeroDurationInPlace(bytes, boxStart, boxEnd, v0Offset, v1Offset) {
-  const isV1 = bytes[boxStart + FULL_BOX_VERSION_OFFSET] === 1;
+  const isV1 = bytes[boxStart + FULL_BOX_VERSION_OFFSET] === FULL_BOX_VERSION_64;
   const offset = boxStart + (isV1 ? v1Offset : v0Offset);
   const width = isV1 ? UINT64_BYTES : UINT32_BYTES;
   if (offset + width > boxEnd) {
@@ -557,7 +594,7 @@ function parseTraf(bytes, traf, fragmentStart, trexDefaults) {
   const tfdtBox = children.find((box) => box.type === 'tfdt');
   if (tfdtBox) {
     tfdtVersion = tfdtBox.data[FULL_BOX_VERSION_OFFSET];
-    tfdt = tfdtVersion === TFDT_VERSION_64
+    tfdt = tfdtVersion === FULL_BOX_VERSION_64
       ? readU64(tfdtBox.data, TFDT_VALUE_OFFSET)
       : readU32(tfdtBox.data, TFDT_VALUE_OFFSET);
     tfdtOffset = tfdtBox.start + TFDT_VALUE_OFFSET - fragmentStart;
@@ -594,7 +631,7 @@ function rebaseFragment(bytes, fragment, baseByTrack) {
   for (const traf of fragment.trafs) {
     const base = baseByTrack.has(traf.trackId) ? baseByTrack.get(traf.trackId) : traf.tfdt;
     const value = Math.max(0, traf.tfdt - base);
-    if (traf.tfdtVersion === TFDT_VERSION_64) {
+    if (traf.tfdtVersion === FULL_BOX_VERSION_64) {
       view.setUint32(traf.tfdtOffset, Math.floor(value / UINT32_RANGE), false);
       view.setUint32(traf.tfdtOffset + UINT32_BYTES, value % UINT32_RANGE, false);
     } else {
@@ -632,11 +669,21 @@ function buildFromFmp4(bytes, startSec, windowSec) {
     throw codeError(ERROR_SOURCE_UNAVAILABLE);
   }
   const trexDefaults = readTrexDefaults(moovChildren);
+  const firstMoov = top[moovIndex].data;
 
+  // Players re-append the same init segment on a seek or a track switch: a later ftyp and a later
+  // moov identical to the first one are skipped. A different moov is a real ABR switch, whose
+  // fragments no longer match the kept init, so it ends the kept media.
   const fragments = [];
   for (let i = moovIndex + 1; i < top.length; i += 1) {
     const box = top[i];
-    if (box.type === 'ftyp' || box.type === 'moov') {
+    if (box.type === 'ftyp') {
+      continue;
+    }
+    if (box.type === 'moov') {
+      if (bytesEqual(box.data, firstMoov)) {
+        continue;
+      }
       break;
     }
     if (box.type !== 'moof' || i + 1 >= top.length || top[i + 1].type !== 'mdat') {
@@ -654,11 +701,14 @@ function buildFromFmp4(bytes, startSec, windowSec) {
   if (videoFragments.length === 0) {
     throw codeError(ERROR_SOURCE_UNAVAILABLE);
   }
-  const initParts = ftyp ? [ftyp.data, rewriteMoov(moovChildren)] : [rewriteMoov(moovChildren)];
+  // base_data_offset is an absolute offset into the original file: the rebuilt output moves every
+  // fragment (new moov size, dropped boxes), so its trun data offsets would point at wrong bytes.
+  if (fragments.some((fragment) => fragment.trafs.some((traf) => traf.hasBaseDataOffset))) {
+    throw codeError(ERROR_SOURCE_UNAVAILABLE);
+  }
+  const initParts = ftyp ? [ftyp.data.slice(), rewriteMoov(moovChildren)] : [rewriteMoov(moovChildren)];
 
-  const canRebase = fragments.every((fragment) => fragment.trafs.every(
-    (traf) => traf.tfdt !== null && !traf.hasBaseDataOffset
-  ));
+  const canRebase = fragments.every((fragment) => fragment.trafs.every((traf) => traf.tfdt !== null));
   if (!canRebase) {
     return buildFmp4Untrimmed(bytes, initParts, fragments, videoFragments, timescale, startSec, windowSec);
   }
@@ -713,8 +763,8 @@ function buildFromFmp4(bytes, startSec, windowSec) {
 }
 
 /**
- * Keeps every fragment as-is when the timeline cannot be rebased safely (missing tfdt or
- * absolute base data offsets).
+ * Keeps every fragment as-is when the timeline cannot be rebased (a traf without tfdt). The
+ * fragments are copied so the output holds no view into the capture buffer.
  * @param {Uint8Array} bytes
  * @param {Uint8Array[]} initParts
  * @param {Array<object>} fragments
@@ -740,7 +790,7 @@ function buildFmp4Untrimmed(bytes, initParts, fragments, videoFragments, timesca
     throw codeError(ERROR_SOURCE_UNAVAILABLE);
   }
   return {
-    parts: [...initParts, ...fragments.map((fragment) => bytes.subarray(fragment.start, fragment.end))],
+    parts: [...initParts, ...fragments.map((fragment) => bytes.slice(fragment.start, fragment.end))],
     startOffsetSec: startSec,
     spanSec
   };
@@ -950,57 +1000,72 @@ function rebuildInfo(bytes, info, timestampScale, spanSec) {
 }
 
 /**
- * Builds the animated source from a WebM capture.
+ * Reads a complete, known-size EBML header at a position and the Segment header that follows it
+ * (skipping any other top-level element in between).
  * @param {Uint8Array} bytes
- * @param {number} startSec
- * @param {number} windowSec
- * @returns {{ parts: Uint8Array[], startOffsetSec: number, spanSec: number }}
+ * @param {number} position
+ * @returns {{ ebmlEnd: number, segment: { id: number, start: number, dataStart: number, size: number,
+ *   unknown: boolean } } | null}
  */
-function buildFromWebm(bytes, startSec, windowSec) {
-  const ebml = readElementHeader(bytes, 0, bytes.length);
+function locateSegment(bytes, position) {
+  const ebml = readElementHeader(bytes, position, bytes.length);
   if (!ebml || ebml.id !== ID_EBML || ebml.unknown || ebml.dataStart + ebml.size > bytes.length) {
-    throw codeError(ERROR_SOURCE_UNAVAILABLE);
+    return null;
   }
   const ebmlEnd = ebml.dataStart + ebml.size;
-  let segment = null;
   let cursor = ebmlEnd;
   while (cursor < bytes.length) {
     const header = readElementHeader(bytes, cursor, bytes.length);
     if (header && header.id === ID_SEGMENT) {
-      segment = header;
-      break;
+      return { ebmlEnd, segment: header };
     }
     if (!header || header.unknown || header.id === ID_EBML) {
-      break;
+      return null;
     }
     cursor = header.dataStart + header.size;
   }
-  if (!segment) {
-    throw codeError(ERROR_SOURCE_UNAVAILABLE);
-  }
+  return null;
+}
 
+/**
+ * Scans the children of one Segment: its first Info and Tracks and the children of every Cluster.
+ * An EBML header inside the Segment (a re-init appended after an unknown-size Segment) or right
+ * after a known-size one is reported as the next position to try; a bare Segment header or an
+ * unreadable element ends the scan.
+ * @param {Uint8Array} bytes
+ * @param {{ dataStart: number, size: number, unknown: boolean }} segment
+ * @returns {{ info: { start: number, dataStart: number, end: number } | null,
+ *   tracks: { start: number, dataStart: number, end: number } | null,
+ *   clusters: Array<Array<{ id: number, start: number, dataStart: number, end: number }>>,
+ *   next: number | null }}
+ */
+function scanSegment(bytes, segment) {
   const segmentEnd = segment.unknown ? bytes.length : Math.min(bytes.length, segment.dataStart + segment.size);
   let info = null;
   let tracks = null;
-  const rawClusters = [];
-  cursor = segment.dataStart;
+  const clusters = [];
+  const stop = (next) => ({ info, tracks, clusters, next });
+  let cursor = segment.dataStart;
   while (cursor < segmentEnd) {
     const header = readElementHeader(bytes, cursor, segmentEnd);
-    if (!header || header.id === ID_EBML || header.id === ID_SEGMENT) {
-      break;
+    if (header && header.id === ID_EBML) {
+      return stop(cursor);
+    }
+    if (!header || header.id === ID_SEGMENT) {
+      return stop(null);
     }
     if (header.id === ID_CLUSTER) {
       const scanned = scanCluster(bytes, header, segmentEnd);
-      rawClusters.push(scanned.children);
+      clusters.push(scanned.children);
       if (scanned.end <= cursor) {
-        break;
+        return stop(null);
       }
       cursor = scanned.end;
       continue;
     }
     const end = header.dataStart + header.size;
     if (header.unknown || end > segmentEnd) {
-      break;
+      return stop(null);
     }
     if (header.id === ID_INFO && !info) {
       info = { start: header.start, dataStart: header.dataStart, end };
@@ -1009,17 +1074,64 @@ function buildFromWebm(bytes, startSec, windowSec) {
     }
     cursor = end;
   }
+  return stop(segment.unknown ? null : segmentEnd);
+}
+
+/**
+ * Reads the TimestampScale of an Info element, or the Matroska default.
+ * @param {Uint8Array} bytes
+ * @param {{ dataStart: number, end: number } | null} info
+ * @returns {number} nanoseconds per Timestamp unit
+ */
+function readTimestampScale(bytes, info) {
+  if (!info) {
+    return DEFAULT_TIMESTAMP_SCALE_NS;
+  }
+  const scaleEl = listChildren(bytes, info.dataStart, info.end).find((el) => el.id === ID_TIMESTAMP_SCALE);
+  const parsed = scaleEl ? readUintPayload(bytes, scaleEl.dataStart, scaleEl.end) : 0;
+  return parsed > 0 ? parsed : DEFAULT_TIMESTAMP_SCALE_NS;
+}
+
+/**
+ * Builds the animated source from a WebM capture.
+ * @param {Uint8Array} bytes
+ * @param {number} startSec
+ * @param {number} windowSec
+ * @returns {{ parts: Uint8Array[], startOffsetSec: number, spanSec: number }}
+ */
+function buildFromWebm(bytes, startSec, windowSec) {
+  const located = locateSegment(bytes, 0);
+  if (!located) {
+    throw codeError(ERROR_SOURCE_UNAVAILABLE);
+  }
+  const { ebmlEnd } = located;
+  const firstScan = scanSegment(bytes, located.segment);
+  const { info, tracks } = firstScan;
   if (!tracks) {
     throw codeError(ERROR_SOURCE_UNAVAILABLE);
   }
   const videoTrack = findVideoTrackNumber(bytes, tracks);
-  let timestampScale = DEFAULT_TIMESTAMP_SCALE_NS;
-  if (info) {
-    const scaleEl = listChildren(bytes, info.dataStart, info.end).find((el) => el.id === ID_TIMESTAMP_SCALE);
-    const parsed = scaleEl ? readUintPayload(bytes, scaleEl.dataStart, scaleEl.end) : 0;
-    if (parsed > 0) {
-      timestampScale = parsed;
+  const timestampScale = readTimestampScale(bytes, info);
+
+  // Players re-append the same init (EBML header + Segment with the same Tracks) on a seek or a
+  // track switch: its Clusters continue the same run. Different Tracks or a different
+  // TimestampScale is a real ABR switch and ends the kept media.
+  const firstTracksBytes = bytes.subarray(tracks.start, tracks.end);
+  let rawClusters = firstScan.clusters;
+  let next = firstScan.next;
+  while (next !== null) {
+    const reinit = locateSegment(bytes, next);
+    if (!reinit) {
+      break;
     }
+    const scan = scanSegment(bytes, reinit.segment);
+    if (!scan.tracks
+      || !bytesEqual(bytes.subarray(scan.tracks.start, scan.tracks.end), firstTracksBytes)
+      || readTimestampScale(bytes, scan.info) !== timestampScale) {
+      break;
+    }
+    rawClusters = rawClusters.concat(scan.clusters);
+    next = scan.next;
   }
   const unitSec = timestampScale / NANOSECONDS_PER_SECOND;
 
@@ -1036,17 +1148,17 @@ function buildFromWebm(bytes, startSec, windowSec) {
   const minTime = items[0].time;
   for (const item of items) {
     item.start = (item.time - minTime) * unitSec;
-    item.lastVideoSec = (item.time + Math.max(...item.videoRelatives) - minTime) * unitSec;
+    item.lastVideoSec = (item.time + maxOf(item.videoRelatives) - minTime) * unitSec;
   }
   const allVideoTimes = items
     .flatMap((item) => item.videoRelatives.map((relative) => (item.time + relative - minTime) * unitSec))
     .sort((a, b) => a - b);
   const frameSec = median(positiveDeltas(allVideoTimes)) ?? LIMITS.MSE_ANIMATED_FALLBACK_FRAME_SEC;
 
-  const mediaEnd = Math.max(...items.map((item) => item.lastVideoSec)) + frameSec;
+  const mediaEnd = maxOf(items.map((item) => item.lastVideoSec)) + frameSec;
   const { first, last } = selectWindow(items, startSec, windowSec, mediaEnd);
   const kept = items.slice(first, last + 1);
-  const keptEnd = Math.max(...kept.map((item) => item.lastVideoSec)) + frameSec;
+  const keptEnd = maxOf(kept.map((item) => item.lastVideoSec)) + frameSec;
   const spanSec = keptEnd - items[first].start;
   if (!(Number.isFinite(spanSec) && spanSec > 0)) {
     throw codeError(ERROR_SOURCE_UNAVAILABLE);
@@ -1060,7 +1172,7 @@ function buildFromWebm(bytes, startSec, windowSec) {
       .map((child) => bytes.subarray(child.start, child.end))
   ]));
   const infoPart = rebuildInfo(bytes, info, timestampScale, spanSec);
-  const tracksPart = bytes.subarray(tracks.start, tracks.end);
+  const tracksPart = bytes.slice(tracks.start, tracks.end);
   const payloadSize = [infoPart, tracksPart, ...clusterParts].reduce((sum, part) => sum + part.byteLength, 0);
   const segmentIdBytes = encodeEbmlId(ID_SEGMENT);
   const segmentSizeBytes = encodeVintValue(payloadSize);
@@ -1069,7 +1181,7 @@ function buildFromWebm(bytes, startSec, windowSec) {
   segmentHeader.set(segmentSizeBytes, segmentIdBytes.byteLength);
 
   return {
-    parts: [bytes.subarray(0, ebmlEnd), segmentHeader, infoPart, tracksPart, ...clusterParts],
+    parts: [bytes.slice(0, ebmlEnd), segmentHeader, infoPart, tracksPart, ...clusterParts],
     startOffsetSec: Math.max(0, startSec - items[first].start),
     spanSec
   };
@@ -1096,7 +1208,8 @@ function startsWithEbml(bytes) {
  *   startOffsetSec: number, spanSec: number }} startOffsetSec is where startSec falls inside the
  *   kept media; spanSec is the finite, positive duration of the kept media
  * @throws {Error} 'ANIMATED_SOURCE_UNAVAILABLE' for empty, unknown, malformed, video-less or
- *   out-of-range input; 'DRM_PROTECTED' for an encrypted video track
+ *   out-of-range input and for fMP4 fragments with absolute base data offsets; 'DRM_PROTECTED'
+ *   for an encrypted video track
  */
 export function buildMseAnimatedSource(input, { startSec = 0, windowSec } = {}) {
   try {
