@@ -42,6 +42,13 @@
     })
   });
 
+  // Stream summary fields the background reads (recordMseMedia), grouped by expected type.
+  const STREAM_STRING_FIELDS = Object.freeze([
+    'mseId', 'url', 'mimeType', 'videoMime', 'audioMime', 'blobUrl', 'title', 'pageUrl'
+  ]);
+  const STREAM_NUMBER_FIELDS = Object.freeze(['totalBytes', 'duration']);
+  const STREAM_BOOLEAN_FIELDS = Object.freeze(['capped']);
+
   if (typeof window === 'undefined' || window.__mediaHarvestMseBridgeInstalled) {
     return;
   }
@@ -147,12 +154,33 @@
   }
 
   /**
-   * Deep-copies plain page-provided data into content-script-owned values.
-   * @param {object} value
+   * Builds a content-script-owned stream summary from a page-provided payload. Only the known
+   * fields are read, each one type-checked; invalid values are dropped and unknown fields
+   * (including BigInt or cyclic values that a JSON round trip would choke on) are never touched.
+   * @param {object} payload
    * @returns {object}
    */
-  function copyPlainData(value) {
-    return JSON.parse(JSON.stringify(value));
+  function pickStreamFields(payload) {
+    const local = {};
+    for (const field of STREAM_STRING_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'string') {
+        local[field] = value;
+      }
+    }
+    for (const field of STREAM_NUMBER_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        local[field] = value;
+      }
+    }
+    for (const field of STREAM_BOOLEAN_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'boolean') {
+        local[field] = value;
+      }
+    }
+    return local;
   }
 
   function bytesToBase64(bytes) {
@@ -236,7 +264,10 @@
       if (!captureEnabled || !isValidStreamUpdatePayload(payload)) {
         return;
       }
-      const localStream = copyPlainData(payload);
+      const localStream = pickStreamFields(payload);
+      if (!isValidStreamUpdatePayload(localStream)) {
+        return;
+      }
       rememberStreamLru(localStream.mseId, localStream);
       sendRuntimeMessageSafe({
         type: BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_STREAM_UPDATED,
@@ -256,7 +287,24 @@
         pending.queueError = new Error('MSE_INVALID_TRACK');
         return;
       }
-      const chunkBytes = copyBytesToLocal(payload.buffer);
+      // byteLength is readable through Xray wrappers: reject before allocating a local copy.
+      const declaredBytes = payload.buffer.byteLength;
+      if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
+        pending.queueError = new Error('MSE_EXPORT_FAILED');
+        return;
+      }
+      if (pending.receivedBytes + declaredBytes > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
+        pending.queueError = new Error('MSE_BUFFER_LIMIT');
+        return;
+      }
+      let chunkBytes;
+      try {
+        chunkBytes = copyBytesToLocal(payload.buffer);
+      } catch {
+        // A page object faking the ArrayBuffer tag makes the typed-array copy throw
+        pending.queueError = new Error('MSE_EXPORT_FAILED');
+        return;
+      }
       if (pending.receivedBytes + chunkBytes.length > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
         pending.queueError = new Error('MSE_BUFFER_LIMIT');
         return;

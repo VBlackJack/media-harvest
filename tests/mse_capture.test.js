@@ -29,7 +29,7 @@ const BRIDGE_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_bridge.js
 const EXPORT_CHUNK_KIND = 'MSE_EXPORT_CHUNK';
 const FOREIGN_ARRAY_BUFFER = vm.runInNewContext('ArrayBuffer');
 
-function createFakeMessageChannel(chunkTransform = null) {
+function createFakeMessageChannel(chunkTransform = null, streamTransform = null, sentLog = null) {
   class FakeMessagePort {
     constructor() {
       this.onmessage = null;
@@ -45,9 +45,15 @@ function createFakeMessageChannel(chunkTransform = null) {
         return;
       }
       const target = this.peer;
-      const delivered = chunkTransform && data && data.kind === EXPORT_CHUNK_KIND
-        ? { ...data, payload: { ...data.payload, buffer: chunkTransform(data.payload.buffer) } }
-        : data;
+      if (sentLog) {
+        sentLog.push(data);
+      }
+      let delivered = data;
+      if (chunkTransform && data && data.kind === EXPORT_CHUNK_KIND) {
+        delivered = { ...data, payload: { ...data.payload, buffer: chunkTransform(data.payload.buffer) } };
+      } else if (streamTransform && data && data.kind === STREAM_UPDATED_KIND) {
+        delivered = { ...data, payload: streamTransform(data.payload) };
+      }
       queueMicrotask(() => {
         if (!target.closed && typeof target.onmessage === 'function') {
           target.onmessage({ data: delivered });
@@ -65,12 +71,20 @@ function createFakeMessageChannel(chunkTransform = null) {
   };
 }
 
-function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first', chunkTransform = null } = {}) {
+const STREAM_UPDATED_KIND = 'MSE_STREAM_UPDATED';
+
+function createMseHarness({
+  enableMseCapture = true,
+  loadOrder = 'bridge-first',
+  chunkTransform = null,
+  streamTransform = null
+} = {}) {
   const messageListeners = [];
   const runtimeListeners = [];
   const storageListeners = [];
   const runtimeMessages = [];
   const postedMessages = [];
+  const portMessages = [];
 
   class FakeSourceBuffer {
     appendBuffer() {}
@@ -134,7 +148,7 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first',
     }
   };
 
-  const FakeMessageChannel = createFakeMessageChannel(chunkTransform);
+  const FakeMessageChannel = createFakeMessageChannel(chunkTransform, streamTransform, portMessages);
   const sandbox = {
     window: fakeWindow,
     document: { title: 'Test Player Stream' },
@@ -202,6 +216,7 @@ function createMseHarness({ enableMseCapture = true, loadOrder = 'bridge-first',
     sandbox,
     runtimeMessages,
     postedMessages,
+    portMessages,
     storageListeners,
     dispatchExport
   };
@@ -443,4 +458,156 @@ test('mse_bridge still rejects export chunks whose buffer is not an ArrayBuffer'
   assert.equal(appends.length, 0);
   const strings = await exportWithChunkTransform(() => 'not-a-buffer');
   assert.equal(strings.length, 0);
+});
+
+const CONFIG_KIND = 'MSE_CONFIG';
+
+/**
+ * Reads the buffer cap the bridge advertises to the hook, so tests never duplicate the number.
+ * @param {{ portMessages: Array<object> }} harness
+ * @returns {number}
+ */
+function readBridgeBufferCapBytes(harness) {
+  const config = harness.portMessages.find((m) => m && m.kind === CONFIG_KIND);
+  assert.ok(config, 'bridge must post an MSE_CONFIG message to the hook');
+  assert.equal(Number.isFinite(config.payload.bufferCapBytes), true);
+  return config.payload.bufferCapBytes;
+}
+
+test('mse_bridge rejects an oversized export chunk from its declared length without copying it', async () => {
+  let byteLengthReads = 0;
+  let capBytes = 0;
+  const hostile = {
+    [Symbol.toStringTag]: 'ArrayBuffer',
+    get byteLength() {
+      byteLengthReads += 1;
+      return capBytes + 1;
+    }
+  };
+  const harness = createMseHarness({ chunkTransform: () => hostile });
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  capBytes = readBridgeBufferCapBytes(harness);
+  const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_mse_oversized',
+    mseId: streamUpdates[streamUpdates.length - 1].stream.mseId
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /MSE_BUFFER_LIMIT/);
+  // One read for the size check; a copy attempt would read byteLength a second time.
+  assert.equal(byteLengthReads, 1);
+  assert.equal(
+    harness.runtimeMessages.filter((m) => m.type === 'OFFSCREEN_BUILD_MSE_BLOB' && m.action === 'append').length,
+    0
+  );
+});
+
+/**
+ * Exports one captured stream whose chunk is replaced by a hostile buffer.
+ * @param {string} requestId
+ * @param {object} hostile
+ * @returns {Promise<{ result: object, harness: object }>}
+ */
+async function exportWithHostileBuffer(requestId, hostile) {
+  const harness = createMseHarness({ chunkTransform: () => hostile });
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId,
+    mseId: streamUpdates[streamUpdates.length - 1].stream.mseId
+  });
+  return { result, harness };
+}
+
+test('mse_bridge fails the export when a chunk declares an invalid byteLength', async () => {
+  const hostile = { [Symbol.toStringTag]: 'ArrayBuffer', byteLength: -1 };
+  const { result, harness } = await exportWithHostileBuffer('req_mse_bad_length', hostile);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /MSE_EXPORT_FAILED/);
+  assert.equal(
+    harness.runtimeMessages.filter((m) => m.type === 'OFFSCREEN_BUILD_MSE_BLOB' && m.action === 'append').length,
+    0
+  );
+});
+
+test('mse_bridge fails the export when copying a faked ArrayBuffer throws', async () => {
+  let byteLengthReads = 0;
+  const hostile = {
+    [Symbol.toStringTag]: 'ArrayBuffer',
+    get byteLength() {
+      byteLengthReads += 1;
+      if (byteLengthReads > 1) {
+        throw new Error('Permission denied to access property "byteLength"');
+      }
+      return 16;
+    }
+  };
+  const { result } = await exportWithHostileBuffer('req_mse_fake_buffer', hostile);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /MSE_EXPORT_FAILED/);
+});
+
+/**
+ * Captures one stream whose update payload is rewritten by streamTransform.
+ * @param {(payload: object) => object} streamTransform
+ * @returns {Promise<Array<object>>} The forwarded stream summaries.
+ */
+async function captureWithStreamTransform(streamTransform) {
+  const harness = createMseHarness({ streamTransform });
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  return harness.runtimeMessages
+    .filter((m) => m.type === 'MSE_STREAM_UPDATED')
+    .map((m) => m.stream);
+}
+
+test('mse_bridge forwards known stream fields and survives BigInt or cyclic extra fields', async () => {
+  const streams = await captureWithStreamTransform((payload) => {
+    const cyclic = { name: 'loop' };
+    cyclic.self = cyclic;
+    return { ...payload, extraBigInt: 10n, extraCyclic: cyclic };
+  });
+  assert.ok(streams.length >= 1);
+  const latest = streams[streams.length - 1];
+  assert.equal(latest.totalBytes, 40 * 1024);
+  assert.equal(typeof latest.mseId, 'string');
+  assert.equal(latest.title, 'Test Player Stream');
+  assert.equal(latest.pageUrl, 'https://player.example.com/watch?v=42');
+  assert.equal('extraBigInt' in latest, false);
+  assert.equal('extraCyclic' in latest, false);
+});
+
+test('mse_bridge drops unknown and mistyped stream fields', async () => {
+  const streams = await captureWithStreamTransform((payload) => ({
+    ...payload,
+    injected: 'evil',
+    title: 42,
+    capped: 'yes',
+    duration: Number.NaN,
+    blobUrl: { href: 'blob:x' }
+  }));
+  assert.ok(streams.length >= 1);
+  const latest = streams[streams.length - 1];
+  assert.equal('injected' in latest, false);
+  for (const field of ['title', 'capped', 'duration', 'blobUrl']) {
+    assert.equal(field in latest, false, field);
+  }
+  assert.equal(latest.totalBytes, 40 * 1024);
+  assert.deepEqual(
+    Object.keys(latest).filter((key) => !['mseId', 'url', 'mimeType', 'videoMime', 'audioMime', 'totalBytes', 'pageUrl'].includes(key)),
+    []
+  );
 });
