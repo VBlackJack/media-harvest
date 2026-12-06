@@ -469,6 +469,8 @@
 
     if (kind === MSE_HOOK_CONFIG.EVENTS.EXPORT_REQUEST) {
       const { requestId, mseId, sliceBytes } = payload;
+      // Animated exports only decode the picture: skip the audio track entirely.
+      const videoOnly = payload.videoOnly === true;
       const entry = streamsById.get(mseId);
       if (!entry || entry.totalBytes === 0) {
         postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
@@ -482,7 +484,9 @@
         ? Math.min(MSE_HOOK_CONFIG.MAX_BUFFER_CAP_BYTES, Math.floor(sliceBytes))
         : MSE_HOOK_CONFIG.DEFAULT_SLICE_BYTES;
       exportTrackChunks(requestId, 'video', entry.videoChunks, chunkLimit);
-      exportTrackChunks(requestId, 'audio', entry.audioChunks, chunkLimit);
+      if (!videoOnly) {
+        exportTrackChunks(requestId, 'audio', entry.audioChunks, chunkLimit);
+      }
       postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
         requestId,
         ok: true,

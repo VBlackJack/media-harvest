@@ -20,6 +20,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 | Direct MP4, HLS VOD (fMP4), ZIP | shared flows from the Chromium run | exact bytes, box structure, ZIP entries and CRCs |
 | Live HLS: refused without Record, **Record** then **Stop & Save**, stream that ends by itself | `OFFSCREEN_RECORD_HLS_LIVE`, OPFS live spool | growing byte count while live, spool file, contiguous segments, exact bytes, spool cleaned up |
 | MSE capture | MAIN-world hook -> content bridge -> background bridge listener | WebM output from a `MediaSource` fed with a clip recorded in the browser |
+| MSE capture -> GIF | `EXPORT_ANIMATED_MEDIA` with the listed MSE item: video-only export, in-process staging, trim and conversion | GIF89a with several frames and a non-zero size |
 | Separate video and audio tracks | progressive mux | merged file with a video and an audio track, each carrying media blocks |
 | Video -> GIF and WhatsApp sticker | `<video>` decoding in the background page, GIF and WebP encoders | GIF89a with several frames; RIFF/WEBP with `ANIM` and `ANMF` chunks |
 | Sticker & GIF Pack (`.zip` and `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entries, tray icon, metadata files, CRCs |
@@ -48,4 +49,5 @@ What the automated run cannot judge. Install the archive as described in the REA
 - [ ] Do not open **Inspect** on the add-on during the checks.
 - [ ] On a real site, download a stream and a live recording, and check that the files play with sound.
 - [ ] On a real site whose player feeds separate fMP4 video and audio `SourceBuffer`s, run an MSE capture and check that the file plays with sound (the automated MSE case uses a single WebM track).
+- [ ] On the same kind of site (fMP4 `SourceBuffer`s), export the capture as a GIF from the overlay and check that the GIF follows the video for the preset length instead of freezing on one frame (the automated MSE to GIF case in Firefox uses WebM; fMP4 is automated in Chromium only).
 - [ ] Open the popup: no **Stream >512 MB to disk** or Side Panel button is shown, and **Capture tab** shows the localized "unavailable" message.

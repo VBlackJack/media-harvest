@@ -29,7 +29,7 @@ const BRIDGE_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_bridge.js
 const EXPORT_CHUNK_KIND = 'MSE_EXPORT_CHUNK';
 const FOREIGN_ARRAY_BUFFER = vm.runInNewContext('ArrayBuffer');
 
-function createFakeMessageChannel(chunkTransform = null, streamTransform = null, sentLog = null) {
+function createFakeMessageChannel(chunkTransform = null, streamTransform = null, sentLog = null, requestTransform = null) {
   class FakeMessagePort {
     constructor() {
       this.onmessage = null;
@@ -53,6 +53,12 @@ function createFakeMessageChannel(chunkTransform = null, streamTransform = null,
         delivered = { ...data, payload: { ...data.payload, buffer: chunkTransform(data.payload.buffer) } };
       } else if (streamTransform && data && data.kind === STREAM_UPDATED_KIND) {
         delivered = { ...data, payload: streamTransform(data.payload) };
+      } else if (requestTransform && data && data.kind === EXPORT_REQUEST_KIND) {
+        const payload = requestTransform(data.payload);
+        if (!payload) {
+          return;
+        }
+        delivered = { ...data, payload };
       }
       queueMicrotask(() => {
         if (!target.closed && typeof target.onmessage === 'function') {
@@ -72,12 +78,15 @@ function createFakeMessageChannel(chunkTransform = null, streamTransform = null,
 }
 
 const STREAM_UPDATED_KIND = 'MSE_STREAM_UPDATED';
+const EXPORT_REQUEST_KIND = 'MSE_EXPORT_REQUEST';
 
 function createMseHarness({
   enableMseCapture = true,
   loadOrder = 'bridge-first',
   chunkTransform = null,
-  streamTransform = null
+  streamTransform = null,
+  requestTransform = null,
+  timerLog = null
 } = {}) {
   const messageListeners = [];
   const runtimeListeners = [];
@@ -148,7 +157,7 @@ function createMseHarness({
     }
   };
 
-  const FakeMessageChannel = createFakeMessageChannel(chunkTransform, streamTransform, portMessages);
+  const FakeMessageChannel = createFakeMessageChannel(chunkTransform, streamTransform, portMessages, requestTransform);
   const sandbox = {
     window: fakeWindow,
     document: { title: 'Test Player Stream' },
@@ -185,7 +194,13 @@ function createMseHarness({
     Promise,
     String,
     btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
-    setTimeout,
+    setTimeout: timerLog
+      ? (fn, delay, ...args) => {
+          const handle = setTimeout(fn, delay, ...args);
+          timerLog.push({ fn, delay, handle });
+          return handle;
+        }
+      : setTimeout,
     clearTimeout
   };
   fakeWindow.window = fakeWindow;
@@ -610,4 +625,130 @@ test('mse_bridge drops unknown and mistyped stream fields', async () => {
     Object.keys(latest).filter((key) => !['mseId', 'url', 'mimeType', 'videoMime', 'audioMime', 'totalBytes', 'pageUrl'].includes(key)),
     []
   );
+});
+
+const BLOB_MESSAGE_TYPE = 'OFFSCREEN_BUILD_MSE_BLOB';
+const VIDEO_MIME = 'video/mp4; codecs="avc1.42E01E"';
+const AUDIO_MIME = 'audio/mp4; codecs="mp4a.40.2"';
+const CAPTURE_SETTLE_MS = 650;
+
+/**
+ * Captures a stream with the requested tracks and returns its latest summary.
+ * @param {object} harness
+ * @param {{ video?: boolean, audio?: boolean }} tracks
+ * @returns {Promise<object>}
+ */
+async function captureTracks(harness, { video = true, audio = true } = {}) {
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  if (video) {
+    ms.addSourceBuffer(VIDEO_MIME).appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
+  }
+  if (audio) {
+    ms.addSourceBuffer(AUDIO_MIME).appendBuffer(new Uint8Array(40 * 1024).fill(0x42));
+  }
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
+  const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  return streamUpdates[streamUpdates.length - 1].stream;
+}
+
+const blobMessages = (harness, action) => harness.runtimeMessages.filter(
+  (m) => m.type === BLOB_MESSAGE_TYPE && m.action === action
+);
+const hookChunks = (harness, track) => harness.portMessages.filter(
+  (m) => m && m.kind === EXPORT_CHUNK_KIND && m.payload.track === track
+);
+
+test('mse_hook skips the audio export and mse_bridge forwards videoOnly to the hook and on finalize', async () => {
+  const harness = createMseHarness();
+  const stream = await captureTracks(harness);
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_video_only',
+    mseId: stream.mseId,
+    audioOnly: false,
+    videoOnly: true
+  });
+  assert.equal(result.ok, true);
+  const request = harness.portMessages.find((m) => m && m.kind === EXPORT_REQUEST_KIND);
+  assert.equal(request.payload.videoOnly, true);
+  assert.equal(hookChunks(harness, 'audio').length, 0);
+  assert.equal(hookChunks(harness, 'video').length, 1);
+  const appends = blobMessages(harness, 'append');
+  assert.deepEqual(appends.map((m) => m.track), ['video']);
+  const [finalize] = blobMessages(harness, 'finalize');
+  assert.equal(finalize.videoOnly, true);
+  assert.equal(finalize.audioOnly, false);
+  assert.equal(finalize.videoMime, VIDEO_MIME);
+});
+
+test('mse_bridge keeps exporting audio and sends videoOnly false when the flag is absent', async () => {
+  const harness = createMseHarness();
+  const stream = await captureTracks(harness);
+  const result = await harness.dispatchExport({ type: 'EXPORT_MSE_STREAM', requestId: 'req_full', mseId: stream.mseId });
+  assert.equal(result.ok, true);
+  const request = harness.portMessages.find((m) => m && m.kind === EXPORT_REQUEST_KIND);
+  assert.equal(request.payload.videoOnly, false);
+  assert.deepEqual(blobMessages(harness, 'append').map((m) => m.track), ['video', 'audio']);
+  assert.equal(blobMessages(harness, 'finalize')[0].videoOnly, false);
+});
+
+test('mse_bridge drops audio chunks of a videoOnly export even when the hook still sends them', async () => {
+  // Simulates a hook that ignores the flag: the bridge must still never forward audio.
+  const harness = createMseHarness({
+    requestTransform: (payload) => ({ ...payload, videoOnly: false })
+  });
+  const stream = await captureTracks(harness);
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_video_only_old_hook',
+    mseId: stream.mseId,
+    videoOnly: true
+  });
+  assert.equal(result.ok, true);
+  assert.equal(hookChunks(harness, 'audio').length, 1);
+  assert.deepEqual(blobMessages(harness, 'append').map((m) => m.track), ['video']);
+  assert.equal(blobMessages(harness, 'finalize')[0].videoOnly, true);
+});
+
+test('mse_bridge aborts a videoOnly export of a stream without video and reports ANIMATED_SOURCE_UNAVAILABLE', async () => {
+  const harness = createMseHarness();
+  const stream = await captureTracks(harness, { video: false, audio: true });
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_audio_stream_video_only',
+    mseId: stream.mseId,
+    videoOnly: true
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'ANIMATED_SOURCE_UNAVAILABLE');
+  assert.equal(blobMessages(harness, 'append').length, 0);
+  assert.equal(blobMessages(harness, 'finalize').length, 0);
+  const aborts = blobMessages(harness, 'abort');
+  assert.equal(aborts.length, 1);
+  assert.equal(aborts[0].requestId, 'req_audio_stream_video_only');
+});
+
+test('mse_bridge sends an offscreen abort when the export times out', async () => {
+  const timerLog = [];
+  // The hook never sees the request, so the export can only end through the bridge timeout.
+  const harness = createMseHarness({ requestTransform: () => null, timerLog });
+  const stream = await captureTracks(harness, { video: true, audio: false });
+  const timersBefore = timerLog.length;
+  const pendingResult = harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_timeout',
+    mseId: stream.mseId,
+    videoOnly: true
+  });
+  const exportTimer = timerLog[timersBefore];
+  assert.ok(exportTimer, 'the bridge must arm an export timer');
+  exportTimer.fn();
+  const result = await pendingResult;
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'MSE_TIMEOUT');
+  const aborts = blobMessages(harness, 'abort');
+  assert.equal(aborts.length, 1);
+  assert.equal(aborts[0].requestId, 'req_timeout');
+  assert.equal(aborts[0].target, 'offscreen');
 });

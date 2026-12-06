@@ -23,8 +23,8 @@
  *     driven from the extension page through a BiDi-backed evaluate;
  *   - media recorded inside the browser itself (canvas + MediaRecorder for video, an
  *     oscillator + MediaRecorder for audio) and served back by the fixture server;
- *   - MSE capture download, progressive video + audio merge, GIF and WhatsApp sticker
- *     export, and Sticker & GIF Pack export (.zip and .wastickers).
+ *   - MSE capture download, MSE capture to GIF, progressive video + audio merge, GIF and
+ *     WhatsApp sticker export, and Sticker & GIF Pack export (.zip and .wastickers).
  *
  * Every case asserts the real output file (container structure, not only its size).
  */
@@ -32,40 +32,32 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { describeGif, describeWebm, describeWebp, GIF_SIGNATURE, hasEbmlHeader, WEBM_TRACK_TYPE_AUDIO, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
+import { checkAnimatedGif, describeGif, describeWebm, describeWebp, GIF_SIGNATURE, hasEbmlHeader, WEBM_TRACK_TYPE_AUDIO, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
 import { PATH_IMAGE_A } from './fixtures.mjs';
 import { runDownloadFlows } from './flows.mjs';
+import {
+  buildMseAnimatedPayload,
+  findMseItem,
+  MIN_MSE_NOTIFY_BYTES,
+  MSE_PAGE_PATH,
+  MSE_PAGE_TITLE,
+  RECORDED_AUDIO_NAME,
+  RECORDED_PATH_PREFIX,
+  RECORDED_VIDEO_NAME,
+  RECORDER_PAGE_PATH,
+  RECORDER_PAGE_TITLE,
+  summarizeMseItem
+} from './recorded_media.mjs';
 import { readZipEntries } from './zip_reader.mjs';
 
-export const RECORDER_PAGE_PATH = '/recorder.html';
-export const MSE_PAGE_PATH = '/mse.html';
-export const RECORDER_PAGE_TITLE = 'Media Harvest Firefox Recorder Fixture';
-export const MSE_PAGE_TITLE = 'Media Harvest Firefox MSE Fixture';
-
-const UPLOAD_PATH_PREFIX = '/upload/';
-const RECORDED_PATH_PREFIX = '/recorded/';
-const RECORDED_VIDEO_NAME = 'clip.webm';
-const RECORDED_AUDIO_NAME = 'tone.webm';
-const HTTP_OK = 200;
-const HTTP_NOT_FOUND = 404;
-const HTTP_METHOD_GET = 'GET';
-const HTTP_METHOD_POST = 'POST';
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
-const MIME_FALLBACK = 'application/octet-stream';
-
-const CANVAS_WIDTH = 160;
-const CANVAS_HEIGHT = 120;
-const CANVAS_FPS = 15;
-const RECORD_DURATION_MS = 2000;
-const RECORD_TIMESLICE_MS = 100;
-const RECORDER_TIMEOUT_MS = 30000;
-const MIN_RECORDED_BYTES = 1000;
-// The MSE hook only announces a stream once it holds 32 KiB (MIN_NOTIFY_BYTES in
-// src/content/mse_hook.js), so the recorded clip must exceed that to be listed. The canvas is
-// filled with random color blocks and the recorder gets an explicit bitrate to get there.
-const MIN_MSE_NOTIFY_BYTES = 32 * 1024;
-const VIDEO_BITS_PER_SECOND = 600000;
-const NOISE_BLOCK_PX = 8;
+// Kept for callers that imported the recorded media fixtures from this module.
+export {
+  createRecordedMediaRoutes,
+  MSE_PAGE_PATH,
+  MSE_PAGE_TITLE,
+  RECORDER_PAGE_PATH,
+  RECORDER_PAGE_TITLE
+} from './recorded_media.mjs';
 
 const PERMISSION_ORIGINS = ['<all_urls>'];
 const CONTENT_SCRIPT_SETTLE_MS = 500;
@@ -84,6 +76,7 @@ const DOWNLOAD_POLL_MS = 250;
 const READ_RETRY_COUNT = 3;
 const READ_RETRY_DELAY_MS = 200;
 const TAB_SETTLE_MS = 300;
+const MIN_RECORDED_BYTES = 1000;
 
 const SHARED_FLOW_NAMES = ['direct-mp4', 'hls-vod', 'zip-batch', 'live-refused', 'live-stop', 'live-ends-by-itself'];
 const SHARED_FLOW_OK_PATTERN = /^\s*flow (\S+): ok/;
@@ -119,6 +112,9 @@ const MIN_BLOCKS_PER_TRACK = 1;
 const MERGED_FILENAME = 'e2e-merged';
 const GIF_EXPORT_FILENAME = 'e2e-video-gif';
 const MSE_EXPORT_FILENAME = 'e2e-mse';
+const MSE_GIF_EXPORT_FILENAME = 'e2e-mse-gif';
+const MSE_PAGE_QUERY_DOWNLOAD = '?case=download';
+const MSE_PAGE_QUERY_GIF = '?case=gif';
 const STICKER_EXPORT_FILENAME = 'e2e-video-sticker';
 const EXT_WEBM = 'webm';
 const EXT_PNG = 'png';
@@ -128,14 +124,6 @@ const MEDIA_TYPE_IMAGE = 'image';
 const STICKER_ENTRY_TITLE = WASTICKERS_EXPECTED[2];
 const STICKER_ENTRY_AUTHOR = WASTICKERS_EXPECTED[3];
 
-// In-browser recorder page: tone, moving marker and its geometry.
-const TONE_FREQUENCY_HZ = 440;
-const MARKER_STEP_PX = 9;
-const MARKER_TOP_PX = 40;
-const MARKER_WIDTH_PX = 30;
-const MARKER_HEIGHT_PX = 30;
-const MARKER_COLOR = '#fff';
-
 /**
  * Pauses for a number of milliseconds.
  * @param {number} ms
@@ -143,198 +131,6 @@ const MARKER_COLOR = '#fff';
  */
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Builds the HTML of the recorder page. Its script records a canvas animation and an
- * oscillator tone with MediaRecorder and uploads each recording to the fixture server.
- * @returns {string}
- */
-function buildRecorderPage() {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>${RECORDER_PAGE_TITLE}</title></head>
-<body>
-<canvas id="c" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}"></canvas>
-<script>
-const FPS = ${CANVAS_FPS};
-const BLOCK = ${NOISE_BLOCK_PX};
-const TONE_HZ = ${TONE_FREQUENCY_HZ};
-const MARKER_STEP = ${MARKER_STEP_PX};
-const MARKER_COLOR = '${MARKER_COLOR}';
-const VIDEO_BPS = ${VIDEO_BITS_PER_SECOND};
-const DURATION_MS = ${RECORD_DURATION_MS};
-const TIMESLICE_MS = ${RECORD_TIMESLICE_MS};
-const TIMEOUT_MS = ${RECORDER_TIMEOUT_MS};
-const pickType = (candidates) => candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
-const upload = async (name, blob) => {
-  const response = await fetch('${UPLOAD_PATH_PREFIX}' + name, { method: 'POST', headers: { 'Content-Type': blob.type.split(';')[0] }, body: blob });
-  if (!response.ok) throw new Error('upload failed: ' + response.status);
-};
-const record = async (stream, mimeType, name, drive, bitsPerSecond) => {
-  const options = {};
-  if (mimeType) options.mimeType = mimeType;
-  if (bitsPerSecond) options.videoBitsPerSecond = bitsPerSecond;
-  const recorder = new MediaRecorder(stream, options);
-  const chunks = [];
-  recorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
-  const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
-  recorder.start(TIMESLICE_MS);
-  await drive();
-  recorder.stop();
-  await Promise.race([stopped, new Promise((_, reject) => setTimeout(() => reject(new Error('recorder did not stop')), TIMEOUT_MS))]);
-  const blob = new Blob(chunks, { type: recorder.mimeType });
-  await upload(name, blob);
-  return { size: blob.size, type: recorder.mimeType };
-};
-window.recordVideo = async () => {
-  const canvas = document.getElementById('c');
-  const g = canvas.getContext('2d');
-  const stream = canvas.captureStream(FPS);
-  const type = pickType(['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm']);
-  let frame = 0;
-  const draw = () => {
-    for (let y = 0; y < canvas.height; y += BLOCK) {
-      for (let x = 0; x < canvas.width; x += BLOCK) {
-        g.fillStyle = 'rgb(' + Math.floor(Math.random() * 256) + ',' + Math.floor(Math.random() * 256) + ',' + Math.floor(Math.random() * 256) + ')';
-        g.fillRect(x, y, BLOCK, BLOCK);
-      }
-    }
-    g.fillStyle = MARKER_COLOR;
-    g.fillRect((frame * MARKER_STEP) % canvas.width, ${MARKER_TOP_PX}, ${MARKER_WIDTH_PX}, ${MARKER_HEIGHT_PX});
-    frame += 1;
-  };
-  return record(stream, type, '${RECORDED_VIDEO_NAME}', () => new Promise((resolve) => {
-    const started = Date.now();
-    const timer = setInterval(() => {
-      draw();
-      if (Date.now() - started >= DURATION_MS) { clearInterval(timer); resolve(); }
-    }, 1000 / FPS);
-  }), VIDEO_BPS);
-};
-window.recordAudio = async () => {
-  const audio = new AudioContext();
-  await audio.resume();
-  const osc = audio.createOscillator();
-  osc.frequency.value = TONE_HZ;
-  const dest = audio.createMediaStreamDestination();
-  osc.connect(dest);
-  osc.start();
-  const type = pickType(['audio/webm;codecs=opus', 'audio/webm']);
-  try {
-    return await record(dest.stream, type, '${RECORDED_AUDIO_NAME}', () => new Promise((resolve) => setTimeout(resolve, DURATION_MS)));
-  } finally {
-    osc.stop();
-    await audio.close();
-  }
-};
-</script>
-</body>
-</html>`;
-}
-
-/**
- * Builds the HTML of the MSE page. Its script feeds fetched WebM bytes to a SourceBuffer
- * so that the extension MSE hook captures them.
- * @returns {string}
- */
-function buildMsePage() {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>${MSE_PAGE_TITLE}</title></head>
-<body>
-<video id="v" muted width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}"></video>
-<script>
-window.startMse = async (url) => {
-  const candidates = ['video/webm; codecs="vp8"', 'video/webm; codecs="vp9"', 'video/webm'];
-  const mime = candidates.find((type) => MediaSource.isTypeSupported(type));
-  if (!mime) throw new Error('no supported WebM MSE mime type');
-  const video = document.getElementById('v');
-  const source = new MediaSource();
-  video.src = URL.createObjectURL(source);
-  await new Promise((resolve) => source.addEventListener('sourceopen', resolve, { once: true }));
-  const buffer = source.addSourceBuffer(mime);
-  const bytes = await (await fetch(url)).arrayBuffer();
-  await new Promise((resolve, reject) => {
-    buffer.addEventListener('updateend', resolve, { once: true });
-    buffer.addEventListener('error', () => reject(new Error('SourceBuffer error')), { once: true });
-    buffer.appendBuffer(bytes);
-  });
-  return { mime, bytes: bytes.byteLength };
-};
-</script>
-</body>
-</html>`;
-}
-
-/**
- * Creates the route handler of the recorder page, the MSE page, the upload endpoint and the
- * endpoint serving recorded media at a stable URL with its uploaded Content-Type.
- * @returns {{
- *   handle: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => boolean,
- *   get: (name: string) => ({ type: string, bytes: Buffer }|undefined)
- * }}
- */
-export function createRecordedMediaRoutes() {
-  const store = new Map();
-  const recorderPage = buildRecorderPage();
-  const msePage = buildMsePage();
-
-  function handle(req, res) {
-    const pathname = new URL(String(req.url || '/'), 'http://fixture.invalid').pathname;
-    if (req.method === HTTP_METHOD_GET && pathname === RECORDER_PAGE_PATH) {
-      res.writeHead(HTTP_OK, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(recorderPage);
-      return true;
-    }
-    if (req.method === HTTP_METHOD_GET && pathname === MSE_PAGE_PATH) {
-      res.writeHead(HTTP_OK, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(msePage);
-      return true;
-    }
-    if (req.method === HTTP_METHOD_POST && pathname.startsWith(UPLOAD_PATH_PREFIX)) {
-      const name = path.basename(pathname);
-      const type = String(req.headers['content-type'] || MIME_FALLBACK);
-      const parts = [];
-      let total = 0;
-      req.on('data', (chunk) => {
-        total += chunk.length;
-        if (total <= MAX_UPLOAD_BYTES) {
-          parts.push(chunk);
-        }
-      });
-      req.on('end', () => {
-        if (total > MAX_UPLOAD_BYTES) {
-          res.writeHead(HTTP_NOT_FOUND);
-          res.end();
-          return;
-        }
-        store.set(name, { type, bytes: Buffer.concat(parts) });
-        res.writeHead(HTTP_OK, { 'Content-Type': 'text/plain' });
-        res.end('ok');
-      });
-      return true;
-    }
-    if (req.method === HTTP_METHOD_GET && pathname.startsWith(RECORDED_PATH_PREFIX)) {
-      const entry = store.get(path.basename(pathname));
-      if (!entry) {
-        res.writeHead(HTTP_NOT_FOUND, { 'Content-Type': 'text/plain' });
-        res.end('not found');
-        return true;
-      }
-      res.writeHead(HTTP_OK, {
-        'Content-Type': entry.type,
-        'Content-Length': entry.bytes.length,
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*'
-      });
-      res.end(entry.bytes);
-      return true;
-    }
-    return false;
-  }
-
-  return { handle, get: (name) => store.get(name) };
 }
 
 /**
@@ -636,16 +432,17 @@ async function findTabId(env, url) {
 }
 
 /**
- * MSE capture: the page appends recorded WebM bytes to a SourceBuffer, the hook captures
- * them, the stream is listed for the tab and downloaded through the content bridge.
+ * Opens the MSE page, feeds it the recorded WebM clip and waits until the extension lists the
+ * captured stream for the tab. The caller closes the returned context.
  * @param {object} env
- * @returns {Promise<string>}
+ * @param {string} query Query string that makes the page URL unique to the case.
+ * @returns {Promise<{ context: string, pageUrl: string, tabId: number, item: object }>}
  */
-async function caseMseCapture(env) {
-  const pageUrl = `${env.baseUrl}${MSE_PAGE_PATH}`;
+async function openMseStream(env, query) {
+  const pageUrl = `${env.baseUrl}${MSE_PAGE_PATH}${query}`;
   const context = await env.openTab(env.bidi, pageUrl);
-  await env.waitForPage(env.bidi, context, `() => document.title === ${JSON.stringify(MSE_PAGE_TITLE)}`);
   try {
+    await env.waitForPage(env.bidi, context, `() => document.title === ${JSON.stringify(MSE_PAGE_TITLE)}`);
     const fed = await env.callInContext(
       env.bidi,
       context,
@@ -658,12 +455,28 @@ async function caseMseCapture(env) {
     let lastListing = null;
     while (!item && Date.now() < deadline) {
       lastListing = await sendWithTimeout(env, { type: MSG_GET_MEDIA_FOR_TAB, tabId, tabUrl: pageUrl });
-      item = lastListing && Array.isArray(lastListing.items) ? lastListing.items.find((entry) => entry.isMse) : undefined;
+      item = findMseItem(lastListing);
       if (!item) {
         await sleep(MEDIA_LOOKUP_POLL_MS);
       }
     }
     assert.ok(item, `no MSE stream listed for the tab (page fed ${JSON.stringify(fed)}; last listing ${JSON.stringify(lastListing)})`);
+    return { context, pageUrl, tabId, item };
+  } catch (err) {
+    await env.bidi.send('browsingContext.close', { context }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * MSE capture: the page appends recorded WebM bytes to a SourceBuffer, the hook captures
+ * them, the stream is listed for the tab and downloaded through the content bridge.
+ * @param {object} env
+ * @returns {Promise<string>}
+ */
+async function caseMseCapture(env) {
+  const { context, pageUrl, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_DOWNLOAD);
+  try {
     const { bytes } = await downloadAndRead(env, {
       type: MSG_DOWNLOAD_MEDIA,
       payload: {
@@ -683,6 +496,32 @@ async function caseMseCapture(env) {
     assert.deepEqual(info.trackTypes, [WEBM_TRACK_TYPE_VIDEO], 'MSE output track layout');
     assert.ok(info.clusterCount >= 1, 'MSE output has no cluster');
     return `captured ${item.sizeBytes} B stream "${item.url}", output WebM ${bytes.length} B, ${info.clusterCount} cluster(s), 1 video track`;
+  } finally {
+    await env.bidi.send('browsingContext.close', { context }).catch(() => {});
+  }
+}
+
+/**
+ * MSE capture to GIF: the listed MSE stream is exported with the GIF preset from the
+ * extension page (EXPORT_ANIMATED_MEDIA with the MSE item), as the popup does.
+ * @param {object} env
+ * @returns {Promise<string>}
+ */
+async function caseMseGif(env) {
+  const { context, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_GIF);
+  try {
+    let result;
+    try {
+      result = await downloadAndRead(env, {
+        type: MSG_EXPORT_ANIMATED_MEDIA,
+        payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: MSE_GIF_EXPORT_FILENAME })
+      }, PRESET_GIF);
+    } catch (err) {
+      throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}: ${err.message}`);
+    }
+    const { bytes, name } = result;
+    const gif = checkAnimatedGif(bytes, GIF_MIN_FRAMES, `MSE GIF "${name}"`);
+    return `captured ${item.sizeBytes} B stream (${item.videoMime || item.mimeType}), ${name}: ${gif.signature} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`;
   } finally {
     await env.bidi.send('browsingContext.close', { context }).catch(() => {});
   }
@@ -881,6 +720,7 @@ export async function runExtendedCases(env) {
     return;
   }
   await runCase(env, 'MSE capture download', () => caseMseCapture(env));
+  await runCase(env, 'MSE capture to GIF', () => caseMseGif(env));
   await runCase(env, 'progressive video + audio merge', () => caseProgressiveMerge(env));
   await runCase(env, 'video to GIF', () => caseGifExport(env));
   await runCase(env, 'video to WhatsApp sticker', () => caseWhatsappSticker(env));

@@ -257,7 +257,13 @@ export const LIMITS = Object.freeze({
   /** Leading bytes of a live raw spool kept in memory to sniff the container. */
   LIVE_SPOOL_HEAD_SNIFF_BYTES: 16,
   /** Smallest byte cap a live recording may be limited to (internal `maxBufferBytes` field). */
-  MIN_LIVE_BUFFER_CAP_BYTES: 1
+  MIN_LIVE_BUFFER_CAP_BYTES: 1,
+  /** How long a staged MSE capture waits for its animated conversion step before it is discarded. */
+  MSE_ANIMATED_STAGE_TTL_MS: 2 * 60 * 1000,
+  /** How long a cancelled build request id is remembered so a late second step is refused. */
+  CANCELLED_BUILD_TOMBSTONE_TTL_MS: 60 * 1000,
+  /** Frame duration estimate (seconds) when a WebM block duration cannot be derived from the stream. */
+  MSE_ANIMATED_FALLBACK_FRAME_SEC: 1 / 30
 });
 
 /** Role tags added to live recording spool file names so each spool of a request is distinguishable. */

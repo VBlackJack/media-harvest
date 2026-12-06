@@ -20,6 +20,7 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 | MP4 direct, HLS à la demande (fMP4), ZIP | parcours partagés avec l'exécution Chromium | octets exacts, structure des boîtes, entrées ZIP et CRC |
 | HLS en direct : refus sans enregistrement, **Enregistrer** puis **Arrêter & sauver**, flux qui se termine seul | `OFFSCREEN_RECORD_HLS_LIVE`, fichier tampon OPFS | nombre d'octets croissant pendant l'enregistrement, fichier tampon, segments contigus, octets exacts, tampon nettoyé |
 | Capture MSE | hook du monde MAIN -> pont de contenu -> écouteur de pont de l'arrière-plan | sortie WebM depuis un `MediaSource` alimenté par un extrait enregistré dans le navigateur |
+| Capture MSE -> GIF | `EXPORT_ANIMATED_MEDIA` avec l'élément MSE listé : export de la vidéo seule, mise en attente dans le même processus, découpe et conversion | GIF89a de plusieurs images et de taille non nulle |
 | Pistes vidéo et audio séparées | fusion progressive | fichier fusionné avec une piste vidéo et une piste audio, chacune avec des blocs de média |
 | Vidéo -> GIF et sticker WhatsApp | décodage `<video>` dans la page d'arrière-plan, encodeurs GIF et WebP | GIF89a à plusieurs images ; RIFF/WEBP avec blocs `ANIM` et `ANMF` |
 | Pack Stickers & GIF (`.zip` et `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entrées, icône de plateau, fichiers de métadonnées, CRC |
@@ -48,4 +49,5 @@ Ce que l'exécution automatisée ne peut pas juger. Installer l'archive comme in
 - [ ] Ne pas ouvrir **Examiner** sur le module pendant les vérifications.
 - [ ] Sur un site réel, télécharger un flux et un enregistrement en direct, et vérifier que les fichiers se lisent avec le son.
 - [ ] Sur un site réel dont le lecteur alimente des `SourceBuffer` fMP4 séparés pour la vidéo et l'audio, lancer une capture MSE et vérifier que le fichier se lit avec le son (le cas MSE automatisé utilise une seule piste WebM).
+- [ ] Sur le même genre de site (`SourceBuffer` fMP4), exporter la capture en GIF depuis l'overlay et vérifier que le GIF suit la vidéo sur la durée du preset au lieu de rester figé sur une image (le cas automatisé capture MSE vers GIF sous Firefox utilise du WebM ; le fMP4 n'est automatisé que sous Chromium).
 - [ ] Ouvrir la fenêtre : aucun bouton **Flux >512 Mo sur disque** ni de panneau latéral n'apparaît, et **Capturer onglet** affiche le message traduit "indisponible".

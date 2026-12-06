@@ -51,6 +51,8 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   MSE_NOT_FOUND: 'popup_error_mse_failed',
   MSE_TIMEOUT: 'popup_error_mse_failed',
   MSE_EXPORT_FAILED: 'popup_error_mse_failed',
+  MSE_BUFFER_LIMIT: 'popup_error_mse_buffer_limit',
+  ANIMATED_SOURCE_UNAVAILABLE: 'popup_error_animated_source_unavailable',
   TAB_CAPTURE_UNAVAILABLE: 'popup_error_tab_capture_unavailable',
   TAB_CAPTURE_FAILED: 'popup_error_tab_capture_failed',
   COMPANION_UNAVAILABLE: 'popup_error_companion_unavailable',

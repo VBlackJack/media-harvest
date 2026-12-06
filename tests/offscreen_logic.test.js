@@ -19,8 +19,13 @@ import assert from 'node:assert/strict';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
-import { buildIsoBox, countTracksInInit, hasAudioTrackInInit } from '../src/shared/fmp4_muxer.js';
-import { buildEbmlElement, countTracksInWebmInit } from '../src/shared/webm_muxer.js';
+import { buildIsoBox, countTracksInInit, hasAudioTrackInInit, parseIsoBoxes } from '../src/shared/fmp4_muxer.js';
+import {
+  buildEbmlElement,
+  countTracksInWebmInit,
+  parseEbmlElements,
+  readUintPayload
+} from '../src/shared/webm_muxer.js';
 
 v8.setFlagsFromString('--expose-gc');
 const forceGc = vm.runInNewContext('gc');
@@ -3286,5 +3291,690 @@ test('a throwing local message sink does not break the build', async () => {
     assert.ok(calls > 0);
   } finally {
     offscreenModule.setLocalMessageSink(null);
+  }
+});
+
+/* ------------------------------------------------------------ MSE capture to animated export */
+
+const MSE_ANIM_TAB_ID = 41;
+const MSE_ANIM_OTHER_TAB_ID = 42;
+const MSE_ANIM_KEY_FLAGS = 0x02000000;
+const MSE_ANIM_BASE_TFDT = 120000;
+const MSE_ANIM_WEBM_BASE_MS = 5000;
+const MSE_ANIM_FRAGMENT_COUNT = 6;
+const MSE_ANIM_VIDEO_MIME = 'video/mp4; codecs="avc1.64001f,mp4a.40.2"';
+const MSE_ANIM_PROBED_MIME = 'video/mp4; codecs="avc1.64001f"';
+const MSE_ANIM_WEBM_MIME = 'video/webm; codecs="vp8"';
+const MSE_ANIM_URL = 'mse://capture/1';
+const ID_CLUSTER = 0x1f43b675;
+const ID_SEGMENT = 0x18538067;
+
+function mseU32(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, false);
+  return out;
+}
+
+function mseU64(value) {
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, Math.floor(value / 0x100000000), false);
+  view.setUint32(4, value % 0x100000000, false);
+  return out;
+}
+
+function mseAscii(text) {
+  return new Uint8Array([...text].map((ch) => ch.charCodeAt(0)));
+}
+
+function mseConcat(parts) {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+  let cursor = 0;
+  for (const part of parts) {
+    out.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  return out;
+}
+
+function mseFullBox(type, version, flags, fields) {
+  const header = new Uint8Array([version, (flags >> 16) & 0xff, (flags >> 8) & 0xff, flags & 0xff]);
+  return buildIsoBox(type, [header, ...fields]);
+}
+
+/** Minimal fMP4 init: ftyp + moov with one video trak (timescale 1000) and its trex. */
+function makeMseAnimFmp4Init({ sampleEntryType = 'avc1' } = {}) {
+  const ftyp = buildIsoBox('ftyp', [mseAscii('isom'), mseU32(0), mseAscii('isomiso6')]);
+  const mvhd = mseFullBox('mvhd', 0, 0, [mseU32(1), mseU32(2), mseU32(1000), mseU32(600000), new Uint8Array(80)]);
+  const tkhd = mseFullBox('tkhd', 0, 3, [mseU32(1), mseU32(2), mseU32(1), mseU32(0), mseU32(600000), new Uint8Array(60)]);
+  const mdhd = mseFullBox('mdhd', 0, 0, [mseU32(1), mseU32(2), mseU32(1000), mseU32(600000), mseU32(0)]);
+  const hdlr = mseFullBox('hdlr', 0, 0, [mseU32(0), mseAscii('vide'), new Uint8Array(12), new Uint8Array([0])]);
+  const stsd = mseFullBox('stsd', 0, 0, [mseU32(1), buildIsoBox(sampleEntryType, [new Uint8Array(78)])]);
+  const trak = buildIsoBox('trak', [
+    tkhd,
+    buildIsoBox('mdia', [mdhd, hdlr, buildIsoBox('minf', [buildIsoBox('stbl', [stsd])])])
+  ]);
+  const mvex = buildIsoBox('mvex', [mseFullBox('trex', 0, 0, [mseU32(1), mseU32(1), mseU32(0), mseU32(0), mseU32(0)])]);
+  return mseConcat([ftyp, buildIsoBox('moov', [mvhd, trak, mvex])]);
+}
+
+/** One 1 s fMP4 fragment (two 500 ms key samples) whose mdat is filled with `marker`. */
+function makeMseAnimFmp4Fragment(index) {
+  const tfhd = mseFullBox('tfhd', 0, 0x020000, [mseU32(1)]);
+  const tfdt = mseFullBox('tfdt', 1, 0, [mseU64(MSE_ANIM_BASE_TFDT + (index * 1000))]);
+  const trunFlags = 0x000001 | 0x000004 | 0x000100 | 0x000200;
+  const trun = mseFullBox('trun', 0, trunFlags, [
+    mseU32(2), mseU32(0), mseU32(MSE_ANIM_KEY_FLAGS), mseU32(500), mseU32(8), mseU32(500), mseU32(8)
+  ]);
+  const moof = buildIsoBox('moof', [mseFullBox('mfhd', 0, 0, [mseU32(index + 1)]), buildIsoBox('traf', [tfhd, tfdt, trun])]);
+  return mseConcat([moof, buildIsoBox('mdat', [new Uint8Array(16).fill(index)])]);
+}
+
+function makeMseAnimFmp4Chunks(options) {
+  return [
+    makeMseAnimFmp4Init(options),
+    ...Array.from({ length: MSE_ANIM_FRAGMENT_COUNT }, (_, index) => makeMseAnimFmp4Fragment(index))
+  ];
+}
+
+/** Minimal WebM capture: one VP8 track and 1 s clusters with four blocks 250 ms apart. */
+function makeMseAnimWebmChunks() {
+  const ebmlHeader = buildEbmlElement(0x1a45dfa3, [
+    buildEbmlElement(0x4286, [new Uint8Array([1])]),
+    buildEbmlElement(0x4282, [mseAscii('webm')])
+  ]);
+  const duration = new Uint8Array(8);
+  new DataView(duration.buffer).setFloat64(0, 600000, false);
+  const info = buildEbmlElement(0x1549a966, [
+    buildEbmlElement(0x2ad7b1, [new Uint8Array([0x0f, 0x42, 0x40])]),
+    buildEbmlElement(0x4489, [duration])
+  ]);
+  const tracks = buildEbmlElement(0x1654ae6b, [buildEbmlElement(0xae, [
+    buildEbmlElement(0xd7, [new Uint8Array([1])]),
+    buildEbmlElement(0x83, [new Uint8Array([1])]),
+    buildEbmlElement(0x86, [mseAscii('V_VP8')])
+  ])]);
+  const clusters = Array.from({ length: MSE_ANIM_FRAGMENT_COUNT }, (_, index) => {
+    const timestamp = MSE_ANIM_WEBM_BASE_MS + (index * 1000);
+    const blocks = [0, 250, 500, 750].map((relative, blockIndex) => {
+      const header = new Uint8Array(4);
+      header[0] = 0x81;
+      new DataView(header.buffer).setInt16(1, relative, false);
+      header[3] = blockIndex === 0 ? 0x80 : 0x00;
+      return buildEbmlElement(0xa3, [header, new Uint8Array([index, index])]);
+    });
+    return buildEbmlElement(ID_CLUSTER, [
+      buildEbmlElement(0xe7, [new Uint8Array([(timestamp >> 8) & 0xff, timestamp & 0xff])]),
+      ...blocks
+    ]);
+  });
+  const segment = buildEbmlElement(ID_SEGMENT, [info, tracks, ...clusters]);
+  // Split the Segment like successive MSE appends: header + init first, then each cluster.
+  const segmentBytes = mseConcat([ebmlHeader, segment]);
+  const clusterBytes = clusters.reduce((sum, cluster) => sum + cluster.byteLength, 0);
+  const initEnd = segmentBytes.byteLength - clusterBytes;
+  const chunks = [segmentBytes.slice(0, initEnd)];
+  let cursor = initEnd;
+  for (const cluster of clusters) {
+    chunks.push(segmentBytes.slice(cursor, cursor + cluster.byteLength));
+    cursor += cluster.byteLength;
+  }
+  return chunks;
+}
+
+function senderForTab(tabId) {
+  return typeof tabId === 'number' ? { tab: { id: tabId }, url: 'https://video.example.com/watch' } : {};
+}
+
+function sendToOffscreen(msg, sender = {}) {
+  return new Promise((resolve) => {
+    offscreenModule.dispatchOffscreenMessage({ target: 'offscreen', ...msg }, sender, resolve);
+  });
+}
+
+function getActiveBuildCount() {
+  let count = -1;
+  offscreenModule.dispatchOffscreenMessage(
+    { target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS },
+    {},
+    (resp) => { count = resp.activeCount; }
+  );
+  return count;
+}
+
+async function appendMseChunks(requestId, chunks, { tabId = MSE_ANIM_TAB_ID, track = 'video' } = {}) {
+  for (const chunk of chunks) {
+    const resp = await sendToOffscreen({
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'append',
+      requestId,
+      track,
+      chunkBase64: Buffer.from(chunk).toString('base64')
+    }, senderForTab(tabId));
+    assert.equal(resp.ok, true, resp.error);
+  }
+}
+
+function finalizeVideoOnly(requestId, { tabId = MSE_ANIM_TAB_ID, videoMime = MSE_ANIM_VIDEO_MIME } = {}) {
+  return sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+    action: 'finalize',
+    requestId,
+    videoOnly: true,
+    audioOnly: false,
+    videoMime,
+    audioMime: ''
+  }, senderForTab(tabId));
+}
+
+async function stageMseCapture(requestId, chunks = makeMseAnimFmp4Chunks(), options = {}) {
+  await appendMseChunks(requestId, chunks, options);
+  const resp = await finalizeVideoOnly(requestId, options);
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(resp.staged, true);
+  return resp;
+}
+
+function convertStagedCapture(requestId, extra = {}) {
+  return sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+    requestId,
+    targetUrl: MSE_ANIM_URL,
+    mseSourceRequestId: requestId,
+    mseSourceTabId: MSE_ANIM_TAB_ID,
+    codecMime: MSE_ANIM_VIDEO_MIME,
+    presetId: 'gif',
+    fitMode: 'contain',
+    ...extra
+  });
+}
+
+/**
+ * Installs a fake DOM whose <video> elements answer canPlayType with `canPlay`, decode any source
+ * at `durationSec` and record the Blob they were given plus their seek targets. When `loadGate`
+ * is given, a source only finishes loading once that promise resolves.
+ */
+function installMseAnimDom({ canPlay = 'maybe', durationSec = 3, loadGate = null } = {}) {
+  const previous = globalThis.document;
+  const state = { canPlayQueries: [], sourceBlobs: [], seekTargets: [] };
+  globalThis.document = {
+    createElement: (tag) => {
+      if (tag !== 'video') {
+        const canvas = { width: 0, height: 0 };
+        canvas.getContext = () => ({
+          clearRect: () => {},
+          drawImage: () => {},
+          getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) })
+        });
+        return canvas;
+      }
+      const listeners = {};
+      let currentTime = 0;
+      return {
+        duration: durationSec,
+        videoWidth: 64,
+        videoHeight: 48,
+        canPlayType: (mime) => {
+          state.canPlayQueries.push(mime);
+          return canPlay;
+        },
+        addEventListener: (name, fn) => { listeners[name] = fn; },
+        removeEventListener: (name) => { delete listeners[name]; },
+        removeAttribute: () => {},
+        pause: () => {},
+        load: () => {},
+        get currentTime() { return currentTime; },
+        set currentTime(value) {
+          currentTime = value;
+          state.seekTargets.push(value);
+          queueMicrotask(() => { if (listeners.seeked) { listeners.seeked(); } });
+        },
+        set src(value) {
+          state.sourceBlobs.push(createdBlobs.get(value));
+          const fireLoaded = () => { if (listeners.loadeddata) { listeners.loadeddata(); } };
+          if (loadGate) {
+            loadGate.then(fireLoaded);
+          } else {
+            queueMicrotask(fireLoaded);
+          }
+        }
+      };
+    }
+  };
+  state.restore = () => {
+    globalThis.document = previous;
+  };
+  return state;
+}
+
+async function assertGifResponse(resp) {
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(resp.outputExtension, 'gif');
+  assert.equal(resp.presetId, 'gif');
+  assert.equal(resp.underLimit, true);
+  const output = createdBlobs.get(resp.blobUrl);
+  assert.equal(output.type, 'image/gif');
+  const head = new Uint8Array(await output.arrayBuffer()).slice(0, 4);
+  assert.equal(String.fromCharCode(...head), 'GIF8');
+  assert.equal(resp.byteLength, output.size);
+}
+
+test('finalize with videoOnly stages the video chunks without creating a Blob URL and counts as active', async () => {
+  const baseline = getActiveBuildCount();
+  const chunks = makeMseAnimFmp4Chunks();
+  await appendMseChunks('mse-anim-stage', chunks);
+  const blobsBefore = createdBlobs.size;
+  const resp = await finalizeVideoOnly('mse-anim-stage');
+  assert.deepEqual(resp, {
+    ok: true,
+    staged: true,
+    byteLength: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+  });
+  assert.equal(createdBlobs.size, blobsBefore, 'no Blob URL for a staged capture');
+  assert.equal(getActiveBuildCount(), baseline + 1);
+
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: 'mse-anim-stage' });
+  assert.equal(getActiveBuildCount(), baseline);
+});
+
+test('finalize with videoOnly and no video chunks answers ANIMATED_SOURCE_UNAVAILABLE', async () => {
+  const empty = await finalizeVideoOnly('mse-anim-empty');
+  assert.deepEqual(empty, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+
+  await appendMseChunks('mse-anim-audio-only', [new Uint8Array([1, 2, 3])], { track: 'audio' });
+  const audioOnly = await finalizeVideoOnly('mse-anim-audio-only');
+  assert.deepEqual(audioOnly, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+});
+
+test('finalize with videoOnly from another tab is refused', async () => {
+  const baseline = getActiveBuildCount();
+  await appendMseChunks('mse-anim-owner', makeMseAnimFmp4Chunks());
+  const resp = await finalizeVideoOnly('mse-anim-owner', { tabId: MSE_ANIM_OTHER_TAB_ID });
+  assert.deepEqual(resp, { ok: false, error: 'FORBIDDEN_SENDER' });
+
+  const abort = await sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+    action: 'abort',
+    requestId: 'mse-anim-owner'
+  }, senderForTab(MSE_ANIM_TAB_ID));
+  assert.equal(abort.ok, true);
+  assert.equal(getActiveBuildCount(), baseline);
+});
+
+function abortMseCapture(requestId, tabId) {
+  return sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+    action: 'abort',
+    requestId
+  }, senderForTab(tabId));
+}
+
+test('a bridge abort after finalize drops the staged capture of the same tab', async () => {
+  const dom = installMseAnimDom();
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-abort-staged');
+    assert.equal(getActiveBuildCount(), baseline + 1);
+
+    const abort = await abortMseCapture('mse-anim-abort-staged', MSE_ANIM_TAB_ID);
+    assert.deepEqual(abort, { ok: true });
+    assert.equal(getActiveBuildCount(), baseline, 'staged entry dropped by the abort');
+    const resp = await convertStagedCapture('mse-anim-abort-staged');
+    assert.deepEqual(resp, { ok: false, error: 'MSE_NOT_FOUND' });
+    assert.equal(dom.sourceBlobs.length, 0);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a bridge abort from another tab keeps the staged capture', async () => {
+  const dom = installMseAnimDom({ durationSec: 1 });
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-abort-foreign');
+
+    const foreign = await abortMseCapture('mse-anim-abort-foreign', MSE_ANIM_OTHER_TAB_ID);
+    assert.deepEqual(foreign, { ok: false, error: 'FORBIDDEN_SENDER' });
+    assert.equal(getActiveBuildCount(), baseline + 1, 'staged entry kept');
+
+    const resp = await convertStagedCapture('mse-anim-abort-foreign');
+    await assertGifResponse(resp);
+    assert.equal(getActiveBuildCount(), baseline);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a staged fMP4 capture converts to a GIF from the trimmed, rebased window and is consumed', async () => {
+  const dom = installMseAnimDom({ durationSec: 3 });
+  const progress = [];
+  const prevSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && msg.requestId === 'mse-anim-mp4') {
+      progress.push(msg);
+    }
+    return { ok: true };
+  };
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-mp4');
+    const resp = await convertStagedCapture('mse-anim-mp4', { startSec: 2.5, durationSec: 2 });
+    await assertGifResponse(resp);
+    assert.equal(getActiveBuildCount(), baseline, 'staged entry consumed and controller released');
+
+    assert.deepEqual(dom.canPlayQueries, [MSE_ANIM_PROBED_MIME]);
+    assert.equal(dom.sourceBlobs.length, 1);
+    const source = dom.sourceBlobs[0];
+    assert.equal(source.type, 'video/mp4');
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    const top = parseIsoBoxes(bytes);
+    assert.deepEqual(top.map((box) => box.type), ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat']);
+    // Window [2.5, 4.5] keeps the fragments starting at 2, 3 and 4 s, rebased to 0.
+    const tfdts = top.filter((box) => box.type === 'moof').map((moof) => {
+      const traf = parseIsoBoxes(moof.data, 8).find((box) => box.type === 'traf');
+      const tfdt = parseIsoBoxes(traf.data, 8).find((box) => box.type === 'tfdt');
+      const view = new DataView(tfdt.data.buffer, tfdt.data.byteOffset, tfdt.data.byteLength);
+      return (view.getUint32(12) * 0x100000000) + view.getUint32(16);
+    });
+    assert.deepEqual(tfdts, [0, 1000, 2000]);
+    assert.deepEqual(top.filter((box) => box.type === 'mdat').map((box) => box.data[8]), [2, 3, 4]);
+    // startSec 2.5 falls 0.5 s into the first kept fragment.
+    assert.equal(dom.seekTargets[0], 0.5);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(progress.length > 2, 'decode and encode progress emitted');
+    assert.ok(progress.every((msg) => msg.url === MSE_ANIM_URL));
+    const total = progress[0].total;
+    assert.ok(progress.every((msg) => msg.total === total), 'stable total');
+    progress.forEach((msg, index) => {
+      assert.equal(msg.done, index + 1, 'progress is monotonic, one step at a time');
+    });
+    assert.ok(progress.at(-1).done <= total);
+
+    const again = await convertStagedCapture('mse-anim-mp4', { startSec: 2.5, durationSec: 2 });
+    assert.deepEqual(again, { ok: false, error: 'MSE_NOT_FOUND' });
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSend;
+    dom.restore();
+  }
+});
+
+test('a staged WebM capture converts to a GIF from the trimmed, rebased clusters', async () => {
+  const dom = installMseAnimDom({ durationSec: 2 });
+  try {
+    await stageMseCapture('mse-anim-webm', makeMseAnimWebmChunks(), { videoMime: MSE_ANIM_WEBM_MIME });
+    const resp = await convertStagedCapture('mse-anim-webm', {
+      codecMime: MSE_ANIM_WEBM_MIME,
+      startSec: 1,
+      durationSec: 2
+    });
+    await assertGifResponse(resp);
+    assert.deepEqual(dom.canPlayQueries, [MSE_ANIM_WEBM_MIME]);
+
+    const source = dom.sourceBlobs[0];
+    assert.equal(source.type, 'video/webm');
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    const top = parseEbmlElements(bytes);
+    const segment = top.find((el) => el.id === ID_SEGMENT);
+    assert.equal(segment.end, bytes.byteLength);
+    const clusters = parseEbmlElements(bytes, segment.dataStart, segment.end).filter((el) => el.id === ID_CLUSTER);
+    // Window [1, 3] keeps the clusters starting at 1 and 2 s, rebased to 0 ms and 1000 ms.
+    const summary = clusters.map((cluster) => {
+      const children = parseEbmlElements(bytes, cluster.dataStart, cluster.end);
+      const timestamp = children.find((el) => el.id === 0xe7);
+      const block = children.find((el) => el.id === 0xa3);
+      return { timestamp: readUintPayload(timestamp.data, 0, timestamp.data.byteLength), marker: block.data.at(-1) };
+    });
+    assert.deepEqual(summary, [{ timestamp: 0, marker: 1 }, { timestamp: 1000, marker: 2 }]);
+    // startSec falls on the first kept cluster, so the first frame (t = 0) needs no seek and the
+    // next seek lands one frame step later: 2 s window sampled at 12 fps.
+    assert.ok(Math.abs(dom.seekTargets[0] - (1 / 12)) < 1e-9, `first seek ${dom.seekTargets[0]}`);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('converting a staged capture for another tab is refused and the entry is dropped', async () => {
+  const dom = installMseAnimDom();
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-tab');
+    const wrongTab = await convertStagedCapture('mse-anim-tab', { mseSourceTabId: MSE_ANIM_OTHER_TAB_ID });
+    assert.deepEqual(wrongTab, { ok: false, error: 'FORBIDDEN_SENDER' });
+    assert.equal(getActiveBuildCount(), baseline);
+    const rightTab = await convertStagedCapture('mse-anim-tab');
+    assert.deepEqual(rightTab, { ok: false, error: 'MSE_NOT_FOUND' });
+    assert.equal(dom.sourceBlobs.length, 0);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a codec the runtime cannot play answers ANIMATED_SOURCE_UNAVAILABLE before decoding', async () => {
+  const dom = installMseAnimDom({ canPlay: '' });
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-codec');
+    const resp = await convertStagedCapture('mse-anim-codec');
+    assert.deepEqual(resp, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+    assert.deepEqual(dom.canPlayQueries, [MSE_ANIM_PROBED_MIME]);
+    assert.equal(dom.sourceBlobs.length, 0, 'no decode attempted');
+    assert.equal(getActiveBuildCount(), baseline);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('the codec probe falls back to the staged videoMime and is skipped without canPlayType', async () => {
+  const dom = installMseAnimDom({ canPlay: '' });
+  try {
+    await stageMseCapture('mse-anim-codec-fallback');
+    const resp = await convertStagedCapture('mse-anim-codec-fallback', { codecMime: '' });
+    assert.deepEqual(resp, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+    assert.deepEqual(dom.canPlayQueries, [MSE_ANIM_PROBED_MIME], 'staged videoMime probed');
+  } finally {
+    dom.restore();
+  }
+
+  const noProbe = installMseAnimDom({ durationSec: 1 });
+  const createVideo = globalThis.document.createElement;
+  globalThis.document.createElement = (tag) => {
+    const element = createVideo(tag);
+    if (tag === 'video') {
+      delete element.canPlayType;
+    }
+    return element;
+  };
+  try {
+    await stageMseCapture('mse-anim-no-probe');
+    const resp = await convertStagedCapture('mse-anim-no-probe');
+    await assertGifResponse(resp);
+  } finally {
+    noProbe.restore();
+  }
+});
+
+test('an encrypted staged capture answers DRM_PROTECTED', async () => {
+  const dom = installMseAnimDom();
+  try {
+    await stageMseCapture('mse-anim-drm', makeMseAnimFmp4Chunks({ sampleEntryType: 'encv' }));
+    const resp = await convertStagedCapture('mse-anim-drm');
+    assert.deepEqual(resp, { ok: false, error: 'DRM_PROTECTED' });
+    assert.equal(dom.sourceBlobs.length, 0);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a cancel before the conversion step drops the staged entry and refuses the conversion once', async () => {
+  const dom = installMseAnimDom();
+  try {
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-cancel');
+    assert.equal(getActiveBuildCount(), baseline + 1);
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: 'mse-anim-cancel' });
+    assert.equal(getActiveBuildCount(), baseline, 'staged entry deleted by the cancel');
+
+    const resp = await convertStagedCapture('mse-anim-cancel');
+    assert.deepEqual(resp, { ok: false, error: 'DOWNLOAD_CANCELLED' });
+    const later = await convertStagedCapture('mse-anim-cancel');
+    assert.deepEqual(later, { ok: false, error: 'MSE_NOT_FOUND' }, 'tombstone consumed');
+    assert.equal(dom.sourceBlobs.length, 0);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('a cancel during the capture refuses to stage it and still refuses the conversion step', async () => {
+  const baseline = getActiveBuildCount();
+  await appendMseChunks('mse-anim-cancel-capture', makeMseAnimFmp4Chunks().slice(0, 2));
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: 'mse-anim-cancel-capture' });
+  // The bridge may still be forwarding chunks when the cancel lands.
+  await appendMseChunks('mse-anim-cancel-capture', makeMseAnimFmp4Chunks().slice(2));
+  const finalize = await finalizeVideoOnly('mse-anim-cancel-capture');
+  assert.deepEqual(finalize, { ok: false, error: 'DOWNLOAD_CANCELLED' });
+  assert.equal(getActiveBuildCount(), baseline);
+  const resp = await convertStagedCapture('mse-anim-cancel-capture');
+  assert.deepEqual(resp, { ok: false, error: 'DOWNLOAD_CANCELLED' });
+});
+
+test('cancel tombstones and staged captures expire after their TTL', async () => {
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: 'mse-anim-ttl' });
+    offsetMs += LIMITS.CANCELLED_BUILD_TOMBSTONE_TTL_MS + 1;
+    const baseline = getActiveBuildCount();
+    await stageMseCapture('mse-anim-ttl');
+    assert.equal(getActiveBuildCount(), baseline + 1, 'expired tombstone no longer blocks staging');
+
+    offsetMs += LIMITS.MSE_ANIMATED_STAGE_TTL_MS + 1;
+    assert.equal(getActiveBuildCount(), baseline, 'stale staged entry pruned');
+    const resp = await convertStagedCapture('mse-anim-ttl');
+    assert.deepEqual(resp, { ok: false, error: 'MSE_NOT_FOUND' });
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('OFFSCREEN_CANCEL_BUILD without a request id clears every staged capture', async () => {
+  const baseline = getActiveBuildCount();
+  await stageMseCapture('mse-anim-all-1');
+  await stageMseCapture('mse-anim-all-2', makeMseAnimWebmChunks(), { videoMime: MSE_ANIM_WEBM_MIME });
+  assert.equal(getActiveBuildCount(), baseline + 2);
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  assert.equal(getActiveBuildCount(), baseline);
+  assert.deepEqual(await convertStagedCapture('mse-anim-all-1'), { ok: false, error: 'MSE_NOT_FOUND' });
+  assert.deepEqual(await convertStagedCapture('mse-anim-all-2'), { ok: false, error: 'MSE_NOT_FOUND' });
+});
+
+test('staged captures count toward the concurrent MSE capture limit', async () => {
+  const MAX_CONCURRENT_MSE_CAPTURES = 8;
+  // Start from a clean slate: earlier tests may leave unfinished assemblies behind.
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  try {
+    for (let i = 0; i < MAX_CONCURRENT_MSE_CAPTURES; i += 1) {
+      await stageMseCapture(`mse-anim-limit-${i}`, [makeMseAnimFmp4Init()]);
+    }
+    const resp = await sendToOffscreen({
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'append',
+      requestId: 'mse-anim-limit-next',
+      track: 'video',
+      chunkBase64: Buffer.from(new Uint8Array([1])).toString('base64')
+    }, senderForTab(MSE_ANIM_TAB_ID));
+    assert.deepEqual(resp, { ok: false, error: 'STREAM_TOO_LARGE' });
+  } finally {
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+  assert.equal(getActiveBuildCount(), 0);
+});
+
+/**
+ * Makes MSE appends carrying `marker` decode into `byteCount()` zero bytes without building a
+ * base64 string that large: the fake binary string reports its size once, for the allocation in
+ * decodeBase64ToBytes, then reads as empty so the copy loop does not walk hundreds of megabytes.
+ * @param {string} marker
+ * @param {() => number} byteCount
+ * @returns {{ append: (requestId: string) => Promise<object>, restore: () => void }}
+ */
+function installBigMseChunk(marker, byteCount) {
+  const realAtob = globalThis.atob;
+  globalThis.atob = (value) => {
+    if (value !== marker) {
+      return realAtob(value);
+    }
+    let lengthReads = 0;
+    return {
+      get length() {
+        lengthReads += 1;
+        return lengthReads === 1 ? byteCount() : 0;
+      },
+      charCodeAt: () => 0
+    };
+  };
+  return {
+    append: (requestId) => sendToOffscreen({
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'append',
+      requestId,
+      track: 'video',
+      chunkBase64: marker
+    }, senderForTab(MSE_ANIM_TAB_ID)),
+    restore: () => {
+      globalThis.atob = realAtob;
+    }
+  };
+}
+
+test('a running conversion keeps its capture bytes reserved against the MSE memory cap until it settles', async () => {
+  let bigChunkBytes = 0;
+  const bigChunk = installBigMseChunk('mse-anim-big-chunk', () => bigChunkBytes);
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+  const dom = installMseAnimDom({ durationSec: 1, loadGate });
+  // Start from a clean slate: earlier tests may leave unfinished assemblies behind.
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  try {
+    const staged = await stageMseCapture('mse-anim-reserve');
+    // Fits the cap on its own, exceeds it by one byte with the reserved capture.
+    bigChunkBytes = LIMITS.MAX_HLS_BUFFER_BYTES - staged.byteLength + 1;
+
+    const pending = convertStagedCapture('mse-anim-reserve');
+    const during = await bigChunk.append('mse-anim-reserve-during');
+    assert.deepEqual(during, { ok: false, error: 'STREAM_TOO_LARGE' }, 'reserved bytes count toward the cap');
+
+    releaseLoad();
+    await assertGifResponse(await pending);
+
+    const after = await bigChunk.append('mse-anim-reserve-after');
+    assert.deepEqual(after, { ok: true }, 'reservation released once the conversion settled');
+  } finally {
+    bigChunk.restore();
+    releaseLoad();
+    dom.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+  assert.equal(getActiveBuildCount(), 0);
+});
+
+test('a refused conversion of a staged capture releases its reservation', async () => {
+  let bigChunkBytes = 0;
+  const bigChunk = installBigMseChunk('mse-anim-big-chunk-refused', () => bigChunkBytes);
+  const dom = installMseAnimDom({ canPlay: '' });
+  await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  try {
+    const staged = await stageMseCapture('mse-anim-reserve-refused');
+    bigChunkBytes = LIMITS.MAX_HLS_BUFFER_BYTES - staged.byteLength + 1;
+    const resp = await convertStagedCapture('mse-anim-reserve-refused');
+    assert.deepEqual(resp, { ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' });
+
+    const after = await bigChunk.append('mse-anim-reserve-refused-after');
+    assert.deepEqual(after, { ok: true }, 'reservation released after the refusal');
+  } finally {
+    bigChunk.restore();
+    dom.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
   }
 });

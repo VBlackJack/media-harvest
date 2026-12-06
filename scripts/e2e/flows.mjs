@@ -140,7 +140,7 @@ function sleep(ms) {
  * @param {boolean} [awaitPromise=false]
  * @returns {Promise<*>}
  */
-async function evalInPage(ctx, expression, awaitPromise = false) {
+export async function evalInPage(ctx, expression, awaitPromise = false) {
   if (typeof ctx.evaluate === 'function') {
     return ctx.evaluate(expression, awaitPromise);
   }
@@ -195,7 +195,7 @@ async function peekResponse(ctx, key) {
  * @param {number} timeoutMs
  * @returns {Promise<object>}
  */
-async function sendAndWait(ctx, key, message, timeoutMs) {
+export async function sendAndWait(ctx, key, message, timeoutMs) {
   await startMessage(ctx, key, message);
   return waitResponse(ctx, key, timeoutMs);
 }
@@ -225,7 +225,7 @@ async function waitResponse(ctx, key, timeoutMs) {
  * @param {object} message
  * @returns {Promise<object>}
  */
-function sendShort(ctx, message) {
+export function sendShort(ctx, message) {
   return evalInPage(ctx, `chrome.runtime.sendMessage(${JSON.stringify(message)})`, true);
 }
 
@@ -258,7 +258,7 @@ function listSpoolDir(ctx) {
  * @param {number} [timeoutMs=DOWNLOAD_COMPLETE_TIMEOUT_MS]
  * @returns {Promise<{filename: string, fileSize: number}>}
  */
-async function waitDownloadComplete(ctx, downloadId, timeoutMs = DOWNLOAD_COMPLETE_TIMEOUT_MS) {
+export async function waitDownloadComplete(ctx, downloadId, timeoutMs = DOWNLOAD_COMPLETE_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
@@ -284,7 +284,7 @@ async function waitDownloadComplete(ctx, downloadId, timeoutMs = DOWNLOAD_COMPLE
  * @param {string} filePath
  * @returns {Promise<Buffer>}
  */
-async function readFileWithRetry(filePath) {
+export async function readFileWithRetry(filePath) {
   let lastError = null;
   for (let attempt = 0; attempt < READ_RETRY_COUNT; attempt += 1) {
     try {
@@ -384,7 +384,7 @@ async function runFlow(ctx, name, body) {
  * @param {*} response
  * @returns {number}
  */
-function requireDownloadId(response) {
+export function requireDownloadId(response) {
   assert.ok(response && response.ok === true, `expected ok response, got ${JSON.stringify(response)}`);
   assert.ok(Number.isInteger(response.downloadId), `expected integer downloadId, got ${JSON.stringify(response)}`);
   return response.downloadId;
@@ -440,7 +440,7 @@ export function assertContiguousIndices(bytes) {
  * @param {number} intervalMs
  * @returns {Promise<*>} The last probe result (truthy on success).
  */
-async function pollUntil(probe, timeoutMs, intervalMs) {
+export async function pollUntil(probe, timeoutMs, intervalMs) {
   const deadline = Date.now() + timeoutMs;
   let last;
   while (Date.now() < deadline) {

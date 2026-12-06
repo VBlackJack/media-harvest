@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { boxPayload, parseTopLevelBoxes } from '../scripts/e2e/mp4_boxes.mjs';
-import { describeWebm } from '../scripts/e2e/containers.mjs';
+import { checkAnimatedGif, describeWebm } from '../scripts/e2e/containers.mjs';
 import {
   LIVE_END_AFTER_GETS,
   SEGMENT_PAYLOAD_BYTES,
@@ -36,6 +36,13 @@ import {
   readSegmentIndices
 } from '../scripts/e2e/fixtures.mjs';
 import { assertContiguousIndices, findBuild, normalizePath } from '../scripts/e2e/flows.mjs';
+import {
+  buildMseAnimatedPayload,
+  buildMseMimeCandidates,
+  createRecordedMediaRoutes,
+  findMseItem,
+  summarizeMseItem
+} from '../scripts/e2e/recorded_media.mjs';
 import { crc32, readZipEntries } from '../scripts/e2e/zip_reader.mjs';
 import { buildZipUint8Array, buildZipUint8ArrayAsync } from '../src/shared/zip_builder.js';
 
@@ -56,6 +63,10 @@ const PNG_HEIGHT_OFFSET = 20;
 const CRC32_CHECK_INPUT = '123456789';
 const CRC32_CHECK_VALUE = 0xcbf43926;
 const REPEAT_COUNT = 50;
+const HTTP_PAYLOAD_TOO_LARGE = 413;
+const UPLOAD_LIMIT_BYTES = 8 * 1024 * 1024;
+const WEBM_MSE_FALLBACKS = ['video/webm; codecs="vp8"', 'video/webm; codecs="vp9"', 'video/webm'];
+const MP4_AVC_FALLBACKS = ['video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="avc1.4D401E"', 'video/mp4; codecs="avc1.64001E"'];
 
 describe('mp4_boxes', () => {
   it('parses the init segment as ftyp + moov', () => {
@@ -435,5 +446,207 @@ describe('describeWebm per-track block counting', () => {
   it('reports zero blocks for a track that declares an entry but writes no block', () => {
     const info = describeWebm(buildWebm(simpleBlock(1)));
     assert.deepEqual(info.tracks.map((track) => track.blockCount), [1, 0]);
+  });
+});
+
+describe('recorded media: MSE mime candidates', () => {
+  it('falls back to the WebM candidates without a recorded type', () => {
+    assert.deepEqual(buildMseMimeCandidates(), WEBM_MSE_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates(''), WEBM_MSE_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates('   '), WEBM_MSE_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates(null), WEBM_MSE_FALLBACKS);
+  });
+
+  it('puts a recorded WebM type first in MediaSource form, without duplicates', () => {
+    assert.deepEqual(buildMseMimeCandidates('video/webm;codecs=vp9'), [
+      'video/webm; codecs="vp9"', 'video/webm; codecs="vp8"', 'video/webm'
+    ]);
+    assert.deepEqual(buildMseMimeCandidates('video/webm;codecs=vp8'), WEBM_MSE_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates('video/webm'), WEBM_MSE_FALLBACKS);
+  });
+
+  it('keeps a recorded MP4 codec string and adds the H.264 fallbacks for avc codecs only', () => {
+    assert.deepEqual(buildMseMimeCandidates('video/mp4;codecs=avc1.64001F'), ['video/mp4; codecs="avc1.64001F"', ...MP4_AVC_FALLBACKS]);
+    assert.deepEqual(buildMseMimeCandidates('Video/MP4; codecs="avc3.42E01E"'), ['video/mp4; codecs="avc3.42E01E"', ...MP4_AVC_FALLBACKS]);
+    assert.deepEqual(buildMseMimeCandidates('video/mp4;codecs=avc1.42E01E'), MP4_AVC_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates('video/mp4'), MP4_AVC_FALLBACKS);
+    assert.deepEqual(buildMseMimeCandidates('video/mp4;codecs=vp09.00.10.08'), ['video/mp4; codecs="vp09.00.10.08"']);
+  });
+
+  it('handles unknown containers and custom lists', () => {
+    assert.deepEqual(buildMseMimeCandidates('video/x-custom'), ['video/x-custom']);
+    assert.deepEqual(buildMseMimeCandidates('video/x-custom;codecs=abc'), ['video/x-custom; codecs="abc"']);
+    assert.deepEqual(buildMseMimeCandidates('', { webm: ['a'], mp4Avc: ['b'] }), ['a']);
+    assert.deepEqual(buildMseMimeCandidates('video/mp4', { webm: ['a'], mp4Avc: ['b'] }), ['b']);
+  });
+
+  it('runs standalone once serialized, as the MSE page uses it', () => {
+    const lists = { webm: ['w'], mp4Avc: ['m'] };
+    const standalone = new Function(`return (${buildMseMimeCandidates.toString()});`)();
+    assert.deepEqual(standalone('video/mp4;codecs=avc1.4d401f', lists), ['video/mp4; codecs="avc1.4d401f"', 'm']);
+  });
+});
+
+describe('recorded media: MSE item helpers', () => {
+  it('findMseItem returns the first MSE item and tolerates malformed listings', () => {
+    const listing = { items: [{ url: 'a', isMse: false }, null, { url: 'mse://1', isMse: true }, { url: 'mse://2', isMse: true }] };
+    assert.equal(findMseItem(listing).url, 'mse://1');
+    assert.equal(findMseItem({ items: [{ url: 'a' }] }), undefined);
+    assert.equal(findMseItem({ items: [{ url: 'a', isMse: 'yes' }] }), undefined);
+    assert.equal(findMseItem({ items: 'nope' }), undefined);
+    assert.equal(findMseItem(null), undefined);
+  });
+
+  it('buildMseAnimatedPayload maps the listed item to the EXPORT_ANIMATED_MEDIA payload', () => {
+    const item = {
+      url: 'mse://abc',
+      mseId: 'abc',
+      frameId: 3,
+      type: 'video',
+      videoMime: 'video/webm; codecs="vp8"',
+      mimeType: 'video/webm; codecs="vp8"',
+      sizeBytes: 99,
+      ext: 'webm'
+    };
+    assert.deepEqual(buildMseAnimatedPayload(item, { tabId: 7, presetId: 'gif', filename: 'out' }), {
+      url: 'mse://abc',
+      isMse: true,
+      mseId: 'abc',
+      frameId: 3,
+      mediaType: 'video',
+      videoMime: 'video/webm; codecs="vp8"',
+      mimeType: 'video/webm; codecs="vp8"',
+      tabId: 7,
+      presetId: 'gif',
+      filename: 'out'
+    });
+  });
+});
+
+describe('summarizeMseItem', () => {
+  it('keeps the identifying fields and drops the poster and other bulky fields', () => {
+    const summary = summarizeMseItem({
+      url: 'mse://x', mseId: 'x', frameId: 0, type: 'video', ext: 'mp4', mimeType: 'video/mp4', videoMime: 'video/mp4',
+      audioMime: '', sizeBytes: 10, capped: false, poster: 'data:image/jpeg;base64,AAAA', blobUrl: 'blob:x', title: 't'
+    });
+    assert.deepEqual(summary, {
+      url: 'mse://x', mseId: 'x', frameId: 0, type: 'video', ext: 'mp4', mimeType: 'video/mp4', videoMime: 'video/mp4',
+      audioMime: '', sizeBytes: 10, capped: false
+    });
+    assert.deepEqual(summarizeMseItem({ url: 'mse://y' }), { url: 'mse://y' });
+    assert.equal(summarizeMseItem(null), null);
+    assert.equal(summarizeMseItem('mse://z'), null);
+  });
+});
+
+describe('checkAnimatedGif', () => {
+  const LOGICAL_WIDTH = 4;
+  const LOGICAL_HEIGHT = 3;
+  const header = (width, height) => [
+    ...Buffer.from('GIF89a', 'ascii'),
+    width & 0xff, width >> 8, height & 0xff, height >> 8,
+    0x80, 0x00, 0x00,
+    0, 0, 0, 255, 255, 255
+  ];
+  const frame = [
+    0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
+    0x2c, 0x00, 0x00, 0x00, 0x00, LOGICAL_WIDTH, 0x00, LOGICAL_HEIGHT, 0x00, 0x00,
+    0x02, 0x02, 0x44, 0x01, 0x00
+  ];
+  const build = ({ width = LOGICAL_WIDTH, height = LOGICAL_HEIGHT, frames = 2, trailer = true } = {}) => Uint8Array.from([
+    ...header(width, height),
+    ...Array.from({ length: frames }, () => frame).flat(),
+    ...(trailer ? [0x3b] : [])
+  ]);
+
+  it('accepts an animated GIF and reports its geometry and frames', () => {
+    const gif = checkAnimatedGif(build({ frames: 3 }), 2, 'ok');
+    assert.equal(gif.signature, 'GIF89a');
+    assert.equal(gif.width, LOGICAL_WIDTH);
+    assert.equal(gif.height, LOGICAL_HEIGHT);
+    assert.equal(gif.frameCount, 3);
+  });
+
+  it('rejects too few frames, a zero screen, a missing trailer and bad input', () => {
+    assert.throws(() => checkAnimatedGif(build({ frames: 1 }), 2, 'one'), /one: GIF has 1 frame\(s\), expected at least 2/);
+    assert.throws(() => checkAnimatedGif(build({ width: 0 }), 2, 'flat'), /flat: GIF logical screen is 0x3/);
+    assert.throws(() => checkAnimatedGif(build({ trailer: false }), 2, 'cut'), /cut: GIF has no trailer block/);
+    assert.throws(() => checkAnimatedGif(Uint8Array.of(1, 2, 3), 2, 'tiny'), /tiny: 3 B is too short/);
+    assert.throws(() => checkAnimatedGif(null, 2, 'none'), /none: 0 B is too short/);
+    const png = build();
+    png[0] = 0x89;
+    assert.throws(() => checkAnimatedGif(png, 2, 'png'), /bad GIF signature/);
+  });
+});
+
+describe('createRecordedMediaRoutes', () => {
+  const routes = createRecordedMediaRoutes();
+  let server;
+  let base;
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      if (!routes.handle(req, res)) {
+        res.writeHead(HTTP_TEAPOT);
+        res.end('fallback');
+      }
+    });
+    await new Promise((resolve) => server.listen(0, LOCALHOST, resolve));
+    base = `http://${LOCALHOST}:${server.address().port}`;
+  });
+
+  after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('serves the recorder and MSE pages with neutral titles and their entry points', async () => {
+    const recorder = await fetch(`${base}/recorder.html?x=1`);
+    assert.equal(recorder.status, HTTP_OK);
+    const recorderHtml = await recorder.text();
+    assert.match(recorderHtml, /<title>Media Harvest Recorder Fixture<\/title>/);
+    for (const entry of ['window.recordVideo', 'window.recordVideoMp4', 'window.recordAudio']) {
+      assert.ok(recorderHtml.includes(entry), entry);
+    }
+    const mse = await fetch(`${base}/mse.html`);
+    assert.equal(mse.status, HTTP_OK);
+    const mseHtml = await mse.text();
+    assert.match(mseHtml, /<title>Media Harvest MSE Fixture<\/title>/);
+    assert.ok(mseHtml.includes('window.startMse = async (url, requestedMime)'));
+    assert.ok(mseHtml.includes('const buildMseMimeCandidates = function buildMseMimeCandidates('));
+    assert.ok(!/firefox/i.test(recorderHtml + mseHtml), 'fixture pages must stay browser-neutral');
+  });
+
+  it('stores an upload and serves it back with its type, length and CORS header', async () => {
+    const body = Buffer.from([1, 2, 3, 4, 5]);
+    const upload = await fetch(`${base}/upload/clip.mp4`, { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body });
+    assert.equal(upload.status, HTTP_OK);
+    assert.deepEqual(routes.get('clip.mp4'), { type: 'video/mp4', bytes: body });
+    const res = await fetch(`${base}/recorded/clip.mp4`);
+    assert.equal(res.status, HTTP_OK);
+    assert.equal(res.headers.get('content-type'), 'video/mp4');
+    assert.equal(res.headers.get('content-length'), String(body.length));
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.ok(Buffer.from(await res.arrayBuffer()).equals(body));
+  });
+
+  it('answers 404 for an unknown recording and refuses an oversized upload', async () => {
+    const missing = await fetch(`${base}/recorded/none.webm`);
+    assert.equal(missing.status, HTTP_NOT_FOUND);
+    await missing.arrayBuffer();
+    const big = await fetch(`${base}/upload/big.webm`, { method: 'POST', body: Buffer.alloc(UPLOAD_LIMIT_BYTES + 1) });
+    assert.equal(big.status, HTTP_PAYLOAD_TOO_LARGE);
+    await big.arrayBuffer();
+    assert.equal(routes.get('big.webm'), undefined);
+  });
+
+  it('leaves other routes to the next handler', async () => {
+    const res = await fetch(`${base}/page.html`);
+    assert.equal(res.status, HTTP_TEAPOT);
+    await res.arrayBuffer();
+    const getUpload = await fetch(`${base}/upload/clip.mp4`);
+    assert.equal(getUpload.status, HTTP_TEAPOT);
+    await getUpload.arrayBuffer();
   });
 });

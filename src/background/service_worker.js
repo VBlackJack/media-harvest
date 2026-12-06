@@ -113,6 +113,14 @@ import {
 
 const VALID_DOWNLOAD_CATEGORIES = new Set(Object.values(DOWNLOAD_CATEGORIES));
 const FILENAME_ERROR_PATTERN = /invalid filename|filename/i;
+const AUDIO_MIME_PREFIX = 'audio/';
+/** Shape of generated animated export request ids: prefix, timestamp, short base-36 random suffix. */
+const ANIMATED_REQUEST_ID = Object.freeze({
+  PREFIX: 'anim_',
+  RANDOM_RADIX: 36,
+  RANDOM_START: 2,
+  RANDOM_END: 8
+});
 
 const tabWriteQueues = new Map();
 const activeBuilds = new Map();
@@ -921,6 +929,33 @@ async function inspectHlsStream(url, referer = '') {
 }
 
 /**
+ * Builds the EXPORT_ANIMATED_MEDIA payload for a captured MSE item chosen by an overlay click.
+ * @param {object} item Stored MSE capture entry.
+ * @param {string} filename Templated filename stem.
+ * @param {string} presetId
+ * @param {{ promptSaveAs?: boolean }} settings
+ * @param {string} requestId
+ * @param {number} tabId
+ * @returns {object}
+ */
+function buildMseAnimatedPayload(item, filename, presetId, settings, requestId, tabId) {
+  return {
+    url: item.url,
+    isMse: true,
+    mseId: typeof item.mseId === 'string' ? item.mseId : '',
+    frameId: typeof item.frameId === 'number' ? item.frameId : undefined,
+    videoMime: typeof item.videoMime === 'string' ? item.videoMime : '',
+    mimeType: typeof item.mimeType === 'string' ? item.mimeType : '',
+    mediaType: typeof item.type === 'string' ? item.type : '',
+    filename,
+    presetId,
+    saveAs: Boolean(settings.promptSaveAs),
+    requestId,
+    tabId
+  };
+}
+
+/**
  * Resolves and downloads the video matching an inline X post click.
  * @param {number} tabId
  * @param {{ mediaId?: string, directSrc?: string, authorHandle?: string, tweetId?: string }} payload
@@ -967,12 +1002,8 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       };
     }
   }
-  // Animated exports need an HTTP source: MSE/blob captures cannot be converted to GIF or stickers.
-  let rejectedMse = false;
-  if (!chosen && animatedPreset && typeof payload.blobUrl === 'string' && payload.blobUrl) {
-    rejectedMse = true;
-  }
-  if (!chosen && !animatedPreset && typeof payload.blobUrl === 'string' && payload.blobUrl) {
+  const hasBlobUrl = typeof payload.blobUrl === 'string' && Boolean(payload.blobUrl);
+  if (!chosen && !animatedPreset && hasBlobUrl) {
     const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
@@ -983,12 +1014,13 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       chosen = rankedAll[0];
     }
   }
-  if (animatedPreset && chosen && (chosen.isMse || isMseUrl(chosen.url))) {
-    chosen = null;
-    rejectedMse = true;
+  // Animated exports prefer any HTTP source above; the page's MSE capture is the last resort.
+  if (!chosen && animatedPreset && hasBlobUrl && settings.enableMseCapture !== false) {
+    const mseItems = await getTabMseMedia(tabId);
+    chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
   if (!chosen) {
-    throw new Error(animatedPreset && rejectedMse ? 'ANIMATED_SOURCE_UNAVAILABLE' : 'PLAY_FIRST');
+    throw new Error('PLAY_FIRST');
   }
 
   const audioUrl = chosen.isStream
@@ -1007,6 +1039,12 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
   });
 
   if (animatedPreset) {
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+    if (chosen.isMse || isMseUrl(chosen.url)) {
+      return handleExportAnimatedMedia(
+        buildMseAnimatedPayload(chosen, templatedStem, animatedPreset, settings, requestId, tabId)
+      );
+    }
     return handleExportAnimatedMedia({
       url: chosen.url,
       mimeType: chosen.mimeType || '',
@@ -1015,7 +1053,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
       presetId: animatedPreset,
       referer: pageUrl || chosen.url,
       saveAs: Boolean(settings.promptSaveAs),
-      requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
+      requestId,
       tabId
     });
   }
@@ -1525,10 +1563,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
   const preferStreamOverDirect = Boolean(
     matchedDirectStream && (isLikelyVideoOnlyDirectUrl(exactDirect.url) || exactDirect.isStream)
   );
-  const hasAnimatedPreset = typeof payload.animatedPreset === 'string'
-    && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset);
-  const firstHttpCandidate = streams[0] || directNetworkVideos[0] || null;
-  let chosen = (payload.isAnimatedImage ? exactDirect : null)
+  const chosen = (payload.isAnimatedImage ? exactDirect : null)
     || (preferStreamOverDirect ? matchedDirectStream : null)
     || (exactDirect && !isLikelyVideoOnlyDirectUrl(exactDirect.url) ? exactDirect : null)
     || (preferMatchedMse ? matchedMse : null)
@@ -1540,19 +1575,11 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     || sortedMseItems[0]
     || null;
 
-  if (chosen && hasAnimatedPreset && (chosen.isMse || isMseUrl(chosen.url)) && firstHttpCandidate
-    && !firstHttpCandidate.isMse && !isMseUrl(firstHttpCandidate.url)) {
-    // Animated exports cannot use MSE/blob captures: fall back to an HTTP candidate.
-    chosen = firstHttpCandidate;
-  }
   if (!chosen) {
     throw new Error('PLAY_FIRST');
   }
   if (payload.audioOnly && (payload.isAnimatedImage || chosen.type === MEDIA_TYPES.IMAGE)) {
     throw new Error('NO_AUDIO_TRACK');
-  }
-  if (hasAnimatedPreset && (chosen.isMse || isMseUrl(chosen.url))) {
-    throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
   }
 
   const companionAudioUrl = chosen.isMse
@@ -1575,6 +1602,12 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     ? payload.animatedPreset
     : '';
   if (animatedPreset) {
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+    if (chosen.isMse || isMseUrl(chosen.url)) {
+      return handleExportAnimatedMedia(
+        buildMseAnimatedPayload(chosen, templatedStem, animatedPreset, settings, requestId, tabId)
+      );
+    }
     return handleExportAnimatedMedia({
       url: chosen.url,
       mimeType: chosen.mimeType || '',
@@ -1583,7 +1616,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
       presetId: animatedPreset,
       referer: pageUrl || chosen.url,
       saveAs: Boolean(settings.promptSaveAs),
-      requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
+      requestId,
       tabId
     });
   }
@@ -1763,6 +1796,129 @@ async function handleStartTabCapture(payload) {
 }
 
 /**
+ * Returns the caller-provided request id of an animated export, or a fresh one.
+ * @param {{ requestId?: unknown }} payload
+ * @returns {string}
+ */
+function resolveAnimatedRequestId(payload) {
+  if (typeof payload.requestId === 'string' && payload.requestId) {
+    return payload.requestId;
+  }
+  const randomSuffix = Math.random()
+    .toString(ANIMATED_REQUEST_ID.RANDOM_RADIX)
+    .slice(ANIMATED_REQUEST_ID.RANDOM_START, ANIMATED_REQUEST_ID.RANDOM_END);
+  return `${ANIMATED_REQUEST_ID.PREFIX}${Date.now()}_${randomSuffix}`;
+}
+
+/**
+ * Returns true when a captured MSE item clearly carries no picture track.
+ * @param {{ mediaType?: unknown, videoMime?: unknown, mimeType?: unknown, audioMime?: unknown }} payload
+ * @returns {boolean}
+ */
+function isAudioOnlyMseItem(payload) {
+  if (payload.mediaType === MEDIA_TYPES.AUDIO) {
+    return true;
+  }
+  const videoMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
+  if (videoMime) {
+    return false;
+  }
+  const mimeType = typeof payload.mimeType === 'string' ? payload.mimeType.toLowerCase() : '';
+  const audioMime = typeof payload.audioMime === 'string' ? payload.audioMime : '';
+  return mimeType.startsWith(AUDIO_MIME_PREFIX) || Boolean(audioMime);
+}
+
+/**
+ * Converts a captured MSE stream into an animated export in two steps driven from here:
+ * the tab's bridge stages the video-only capture in offscreen (bounded by its own export timeout),
+ * then offscreen converts the staged source, so the long encode never runs under that timeout.
+ * The MSE id comes only from the payload: the mse:// URL is page-controlled.
+ * @param {object} payload
+ * @param {{ presetId: string, fitMode: string, spec: { ext: string } }} options
+ * @returns {Promise<{ downloadId: number, requestId: string }>}
+ */
+async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
+  const tabId = typeof payload.tabId === 'number' ? payload.tabId : -1;
+  if (tabId < 0) {
+    throw new Error('NO_ACTIVE_TAB');
+  }
+  const mseId = typeof payload.mseId === 'string' ? payload.mseId : '';
+  if (!mseId) {
+    throw new Error('MSE_NOT_FOUND');
+  }
+  if (isAudioOnlyMseItem(payload)) {
+    throw new Error('ANIMATED_SOURCE_UNAVAILABLE');
+  }
+  const frameId = typeof payload.frameId === 'number' ? payload.frameId : undefined;
+  const requestId = resolveAnimatedRequestId(payload);
+  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
+  const codecMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
+
+  const stageCapture = async () => {
+    const exportMessage = {
+      type: MESSAGE_TYPES.EXPORT_MSE_STREAM,
+      requestId,
+      mseId,
+      audioOnly: false,
+      videoOnly: true
+    };
+    try {
+      const response = typeof frameId === 'number'
+        ? await chrome.tabs.sendMessage(tabId, exportMessage, { frameId })
+        : await chrome.tabs.sendMessage(tabId, exportMessage);
+      // No listener answered: the bridge no longer knows this stream (page reloaded or frame gone).
+      return response && typeof response === 'object' ? response : { ok: false, error: 'MSE_NOT_FOUND' };
+    } catch {
+      return { ok: false, error: 'MSE_NOT_FOUND' };
+    }
+  };
+
+  return executeOffscreenBlobDownload({
+    requestId,
+    targetUrl: payload.url,
+    rawStem,
+    fallbackExt: spec.ext,
+    saveAs: Boolean(payload.saveAs),
+    allowFolders: Boolean(payload.allowFolders),
+    tabId,
+    referer: '',
+    downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
+    runOffscreenBuild: async () => {
+      // Drops a staged (or partially staged) source now instead of waiting for its offscreen TTL.
+      const dropStagedCapture = () => offscreenTransport.send({
+        target: OFFSCREEN_MESSAGE_TARGET,
+        type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+        requestId
+      }).catch(() => {});
+      const staged = await stageCapture();
+      if (!staged.ok) {
+        // A bridge timeout or failure can leave the capture staged in offscreen.
+        await dropStagedCapture();
+        return staged;
+      }
+      const buildState = activeBuilds.get(requestId);
+      if (buildState && buildState.cancelled) {
+        await dropStagedCapture();
+        return { ok: false, error: 'DOWNLOAD_CANCELLED' };
+      }
+      return offscreenTransport.send({
+        target: OFFSCREEN_MESSAGE_TARGET,
+        type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+        requestId,
+        targetUrl: payload.url,
+        mseSourceRequestId: requestId,
+        mseSourceTabId: tabId,
+        codecMime,
+        presetId,
+        fitMode,
+        startSec: Number.isFinite(Number(payload.startSec)) ? Number(payload.startSec) : undefined,
+        durationSec: Number.isFinite(Number(payload.durationSec)) ? Number(payload.durationSec) : undefined
+      });
+    }
+  });
+}
+
+/**
  * Converts a media URL into GIF, WhatsApp animated WebP sticker, or Signal APNG sticker and downloads it.
  * Delegates to the local ffmpeg companion when explicitly requested, otherwise runs in offscreen canvas/encoders.
  * @param {object} payload
@@ -1779,6 +1935,11 @@ async function handleExportAnimatedMedia(payload) {
     ? ANIMATED_FIT_MODES.COVER
     : ANIMATED_FIT_MODES.CONTAIN;
   const spec = ANIMATED_PRESET_SPECS[presetId];
+
+  // MSE captures live in the page: they never go through the companion or an HTTP fetch.
+  if (payload.isMse === true || isMseUrl(payload.url)) {
+    return startMseAnimatedExport(payload, { presetId, fitMode, spec });
+  }
 
   let shouldUseCompanion = Boolean(payload.useCompanion);
   if (!shouldUseCompanion && payload.autoCompanion && isHttpUrl(payload.url)) {
@@ -1801,9 +1962,7 @@ async function handleExportAnimatedMedia(payload) {
     });
   }
 
-  const requestId = typeof payload.requestId === 'string' && payload.requestId
-    ? payload.requestId
-    : `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const requestId = resolveAnimatedRequestId(payload);
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
   return executeOffscreenBlobDownload({
     requestId,

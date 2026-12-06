@@ -1617,53 +1617,399 @@ test('service_worker adds stream saver pickerOptions only when a video folder is
   }
 });
 
-test('service_worker rejects animated exports of MSE/blob sources with ANIMATED_SOURCE_UNAVAILABLE', async () => {
+const MSE_ANIM_VIDEO_MIME = 'video/mp4; codecs="avc1.64001f"';
+const MSE_ANIM_BASE = Object.freeze({
+  isMse: true,
+  type: 'video',
+  ext: 'mp4',
+  mimeType: 'video/mp4',
+  videoMime: MSE_ANIM_VIDEO_MIME
+});
+const MSE_STAGED_RESPONSE = Object.freeze({ ok: true, staged: true, byteLength: 4096 });
+
+/**
+ * Runs a scenario with a tab responder standing in for the content bridge, a fetch spy that
+ * fails the test on any network access, and an offscreen stub answering the animated convert.
+ * @param {(tabId: number, msg: object, opts: object | undefined) => any} tabResponder
+ * @param {() => Promise<void>} run
+ * @returns {Promise<{ fetchCalls: Array<unknown> }>}
+ */
+async function runMseAnimatedScenario(tabResponder, run) {
+  const originalSendMessage = globalThis.chrome.tabs.sendMessage;
+  const fetchCalls = [];
+  tabMessages.length = 0;
+  globalThis.fetch = async (...args) => {
+    fetchCalls.push(args);
+    throw new Error('UNEXPECTED_FETCH');
+  };
+  offscreenResponder = async (msg) => {
+    if (msg.type === MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED) {
+      const ext = msg.presetId === 'whatsapp_sticker' ? 'webp' : 'gif';
+      return {
+        ok: true,
+        blobUrl: `blob:chrome-extension://id/mse-${ext}`,
+        outputExtension: ext,
+        byteLength: 2048,
+        underLimit: true,
+        presetId: msg.presetId
+      };
+    }
+    return { ok: true };
+  };
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    tabMessages.push({ tabId, msg, opts });
+    return tabResponder(tabId, msg, opts);
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.chrome.tabs.sendMessage = originalSendMessage;
+  }
+  return { fetchCalls };
+}
+
+const convertMessages = () => offscreenMessages.filter((msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED);
+
+test('service_worker X path routes an animated preset on an MSE capture through the staged two-step export', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
   sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}150`, []);
   sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}150`, [
     {
+      ...MSE_ANIM_BASE,
       url: 'mse://mse_blob_anim',
       mseId: 'mse_blob_anim',
-      blobUrl: 'blob:https://x.com/blob-anim',
-      isMse: true,
-      type: 'video',
-      ext: 'mp4',
-      mimeType: 'video/mp4'
+      frameId: 3,
+      blobUrl: 'blob:https://x.com/blob-anim'
     }
   ]);
-  const tabSender = { tab: { id: 150, url: 'https://x.com/creator/status/900' } };
-  const tweetResp = await dispatchRuntimeMessage(
-    {
-      type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
-      payload: {
-        requestId: 'tweet_anim_blob_req',
-        blobUrl: 'blob:https://x.com/blob-anim',
-        animatedPreset: 'gif',
-        authorHandle: 'creator',
-        tweetId: '900'
-      }
-    },
-    tabSender
-  );
-  assert.equal(tweetResp.ok, false);
-  assert.equal(tweetResp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
-  assert.equal(downloads.length, 0);
+  let tweetResp;
+  const { fetchCalls } = await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    tweetResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: {
+          requestId: 'tweet_anim_blob_req',
+          blobUrl: 'blob:https://x.com/blob-anim',
+          animatedPreset: 'gif',
+          authorHandle: 'creator',
+          tweetId: '900'
+        }
+      },
+      { tab: { id: 150, url: 'https://x.com/creator/status/900' } }
+    );
+  });
+  assert.equal(tweetResp.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].tabId, 150);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 3 });
+  assert.deepEqual(tabMessages[0].msg, {
+    type: MESSAGE_TYPES.EXPORT_MSE_STREAM,
+    requestId: 'tweet_anim_blob_req',
+    mseId: 'mse_blob_anim',
+    audioOnly: false,
+    videoOnly: true
+  });
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].requestId, 'tweet_anim_blob_req');
+  assert.equal(converts[0].targetUrl, 'mse://mse_blob_anim');
+  assert.equal(converts[0].mseSourceRequestId, 'tweet_anim_blob_req');
+  assert.equal(converts[0].mseSourceTabId, 150);
+  assert.equal(converts[0].codecMime, MSE_ANIM_VIDEO_MIME);
+  assert.equal(converts[0].presetId, 'gif');
+  assert.equal(fetchCalls.length, 0);
   assert.equal(nativeMessages.some((entry) => entry.msg && String(entry.msg.url || '').startsWith('mse://')), false);
+  assert.equal(lastDownload().url, 'blob:chrome-extension://id/mse-gif');
+  assert.ok(lastDownload().filename.startsWith('GIF/'));
+  assert.ok(lastDownload().filename.endsWith('.gif'));
+});
 
-  const siteResp = await dispatchRuntimeMessage(
-    {
-      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+test('service_worker site path routes an animated preset on a blob-matched MSE capture through the staged export', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}151`, []);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}151`, [
+    { ...MSE_ANIM_BASE, url: 'mse://mse_site_anim', mseId: 'mse_site_anim', blobUrl: 'blob:https://www.instagram.com/anim' }
+  ]);
+  let siteResp;
+  const { fetchCalls } = await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    siteResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+        payload: {
+          requestId: 'site_anim_blob_req',
+          siteId: 'instagram',
+          pageUrl: 'https://www.instagram.com/',
+          title: 'Reel',
+          blobUrl: 'blob:https://www.instagram.com/anim',
+          animatedPreset: 'gif'
+        }
+      },
+      { tab: { id: 151, url: 'https://www.instagram.com/' } }
+    );
+  });
+  assert.equal(siteResp.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].tabId, 151);
+  assert.equal(tabMessages[0].opts, undefined);
+  assert.equal(tabMessages[0].msg.videoOnly, true);
+  assert.equal(tabMessages[0].msg.audioOnly, false);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_site_anim');
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].mseSourceRequestId, 'site_anim_blob_req');
+  assert.equal(converts[0].mseSourceTabId, 151);
+  assert.equal(converts[0].codecMime, MSE_ANIM_VIDEO_MIME);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(lastDownload().filename, 'GIF/Reel.gif');
+});
+
+test('service_worker EXPORT_ANIMATED_MEDIA with isMse from an extension page routes to the MSE export', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  let resp;
+  const { fetchCalls } = await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
       payload: {
-        requestId: 'site_anim_blob_req',
-        siteId: 'instagram',
-        pageUrl: 'https://www.instagram.com/',
-        blobUrl: 'blob:https://x.com/blob-anim',
-        animatedPreset: 'gif'
+        url: 'mse://mse_popup_item',
+        isMse: true,
+        mseId: 'mse_popup_item',
+        frameId: 0,
+        videoMime: MSE_ANIM_VIDEO_MIME,
+        mimeType: 'video/mp4',
+        mediaType: 'video',
+        presetId: 'whatsapp_sticker',
+        filename: 'sticker',
+        useCompanion: true,
+        tabId: 160
       }
+    });
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].tabId, 160);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 0 });
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].presetId, 'whatsapp_sticker');
+  assert.match(converts[0].requestId, /^anim_/);
+  assert.equal(converts[0].mseSourceRequestId, converts[0].requestId);
+  assert.equal(tabMessages[0].msg.requestId, converts[0].requestId);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(nativeMessages.some((entry) => entry.msg && String(entry.msg.url || '').startsWith('mse://')), false);
+  assert.equal(lastDownload().filename, 'GIF/sticker.webp');
+});
+
+test('service_worker MSE animated export takes the mseId from the payload only and needs a tab', async () => {
+  let fromUrlOnly;
+  let noTab;
+  let mismatched;
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    fromUrlOnly = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: { url: 'mse://mse_from_url', isMse: true, videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 161 }
+    });
+    assert.equal(tabMessages.length, 0);
+    noTab = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: { url: 'mse://mse_no_tab', isMse: true, mseId: 'mse_no_tab', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif' }
+    });
+    assert.equal(tabMessages.length, 0);
+    mismatched = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: { url: 'mse://page_chosen_id', mseId: 'mse_real_id', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 161 }
+    });
+  });
+  assert.equal(fromUrlOnly.ok, false);
+  assert.equal(fromUrlOnly.error, 'MSE_NOT_FOUND');
+  assert.equal(noTab.ok, false);
+  assert.equal(noTab.error, 'NO_ACTIVE_TAB');
+  assert.equal(mismatched.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_real_id');
+});
+
+test('service_worker refuses an audio-only MSE item for animated export without sending anything', async () => {
+  const audioPayloads = [
+    { mediaType: 'audio', videoMime: '', mimeType: 'audio/mp4' },
+    { mediaType: '', videoMime: '', mimeType: 'audio/webm' },
+    { mediaType: '', videoMime: '', mimeType: '', audioMime: 'audio/mp4; codecs="mp4a.40.2"' }
+  ];
+  const responses = [];
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    for (const fields of audioPayloads) {
+      responses.push(await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+        payload: { url: 'mse://mse_audio', isMse: true, mseId: 'mse_audio', presetId: 'gif', tabId: 162, ...fields }
+      }));
+    }
+  });
+  for (const resp of responses) {
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
+  }
+  assert.equal(tabMessages.length, 0);
+  assert.equal(offscreenMessages.length, 0);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker maps a missing or failing bridge answer to MSE_NOT_FOUND and propagates bridge errors', async () => {
+  const exportPayload = (requestId) => ({
+    type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+    payload: { url: 'mse://mse_gone', isMse: true, mseId: 'mse_gone', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 163, requestId }
+  });
+  const responders = [
+    () => undefined,
+    () => {
+      throw new Error('Could not establish connection. Receiving end does not exist.');
     },
-    tabSender
-  );
-  assert.equal(siteResp.ok, false);
-  assert.equal(siteResp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
+    () => Promise.reject(new Error('Receiving end does not exist.')),
+    () => ({ ok: false, error: 'ANIMATED_SOURCE_UNAVAILABLE' })
+  ];
+  const results = [];
+  for (const [index, responder] of responders.entries()) {
+    await runMseAnimatedScenario(responder, async () => {
+      results.push(await dispatchRuntimeMessage(exportPayload(`mse_bridge_fail_${index}`)));
+    });
+  }
+  assert.deepEqual(results.map((resp) => resp.error), [
+    'MSE_NOT_FOUND',
+    'MSE_NOT_FOUND',
+    'MSE_NOT_FOUND',
+    'ANIMATED_SOURCE_UNAVAILABLE'
+  ]);
+  assert.ok(results.every((resp) => resp.ok === false));
+  assert.equal(convertMessages().length, 0);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker drops a possibly staged source in offscreen when the staging step fails', async () => {
+  const failures = [
+    { requestId: 'mse_stage_timeout_req', respond: () => ({ ok: false, error: 'MSE_EXPORT_TIMEOUT' }) },
+    { requestId: 'mse_stage_gone_req', respond: () => Promise.reject(new Error('Receiving end does not exist.')) }
+  ];
+  for (const { requestId, respond } of failures) {
+    let resp;
+    await runMseAnimatedScenario(respond, async () => {
+      resp = await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+        payload: { url: 'mse://mse_stage_fail', isMse: true, mseId: 'mse_stage_fail', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 166, requestId }
+      });
+    });
+    assert.equal(resp.ok, false);
+    const cancels = offscreenMessages.filter(
+      (msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD && msg.requestId === requestId
+    );
+    assert.ok(cancels.length >= 1, `expected OFFSCREEN_CANCEL_BUILD for ${requestId}`);
+  }
+  assert.equal(convertMessages().length, 0);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker still reports the staging error when dropping the staged source fails', async () => {
+  let resp;
+  await runMseAnimatedScenario(() => ({ ok: false, error: 'MSE_EXPORT_TIMEOUT' }), async () => {
+    offscreenResponder = async (msg) => {
+      if (msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD) {
+        throw new Error('OFFSCREEN_UNAVAILABLE');
+      }
+      return { ok: true };
+    };
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: { url: 'mse://mse_stage_fail', isMse: true, mseId: 'mse_stage_fail', videoMime: MSE_ANIM_VIDEO_MIME, presetId: 'gif', tabId: 167, requestId: 'mse_stage_drop_fail_req' }
+    });
+  });
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'MSE_EXPORT_TIMEOUT');
+});
+
+test('service_worker cancel between the staging and convert steps drops the staged source and skips the convert', async () => {
+  let resp;
+  await runMseAnimatedScenario(async (_tabId, msg) => {
+    const cancelResp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: msg.requestId });
+    assert.equal(cancelResp.ok, true);
+    return MSE_STAGED_RESPONSE;
+  }, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: {
+        url: 'mse://mse_cancel',
+        isMse: true,
+        mseId: 'mse_cancel',
+        videoMime: MSE_ANIM_VIDEO_MIME,
+        presetId: 'gif',
+        tabId: 164,
+        requestId: 'mse_anim_cancel_req'
+      }
+    });
+  });
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.equal(convertMessages().length, 0);
+  const cancels = offscreenMessages.filter((msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD);
+  assert.ok(cancels.length >= 1);
+  assert.ok(cancels.every((msg) => msg.requestId === 'mse_anim_cancel_req'));
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker X path prefers a single HTTP candidate over a blob-matched MSE capture for animated presets', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}165`, [
+    { url: 'https://video.twimg.com/tweet_video/anim165.mp4', type: 'video', ext: 'mp4', isStream: false, mimeType: 'video/mp4' }
+  ]);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}165`, [
+    { ...MSE_ANIM_BASE, url: 'mse://mse_x_http', mseId: 'mse_x_http', blobUrl: 'blob:https://x.com/blob-165' }
+  ]);
+  let tweetResp;
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    globalThis.fetch = prevFetch;
+    tweetResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: {
+          requestId: 'tweet_anim_http_req',
+          blobUrl: 'blob:https://x.com/blob-165',
+          animatedPreset: 'gif',
+          authorHandle: 'creator',
+          tweetId: '165'
+        }
+      },
+      { tab: { id: 165, url: 'https://x.com/creator/status/165' } }
+    );
+  });
+  assert.equal(tweetResp.ok, true);
+  assert.equal(tabMessages.length, 0);
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].targetUrl, 'https://video.twimg.com/tweet_video/anim165.mp4');
+  assert.equal(converts[0].mseSourceRequestId, undefined);
+});
+
+test('service_worker X path keeps PLAY_FIRST for an animated MSE capture when MSE capture is disabled', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { enableMseCapture: false });
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}166`, []);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}166`, [
+    { ...MSE_ANIM_BASE, url: 'mse://mse_x_off', mseId: 'mse_x_off', blobUrl: 'blob:https://x.com/blob-166' }
+  ]);
+  let tweetResp;
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    tweetResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: {
+          requestId: 'tweet_anim_off_req',
+          blobUrl: 'blob:https://x.com/blob-166',
+          animatedPreset: 'gif',
+          authorHandle: 'creator',
+          tweetId: '166'
+        }
+      },
+      { tab: { id: 166, url: 'https://x.com/creator/status/166' } }
+    );
+  });
+  assert.equal(tweetResp.ok, false);
+  assert.equal(tweetResp.error, 'PLAY_FIRST');
+  assert.equal(tabMessages.length, 0);
+  assert.equal(offscreenMessages.length, 0);
 });
 
 test('service_worker keeps PLAY_FIRST for an animated preset when no candidate was ever rejected', async () => {
@@ -1686,8 +2032,7 @@ test('service_worker keeps PLAY_FIRST for an animated preset when no candidate w
   assert.equal(tweetResp.error, 'PLAY_FIRST');
 });
 
-test('service_worker site path falls back to an HTTP stream when an animated preset matches an MSE capture', async () => {
-  offscreenMessages.length = 0;
+test('service_worker site path uses the blob-matched MSE capture for an animated preset, like the download button', async () => {
   sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}153`, [
     {
       url: 'https://cdn.example.com/anim/master.m3u8',
@@ -1696,26 +2041,35 @@ test('service_worker site path falls back to an HTTP stream when an animated pre
       isStream: true
     }
   ]);
-  const mseBase = { isMse: true, type: 'video', ext: 'mp4', mimeType: 'video/mp4' };
   sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}153`, [
-    { ...mseBase, url: 'mse://mse_anim_a', mseId: 'mse_anim_a', blobUrl: 'blob:https://www.instagram.com/anim-a' },
-    { ...mseBase, url: 'mse://mse_anim_b', mseId: 'mse_anim_b', blobUrl: 'blob:https://www.instagram.com/anim-b' }
+    { ...MSE_ANIM_BASE, url: 'mse://mse_anim_a', mseId: 'mse_anim_a', blobUrl: 'blob:https://www.instagram.com/anim-a' },
+    { ...MSE_ANIM_BASE, url: 'mse://mse_anim_b', mseId: 'mse_anim_b', blobUrl: 'blob:https://www.instagram.com/anim-b' }
   ]);
-  const siteResp = await dispatchRuntimeMessage(
-    {
-      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
-      payload: {
-        requestId: 'site_anim_mse_fallback_req',
-        siteId: 'instagram',
-        pageUrl: 'https://www.instagram.com/',
-        blobUrl: 'blob:https://www.instagram.com/anim-a',
-        animatedPreset: 'gif'
-      }
-    },
-    { tab: { id: 153, url: 'https://www.instagram.com/' } }
-  );
-  assert.notEqual(siteResp.error, 'ANIMATED_SOURCE_UNAVAILABLE');
+  let siteResp;
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    siteResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+        payload: {
+          requestId: 'site_anim_mse_pick_req',
+          siteId: 'instagram',
+          pageUrl: 'https://www.instagram.com/',
+          blobUrl: 'blob:https://www.instagram.com/anim-a',
+          animatedPreset: 'gif'
+        }
+      },
+      { tab: { id: 153, url: 'https://www.instagram.com/' } }
+    );
+  });
   assert.equal(siteResp.ok, true);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_anim_a');
+  assert.equal(tabMessages[0].msg.videoOnly, true);
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].targetUrl, 'mse://mse_anim_a');
+  assert.equal(converts[0].mseSourceRequestId, 'site_anim_mse_pick_req');
+  assert.equal(converts[0].mseSourceTabId, 153);
 });
 
 test('service_worker passes the DOM scan limits from constants to the injected scanner', async () => {

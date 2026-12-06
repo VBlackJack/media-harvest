@@ -30,6 +30,12 @@
  * browser. Branded Google Chrome 137+ ignores --load-extension, so CI should point
  * CHROME_PATH at a Chrome for Testing (or Chromium) binary.
  *
+ * After the extension checks it runs the real download flows (scripts/e2e/flows.mjs) and the
+ * MSE animated export flows (scripts/e2e/mse_flows.mjs): a clip recorded in Chromium itself
+ * is fed to an MSE page, captured by the extension and exported as a GIF, once as WebM and
+ * once as fragmented MP4. The fMP4 flow is reported as SKIPPED (not a failure, also in
+ * strict mode) when this build cannot record or play MP4 through MediaRecorder or MSE.
+ *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
  */
@@ -43,6 +49,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runDownloadFlows } from './e2e/flows.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
+import { runMseFlows } from './e2e/mse_flows.mjs';
+import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHROME_CANDIDATES = [
@@ -60,7 +68,7 @@ const DEVTOOLS_STARTUP_TIMEOUT_MS = 45000;
 const EXTENSION_TARGET_TIMEOUT_MS = 8000;
 const EXTENSION_STARTUP_TIMEOUT_MS = 30000;
 const EXTENSION_PROBE_TIMEOUT_MS = 8000;
-const E2E_TOTAL_TIMEOUT_MS = 240000;
+const E2E_TOTAL_TIMEOUT_MS = 360000;
 const DEFAULT_PREDICATE_TIMEOUT_MS = 20000;
 const CDP_CONNECT_TIMEOUT_MS = 15000;
 const CDP_REQUEST_TIMEOUT_MS = 15000;
@@ -121,6 +129,7 @@ function seedProfilePreferences(userDataDir, downloadDir) {
 
 function createFixtureServer() {
   const routes = createMediaRoutes();
+  const recorded = createRecordedMediaRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -157,7 +166,7 @@ function createFixtureServer() {
 </html>`;
 
   const server = http.createServer((req, res) => {
-    if (routes.handle(req, res)) {
+    if (recorded.handle(req, res) || routes.handle(req, res)) {
       return;
     }
     const reqUrl = String(req.url || '/');
@@ -174,7 +183,7 @@ function createFixtureServer() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, recorded });
     });
   });
 }
@@ -477,7 +486,7 @@ async function executeE2E(state, chromePath, strictMode) {
   state.downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), DOWNLOAD_DIR_PREFIX));
   const { downloadDir } = state;
   seedProfilePreferences(state.userDataDir, downloadDir);
-  const { server, baseUrl, routes } = await createFixtureServer();
+  const { server, baseUrl, routes, recorded } = await createFixtureServer();
   state.server = server;
 
   const launched = await launchChromeWithExtension(chromePath, state.userDataDir);
@@ -700,7 +709,19 @@ async function executeE2E(state, chromePath, strictMode) {
       log: (line) => console.log(line)
     });
 
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified).`);
+    // 6. MSE capture to GIF, on clips recorded in this browser (WebM, then fMP4)
+    const mse = await runMseFlows({
+      cdp,
+      sessionId: popupSessionId,
+      baseUrl,
+      downloadDir,
+      recorded,
+      openPage: (url) => createTargetSession(cdp, url),
+      closePage: (targetId) => cdp.send('Target.closeTarget', { targetId }).then(() => {}, () => {}),
+      log: (line) => console.log(line)
+    });
+
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }

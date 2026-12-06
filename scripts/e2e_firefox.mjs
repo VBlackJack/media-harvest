@@ -30,8 +30,8 @@
  * It then grants the <all_urls> host permission (content scripts and cross-origin fetches need
  * it on Firefox) by clicking the Allow access button of the popup banner, and runs the
  * extended cases of scripts/e2e/firefox_flows.mjs: the shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
- * capture, progressive video + audio merge, GIF and WhatsApp sticker export and Sticker &
- * GIF Pack export, all on media recorded inside Firefox itself.
+ * capture download, MSE capture to GIF, progressive video + audio merge, GIF and WhatsApp
+ * sticker export and Sticker & GIF Pack export, all on media recorded inside Firefox itself.
  *
  * Strict mode (--strict flag or CI_E2E_STRICT=1): the run fails (non-zero exit)
  * when no Firefox binary is found. Outside strict mode that case is reported as
@@ -54,7 +54,8 @@ import { fileURLToPath } from 'node:url';
 import { LIMITS } from '../src/config/constants.js';
 import { packageExtension } from './package_extension.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
-import { createRecordedMediaRoutes, runExtendedCases } from './e2e/firefox_flows.mjs';
+import { runExtendedCases } from './e2e/firefox_flows.mjs';
+import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
 const FIREFOX_CANDIDATES = [
   process.env.FIREFOX_PATH || '',
