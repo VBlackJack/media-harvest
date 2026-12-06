@@ -17,6 +17,7 @@
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { buildIsoBox } from '../src/shared/fmp4_muxer.js';
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -446,21 +447,195 @@ test('firefox a cancel after the download started clears its keep-alive interval
   assert.equal(activeIntervalCount(), activeBefore);
 });
 
-test('firefox MSE animated export stages through the tab then converts through the in-process offscreen module', async () => {
+/* ------------------------------------------------------------ MSE capture to animated export */
+
+const MSE_ANIM_TAB_ID = 21;
+const MSE_ANIM_REQUEST_ID = 'ff-mse-anim-1';
+const MSE_ANIM_VIDEO_MIME = 'video/mp4; codecs="avc1.64001f"';
+const MSE_ANIM_KEY_FLAGS = 0x02000000;
+const MSE_ANIM_BASE_TFDT = 120000;
+const MSE_ANIM_FRAGMENT_COUNT = 4;
+const MSE_ANIM_TIMESCALE = 1000;
+const MSE_ANIM_SAMPLE_MS = 500;
+const MSE_ANIM_SAMPLE_BYTES = 8;
+const MSE_ANIM_DURATION_SEC = 3;
+const MSE_ANIM_CONTENT_SENDER = Object.freeze({
+  id: 'test-ext-id',
+  tab: { id: MSE_ANIM_TAB_ID },
+  frameId: 0,
+  url: 'https://player.example.com/watch'
+});
+
+function mseU32(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, false);
+  return out;
+}
+
+function mseU64(value) {
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, Math.floor(value / 0x100000000), false);
+  view.setUint32(4, value % 0x100000000, false);
+  return out;
+}
+
+function mseAscii(text) {
+  return new Uint8Array([...text].map((ch) => ch.charCodeAt(0)));
+}
+
+function mseConcat(parts) {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+  let cursor = 0;
+  for (const part of parts) {
+    out.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  return out;
+}
+
+function mseFullBox(type, version, flags, fields) {
+  const header = new Uint8Array([version, (flags >> 16) & 0xff, (flags >> 8) & 0xff, flags & 0xff]);
+  return buildIsoBox(type, [header, ...fields]);
+}
+
+/**
+ * Builds a minimal video-only fMP4 capture: an init segment (one avc1 trak) followed by 1 s
+ * fragments of two key samples each, as the MAIN-world hook would hand them to the bridge.
+ * @returns {Uint8Array[]}
+ */
+function makeMseAnimFmp4Chunks() {
+  const ftyp = buildIsoBox('ftyp', [mseAscii('isom'), mseU32(0), mseAscii('isomiso6')]);
+  const mvhd = mseFullBox('mvhd', 0, 0, [mseU32(1), mseU32(2), mseU32(MSE_ANIM_TIMESCALE), mseU32(0), new Uint8Array(80)]);
+  const tkhd = mseFullBox('tkhd', 0, 3, [mseU32(1), mseU32(2), mseU32(1), mseU32(0), mseU32(0), new Uint8Array(60)]);
+  const mdhd = mseFullBox('mdhd', 0, 0, [mseU32(1), mseU32(2), mseU32(MSE_ANIM_TIMESCALE), mseU32(0), mseU32(0)]);
+  const hdlr = mseFullBox('hdlr', 0, 0, [mseU32(0), mseAscii('vide'), new Uint8Array(12), new Uint8Array([0])]);
+  const stsd = mseFullBox('stsd', 0, 0, [mseU32(1), buildIsoBox('avc1', [new Uint8Array(78)])]);
+  const trak = buildIsoBox('trak', [
+    tkhd,
+    buildIsoBox('mdia', [mdhd, hdlr, buildIsoBox('minf', [buildIsoBox('stbl', [stsd])])])
+  ]);
+  const mvex = buildIsoBox('mvex', [mseFullBox('trex', 0, 0, [mseU32(1), mseU32(1), mseU32(0), mseU32(0), mseU32(0)])]);
+  const init = mseConcat([ftyp, buildIsoBox('moov', [mvhd, trak, mvex])]);
+  const trunFlags = 0x000001 | 0x000004 | 0x000100 | 0x000200;
+  const fragments = Array.from({ length: MSE_ANIM_FRAGMENT_COUNT }, (_, index) => {
+    const tfhd = mseFullBox('tfhd', 0, 0x020000, [mseU32(1)]);
+    const tfdt = mseFullBox('tfdt', 1, 0, [mseU64(MSE_ANIM_BASE_TFDT + (index * MSE_ANIM_TIMESCALE))]);
+    const trun = mseFullBox('trun', 0, trunFlags, [
+      mseU32(2), mseU32(0), mseU32(MSE_ANIM_KEY_FLAGS),
+      mseU32(MSE_ANIM_SAMPLE_MS), mseU32(MSE_ANIM_SAMPLE_BYTES),
+      mseU32(MSE_ANIM_SAMPLE_MS), mseU32(MSE_ANIM_SAMPLE_BYTES)
+    ]);
+    const moof = buildIsoBox('moof', [
+      mseFullBox('mfhd', 0, 0, [mseU32(index + 1)]),
+      buildIsoBox('traf', [tfhd, tfdt, trun])
+    ]);
+    return mseConcat([moof, buildIsoBox('mdat', [new Uint8Array(MSE_ANIM_SAMPLE_BYTES * 2).fill(index)])]);
+  });
+  return [init, ...fragments];
+}
+
+/**
+ * Installs a fake DOM whose <video> decodes any Blob URL at a fixed duration and whose canvases
+ * return blank frames, so the whole convert pipeline runs in Node. Records the probed codecs and
+ * the Blob URLs the video loads.
+ * @returns {{ canPlayQueries: string[], videoSources: string[], restore: () => void }}
+ */
+function installMseAnimDom() {
+  const previous = globalThis.document;
+  const state = { canPlayQueries: [], videoSources: [] };
+  globalThis.document = {
+    createElement: (tag) => {
+      if (tag !== 'video') {
+        const canvas = { width: 0, height: 0 };
+        canvas.getContext = () => ({
+          clearRect: () => {},
+          drawImage: () => {},
+          getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) })
+        });
+        return canvas;
+      }
+      const listeners = {};
+      let currentTime = 0;
+      return {
+        duration: MSE_ANIM_DURATION_SEC,
+        videoWidth: 64,
+        videoHeight: 48,
+        canPlayType: (mime) => {
+          state.canPlayQueries.push(mime);
+          return 'maybe';
+        },
+        addEventListener: (name, fn) => { listeners[name] = fn; },
+        removeEventListener: (name) => { delete listeners[name]; },
+        removeAttribute: () => {},
+        pause: () => {},
+        load: () => {},
+        get currentTime() { return currentTime; },
+        set currentTime(value) {
+          currentTime = value;
+          queueMicrotask(() => { if (listeners.seeked) { listeners.seeked(); } });
+        },
+        set src(value) {
+          state.videoSources.push(value);
+          queueMicrotask(() => { if (listeners.loadeddata) { listeners.loadeddata(); } });
+        }
+      };
+    }
+  };
+  state.restore = () => {
+    globalThis.document = previous;
+  };
+  return state;
+}
+
+test('firefox MSE animated export stages the capture through the in-process bridge and converts it to a GIF', async () => {
   const originalTabSend = globalThis.chrome.tabs.sendMessage;
   const originalRuntimeSend = globalThis.chrome.runtime.sendMessage;
+  const originalCreateObjectUrl = URL.createObjectURL;
+  const createdBlobs = new Map();
   const runtimeOffscreenSends = [];
+  const bridgeResponses = [];
   const fetchCalls = [];
+  const dom = installMseAnimDom();
+  URL.createObjectURL = (blob) => {
+    const url = originalCreateObjectUrl(blob);
+    createdBlobs.set(url, blob);
+    return url;
+  };
   globalThis.fetch = async (...args) => {
     fetchCalls.push(args);
     throw new Error('UNEXPECTED_FETCH');
   };
+  // Stands in for the content bridge: forwards the capture to offscreen exactly as mse_bridge.js does.
   globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
     tabMessages.push({ tabId, msg, opts });
-    if (msg && msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM) {
-      return { ok: true, staged: true, byteLength: 0 };
+    if (!msg || msg.type !== MESSAGE_TYPES.EXPORT_MSE_STREAM) {
+      return { ok: true };
     }
-    return { ok: true };
+    for (const chunk of makeMseAnimFmp4Chunks()) {
+      const { responses } = await deliver({
+        target: 'offscreen',
+        type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+        action: 'append',
+        requestId: msg.requestId,
+        track: 'video',
+        chunkBase64: Buffer.from(chunk).toString('base64')
+      }, MSE_ANIM_CONTENT_SENDER);
+      bridgeResponses.push(responses[0]);
+    }
+    const { responses } = await deliver({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'finalize',
+      requestId: msg.requestId,
+      audioOnly: msg.audioOnly,
+      videoOnly: msg.videoOnly,
+      audioFormat: 'm4a',
+      videoMime: MSE_ANIM_VIDEO_MIME,
+      audioMime: ''
+    }, MSE_ANIM_CONTENT_SENDER);
+    bridgeResponses.push(responses[0]);
+    return responses[0];
   };
   globalThis.chrome.runtime.sendMessage = async (msg) => {
     if (msg && msg.target === 'offscreen') {
@@ -469,6 +644,7 @@ test('firefox MSE animated export stages through the tab then converts through t
     return originalRuntimeSend(msg);
   };
   let responses;
+  let activeAfter;
   try {
     ({ responses } = await deliver({
       type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
@@ -476,29 +652,59 @@ test('firefox MSE animated export stages through the tab then converts through t
         url: 'mse://ff_mse_anim',
         isMse: true,
         mseId: 'ff_mse_anim',
-        videoMime: 'video/mp4; codecs="avc1.64001f"',
+        videoMime: MSE_ANIM_VIDEO_MIME,
+        mimeType: 'video/mp4',
+        mediaType: 'video',
         presetId: 'gif',
         filename: 'clip',
-        tabId: 21,
-        requestId: 'ff-mse-anim-1'
+        tabId: MSE_ANIM_TAB_ID,
+        requestId: MSE_ANIM_REQUEST_ID
       }
+    }));
+    ({ responses: [activeAfter] } = await deliver({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS
     }));
   } finally {
     globalThis.chrome.tabs.sendMessage = originalTabSend;
     globalThis.chrome.runtime.sendMessage = originalRuntimeSend;
+    URL.createObjectURL = originalCreateObjectUrl;
+    dom.restore();
   }
+
+  // Step 1: the tab was asked for a video-only export and the bridge staged it in offscreen.
   const exportMessages = tabMessages.filter((m) => m.msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM);
   assert.equal(exportMessages.length, 1);
-  assert.equal(exportMessages[0].tabId, 21);
+  assert.equal(exportMessages[0].tabId, MSE_ANIM_TAB_ID);
   assert.equal(exportMessages[0].msg.videoOnly, true);
   assert.equal(exportMessages[0].msg.audioOnly, false);
-  // Nothing was staged, so the in-process module refuses the convert with its own error code:
-  // the convert step reached it directly, never through runtime.sendMessage or getContexts.
-  assert.equal(responses[0].ok, false);
-  assert.equal(typeof responses[0].error, 'string');
-  assert.doesNotMatch(responses[0].error, /establish connection|Receiving end/);
+  assert.equal(bridgeResponses.length, MSE_ANIM_FRAGMENT_COUNT + 2);
+  assert.ok(bridgeResponses.every((resp) => resp && resp.ok === true));
+  const staged = bridgeResponses[bridgeResponses.length - 1];
+  assert.equal(staged.staged, true);
+  assert.equal(staged.blobUrl, undefined);
+  assert.ok(staged.byteLength > 0);
+
+  // Step 2: the convert consumed the staged entry and decoded the rebuilt fMP4 source.
+  assert.equal(responses[0].ok, true, responses[0].error);
+  assert.deepEqual(dom.canPlayQueries, [MSE_ANIM_VIDEO_MIME]);
+  assert.equal(dom.videoSources.length >= 1, true);
+  assert.equal(createdBlobs.get(dom.videoSources[0]).type, 'video/mp4');
+  assert.equal(activeAfter.activeCount, 0);
+
+  const download = downloads[responses[0].downloadId - 1];
+  assert.equal(download.filename, 'clip.gif');
+  const gifBlob = createdBlobs.get(download.url);
+  assert.equal(gifBlob.type, 'image/gif');
+  const head = new Uint8Array(await gifBlob.arrayBuffer()).slice(0, 4);
+  assert.equal(String.fromCharCode(...head), 'GIF8');
+
+  const progress = tabMessages.filter((m) => m.msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS
+    && m.msg.requestId === MSE_ANIM_REQUEST_ID);
+  assert.equal(progress.length > 0, true);
+  assert.equal(progress[0].tabId, MSE_ANIM_TAB_ID);
+
   assert.equal(runtimeOffscreenSends.length, 0);
   assert.equal(fetchCalls.length, 0);
   assert.equal(getContextsCalls, 0);
-  assert.equal(downloads.length, 0);
 });
