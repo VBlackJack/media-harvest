@@ -2,36 +2,44 @@
 
 # Media Harvest - Firefox Testing
 
-The Firefox build runs the offscreen work inside its background page (see the README section "Firefox Build (Experimental)"). Two checks cover it: an automated headless smoke test and a short manual checklist for what the smoke test cannot reach.
+The Firefox build runs the offscreen work inside its background page (see the README section "Firefox Build (Experimental)"). An automated headless run covers every feature flow; a short manual checklist remains for what a headless run cannot judge (real sites, playback, the popup UI).
 
-## Automated smoke test
+## Automated run
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it, starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and sends runtime messages from an extension page:
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cases in `scripts/e2e/firefox_flows.mjs`, shared flows in `scripts/e2e/flows.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it. It starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and drives the background with runtime messages from an extension page. Every download case asserts the file Firefox wrote to the temporary download folder, not only the response; the tab capture and site access cases assert the API result.
 
-| Case | Path exercised |
-|---|---|
-| Image conversion PNG -> JPG | `OFFSCREEN_CONVERT_IMAGE` (canvas) |
-| HLS subtitle track -> SRT | `OFFSCREEN_BUILD_SUBTITLE_BLOB` (segment fetch and merge) |
-| Audio export -> WAV | `OFFSCREEN_DECODE_WAV` (Web Audio) |
-| Animated GIF export | `OFFSCREEN_CONVERT_ANIMATED` (canvas and GIF encoder) |
-| ZIP batch | `OFFSCREEN_BUILD_ZIP_BLOB` |
-| Tab capture | must fail with `TAB_CAPTURE_UNAVAILABLE` |
+| Case | Path exercised | Output asserted |
+|---|---|---|
+| Image conversion PNG -> JPG | `OFFSCREEN_CONVERT_IMAGE` (canvas) | non-empty `.jpg` |
+| HLS subtitle track -> SRT, about `60` s build | `OFFSCREEN_BUILD_SUBTITLE_BLOB`, event-page keep-alive | non-empty `.srt` |
+| Audio export -> WAV | `OFFSCREEN_DECODE_WAV` (Web Audio) | non-empty `.wav` |
+| Animated GIF from a PNG | `OFFSCREEN_CONVERT_ANIMATED` | non-empty `.gif` |
+| ZIP batch | `OFFSCREEN_BUILD_ZIP_BLOB` | non-empty `.zip` |
+| Tab capture | no `tabCapture` | `TAB_CAPTURE_UNAVAILABLE` |
+| Site access grant | `permissions.request` from a real click | granted (`permissions.contains`); content script injection is proven by the MSE case |
+| Direct MP4, HLS VOD (fMP4), ZIP | shared flows from the Chromium run | exact bytes, box structure, ZIP entries and CRCs |
+| Live HLS: refused without Record, **Record** then **Stop & Save**, stream that ends by itself | `OFFSCREEN_RECORD_HLS_LIVE`, OPFS live spool | growing byte count while live, spool file, contiguous segments, exact bytes, spool cleaned up |
+| MSE capture | MAIN-world hook -> content bridge -> background bridge listener | WebM output from a `MediaSource` fed with a clip recorded in the browser |
+| Separate video and audio tracks | progressive mux | merged file with a video and an audio track, each carrying media blocks |
+| Video -> GIF and WhatsApp sticker | `<video>` decoding in the background page, GIF and WebP encoders | GIF89a with several frames; RIFF/WEBP with `ANIM` and `ANMF` chunks |
+| Sticker & GIF Pack (`.zip` and `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entries, tray icon, metadata files, CRCs |
 
-Each successful case must produce a non-empty file in the temporary download folder. The profile sets `extensions.background.idle.timeout` to the keep-alive ping period plus `5` s (`25000` ms), and the fixture server delays each subtitle segment by half the extension fetch timeout over enough segments that the build lasts about `60` s, so the background page survives only if each ping resets the idle timer. The check can fail: with an idle timeout below the ping period (`5000` ms), the same case failed with `Could not establish connection. Receiving end does not exist.`, which also shows that a pending `runtime.sendMessage` reply does not keep the page alive. Firefox never unloads a background page while DevTools inspects it, so a manual check with **Inspect** open cannot catch that failure.
+The video and audio clips are recorded inside headless Firefox (canvas and oscillator through `MediaRecorder`), uploaded to the local fixture server, then served back to the extension; Firefox's `MediaRecorder` cannot produce MP4, so the MP4 variants of the separate-track merge are covered by the unit tests only.
+
+The profile sets `extensions.background.idle.timeout` to the keep-alive ping period plus `5` s (`25000` ms), and the fixture server delays each subtitle segment by half the extension fetch timeout over enough segments that the build lasts about `60` s, so the background page survives only if each ping resets the idle timer. The check can fail: with an idle timeout below the ping period (`5000` ms), the same case failed with `Could not establish connection. Receiving end does not exist.`, which also shows that a pending `runtime.sendMessage` reply does not keep the page alive. Firefox never unloads a background page while DevTools inspects it, so a manual check with **Inspect** open cannot catch that failure.
+
+Firefox-specific harness details: Firefox is started with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` (otherwise BiDi refuses to open `moz-extension://` pages), and the site access grant uses `extensions.webextOptionalPermissionPrompts` set to `false` plus a real click through `input.performActions` (`userActivation` on `script.callFunction` is not accepted by `permissions.request`).
 
 - `FIREFOX_PATH` overrides the Firefox binary lookup.
+- `E2E_FIREFOX_SKIP_SMOKE=1` skips the first six cases (including the slow subtitle build) while iterating.
 - Without Firefox the script prints `SKIPPED` and exits `0`; `--strict` (or `CI_E2E_STRICT=1`) turns that into a failure.
 
 ## Manual checklist
 
-Install the archive as described in the README, then:
+What the automated run cannot judge. Install the archive as described in the README, then:
 
-- [ ] Open `about:addons`, select Media Harvest, **Permissions**, and turn on access to all websites (Firefox does not grant host permissions at install; without them, cross-origin media fetches fail).
+- [ ] Open `about:addons`, select Media Harvest, **Permissions**, and turn on access to all websites (a temporary add-on gets no host permissions; without them, content scripts do not run and cross-origin media fetches fail).
 - [ ] Do not open **Inspect** on the add-on during the checks.
-- [ ] VOD HLS or DASH stream: download from the popup, the file plays with sound.
-- [ ] Stream with a separate audio track: the merged file has both tracks.
-- [ ] Live HLS stream: **Record**, wait more than `60` s, **Stop & Save**, the file plays.
-- [ ] MSE-only player (no manifest captured): download the MSE entry, the file plays.
-- [ ] Video to GIF and WhatsApp sticker export from a `.mp4` (uses `<video>` decoding in the background page).
-- [ ] Sticker & GIF Pack export (`.zip` and `.wastickers`).
-- [ ] **Capture tab** shows the localized "unavailable" message; no Stream Saver or Side Panel button is shown.
+- [ ] On a real site, download a stream and a live recording, and check that the files play with sound.
+- [ ] On a real site whose player feeds separate fMP4 video and audio `SourceBuffer`s, run an MSE capture and check that the file plays with sound (the automated MSE case uses a single WebM track).
+- [ ] Open the popup: no **Stream >512 MB to disk** or Side Panel button is shown, and **Capture tab** shows the localized "unavailable" message.
