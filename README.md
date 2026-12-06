@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome and Firefox Manifest V3 extension (`v1.6.0`) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome and Firefox Manifest V3 extension (`v1.7.0`) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 
@@ -102,7 +102,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`179` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`264` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
 
 ```powershell
 npm run check

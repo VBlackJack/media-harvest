@@ -1,6 +1,6 @@
 [English version](../CHROME_WEB_STORE.md)
 
-# Guide de publication Chrome Web Store (`v1.6.0`)
+# Guide de publication Chrome Web Store (`v1.7.0`)
 
 ## Construction du paquet
 
@@ -11,7 +11,7 @@
    npm run test:e2e
    npm run package
    ```
-2. Importer `dist/media-harvest-v1.6.0.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
+2. Importer `dist/media-harvest-v1.7.0.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
 
 ## Fiche du magasin
 
@@ -46,7 +46,7 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 | `activeTab` + `scripting` | Injecte `dom_scanner.js` à la demande sur les cadres de l'onglet actif uniquement lorsque l'utilisateur ouvre l'interface (les scripts déclaratifs `mse_hook.js` / `mse_bridge.js` observent passivement `MediaSource` lorsque la capture MSE est activée). |
 | `storage` | Enregistre l'état transitoire par onglet (`session`), les filtres de la popup, l'historique récent et le pack de stickers (`local`) ainsi que les préférences utilisateur (`sync`). |
 | `offscreen` | Exécute un document offscreen MV3 isolé (`src/offscreen/offscreen.html`) pour le décodage Web Audio, l'encodage Opus WebCodecs, la conversion Canvas, la création ZIP, `MediaRecorder` et le muxage MP4. |
-| `tabCapture` | Enregistre l'audio et la vidéo de l'onglet actif via `chrome.tabCapture.getMediaStreamId` uniquement lorsque l'utilisateur clique sur **Capture onglet**. |
+| `tabCapture` | Enregistre l'audio et la vidéo de l'onglet actif via `chrome.tabCapture.getMediaStreamId` uniquement lorsque l'utilisateur clique sur **Capturer onglet**. |
 | `sidePanel` | Permet d'ancrer Media Harvest de manière persistante dans le panneau latéral Chrome à côté de la page consultée. |
 | `declarativeNetRequest` | Ajoute des règles de session éphémères contenant `Referer` / `Origin` uniquement le temps d'inspecter ou de télécharger un média sur un CDN protégé, puis les supprime aussitôt. |
 | `nativeMessaging` | Pont optionnel vers l'hôte local `com.mediaharvest.companion` (`yt-dlp` + `ffmpeg`) uniquement sur action explicite de l'utilisateur. |
