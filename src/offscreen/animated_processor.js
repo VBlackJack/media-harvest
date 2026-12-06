@@ -395,7 +395,7 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
     const track = decoder.tracks.selectedTrack;
     const totalFrames = track ? Math.max(1, track.frameCount) : 1;
     const maxDurationMs = spec.maxDurationSec * 1000;
-    const minStepMs = Math.max(10, Math.round(1000 / Math.max(1, fps)));
+    const minStepMs = Math.max(LIMITS.ANIMATED_MIN_DECODE_STEP_MS, Math.round(1000 / Math.max(1, fps)));
     const captured = [];
     let elapsedMs = 0;
     let accumDelayMs = 0;
@@ -406,7 +406,10 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
       const result = await decoder.decode({ frameIndex: i });
       const videoFrame = result.image;
       try {
-        const frameDurationMs = Math.max(20, Math.round((videoFrame.duration || 80000) / 1000));
+        const frameDurationMs = Math.max(
+          LIMITS.ANIMATED_MIN_FRAME_DELAY_MS,
+          Math.round((videoFrame.duration || LIMITS.ANIMATED_DEFAULT_FRAME_DURATION_US) / 1000)
+        );
 
         if (!layout) {
           layout = computeCanvasLayout(
@@ -439,7 +442,7 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
             layout.drawW,
             layout.drawH
           );
-          captured.push({ canvas, delayMs: Math.max(20, accumDelayMs) });
+          captured.push({ canvas, delayMs: Math.max(LIMITS.ANIMATED_MIN_FRAME_DELAY_MS, accumDelayMs) });
           accumDelayMs = 0;
         }
         elapsedMs += frameDurationMs;
@@ -482,7 +485,7 @@ async function decodeVideoFrames(blob, spec, options) {
     const effectiveDur = Math.max(0.1, Math.min(spec.maxDurationSec, requestedDur, rawDuration - startSec));
     const fps = Math.max(1, options.fps || spec.defaultFps);
     const frameCount = Math.max(1, Math.min(MAX_EXTRACTED_FRAMES, Math.round(effectiveDur * fps)));
-    const delayMs = Math.max(20, Math.round((effectiveDur * 1000) / frameCount));
+    const delayMs = Math.max(LIMITS.ANIMATED_MIN_FRAME_DELAY_MS, Math.round((effectiveDur * 1000) / frameCount));
     const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor, options.fitMode);
 
     const frames = [];

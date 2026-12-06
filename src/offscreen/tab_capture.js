@@ -15,10 +15,10 @@
  */
 
 import { DEFAULT_FILENAMES, LIMITS } from '../config/constants.js';
+import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { clampInteger } from '../shared/settings.js';
 import { createOpfsSpool } from './opfs_spool.js';
 
-const CANCEL_REASON = 'DOWNLOAD_CANCELLED';
 const BITS_PER_MEGABIT = 1000 * 1000;
 
 /**
@@ -191,7 +191,20 @@ export async function startTabCaptureRecording(payload, deps) {
   });
 
   return new Promise((resolve, reject) => {
+    // Set once the promise has been rejected by finalizeError so onstop cannot finalize a failed spool
+    let settled = false;
     const finalizeError = (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore stop race
+        }
+      }
       activeTabCaptures.delete(requestId);
       activeBuildControllers.delete(requestId);
       releaseTabCaptureMedia(session);
@@ -216,7 +229,8 @@ export async function startTabCaptureRecording(payload, deps) {
       }
       chunkCount += 1;
       totalBytes += event.data.size;
-      spool.append(event.data).catch(() => {});
+      // A failed OPFS write makes the spooled recording unrecoverable: stop and fail instead of losing it at stop time
+      spool.append(event.data).catch(() => finalizeError('TAB_CAPTURE_FAILED'));
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       notifyProgress(requestId, originalUrl, elapsedSec, 0, {
         isLiveRecord: true,
@@ -228,6 +242,9 @@ export async function startTabCaptureRecording(payload, deps) {
     recorder.onerror = () => finalizeError('TAB_CAPTURE_FAILED');
 
     recorder.onstop = () => {
+      if (settled) {
+        return;
+      }
       activeTabCaptures.delete(requestId);
       activeBuildControllers.delete(requestId);
       releaseTabCaptureMedia(session);

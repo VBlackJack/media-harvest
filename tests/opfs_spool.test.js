@@ -67,3 +67,38 @@ test('createOpfsSpool falls back cleanly to in-memory accumulation when OPFS is 
   assert.equal(byteLength, 3);
   assert.equal(blob.type, 'video/mp4');
 });
+
+test('createOpfsSpool surfaces a rejected OPFS write on append and fails finalize clearly while removing the temp file', async () => {
+  let removedFile = '';
+  let aborted = false;
+  const failingStorage = {
+    getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async () => ({
+          createWritable: async () => ({
+            write: async () => {
+              throw new Error('QuotaExceededError');
+            },
+            abort: async () => {
+              aborted = true;
+            },
+            close: async () => {}
+          })
+        }),
+        removeEntry: async (name) => {
+          removedFile = name;
+        }
+      })
+    })
+  };
+
+  const spool = await createOpfsSpool('rec_fail', 'video/webm', { storageApi: failingStorage });
+  assert.equal(spool.isDiskBacked, true);
+  await assert.rejects(spool.append(new Uint8Array([1, 2, 3])), /QuotaExceededError/);
+  // The chain stays rejected: later appends keep rejecting instead of silently dropping data
+  await assert.rejects(spool.append(new Uint8Array([4])), /QuotaExceededError/);
+  // Finalize must not report a partial recording as complete
+  await assert.rejects(spool.finalize(), /QuotaExceededError/);
+  assert.equal(aborted, true);
+  assert.match(removedFile, /^rec_fail_\d+\.bin$/);
+});

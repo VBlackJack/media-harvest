@@ -2034,3 +2034,243 @@ test('animated conversion of an HLS stream calls buildStreamBlob with the smalle
     globalThis.Image = prevImage;
   }
 });
+
+test('sticker pack build uses a fresh byte tracker per item so cumulative downloads do not hit the 512 MB cap', async () => {
+  const prevDocument = globalThis.document;
+  const prevImage = globalThis.Image;
+  const makeCtx = (canvas) => ({
+    clearRect: () => {},
+    drawImage: () => {},
+    getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4) })
+  });
+  globalThis.document = {
+    createElement: () => {
+      const canvas = { width: 0, height: 0 };
+      canvas.getContext = () => makeCtx(canvas);
+      canvas.toBlob = (cb, mime) => cb(new Blob([new Uint8Array([1])], { type: mime }));
+      return canvas;
+    }
+  };
+  globalThis.Image = class FakeImage {
+    constructor() {
+      this.naturalWidth = 8;
+      this.naturalHeight = 8;
+      this.width = 8;
+      this.height = 8;
+      this.onload = null;
+      this.onerror = null;
+    }
+    set src(_value) {
+      queueMicrotask(() => { if (this.onload) { this.onload(); } });
+    }
+  };
+  // Two sources of 260 MB each: individually under the 512 MB cap, together over it
+  const perItemBytes = Math.floor(LIMITS.MAX_HLS_BUFFER_BYTES / 2) + 4 * 1024 * 1024;
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key.startsWith('blob:')) {
+      return { blob: async () => createdBlobs.get(key) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => new ArrayBuffer(perItemBytes)
+    };
+  };
+
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
+      requestId: 'pack-tracker-1',
+      presetId: 'gif',
+      items: [
+        { url: 'https://cdn.example.com/a.png', mimeType: 'image/png' },
+        { url: 'https://cdn.example.com/b.png', mimeType: 'image/png' }
+      ]
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.failedCount, 0);
+    assert.equal(resp.entryCount, 2);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.Image = prevImage;
+  }
+});
+
+function installTabCaptureEnvironment({ recorderFactory, storageApi }) {
+  const prev = {
+    mediaDevices: Object.getOwnPropertyDescriptor(globalThis.navigator, 'mediaDevices'),
+    storage: Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage'),
+    recorder: globalThis.MediaRecorder
+  };
+  Object.defineProperty(globalThis.navigator, 'mediaDevices', {
+    configurable: true,
+    value: {
+      getUserMedia: async () => ({
+        getAudioTracks: () => [],
+        getVideoTracks: () => [],
+        getTracks: () => []
+      })
+    }
+  });
+  Object.defineProperty(globalThis.navigator, 'storage', {
+    configurable: true,
+    value: storageApi
+  });
+  globalThis.MediaRecorder = recorderFactory;
+  return () => {
+    for (const [name, desc] of [['mediaDevices', prev.mediaDevices], ['storage', prev.storage]]) {
+      if (desc) {
+        Object.defineProperty(globalThis.navigator, name, desc);
+      } else {
+        delete globalThis.navigator[name];
+      }
+    }
+    globalThis.MediaRecorder = prev.recorder;
+  };
+}
+
+function makeTabCaptureDeps() {
+  return {
+    activeTabCaptures: new Map(),
+    activeBuildControllers: new Map(),
+    activeBlobUrls: new Set(),
+    blobCleanupByUrl: new Map(),
+    notifyProgress: () => {}
+  };
+}
+
+test('tab capture does not create a Blob URL when onstop fires after a recorder error (P-14)', async () => {
+  const { startTabCaptureRecording } = await import('../src/offscreen/tab_capture.js');
+  let recorder = null;
+  class ErroringRecorder {
+    static isTypeSupported() { return true; }
+    constructor() {
+      this.state = 'inactive';
+      this.ondataavailable = null;
+      this.onerror = null;
+      this.onstop = null;
+      recorder = this;
+    }
+    start() {
+      this.state = 'recording';
+      queueMicrotask(() => {
+        this.ondataavailable({ data: new Blob([new Uint8Array([1, 2, 3])]) });
+        this.onerror();
+        // Browsers fire stop after an error; the handler must not finalize a failed capture
+        this.state = 'inactive';
+        this.onstop();
+      });
+    }
+    stop() {
+      this.state = 'inactive';
+    }
+  }
+  const restore = installTabCaptureEnvironment({ recorderFactory: ErroringRecorder, storageApi: undefined });
+  const deps = makeTabCaptureDeps();
+  try {
+    await assert.rejects(
+      startTabCaptureRecording({ streamId: 'stream-1', requestId: 'tab-err-1' }, deps),
+      /TAB_CAPTURE_FAILED/
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(deps.activeBlobUrls.size, 0);
+    assert.equal(deps.blobCleanupByUrl.size, 0);
+    assert.ok(recorder);
+  } finally {
+    restore();
+  }
+});
+
+test('tab capture stops the recorder and fails with TAB_CAPTURE_FAILED when an OPFS append rejects (P-15)', async () => {
+  const { startTabCaptureRecording } = await import('../src/offscreen/tab_capture.js');
+  let removedFile = '';
+  const failingStorage = {
+    getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async () => ({
+          createWritable: async () => ({
+            write: async () => { throw new Error('QuotaExceededError'); },
+            abort: async () => {},
+            close: async () => {}
+          })
+        }),
+        removeEntry: async (name) => { removedFile = name; }
+      })
+    })
+  };
+  let recorder = null;
+  class SteadyRecorder {
+    static isTypeSupported() { return true; }
+    constructor() {
+      this.state = 'inactive';
+      this.ondataavailable = null;
+      this.onerror = null;
+      this.onstop = null;
+      recorder = this;
+    }
+    start() {
+      this.state = 'recording';
+      queueMicrotask(() => {
+        this.ondataavailable({ data: new Blob([new Uint8Array([1, 2, 3])]) });
+      });
+    }
+    stop() {
+      this.state = 'inactive';
+      queueMicrotask(() => { if (this.onstop) { this.onstop(); } });
+    }
+  }
+  const restore = installTabCaptureEnvironment({ recorderFactory: SteadyRecorder, storageApi: failingStorage });
+  const deps = makeTabCaptureDeps();
+  let timer;
+  try {
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('capture kept recording after a failed append')), 1000);
+    });
+    await assert.rejects(
+      Promise.race([startTabCaptureRecording({ streamId: 'stream-2', requestId: 'tab-opfs-1' }, deps), guard]),
+      /TAB_CAPTURE_FAILED/
+    );
+    assert.equal(recorder.state, 'inactive');
+    assert.equal(deps.activeBlobUrls.size, 0);
+    assert.equal(deps.activeTabCaptures.size, 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.match(removedFile, /^tab-opfs-1_\d+\.bin$/);
+  } finally {
+    clearTimeout(timer);
+    restore();
+  }
+});
+
+test('audio decode rejects oversized input before decodeAudioData and oversized WAV output after decode (P-16)', async () => {
+  const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  let nextDecoded = null;
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return nextDecoded;
+    }
+    async close() {}
+  };
+  try {
+    // Untouched ArrayBuffer: lazily allocated, never copied because the guard rejects first
+    const oversizedInput = new ArrayBuffer(LIMITS.MAX_AUDIO_DECODE_INPUT_BYTES + 1);
+    await assert.rejects(decodeMediaPartsToAudioBlob([oversizedInput]), /STREAM_TOO_LARGE/);
+    assert.equal(decodeCalls, 0);
+
+    // 2 channels * 2 bytes per sample pushes the WAV past the 32-bit RIFF size limit
+    nextDecoded = {
+      numberOfChannels: 2,
+      sampleRate: 48000,
+      length: Math.ceil(LIMITS.MAX_WAV_OUTPUT_BYTES / 4) + 1
+    };
+    await assert.rejects(decodeMediaPartsToAudioBlob([new Uint8Array(8)]), /STREAM_TOO_LARGE/);
+    assert.equal(decodeCalls, 1);
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});

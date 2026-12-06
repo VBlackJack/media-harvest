@@ -28,6 +28,7 @@ import {
   computeCrc32,
   encodeGif
 } from '../src/shared/animated_encoders.js';
+import { crc32 } from '../src/shared/zip_builder.js';
 import {
   computeCanvasLayout,
   resolvePresetSpec
@@ -254,4 +255,140 @@ test('assembleIndexedApng builds compact 8-bit indexed APNG with PLTE, tRNS, acT
     offset += 12 + len;
   }
   assert.deepEqual(chunkTypes, ['IHDR', 'PLTE', 'tRNS', 'acTL', 'fcTL', 'IDAT', 'fcTL', 'fdAT', 'IEND']);
+});
+
+function readPngChunks(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const chunks = [];
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const len = view.getUint32(offset, false);
+    const type = ascii(bytes, offset + 4, 4);
+    chunks.push({
+      type,
+      len,
+      dataStart: offset + 8,
+      storedCrc: view.getUint32(offset + 8 + len, false),
+      expectedCrc: crc32(bytes.subarray(offset + 4, offset + 8 + len))
+    });
+    offset += 12 + len;
+  }
+  assert.equal(offset, bytes.length, 'chunks must exactly cover the file');
+  return { chunks, view };
+}
+
+function assertValidPngStructure(bytes, width, height, colorType) {
+  assert.deepEqual(Array.from(bytes.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const { chunks, view } = readPngChunks(bytes);
+  for (const chunk of chunks) {
+    assert.equal(chunk.storedCrc, chunk.expectedCrc, `CRC mismatch on chunk ${chunk.type}`);
+  }
+  const ihdr = chunks[0];
+  assert.equal(ihdr.type, 'IHDR');
+  assert.equal(ihdr.len, 13);
+  assert.equal(view.getUint32(ihdr.dataStart, false), width);
+  assert.equal(view.getUint32(ihdr.dataStart + 4, false), height);
+  assert.equal(bytes[ihdr.dataStart + 8], 8, 'bit depth');
+  assert.equal(bytes[ihdr.dataStart + 9], colorType, 'colour type');
+  const actl = chunks.find((c) => c.type === 'acTL');
+  assert.ok(actl, 'acTL present');
+  return {
+    chunks,
+    numFrames: view.getUint32(actl.dataStart, false),
+    fctlCount: chunks.filter((c) => c.type === 'fcTL').length
+  };
+}
+
+test('assembleApng writes PNG signature, RGBA IHDR, valid CRCs and matching acTL num_frames and fcTL count', () => {
+  const frames = [
+    { pngBytes: buildMinimalPngFrame(16, 16, [0x01, 0x02, 0x03]), delayMs: 100 },
+    { pngBytes: buildMinimalPngFrame(16, 16, [0x04, 0x05]), delayMs: 100 },
+    { pngBytes: buildMinimalPngFrame(16, 16, [0x06]), delayMs: 100 }
+  ];
+  const apng = assembleApng(frames, 16, 16, { loopCount: 0 });
+  const info = assertValidPngStructure(apng, 16, 16, 6);
+  assert.equal(info.numFrames, 3);
+  assert.equal(info.fctlCount, 3);
+});
+
+test('assembleIndexedApng writes indexed IHDR, valid CRCs and matching acTL num_frames and fcTL count', async () => {
+  const makeFrame = (r, g, b) => {
+    const rgba = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < 16; i += 1) {
+      rgba[i * 4] = r;
+      rgba[i * 4 + 1] = g;
+      rgba[i * 4 + 2] = b;
+      rgba[i * 4 + 3] = 255;
+    }
+    return rgba;
+  };
+  const apng = await assembleIndexedApng(
+    [
+      { rgba: makeFrame(200, 20, 20), delayMs: 100 },
+      { rgba: makeFrame(20, 200, 20), delayMs: 100 },
+      { rgba: makeFrame(20, 20, 200), delayMs: 100 }
+    ],
+    4,
+    4,
+    { loopCount: 0 }
+  );
+  const info = assertValidPngStructure(apng, 4, 4, 3);
+  assert.equal(info.numFrames, 3);
+  assert.equal(info.fctlCount, 3);
+  assert.ok(info.chunks.some((c) => c.type === 'PLTE'));
+});
+
+test('encodeGif palette size is a power of two within 2..256 and header fields match the canvas', () => {
+  const w = 4;
+  const h = 4;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i += 1) {
+    rgba[i * 4] = (i * 16) & 0xff;
+    rgba[i * 4 + 1] = (255 - i * 8) & 0xff;
+    rgba[i * 4 + 2] = (i * 4) & 0xff;
+    rgba[i * 4 + 3] = 255;
+  }
+  const gif = encodeGif([{ rgba, delayMs: 100 }], w, h, { loopCount: 0 });
+  assert.equal(ascii(gif, 0, 6), 'GIF89a');
+  const view = new DataView(gif.buffer, gif.byteOffset, gif.byteLength);
+  assert.equal(view.getUint16(6, true), w);
+  assert.equal(view.getUint16(8, true), h);
+  const packed = gif[10];
+  assert.ok((packed & 0x80) !== 0, 'global colour table flag');
+  const paletteSize = 2 ** ((packed & 0x07) + 1);
+  assert.ok(paletteSize >= 2 && paletteSize <= 256);
+  assert.equal(paletteSize & (paletteSize - 1), 0, 'power of two');
+  // Header (13) + global colour table must fit before the trailer
+  assert.ok(gif.length > 13 + paletteSize * 3);
+  const { palette } = buildAdaptiveGifPalette([{ rgba }], 16);
+  assert.equal(palette.length % 3, 0);
+  assert.ok(palette.length / 3 <= 256);
+});
+
+test('assembleAnimatedWebp has consistent RIFF size, VP8X canvas, ANIM chunk and one ANMF per frame', () => {
+  const frames = [
+    { webpBytes: buildMinimalWebpFrame('VP8L', [0x2f, 0x01, 0x02, 0x03, 0x04]), delayMs: 80 },
+    { webpBytes: buildMinimalWebpFrame('VP8 ', [0x10, 0x20, 0x30, 0x40]), delayMs: 80 },
+    { webpBytes: buildMinimalWebpFrame('VP8L', [0x2f, 0x05, 0x06, 0x07, 0x08]), delayMs: 80 }
+  ];
+  const webp = assembleAnimatedWebp(frames, 320, 200, { loopCount: 0 });
+  const view = new DataView(webp.buffer, webp.byteOffset, webp.byteLength);
+  assert.equal(ascii(webp, 0, 4), 'RIFF');
+  assert.equal(view.getUint32(4, true), webp.length - 8, 'RIFF size covers the rest of the file');
+  assert.equal(ascii(webp, 8, 4), 'WEBP');
+  assert.equal(ascii(webp, 12, 4), 'VP8X');
+  // VP8X canvas width and height are stored minus one in 24 bits
+  const canvasW = (webp[24] | (webp[25] << 8) | (webp[26] << 16)) + 1;
+  const canvasH = (webp[27] | (webp[28] << 8) | (webp[29] << 16)) + 1;
+  assert.equal(canvasW, 320);
+  assert.equal(canvasH, 200);
+  const fourccs = [];
+  let offset = 12;
+  while (offset + 8 <= webp.length) {
+    fourccs.push(ascii(webp, offset, 4));
+    const len = view.getUint32(offset + 4, true);
+    offset += 8 + len + (len & 1);
+  }
+  assert.equal(offset, webp.length, 'top-level chunks exactly cover the file');
+  assert.deepEqual(fourccs, ['VP8X', 'ANIM', 'ANMF', 'ANMF', 'ANMF']);
 });

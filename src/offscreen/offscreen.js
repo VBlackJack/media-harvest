@@ -1953,7 +1953,6 @@ async function buildStickerPackArchive(payload) {
   const requestId = payload.requestId || `pack_${Date.now()}`;
   const buildController = new AbortController();
   activeBuildControllers.set(requestId, buildController);
-  const byteTracker = { bytes: 0 };
   const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
     ? ANIMATED_FIT_MODES.COVER
     : ANIMATED_FIT_MODES.CONTAIN;
@@ -1994,6 +1993,8 @@ async function buildStickerPackArchive(payload) {
         ? Number(item.durationSec)
         : undefined;
 
+      // Fresh tracker per item: the cap bounds one source download, not the whole pack
+      const byteTracker = { bytes: 0 };
       try {
         let converted;
         let sourceBlob;
@@ -2105,7 +2106,7 @@ async function buildStickerPackArchive(payload) {
         2
       );
       entries.push({
-        name: 'pack_info.json',
+        name: DEFAULT_FILENAMES.STICKER_PACK_INFO,
         data: encoder.encode(packInfoJson)
       });
     }
