@@ -36,8 +36,8 @@ jobs:
           "
       - run: npm run check
       - run: npm test
-      - run: npm run package
-      - run: npm run package:firefox
+      - run: npm run package -- --require-git
+      - run: npm run package:firefox -- --require-git
       - name: Generate SHA-256 checksums
         run: |
           (cd dist && sha256sum *.zip > SHA256SUMS.txt)
