@@ -56,6 +56,8 @@ for (const file of files) {
   }
 }
 
+const PYTHON_MISSING_WARNING = 'WARNING: no Python interpreter found (python3, python, py -3); companion/media_harvest_host.py was NOT syntax-checked.';
+
 function checkPythonSyntax() {
   const pyScript = path.join(ROOT_DIR, 'companion', 'media_harvest_host.py');
   if (!fs.existsSync(pyScript)) {
@@ -69,7 +71,8 @@ function checkPythonSyntax() {
       return res.status === 0;
     }
   }
-  return true;
+  console.warn(PYTHON_MISSING_WARNING);
+  return !process.env.CI;
 }
 
 if (!checkPythonSyntax()) {
