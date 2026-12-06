@@ -22,6 +22,7 @@ import {
   AUDIO_EXTENSIONS,
   BADGE_CONFIG,
   DEFAULT_FILENAMES,
+  DOWNLOAD_CATEGORIES,
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
   LIMITS,
@@ -39,6 +40,13 @@ import {
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { parseDashManifest } from '../shared/dash_parser.js';
+import {
+  applyDownloadFolder,
+  getDownloadFolder,
+  getStreamSaverPickerOptions,
+  resolveArchiveCategory,
+  resolveDownloadCategory
+} from '../shared/download_folders.js';
 import {
   fetchWithManagedTimeout,
   isDashDescriptor,
@@ -98,6 +106,9 @@ import {
   isFolderFilenameTemplate,
   loadSettings
 } from '../shared/settings.js';
+
+const VALID_DOWNLOAD_CATEGORIES = new Set(Object.values(DOWNLOAD_CATEGORIES));
+const FILENAME_ERROR_PATTERN = /invalid filename|filename/i;
 
 const tabWriteQueues = new Map();
 const activeBuilds = new Map();
@@ -1032,6 +1043,35 @@ async function stopLiveRecording(requestId) {
 }
 
 /**
+ * Calls chrome.downloads.download with the category folder applied to the sanitized filename.
+ * When a folder was applied and Chrome rejects the request (or returns no id), retries once
+ * with the plain filename so a rejected folder never loses the download.
+ * @param {{ url: string, saveAs: boolean }} options
+ * @param {string} plainFilename Sanitized filename without any category folder.
+ * @param {string} folder Category folder, or '' for none.
+ * @returns {Promise<number | undefined>}
+ */
+async function downloadWithFolderFallback(options, plainFilename, folder) {
+  const filename = applyDownloadFolder(plainFilename, folder);
+  if (filename === plainFilename) {
+    return chrome.downloads.download({ ...options, filename });
+  }
+  try {
+    const downloadId = await chrome.downloads.download({ ...options, filename });
+    if (typeof downloadId === 'number') {
+      return downloadId;
+    }
+  } catch (err) {
+    // Only a filename rejection is retried; user cancels and other errors propagate
+    const message = err && err.message ? String(err.message) : String(err || '');
+    if (!FILENAME_ERROR_PATTERN.test(message)) {
+      throw err;
+    }
+  }
+  return chrome.downloads.download({ ...options, filename: plainFilename });
+}
+
+/**
  * Starts a direct browser download for a non-stream media URL.
  * @param {object} payload
  * @param {string} rawStem
@@ -1053,11 +1093,16 @@ async function startDirectDownload(payload, rawStem, requestId) {
     ? await addTemporaryRefererRule(payload.url, payload.referer || '')
     : null;
   try {
-    const downloadId = await chrome.downloads.download({
-      url: payload.url,
-      filename: directFilename,
-      saveAs: Boolean(payload.saveAs)
+    const downloadCategory = resolveDownloadCategory({
+      hint: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : '',
+      mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
+      ext: providedExt || fallbackExt
     });
+    const downloadId = await downloadWithFolderFallback(
+      { url: payload.url, saveAs: Boolean(payload.saveAs) },
+      directFilename,
+      getDownloadFolder(settings, downloadCategory)
+    );
     if (ruleId !== null) {
       await attachDownloadDnrRule(downloadId, ruleId);
     }
@@ -1099,6 +1144,9 @@ function notifyStreamFinished(requestId, url, ok, error = '') {
  *   saveAs: boolean,
  *   allowFolders: boolean,
  *   tabId: number,
+ *   downloadCategory?: string,
+ *   audioOnly?: boolean,
+ *   mediaType?: string,
  *   buildOffscreenMessage: (settings: object) => object
  * }} params
  * @returns {Promise<{ downloadId: number, requestId: string }>}
@@ -1114,6 +1162,9 @@ async function executeOffscreenBlobDownload({
   referer = '',
   isLiveRecord = false,
   isTabCapture = false,
+  downloadCategory = '',
+  audioOnly = false,
+  mediaType = '',
   buildOffscreenMessage,
   runOffscreenBuild
 }) {
@@ -1167,11 +1218,17 @@ async function executeOffscreenBlobDownload({
       result.outputExtension || fallbackExt,
       { allowFolders: allowDownloadFolders }
     );
-    const downloadId = await chrome.downloads.download({
-      url: blobUrl,
-      filename: finalFilename,
-      saveAs: Boolean(saveAs)
+    const resolvedCategory = resolveDownloadCategory({
+      hint: downloadCategory,
+      audioOnly: Boolean(audioOnly),
+      mediaType,
+      ext: result.outputExtension || fallbackExt
     });
+    const downloadId = await downloadWithFolderFallback(
+      { url: blobUrl, saveAs: Boolean(saveAs) },
+      finalFilename,
+      getDownloadFolder(settings, resolvedCategory)
+    );
     buildState.downloadId = downloadId;
 
     if (buildState.cancelled) {
@@ -1244,6 +1301,9 @@ async function startStreamDownload(payload, rawStem, requestId) {
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     isLiveRecord: Boolean(payload.recordLive),
+    downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : '',
+    audioOnly: Boolean(payload.audioOnly),
+    mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
     buildOffscreenMessage: (settings) => ({
       target: 'offscreen',
       type: payload.recordLive
@@ -1294,6 +1354,9 @@ async function startMseDownload(payload, rawStem, requestId) {
     saveAs: Boolean(payload.saveAs),
     allowFolders: Boolean(payload.allowFolders),
     tabId,
+    downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : '',
+    audioOnly: Boolean(payload.audioOnly),
+    mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
     runOffscreenBuild: (settings) => {
       const msg = {
         type: MESSAGE_TYPES.EXPORT_MSE_STREAM,
@@ -1347,6 +1410,7 @@ async function handleDownloadHlsSubtitle(payload) {
     saveAs: Boolean(payload.saveAs),
     allowFolders: Boolean(payload.allowFolders),
     tabId: -1,
+    downloadCategory: DOWNLOAD_CATEGORIES.SUBTITLE,
     buildOffscreenMessage: (settings) => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
@@ -1473,6 +1537,10 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     referer: chosen.referer || pageUrl,
     audioOnly: Boolean(payload.audioOnly),
     qualityPreference: typeof payload.qualityPreference === 'string' ? payload.qualityPreference : '',
+    mediaType: typeof chosen.type === 'string' ? chosen.type : '',
+    downloadCategory: payload.isAnimatedImage && exactDirect && chosen === exactDirect
+      ? DOWNLOAD_CATEGORIES.ANIMATED
+      : '',
     filename,
     saveAs: Boolean(settings.promptSaveAs),
     requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
@@ -1498,6 +1566,7 @@ async function startImageConversionDownload(payload, rawStem, requestId) {
     allowFolders: Boolean(payload.allowFolders),
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
+    downloadCategory: DOWNLOAD_CATEGORIES.IMAGE,
     buildOffscreenMessage: (settings) => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_CONVERT_IMAGE,
@@ -1531,6 +1600,7 @@ async function startSvgSymbolDownload(payload, rawStem, requestId) {
     allowFolders: Boolean(payload.allowFolders),
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
+    downloadCategory: DOWNLOAD_CATEGORIES.IMAGE,
     buildOffscreenMessage: () => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_EXTRACT_SVG_SYMBOL,
@@ -1558,6 +1628,7 @@ async function startDirectAudioWavDownload(payload, rawStem, requestId) {
     allowFolders: Boolean(payload.allowFolders),
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
+    downloadCategory: DOWNLOAD_CATEGORIES.AUDIO,
     buildOffscreenMessage: (settings) => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_DECODE_WAV,
@@ -1616,6 +1687,7 @@ async function handleStartTabCapture(payload) {
     tabId,
     isLiveRecord: true,
     isTabCapture: true,
+    downloadCategory: DOWNLOAD_CATEGORIES.VIDEO,
     buildOffscreenMessage: () => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_START_TAB_CAPTURE,
@@ -1676,6 +1748,7 @@ async function handleExportAnimatedMedia(payload) {
     allowFolders: Boolean(payload.allowFolders),
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
+    downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     buildOffscreenMessage: () => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
@@ -1733,6 +1806,7 @@ async function handleExportStickerPack(payload) {
     referer: (payload && typeof payload.referer === 'string' && payload.referer)
       || (firstHttpItem && firstHttpItem.referer)
       || '',
+    downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     buildOffscreenMessage: () => ({
       target: 'offscreen',
       type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
@@ -1757,6 +1831,24 @@ function broadcastStickerPackUpdated(items) {
 }
 
 /**
+ * Resolves the download category of one ZIP batch item (converted images count as images).
+ * @param {object} item
+ * @returns {string}
+ */
+function resolveZipItemCategory(item) {
+  if (!item || typeof item !== 'object') {
+    return '';
+  }
+  if (item.convertTo) {
+    return DOWNLOAD_CATEGORIES.IMAGE;
+  }
+  return resolveDownloadCategory({
+    ext: typeof item.ext === 'string' ? item.ext : '',
+    mediaType: typeof item.type === 'string' ? item.type : ''
+  });
+}
+
+/**
  * Packages multiple selected items into a single offscreen ZIP archive and downloads it.
  * @param {object} payload
  * @returns {Promise<{ downloadId: number, requestId: string }>}
@@ -1772,11 +1864,13 @@ async function handleExportBatchZip(payload) {
   const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
   const targetUrl = (firstHttpItem && firstHttpItem.url) || (typeof payload.referer === 'string' ? payload.referer : '') || 'zip://archive';
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, targetUrl);
+  const archiveCategory = resolveArchiveCategory(items.map(resolveZipItemCategory));
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl,
     rawStem,
     fallbackExt: DEFAULT_FILENAMES.ZIP_EXT,
+    downloadCategory: archiveCategory,
     saveAs: Boolean(payload.saveAs),
     allowFolders: Boolean(payload.allowFolders),
     tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
@@ -1823,7 +1917,8 @@ async function handleOpenStreamSaver(payload) {
     referer: typeof payload.referer === 'string' ? payload.referer : '',
     suggestedFilename: sanitizeFilename(rawStem, DEFAULT_FILENAMES.HLS_FMP4_EXT),
     qualityPreference: settings.defaultQuality,
-    concurrency: settings.hlsFetchConcurrency
+    concurrency: settings.hlsFetchConcurrency,
+    pickerOptions: getStreamSaverPickerOptions(settings)
   };
   await chrome.storage.session.set({
     [`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}${jobId}`]: jobRecord
@@ -1910,7 +2005,9 @@ async function handleDownloadMedia(payload) {
     isStream: Boolean(payload.isStream || (payload.audioUrl && isHttpUrl(payload.audioUrl))),
     isMse: mseTarget,
     audioOnly: Boolean(payload.audioOnly),
-    qualityPreference: typeof payload.qualityPreference === 'string' ? payload.qualityPreference : ''
+    qualityPreference: typeof payload.qualityPreference === 'string' ? payload.qualityPreference : '',
+    mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
+    downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : ''
   };
 
   try {

@@ -14,9 +14,56 @@
  * limitations under the License.
  */
 
-import { DEFAULT_SETTINGS, LIMITS, MESSAGE_TYPES } from '../config/constants.js';
+import {
+  DEFAULT_SETTINGS,
+  DOWNLOAD_FOLDER_ERRORS,
+  DOWNLOAD_FOLDER_SETTING_KEYS,
+  LIMITS,
+  MESSAGE_TYPES
+} from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
-import { loadSettings, normalizeSettings, saveSettings } from '../shared/settings.js';
+import { loadSettings, normalizeSettings, saveSettings, validateDownloadFolder } from '../shared/settings.js';
+
+const DOWNLOAD_FOLDER_KEYS = Object.freeze(Object.values(DOWNLOAD_FOLDER_SETTING_KEYS));
+const ERROR_ELEMENT_SUFFIX = 'Error';
+const ARIA_INVALID_ATTRIBUTE = 'aria-invalid';
+const ARIA_INVALID_TRUE = 'true';
+const HIDDEN_CLASS = 'hidden';
+
+/**
+ * Builds the id of the inline error element paired with a download folder input.
+ * @param {string} key
+ * @returns {string}
+ */
+function folderErrorId(key) {
+  return `${key}${ERROR_ELEMENT_SUFFIX}`;
+}
+
+/**
+ * Maps a download folder validation error code to its localized message.
+ * @param {string} code
+ * @param {(key: string) => string} translate
+ * @returns {string}
+ */
+export function describeDownloadFolderError(code, translate) {
+  switch (code) {
+    case DOWNLOAD_FOLDER_ERRORS.ABSOLUTE:
+      return translate('options_download_folder_error_absolute');
+    case DOWNLOAD_FOLDER_ERRORS.TRAVERSAL:
+      return translate('options_download_folder_error_traversal');
+    case DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS:
+      return translate('options_download_folder_error_invalid_chars');
+    case DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME:
+      return translate('options_download_folder_error_reserved');
+    case DOWNLOAD_FOLDER_ERRORS.TOO_DEEP:
+    case DOWNLOAD_FOLDER_ERRORS.TOO_LONG:
+    default:
+      return translate('options_download_folder_error_too_long', [
+        String(LIMITS.DOWNLOAD_FOLDER_MAX_DEPTH),
+        String(LIMITS.DOWNLOAD_FOLDER_MAX_LENGTH)
+      ]);
+  }
+}
 
 /**
  * Resolves DOM element references from an HTML document for the options page.
@@ -24,7 +71,13 @@ import { loadSettings, normalizeSettings, saveSettings } from '../shared/setting
  * @returns {object}
  */
 export function collectOptionElements(doc) {
+  const folderElements = {};
+  for (const key of DOWNLOAD_FOLDER_KEYS) {
+    folderElements[key] = doc.getElementById(key);
+    folderElements[folderErrorId(key)] = doc.getElementById(folderErrorId(key));
+  }
   return {
+    ...folderElements,
     form: doc.getElementById('optionsForm'),
     statusBanner: doc.getElementById('statusBanner'),
     defaultQuality: doc.getElementById('defaultQuality'),
@@ -243,6 +296,67 @@ export function createOptionsController(deps = {}) {
   }
 
   /**
+   * Validates one download folder input and updates its inline error and aria-invalid state.
+   * @param {string} key
+   * @returns {boolean} True when the field is valid.
+   */
+  function validateFolderField(key) {
+    const input = els[key];
+    if (!input) {
+      return true;
+    }
+    const errorEl = els[folderErrorId(key)];
+    const { error } = validateDownloadFolder(input.value);
+    if (error) {
+      if (typeof input.setAttribute === 'function') {
+        input.setAttribute(ARIA_INVALID_ATTRIBUTE, ARIA_INVALID_TRUE);
+      }
+      if (errorEl) {
+        errorEl.textContent = describeDownloadFolderError(error, translateFn);
+        errorEl.classList.remove(HIDDEN_CLASS);
+      }
+      return false;
+    }
+    if (typeof input.removeAttribute === 'function') {
+      input.removeAttribute(ARIA_INVALID_ATTRIBUTE);
+    }
+    if (errorEl) {
+      errorEl.textContent = '';
+      errorEl.classList.add(HIDDEN_CLASS);
+    }
+    return true;
+  }
+
+  /**
+   * Validates every download folder input and focuses the first invalid one.
+   * @returns {boolean} True when all fields are valid.
+   */
+  function validateFolderFields() {
+    let firstInvalid = null;
+    for (const key of DOWNLOAD_FOLDER_KEYS) {
+      if (!validateFolderField(key) && !firstInvalid) {
+        firstInvalid = els[key];
+      }
+    }
+    if (firstInvalid && typeof firstInvalid.focus === 'function') {
+      firstInvalid.focus();
+    }
+    return !firstInvalid;
+  }
+
+  /**
+   * Live-validates a download folder input when it is the target of an input event.
+   * @param {Event} event
+   */
+  function handleFolderInput(event) {
+    const target = event && event.target;
+    const key = DOWNLOAD_FOLDER_KEYS.find((candidate) => els[candidate] && els[candidate] === target);
+    if (key) {
+      validateFolderField(key);
+    }
+  }
+
+  /**
    * Populates form controls from a normalized settings object.
    * @param {object} settings
    */
@@ -285,6 +399,12 @@ export function createOptionsController(deps = {}) {
         ? settings.disabledOverlayHosts.join(', ')
         : '';
     }
+    for (const key of DOWNLOAD_FOLDER_KEYS) {
+      if (els[key]) {
+        els[key].value = typeof settings[key] === 'string' ? settings[key] : '';
+        validateFolderField(key);
+      }
+    }
     baselineSettings = { ...settings };
     checkDirtyState();
   }
@@ -294,7 +414,12 @@ export function createOptionsController(deps = {}) {
    * @returns {object}
    */
   function readFormValues() {
+    const folderValues = {};
+    for (const key of DOWNLOAD_FOLDER_KEYS) {
+      folderValues[key] = els[key] ? els[key].value : DEFAULT_SETTINGS[key];
+    }
     return normalizeSettings({
+      ...folderValues,
       defaultQuality: els.defaultQuality.value,
       filenameTemplate: els.filenameTemplate.value,
       minImageDimensionPx: els.minImageDimensionPx.value,
@@ -353,6 +478,10 @@ export function createOptionsController(deps = {}) {
       event.preventDefault();
     }
     hideResetConfirm();
+    if (!validateFolderFields()) {
+      showStatus(translateFn('options_error_invalid_fields'), true);
+      return;
+    }
     try {
       const saved = await saveFn(readFormValues());
       renderForm(saved);
@@ -385,7 +514,10 @@ export function createOptionsController(deps = {}) {
     applyI18nFn(doc);
     applyInputBounds(els);
     els.form.addEventListener('submit', handleSubmit);
-    els.form.addEventListener('input', checkDirtyState);
+    els.form.addEventListener('input', (event) => {
+      handleFolderInput(event);
+      checkDirtyState();
+    });
     els.form.addEventListener('change', checkDirtyState);
     els.resetBtn.addEventListener('click', requestReset);
     if (els.resetConfirmBtn) {
@@ -442,6 +574,8 @@ export function createOptionsController(deps = {}) {
     updateCompanionSnippet,
     handleCopyCompanionCmd,
     handleGlobalKeyDown,
+    validateFolderField,
+    validateFolderFields,
     checkDirtyState,
     init
   };

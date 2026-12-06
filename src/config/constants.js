@@ -164,6 +164,8 @@ export const NON_MEDIA_MIME_TYPES = Object.freeze([
 ]);
 
 export const LIMITS = Object.freeze({
+  DOWNLOAD_FOLDER_MAX_LENGTH: 64,
+  DOWNLOAD_FOLDER_MAX_DEPTH: 3,
   MAX_CAPTURED_PER_TAB: 120,
   MIN_IMAGE_DIMENSION_PX: 64,
   MIN_IMAGE_DIMENSION_MIN_PX: 0,
@@ -436,6 +438,36 @@ export const FILENAME_TEMPLATES = Object.freeze({
   DATE_FOLDER: 'date_folder'
 });
 
+export const DOWNLOAD_CATEGORIES = Object.freeze({
+  VIDEO: 'video',
+  IMAGE: 'image',
+  AUDIO: 'audio',
+  ANIMATED: 'animated',
+  SUBTITLE: 'subtitle'
+});
+
+export const DOWNLOAD_FOLDER_SETTING_KEYS = Object.freeze({
+  [DOWNLOAD_CATEGORIES.VIDEO]: 'downloadFolderVideo',
+  [DOWNLOAD_CATEGORIES.IMAGE]: 'downloadFolderImage',
+  [DOWNLOAD_CATEGORIES.AUDIO]: 'downloadFolderAudio',
+  [DOWNLOAD_CATEGORIES.ANIMATED]: 'downloadFolderAnimated',
+  [DOWNLOAD_CATEGORIES.SUBTITLE]: 'downloadFolderSubtitle'
+});
+
+export const DOWNLOAD_FOLDER_ERRORS = Object.freeze({
+  ABSOLUTE: 'ABSOLUTE',
+  TRAVERSAL: 'TRAVERSAL',
+  INVALID_CHARS: 'INVALID_CHARS',
+  RESERVED_NAME: 'RESERVED_NAME',
+  TOO_DEEP: 'TOO_DEEP',
+  TOO_LONG: 'TOO_LONG'
+});
+
+export const STREAM_SAVER_PICKER = Object.freeze({
+  START_IN: 'downloads',
+  ID: 'media-harvest-video'
+});
+
 export const DEFAULT_SETTINGS = Object.freeze({
   defaultQuality: QUALITY_PREFERENCES.BEST,
   filenameTemplate: FILENAME_TEMPLATES.DEFAULT,
@@ -452,6 +484,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   enableMseCapture: true,
   enableCompanionCookies: false,
   promptSaveAs: false,
+  downloadFolderVideo: '',
+  downloadFolderImage: '',
+  downloadFolderAudio: '',
+  downloadFolderAnimated: '',
+  downloadFolderSubtitle: '',
   disabledOverlayHosts: Object.freeze([])
 });
 

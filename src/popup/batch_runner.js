@@ -141,6 +141,7 @@ export async function runBatchDownloads({
             mseId: item.mseId || '',
             frameId: typeof item.frameId === 'number' ? item.frameId : undefined,
             ext: item.ext || '',
+            mediaType: item.type || '',
             referer: item.referer || state.activeTabUrl || '',
             tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1,
             filename,

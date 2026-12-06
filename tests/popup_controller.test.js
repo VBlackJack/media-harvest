@@ -1033,6 +1033,7 @@ test('popup controller manages quick image filters, SVG scale, batch ZIP export,
   assert.equal(zipPayloads[0].items[0].convertTo, 'png');
   assert.equal(zipPayloads[0].items[0].rasterSizePx, 2048);
   assert.equal(zipPayloads[0].items[1].convertTo, '');
+  assert.ok(zipPayloads[0].items.every((zipItem) => zipItem.type === 'image'));
 });
 
 test('popup controller manages Tab Capture REC toggle/recovery and Lightbox Pro backdrop, copy, and download', async () => {
@@ -1278,6 +1279,57 @@ test('popup controller filters by orientation, recolors SVGs in Lightbox Pro, an
   const opusDl = sentMessages.find((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA && m.payload.audioOnly);
   assert.ok(opusDl);
   assert.equal(opusDl.payload.filename, 'story_audio.opus');
+});
+
+test('popup controller single download forwards the item media type as mediaType', async () => {
+  const doc = createFakePopupDocument();
+  const items = [
+    { url: 'https://cdn.example.com/track.webm', type: 'audio', ext: 'webm', source: 'network', suggestedFilename: 'track.webm' },
+    { url: 'https://cdn.example.com/clip.mp4', type: 'video', ext: 'mp4', source: 'network', suggestedFilename: 'clip.mp4' },
+    { url: 'https://cdn.example.com/photo.jpg', type: 'image', ext: 'jpg', width: 800, height: 600, source: 'dom', suggestedFilename: 'photo.jpg' },
+    { url: 'https://cdn.example.com/blob.bin', ext: 'bin', source: 'network', suggestedFilename: 'blob.bin' }
+  ];
+  const downloadPayloads = [];
+
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 9, url: 'https://example.com/post', title: 'Post' }] },
+      runtime: {
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+            downloadPayloads.push(msg.payload);
+            return { ok: true, downloadId: 601 };
+          }
+          return { ok: true };
+        }
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        sync: { get: async () => ({}) }
+      }
+    },
+    loadSettingsFn: async () => ({ ...DEFAULT_SETTINGS }),
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+
+  await controller.init();
+  for (const item of items) {
+    const entry = controller.state.cardsByUrl.get(item.url);
+    await controller.triggerDownload(entry, item.url);
+  }
+
+  const mediaTypeByUrl = new Map(downloadPayloads.map((p) => [p.url, p.mediaType]));
+  assert.equal(mediaTypeByUrl.get('https://cdn.example.com/track.webm'), 'audio');
+  assert.equal(mediaTypeByUrl.get('https://cdn.example.com/clip.mp4'), 'video');
+  assert.equal(mediaTypeByUrl.get('https://cdn.example.com/photo.jpg'), 'image');
+  assert.equal(mediaTypeByUrl.get('https://cdn.example.com/blob.bin'), '');
 });
 
 test('popup controller handles subtitle downloads, companion actions, batchCancelBtn, sidePanel, options, and storage updates', async () => {

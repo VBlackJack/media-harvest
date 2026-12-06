@@ -6,6 +6,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Added
 - **Giphy and Tenor inline overlay:** download button and GIF/WhatsApp/Signal preset menu on GIF and sticker images (`src/content/site_overlay.js`).
+- **Default folder per media type:** optional Downloads subfolders for videos and streams, images, audio, GIF and stickers, and subtitles (`downloadFolder*` settings validated by `validateDownloadFolder`), resolved from the final output by `src/shared/download_folders.js` and applied only at the two `chrome.downloads.download` sinks with a single retry without the folder on a filename error; homogeneous ZIP batches follow their type; the Stream Saver picker starts in Downloads and remembers the last folder when a video folder is set; Options fields with live validation (EN/FR).
 
 ### Fixed
 - **Stream Saver:** `#EXT-X-BYTERANGE` segments now send a valid `Range: bytes=` header and slice bounded bodies when a server ignores it (previously the whole source was written once per segment); DASH on-demand playlists stream `segments[0].url`; `#EXT-X-DISCONTINUITY` reaches the TS transmuxer; stalled bodies honour Cancel and an idle timeout; manifest and key reads are capped; progressive video with separate non-WebM audio is refused with `PROGRESSIVE_AUDIO_UNSUPPORTED` (`src/saver/stream_saver.js`).

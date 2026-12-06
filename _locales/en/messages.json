@@ -299,6 +299,72 @@
     "message": "Unable to save settings.",
     "description": "Error shown when saving settings fails."
   },
+  "options_download_folders_title": {
+    "message": "Default folder per media type",
+    "description": "Legend of the per-media-type download folders group."
+  },
+  "options_download_folders_hint": {
+    "message": "Subfolders of your browser's Downloads folder. Leave empty to save directly in Downloads. Example: Videos or Media/Videos. Not used by the disk saver for large streams or by the companion.",
+    "description": "Shared hint under the per-media-type download folders group."
+  },
+  "options_download_folder_video_label": {
+    "message": "Videos and streams",
+    "description": "Label of the download subfolder field for videos and streams."
+  },
+  "options_download_folder_image_label": {
+    "message": "Images",
+    "description": "Label of the download subfolder field for images."
+  },
+  "options_download_folder_audio_label": {
+    "message": "Audio",
+    "description": "Label of the download subfolder field for audio files."
+  },
+  "options_download_folder_animated_label": {
+    "message": "GIF and stickers",
+    "description": "Label of the download subfolder field for animated images and stickers."
+  },
+  "options_download_folder_subtitle_label": {
+    "message": "Subtitles",
+    "description": "Label of the download subfolder field for subtitle files."
+  },
+  "options_download_folder_placeholder": {
+    "message": "Empty: Downloads folder",
+    "description": "Placeholder of the download subfolder fields."
+  },
+  "options_download_folder_error_absolute": {
+    "message": "Use a folder name relative to Downloads, not a full path.",
+    "description": "Error shown when a download folder is an absolute path."
+  },
+  "options_download_folder_error_traversal": {
+    "message": "\".\" and \"..\" are not allowed.",
+    "description": "Error shown when a download folder contains dot or double-dot segments."
+  },
+  "options_download_folder_error_invalid_chars": {
+    "message": "Remove invalid characters (< > : \" | ? * ~ or leading/trailing dots).",
+    "description": "Error shown when a download folder contains characters invalid in file names."
+  },
+  "options_download_folder_error_reserved": {
+    "message": "This name is reserved by Windows.",
+    "description": "Error shown when a download folder uses a reserved Windows name."
+  },
+  "options_download_folder_error_too_long": {
+    "message": "Too long: up to $DEPTH$ levels and $LENGTH$ characters.",
+    "description": "Error shown when a download folder has too many levels or characters.",
+    "placeholders": {
+      "depth": {
+        "content": "$1",
+        "example": "3"
+      },
+      "length": {
+        "content": "$2",
+        "example": "64"
+      }
+    }
+  },
+  "options_error_invalid_fields": {
+    "message": "Fix the highlighted fields before saving.",
+    "description": "Error shown when saving is blocked by invalid fields."
+  },
   "popup_filter_nav_label": {
     "message": "Media categories",
     "description": "Accessible label for the category filter bar."

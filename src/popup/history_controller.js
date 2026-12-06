@@ -116,7 +116,9 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
                 filename: entry.filename || '',
                 isStream: Boolean(entry.isStream),
                 audioOnly: Boolean(entry.audioOnly),
-                qualityPreference: entry.qualityPreference || ''
+                qualityPreference: entry.qualityPreference || '',
+                mediaType: entry.mediaType || '',
+                downloadCategory: entry.downloadCategory || ''
               }
             });
             if (!response || !response.ok) {

@@ -92,6 +92,51 @@ test('runBatchDownloads executes downloads sequentially and summarizes success',
   assert.equal(state.batchRunning, false);
 });
 
+test('runBatchDownloads forwards the item media type as mediaType', async () => {
+  const sentMessages = [];
+  const state = {
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    activeTabUrl: 'https://example.com/page',
+    activeTabId: 42,
+    cardsByUrl: new Map(),
+    localPendingRequestIds: new Set(),
+    selectedUrls: new Set()
+  };
+  const chromeApi = {
+    runtime: {
+      sendMessage: async (msg) => {
+        sentMessages.push(msg);
+        return { ok: true };
+      }
+    }
+  };
+  const batchItems = [
+    { url: 'https://example.com/a.webm', type: 'audio', ext: 'webm', suggestedFilename: 'a.webm' },
+    { url: 'https://example.com/v.mp4', type: 'video', ext: 'mp4', suggestedFilename: 'v.mp4' },
+    { url: 'https://example.com/i.jpg', type: 'image', ext: 'jpg', suggestedFilename: 'i.jpg' },
+    { url: 'https://example.com/n.bin', ext: 'bin', suggestedFilename: 'n.bin' }
+  ];
+
+  await runBatchDownloads({
+    batchItems,
+    state,
+    chromeApi,
+    translateFn: (k) => k,
+    setStatusBanner: () => {},
+    hideBatchConfirm: () => {},
+    renderList: () => {},
+    isFolderFilenameTemplate: () => false,
+    batchDelayMs: 0
+  });
+
+  assert.deepEqual(
+    sentMessages.map((m) => m.payload.mediaType),
+    ['audio', 'video', 'image', '']
+  );
+});
+
 test('runBatchDownloads aborts mid-flight when batchAbortRequested is triggered', async () => {
   const state = {
     batchRunning: false,

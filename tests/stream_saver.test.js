@@ -266,6 +266,83 @@ test('createStreamSaverController handles missing job, unsupported picker, and f
   assert.equal(okCtrl.els.statusText.classList.contains('is-done'), true);
 });
 
+test('handleStartClick passes validated pickerOptions to the save picker and ignores malformed ones', async () => {
+  const makeCtrl = async (pickerOptionsField, captured) => {
+    const elements = new Map();
+    const makeEl = () => ({
+      textContent: '',
+      disabled: false,
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      setAttribute() {},
+      addEventListener() {}
+    });
+    const doc = {
+      documentElement: { lang: '' },
+      getElementById: (id) => {
+        if (!elements.has(id)) {
+          elements.set(id, makeEl());
+        }
+        return elements.get(id);
+      }
+    };
+    const job = {
+      url: 'https://cdn.example.com/a.mp4',
+      playlistUrl: 'https://cdn.example.com/a.mp4',
+      isStream: false,
+      suggestedFilename: 'a.mp4',
+      ...pickerOptionsField
+    };
+    const ctrl = createStreamSaverController({
+      documentRef: doc,
+      windowRef: {
+        location: { search: '?jobId=picker_opts' },
+        showSaveFilePicker: async (opts) => {
+          captured.push(opts);
+          throw Object.assign(new Error('stop'), { name: 'AbortError' });
+        }
+      },
+      chromeApi: { storage: { session: { get: async (k) => ({ [k]: job }) } } },
+      translateFn: (k) => k,
+      getUiLanguageFn: () => 'en',
+      applyTranslationsFn: () => {}
+    });
+    await ctrl.init();
+    await ctrl.handleStartClick();
+  };
+
+  const valid = [];
+  await makeCtrl({ pickerOptions: { startIn: 'downloads', id: 'media-harvest-video' } }, valid);
+  assert.deepEqual(valid[0], { suggestedName: 'a.mp4', startIn: 'downloads', id: 'media-harvest-video' });
+
+  const absent = [];
+  await makeCtrl({}, absent);
+  assert.deepEqual(absent[0], { suggestedName: 'a.mp4' });
+
+  const nulled = [];
+  await makeCtrl({ pickerOptions: null }, nulled);
+  assert.deepEqual(nulled[0], { suggestedName: 'a.mp4' });
+
+  const malformedCases = [
+    'downloads',
+    42,
+    ['downloads', 'id'],
+    { startIn: 1, id: 'x' },
+    { startIn: 'downloads' },
+    { startIn: 'downloads', id: {} },
+    { startIn: 'downloads', id: 'x', extra: 'ignored' }
+  ];
+  for (const bad of malformedCases) {
+    const got = [];
+    await makeCtrl({ pickerOptions: bad }, got);
+    const isExtraOnly = bad && bad.extra;
+    assert.deepEqual(
+      got[0],
+      isExtraOnly ? { suggestedName: 'a.mp4', startIn: 'downloads', id: 'x' } : { suggestedName: 'a.mp4' }
+    );
+  }
+});
+
 test('streamPlaylistToWritable transmuxes MPEG-TS HLS segments incrementally into MP4 when Transmuxer is provided', async () => {
   const tsPlaylist = [
     '#EXTM3U',

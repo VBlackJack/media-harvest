@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import {
   AUDIO_EXPORT_FORMATS,
   DEFAULT_SETTINGS,
+  DOWNLOAD_FOLDER_ERRORS,
+  DOWNLOAD_FOLDER_SETTING_KEYS,
   FILENAME_TEMPLATES,
   QUALITY_PREFERENCES,
   STORAGE_KEYS
@@ -27,8 +29,10 @@ import {
   applyFilenameTemplate,
   isFolderFilenameTemplate,
   loadSettings,
+  normalizeDownloadFolder,
   normalizeSettings,
-  saveSettings
+  saveSettings,
+  validateDownloadFolder
 } from '../src/shared/settings.js';
 
 test('normalizeSettings validates enums and clamps numeric thresholds safely', () => {
@@ -147,4 +151,73 @@ test('loadSettings and saveSettings interact cleanly with chrome.storage.sync', 
   } finally {
     globalThis.chrome = prevChrome;
   }
+});
+
+test('validateDownloadFolder accepts and normalizes valid subfolders', () => {
+  const ok = (raw, value) => assert.deepEqual(validateDownloadFolder(raw), { value, error: null }, JSON.stringify(raw));
+  ok('', '');
+  ok('   ', '');
+  ok('Videos/', 'Videos');
+  ok('Media\\Videos', 'Media/Videos');
+  ok('a//b', 'a/b');
+  ok(' a / b ', 'a/b');
+  ok('Vid\u00e9os/\u00c9t\u00e9', 'Vid\u00e9os/\u00c9t\u00e9');
+  ok('Vide\u0301os', 'Vid\u00e9os');
+  ok(42, '');
+  ok(null, '');
+  ok(undefined, '');
+});
+
+test('validateDownloadFolder reports the first violated rule', () => {
+  const err = (raw, error) => assert.deepEqual(validateDownloadFolder(raw), { value: '', error }, JSON.stringify(raw));
+  err('C:\\Videos', DOWNLOAD_FOLDER_ERRORS.ABSOLUTE);
+  err('/abs', DOWNLOAD_FOLDER_ERRORS.ABSOLUTE);
+  err('\\\\srv\\x', DOWNLOAD_FOLDER_ERRORS.ABSOLUTE);
+  err('~/x', DOWNLOAD_FOLDER_ERRORS.ABSOLUTE);
+  err('..', DOWNLOAD_FOLDER_ERRORS.TRAVERSAL);
+  err('a/../b', DOWNLOAD_FOLDER_ERRORS.TRAVERSAL);
+  err('a/./b', DOWNLOAD_FOLDER_ERRORS.TRAVERSAL);
+  err('.hidden', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('name.', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a:b', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a?b', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a\u0007b', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a\u202Eb', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a\u200Bb', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a~b', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a\u00ADb', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('a\u2060b', DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  err('clock$', DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  assert.equal(validateDownloadFolder('Vidéos/Été').error, null);
+  err('CON', DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  err('con.txt', DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  err('LPT1', DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  err('ok/aux', DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  err('a/b/c/d', DOWNLOAD_FOLDER_ERRORS.TOO_DEEP);
+  err('x'.repeat(65), DOWNLOAD_FOLDER_ERRORS.TOO_LONG);
+  assert.equal(validateDownloadFolder('x'.repeat(64)).error, null);
+  assert.equal(validateDownloadFolder('a/b/c').value, 'a/b/c');
+});
+
+test('normalizeDownloadFolder and normalizeSettings fall back to empty folders', () => {
+  assert.equal(normalizeDownloadFolder('Media\\Videos/'), 'Media/Videos');
+  assert.equal(normalizeDownloadFolder('../x'), '');
+  assert.equal(normalizeDownloadFolder({}), '');
+
+  const defaults = normalizeSettings(undefined);
+  for (const key of Object.values(DOWNLOAD_FOLDER_SETTING_KEYS)) {
+    assert.equal(defaults[key], '', key);
+  }
+
+  const mixed = normalizeSettings({
+    downloadFolderVideo: 'Videos/',
+    downloadFolderImage: '../escape',
+    downloadFolderAudio: 123,
+    downloadFolderAnimated: 'C:\\Gifs'
+  });
+  assert.equal(mixed.downloadFolderVideo, 'Videos');
+  assert.equal(mixed.downloadFolderImage, '');
+  assert.equal(mixed.downloadFolderAudio, '');
+  assert.equal(mixed.downloadFolderAnimated, '');
+  assert.equal(mixed.downloadFolderSubtitle, '');
 });

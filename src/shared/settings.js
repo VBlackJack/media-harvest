@@ -18,6 +18,8 @@ import {
   AUDIO_EXPORT_FORMATS,
   DEFAULT_FILENAMES,
   DEFAULT_SETTINGS,
+  DOWNLOAD_FOLDER_ERRORS,
+  DOWNLOAD_FOLDER_SETTING_KEYS,
   FILENAME_TEMPLATES,
   LIMITS,
   QUALITY_PREFERENCES,
@@ -27,6 +29,66 @@ import {
 const VALID_QUALITIES = new Set(Object.values(QUALITY_PREFERENCES));
 const VALID_TEMPLATES = new Set(Object.values(FILENAME_TEMPLATES));
 const VALID_AUDIO_FORMATS = new Set(Object.values(AUDIO_EXPORT_FORMATS));
+
+const FOLDER_ABSOLUTE_PATTERN = /^([A-Za-z]:(\/|$)|\/|~)/;
+const FOLDER_FORBIDDEN_CHARS_PATTERN = /[<>:"|?*~\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/u;
+const FOLDER_RESERVED_NAME_PATTERN = /^(con|prn|aux|nul|clock\$|com[0-9]|lpt[0-9])(\..*)?$/i;
+const FOLDER_BACKSLASH_PATTERN = /\\/g;
+const FOLDER_TRAILING_SEPARATORS_PATTERN = /\/+$/;
+const FOLDER_SEPARATOR = '/';
+const FOLDER_DOT = '.';
+const FOLDER_PARENT = '..';
+
+/**
+ * Validates a user-entered download subfolder (relative to the browser Downloads folder).
+ * @param {unknown} raw
+ * @returns {{ value: string, error: string | null }}
+ */
+export function validateDownloadFolder(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return { value: '', error: null };
+  }
+  const fail = (error) => ({ value: '', error });
+  const text = raw.trim().normalize('NFC').replace(FOLDER_BACKSLASH_PATTERN, FOLDER_SEPARATOR);
+  if (FOLDER_ABSOLUTE_PATTERN.test(text)) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.ABSOLUTE);
+  }
+  const segments = text
+    .replace(FOLDER_TRAILING_SEPARATORS_PATTERN, '')
+    .split(FOLDER_SEPARATOR)
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (segments.length === 0) {
+    return { value: '', error: null };
+  }
+  if (segments.some((part) => part === FOLDER_DOT || part === FOLDER_PARENT)) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.TRAVERSAL);
+  }
+  if (segments.some((part) => FOLDER_FORBIDDEN_CHARS_PATTERN.test(part)
+    || part.startsWith(FOLDER_DOT) || part.endsWith(FOLDER_DOT))) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.INVALID_CHARS);
+  }
+  if (segments.some((part) => FOLDER_RESERVED_NAME_PATTERN.test(part))) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.RESERVED_NAME);
+  }
+  if (segments.length > LIMITS.DOWNLOAD_FOLDER_MAX_DEPTH) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.TOO_DEEP);
+  }
+  const value = segments.join(FOLDER_SEPARATOR);
+  if (value.length > LIMITS.DOWNLOAD_FOLDER_MAX_LENGTH) {
+    return fail(DOWNLOAD_FOLDER_ERRORS.TOO_LONG);
+  }
+  return { value, error: null };
+}
+
+/**
+ * Returns the validated download subfolder, or an empty string when invalid.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeDownloadFolder(raw) {
+  return validateDownloadFolder(raw).value;
+}
 
 /**
  * Clamps an integer setting within [min, max], falling back when invalid.
@@ -147,6 +209,9 @@ export function normalizeSettings(raw) {
     promptSaveAs: typeof src.promptSaveAs === 'boolean'
       ? src.promptSaveAs
       : DEFAULT_SETTINGS.promptSaveAs,
+    ...Object.fromEntries(
+      Object.values(DOWNLOAD_FOLDER_SETTING_KEYS).map((key) => [key, normalizeDownloadFolder(src[key])])
+    ),
     disabledOverlayHosts: normalizeDisabledOverlayHosts(src.disabledOverlayHosts)
   };
 }
