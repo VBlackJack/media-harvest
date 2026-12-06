@@ -217,7 +217,8 @@ export function createPopupController(deps = {}) {
     batchAbortRequested: false,
     pendingBatchItems: null,
     companionAvailable: false,
-    hostAccessGranted: true
+    hostAccessGranted: true,
+    hostAccessCheckGeneration: 0
   };
 
   const els = collectPopupElements(doc);
@@ -1694,6 +1695,8 @@ export function createPopupController(deps = {}) {
    */
   async function refreshHostAccess() {
     let granted = true;
+    state.hostAccessCheckGeneration += 1;
+    const generation = state.hostAccessCheckGeneration;
     try {
       const permissionsApi = chromeApi.permissions;
       if (permissionsApi && typeof permissionsApi.contains === 'function') {
@@ -1701,6 +1704,11 @@ export function createPopupController(deps = {}) {
       }
     } catch {
       granted = true;
+    }
+
+    // A newer check started while this one was pending: its result wins
+    if (generation !== state.hostAccessCheckGeneration) {
+      return state.hostAccessGranted;
     }
 
     const wasGranted = state.hostAccessGranted;
@@ -1716,9 +1724,6 @@ export function createPopupController(deps = {}) {
         await loadActiveTabMedia({ showLoading: false });
         if (!state.lastLoadError) {
           setStatusBanner(translateFn('popup_status_host_access_granted'));
-        }
-        if (els.reloadTabBtn && typeof els.reloadTabBtn.focus === 'function') {
-          els.reloadTabBtn.focus();
         }
       } catch {
         // The reload is best-effort; the permission state is already applied
@@ -1749,7 +1754,10 @@ export function createPopupController(deps = {}) {
     return Promise.resolve(pending)
       .then(async (granted) => {
         if (granted) {
-          await refreshHostAccess();
+          const ok = await refreshHostAccess();
+          if (ok && els.reloadTabBtn && typeof els.reloadTabBtn.focus === 'function') {
+            els.reloadTabBtn.focus();
+          }
         } else {
           setStatusBanner(translateFn('popup_status_host_access_denied'), true);
         }
@@ -1760,6 +1768,11 @@ export function createPopupController(deps = {}) {
       .finally(() => {
         if (els.hostAccessGrantBtn) {
           els.hostAccessGrantBtn.disabled = false;
+          const bannerHidden = els.hostAccessBanner
+            && els.hostAccessBanner.classList.contains('hidden');
+          if (!bannerHidden && typeof els.hostAccessGrantBtn.focus === 'function') {
+            els.hostAccessGrantBtn.focus();
+          }
         }
       });
   }

@@ -98,7 +98,7 @@
     "description": "Hint shown when a blob video element is found without a captured stream yet."
   },
   "popup_host_access_message": {
-    "message": "Media Harvest cannot access websites yet, so it cannot detect media. Click Allow access, then reopen Media Harvest and reload the page.",
+    "message": "Media Harvest cannot access websites yet, so it cannot detect media. Click Allow access, then reload the page (reopen Media Harvest if it closed).",
     "description": "Banner shown when the host permission for websites is missing."
   },
   "popup_host_access_grant": {

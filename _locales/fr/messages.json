@@ -98,7 +98,7 @@
     "description": "Conseil affiché quand une balise vidéo blob est détectée sans flux capturé."
   },
   "popup_host_access_message": {
-    "message": "Media Harvest n'a pas encore accès aux sites web et ne peut donc pas détecter les médias. Cliquez sur Autoriser l'accès, puis rouvrez Media Harvest et rechargez la page.",
+    "message": "Media Harvest n'a pas encore accès aux sites web et ne peut donc pas détecter les médias. Cliquez sur Autoriser l'accès, puis rechargez la page (rouvrez Media Harvest s'il s'est fermé).",
     "description": "Bandeau affiché quand la permission d'accès aux sites web est absente."
   },
   "popup_host_access_grant": {

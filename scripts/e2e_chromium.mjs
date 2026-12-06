@@ -71,6 +71,8 @@ const BROWSER_CLOSE_RACE_MS = 1500;
 const CHROME_EXIT_WAIT_MS = 5000;
 const HOST_ACCESS_SETTLE_MS = 1000;
 const HOST_ACCESS_ORIGIN = '<all_urls>';
+const HOST_ACCESS_BANNER_ID = 'hostAccessBanner';
+const HIDDEN_CLASS = 'hidden';
 const REMOVE_DIR_OPTIONS = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 const DOWNLOAD_DIR_PREFIX = 'media-harvest-e2e-dl-';
 const USER_DATA_DIR_PREFIX = 'media-harvest-e2e-';
@@ -605,11 +607,11 @@ async function executeE2E(state, chromePath, strictMode) {
     await new Promise((r) => setTimeout(r, HOST_ACCESS_SETTLE_MS));
     const hostAccessCheck = await cdp.send('Runtime.evaluate', {
       expression: `(async () => {
-        const banner = document.getElementById('hostAccessBanner');
+        const banner = document.getElementById(${JSON.stringify(HOST_ACCESS_BANNER_ID)});
         const granted = await chrome.permissions.contains({ origins: [${JSON.stringify(HOST_ACCESS_ORIGIN)}] });
         return JSON.stringify({
           hasBanner: Boolean(banner),
-          bannerHidden: Boolean(banner) && banner.classList.contains('hidden'),
+          bannerHidden: Boolean(banner) && banner.classList.contains(${JSON.stringify(HIDDEN_CLASS)}),
           granted
         });
       })()`,
@@ -618,6 +620,11 @@ async function executeE2E(state, chromePath, strictMode) {
     }, popupSessionId);
     const hostAccessState = JSON.parse(hostAccessCheck.result.value);
     assert.equal(hostAccessState.hasBanner, true, `Host access banner is missing from the popup: ${hostAccessCheck.result.value}`);
+    assert.equal(
+      hostAccessState.granted,
+      true,
+      `${HOST_ACCESS_ORIGIN} should be granted at install on Chromium: ${hostAccessCheck.result.value}`
+    );
     assert.equal(
       hostAccessState.bannerHidden,
       true,

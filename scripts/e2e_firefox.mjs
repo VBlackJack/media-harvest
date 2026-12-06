@@ -28,8 +28,8 @@
  * the clean TAB_CAPTURE_UNAVAILABLE error code.
  *
  * It then grants the <all_urls> host permission (content scripts and cross-origin fetches need
- * it on Firefox) by clicking the Allow access button of the popup banner, and runs the extended cases of scripts/e2e/firefox_flows.mjs: the
- * shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
+ * it on Firefox) by clicking the Allow access button of the popup banner, and runs the
+ * extended cases of scripts/e2e/firefox_flows.mjs: the shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
  * capture, progressive video + audio merge, GIF and WhatsApp sticker export and Sticker &
  * GIF Pack export, all on media recorded inside Firefox itself.
  *
@@ -532,6 +532,8 @@ async function runE2E() {
     const fixture = await createFixtureServer();
     server = fixture.server;
     const baseUrl = fixture.baseUrl;
+    const fixtureUrl = `${baseUrl}${FIXTURE_PAGE_PATH}`;
+    const extensionBaseUrl = `moz-extension://${EXTENSION_UUID}`;
     const { routes, recorded } = fixture;
     writeProfile(profileDir, downloadsDir);
 
@@ -558,10 +560,10 @@ async function runE2E() {
     });
     console.log(`Installed temporary add-on ${installed.extension || '(unknown id)'}`);
 
-    const fixtureContext = await openTab(bidi, `${baseUrl}${FIXTURE_PAGE_PATH}`);
+    const fixtureContext = await openTab(bidi, fixtureUrl);
     await waitForPage(bidi, fixtureContext, `() => document.readyState === 'complete' && document.title === ${JSON.stringify(FIXTURE_TITLE)}`);
 
-    const extContext = await openTab(bidi, `moz-extension://${EXTENSION_UUID}${OPTIONS_PAGE_PATH}`);
+    const extContext = await openTab(bidi, `${extensionBaseUrl}${OPTIONS_PAGE_PATH}`);
     await waitForPage(bidi, extContext, `() => document.readyState === 'complete' && location.protocol === 'moz-extension:' && typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage)`);
 
     const sendMessage = (message) => callInContext(
@@ -581,7 +583,7 @@ async function runE2E() {
         const tabs = await chrome.tabs.query({});
         const own = await chrome.tabs.getCurrent();
         const candidates = tabs.filter((t) => t.id < own.id).sort((a, b) => b.id - a.id);
-        return candidates.length ? { tabId: candidates[0].id, tabUrl: ${JSON.stringify(`${baseUrl}${FIXTURE_PAGE_PATH}`)} } : null;
+        return candidates.length ? { tabId: candidates[0].id, tabUrl: ${JSON.stringify(fixtureUrl)} } : null;
       }`
     );
     if (!tabInfo || typeof tabInfo.tabId !== 'number') {
@@ -721,8 +723,8 @@ ${expression}
       await runExtendedCases({
         bidi,
         extContext,
-        extensionBaseUrl: `moz-extension://${EXTENSION_UUID}`,
-        fixtureUrl: `${baseUrl}${FIXTURE_PAGE_PATH}`,
+        extensionBaseUrl,
+        fixtureUrl,
         baseUrl,
         downloadsDir,
         routes,

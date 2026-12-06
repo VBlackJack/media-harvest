@@ -40,7 +40,7 @@ The site access case first revokes `<all_urls>` with `permissions.remove` (on Fi
 
 What the automated run cannot judge. Install the archive as described in the README, then:
 
-- [ ] Open the popup on a web page: the warning banner ("Media Harvest cannot access websites yet...") and the **Allow access** button are shown. If access is already granted (Firefox `161` grants it at install), revoke it first from the Extensions menu or `about:addons` to see the banner.
+- [ ] Open the popup on a web page: the warning banner ("Media Harvest cannot access websites yet...") and the **Allow access** button are shown. If access is already granted (a temporary add-on on Firefox `161` already has it), revoke it first from the Extensions menu or `about:addons` to see the banner.
 - [ ] Click **Allow access** and accept the Firefox prompt: the popup closes.
 - [ ] Reopen the popup: the banner is gone.
 - [ ] Reload the page: its media is detected (media loaded before the grant is not captured).

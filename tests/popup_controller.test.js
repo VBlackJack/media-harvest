@@ -197,7 +197,11 @@ function createFakePopupDocument() {
   makeTracked('main', 'mediaList');
   makeTracked('div', 'hintBanner', ['hidden']);
   makeTracked('div', 'hostAccessBanner', ['hidden']);
-  makeTracked('button', 'hostAccessGrantBtn');
+  const hostAccessGrantBtn = makeTracked('button', 'hostAccessGrantBtn');
+  hostAccessGrantBtn.focusCount = 0;
+  hostAccessGrantBtn.focus = () => {
+    hostAccessGrantBtn.focusCount += 1;
+  };
   makeTracked('div', 'statusBanner', ['hidden']);
   makeTracked('div', 'statusAnnouncer');
   makeTracked('button', 'cancelZipBtn', ['hidden']);
@@ -2064,4 +2068,99 @@ test('host access banner reacts to permissions.onAdded and reloads media exactly
   permissions.listeners.onAdded[0]();
   await settle();
   assert.equal(countMediaLoads(sentMessages), 2);
+});
+
+test('host access grant racing with onAdded reloads media once and focuses reload once', async () => {
+  let hasAccess = false;
+  const permissions = createFakePermissions({ contains: async () => hasAccess });
+  permissions.request = async (arg) => {
+    permissions.calls.request.push(arg);
+    hasAccess = true;
+    permissions.listeners.onAdded[0]();
+    return true;
+  };
+  const { controller, sentMessages } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+
+  await controller.els.hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  await settle();
+
+  assert.equal(countMediaLoads(sentMessages), 2);
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_host_access_granted');
+  assert.equal(controller.els.reloadTabBtn.focusCount, 1);
+});
+
+test('host access banner reappears and announces when permissions.onRemoved fires', async () => {
+  let hasAccess = true;
+  const permissions = createFakePermissions({ contains: async () => hasAccess });
+  const { controller } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+
+  hasAccess = false;
+  permissions.listeners.onRemoved[0]();
+  await settle();
+
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), false);
+  assert.equal(controller.els.statusAnnouncer.textContent, 'popup_host_access_message');
+});
+
+test('host access granted through onAdded alone does not move focus', async () => {
+  let hasAccess = false;
+  const permissions = createFakePermissions({ contains: async () => hasAccess });
+  const { controller, sentMessages } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(countMediaLoads(sentMessages), 1);
+
+  hasAccess = true;
+  permissions.listeners.onAdded[0]();
+  await settle();
+
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+  assert.equal(countMediaLoads(sentMessages), 2);
+  assert.equal(controller.els.reloadTabBtn.focusCount, 0);
+});
+
+test('host access ignores a stale check that resolves after a newer one', async () => {
+  const permissions = createFakePermissions({ contains: async () => false });
+  const { controller } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), false);
+
+  let releaseFirst;
+  const firstResult = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let callCount = 0;
+  permissions.contains = () => {
+    callCount += 1;
+    return callCount === 1 ? firstResult : Promise.resolve(true);
+  };
+
+  const first = controller.refreshHostAccess();
+  const second = controller.refreshHostAccess();
+  assert.equal(await second, true);
+  releaseFirst(false);
+  await first;
+  await settle();
+
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+});
+
+test('host access denial returns keyboard focus to the enabled grant button', async () => {
+  const permissions = createFakePermissions({ request: async () => false });
+  const { controller } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+
+  await controller.els.hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  await settle();
+
+  assert.equal(controller.els.hostAccessGrantBtn.focusCount, 1);
+  assert.equal(controller.els.hostAccessGrantBtn.disabled, false);
 });

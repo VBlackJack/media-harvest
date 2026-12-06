@@ -440,8 +440,9 @@ async function runCase(env, name, body) {
 
 /**
  * Grants the <all_urls> host permission through the real "Allow access" button of the popup
- * banner. Firefox grants the manifest host permissions to a temporary add-on at install, so they
- * are revoked first and the banner must then become visible.
+ * banner. Firefox 161 already grants the manifest host permissions to a temporary add-on at
+ * install (Firefox 147 did not, per earlier runs), so they are revoked either way to reach the
+ * "no access" state, and the banner must then become visible.
  * The profile auto-accepts the permission prompt (extensions.webextOptionalPermissionPrompts),
  * but permissions.request needs a real user gesture: the BiDi userActivation option of
  * script.callFunction does not provide one in Firefox, so the button is clicked with
@@ -476,14 +477,19 @@ async function grantHostPermission(env) {
     assert.fail(`${describe}; last state ${JSON.stringify(last)}`);
   };
 
-  // Firefox grants the manifest host permissions to a temporary add-on at install, so they are
-  // revoked first to reach the state of a user who has not allowed site access yet.
+  // Firefox 161 already grants the manifest host permissions to a temporary add-on at install
+  // (Firefox 147 did not, per earlier runs), so they are revoked either way to reach the state of
+  // a user who has not allowed site access yet.
   const revoked = await env.callInContext(env.bidi, env.extContext, `async (origins) => {
+    const containsBefore = await chrome.permissions.contains({ origins });
     const removed = await chrome.permissions.remove({ origins });
-    const contains = await chrome.permissions.contains({ origins });
-    return { removed, contains };
+    const containsAfter = await chrome.permissions.contains({ origins });
+    return { containsBefore, removed, containsAfter };
   }`, PERMISSION_ORIGINS);
-  assert.deepEqual(revoked, { removed: true, contains: false }, `host permission revoke outcome: ${JSON.stringify(revoked)}`);
+  assert.equal(revoked.containsAfter, false, `host permission still granted after revoke: ${JSON.stringify(revoked)}`);
+  if (revoked.containsBefore) {
+    assert.equal(revoked.removed, true, `host permission revoke reported failure: ${JSON.stringify(revoked)}`);
+  }
 
   const popupContext = await env.openTab(env.bidi, `${env.extensionBaseUrl}${POPUP_PAGE_PATH}`);
   try {
@@ -540,7 +546,7 @@ async function grantHostPermission(env) {
     }
     assert.ok(typeof tabCount === 'number' && tabCount >= 1, `chrome.tabs.query found no fixture tab with exactly ${env.fixtureUrl} (count ${tabCount})`);
     await sleep(CONTENT_SCRIPT_SETTLE_MS);
-    return `real popup button click (input.performActions); host access revoked first, banner hidden ${before.hidden} -> ${after.hidden}, contains ${before.granted} -> ${after.granted}; tabs.query count ${tabCount}`;
+    return `real popup button click (input.performActions); host access revoked first (granted at install=${revoked.containsBefore}), banner hidden ${before.hidden} -> ${after.hidden}, contains ${before.granted} -> ${after.granted}; tabs.query count ${tabCount}`;
   } finally {
     await env.bidi.send('browsingContext.close', { context: popupContext }).catch(() => {});
   }

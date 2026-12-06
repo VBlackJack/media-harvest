@@ -119,7 +119,7 @@ The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or la
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging of the committed files (`HEAD`, Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`472` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`) and a headless Firefox E2E runner (`npm run test:e2e:firefox`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging of the committed files (`HEAD`, Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`477` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`) and a headless Firefox E2E runner (`npm run test:e2e:firefox`):
 
 ```powershell
 npm run check

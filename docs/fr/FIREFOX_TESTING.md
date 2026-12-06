@@ -40,7 +40,7 @@ Le cas d'accès aux sites retire d'abord `<all_urls>` avec `permissions.remove` 
 
 Ce que l'exécution automatisée ne peut pas juger. Installer l'archive comme indiqué dans le README, puis :
 
-- [ ] Ouvrir la fenêtre sur une page web : le bandeau d'avertissement ("Media Harvest n'a pas encore accès aux sites web...") et le bouton **Autoriser l'accès** s'affichent. Si l'accès est déjà accordé (Firefox `161` l'accorde à l'installation), le retirer d'abord depuis le menu Extensions ou `about:addons` pour voir le bandeau.
+- [ ] Ouvrir la fenêtre sur une page web : le bandeau d'avertissement ("Media Harvest n'a pas encore accès aux sites web...") et le bouton **Autoriser l'accès** s'affichent. Si l'accès est déjà accordé (un module temporaire sous Firefox `161` l'a déjà), le retirer d'abord depuis le menu Extensions ou `about:addons` pour voir le bandeau.
 - [ ] Cliquer sur **Autoriser l'accès** et accepter l'invite de Firefox : la fenêtre se ferme.
 - [ ] Rouvrir la fenêtre : le bandeau a disparu.
 - [ ] Recharger la page : ses médias sont détectés (les médias chargés avant l'autorisation ne sont pas capturés).
