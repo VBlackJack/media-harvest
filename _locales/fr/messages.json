@@ -48,7 +48,7 @@
     "description": "Bouton de téléchargement unitaire."
   },
   "popup_action_download_all": {
-    "message": "Télécharger directs ($COUNT$)",
+    "message": "Télécharger les directs ($COUNT$)",
     "description": "Bouton pour télécharger tous les éléments directs visibles.",
     "placeholders": {
       "count": {
@@ -773,10 +773,6 @@
     "message": "Transmet uniquement les cookies de session de l'onglet actif lors d'un téléchargement via le compagnon. Recommandé uniquement pour les vidéos nécessitant une connexion.",
     "description": "Aide expliquant la portée du transfert de cookies vers le compagnon."
   },
-  "popup_action_copy_link": {
-    "message": "Copier le lien",
-    "description": "Bouton sur chaque carte pour copier l'URL directe ou de flux dans le presse-papiers."
-  },
   "popup_action_copied": {
     "message": "Copié !",
     "description": "Indication temporaire après la copie d'un lien ou d'une commande."
@@ -1044,7 +1040,7 @@
     "description": "Bouton pour copier le balisage SVG dans la visionneuse."
   },
   "popup_lightbox_copy_url": {
-    "message": "Copier URL",
+    "message": "Copier l'URL",
     "description": "Bouton pour copier l'URL de l'image dans la visionneuse."
   },
   "popup_lightbox_download": {
@@ -1574,6 +1570,39 @@
         "example": "1.2"
       }
     }
+  },
+  "x_btn_animated_unavailable": {
+    "message": "GIF indisponible",
+    "description": "Info-bulle du bouton de la surcouche X quand l'export animé est impossible."
+  },
+  "popup_status_preparing": {
+    "message": "Préparation du téléchargement...",
+    "description": "Statut affiché pendant la préparation d'un téléchargement."
+  },
+  "popup_batch_confirm_label": {
+    "message": "Confirmation du téléchargement groupé",
+    "description": "Libellé accessible de la confirmation du téléchargement groupé."
+  },
+  "popup_header_pack_title_count": {
+    "message": "Pack de stickers ($COUNT$)",
+    "description": "Titre du panneau du pack de stickers avec son nombre d'éléments.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_action_cancel_zip": {
+    "message": "Annuler le ZIP",
+    "description": "Bouton pour annuler la construction d'un ZIP en cours."
+  },
+  "popup_error_history_load": {
+    "message": "Impossible de charger l'historique.",
+    "description": "Erreur affichée quand l'historique des téléchargements ne se charge pas."
+  },
+  "popup_error_clipboard": {
+    "message": "Échec de la copie.",
+    "description": "Erreur affichée quand la copie dans le presse-papiers échoue."
   }
-
 }

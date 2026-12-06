@@ -773,10 +773,6 @@
     "message": "Forwards active tab session cookies only when downloading via the companion. Recommended only for videos behind your login.",
     "description": "Help hint explaining the scope of companion cookie forwarding."
   },
-  "popup_action_copy_link": {
-    "message": "Copy link",
-    "description": "Card button to copy the direct media or stream URL to the clipboard."
-  },
   "popup_action_copied": {
     "message": "Copied!",
     "description": "Temporary button feedback after copying a link or command to the clipboard."
@@ -1574,6 +1570,39 @@
         "example": "1.2"
       }
     }
+  },
+  "x_btn_animated_unavailable": {
+    "message": "GIF unavailable",
+    "description": "Tooltip on the X overlay button when animated export is not possible."
+  },
+  "popup_status_preparing": {
+    "message": "Preparing download...",
+    "description": "Status shown while a download is being prepared."
+  },
+  "popup_batch_confirm_label": {
+    "message": "Batch download confirmation",
+    "description": "Accessible label of the batch download confirmation prompt."
+  },
+  "popup_header_pack_title_count": {
+    "message": "Sticker pack ($COUNT$)",
+    "description": "Header title of the sticker pack panel with its item count.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_action_cancel_zip": {
+    "message": "Cancel ZIP",
+    "description": "Button to cancel a ZIP build in progress."
+  },
+  "popup_error_history_load": {
+    "message": "Could not load history.",
+    "description": "Error shown when the download history cannot be loaded."
+  },
+  "popup_error_clipboard": {
+    "message": "Copy failed.",
+    "description": "Error shown when copying to the clipboard fails."
   }
-
 }
