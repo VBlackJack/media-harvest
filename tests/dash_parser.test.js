@@ -16,11 +16,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { LIMITS } from '../src/config/constants.js';
 import {
   decodeXmlEntities,
   expandDashTemplate,
   parseDashManifest,
-  parseIsoDurationSec
+  parseIsoDurationSec,
+  parseIsoDurationSecExact
 } from '../src/shared/dash_parser.js';
 
 test('parseIsoDurationSec and decodeXmlEntities handle standard DASH values', () => {
@@ -215,4 +217,55 @@ test('parseDashManifest concatenates multi-Period segments and supports SegmentB
   assert.equal(segBase.variants.length, 1);
   assert.equal(segBase.variants[0].isProgressive, true);
   assert.equal(segBase.variants[0].segments[0].url, 'https://cdn.example.com/dash/video_ondemand.mp4');
+});
+
+const buildTemplateMpd = (periodAttrs, template) => `
+  <MPD type="static" mediaPresentationDuration="PT1H">
+    <Period ${periodAttrs}>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" width="640" height="360" bandwidth="1000000">
+          ${template}
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>
+`;
+
+test('expandDashTemplate clamps an oversized zero-pad width', () => {
+  const expanded = expandDashTemplate('s-$Number%0999999999d$.m4s', {
+    repId: 'v', bandwidth: 1, number: 7, time: 0
+  });
+  assert.equal(expanded, `s-${'0'.repeat(LIMITS.DASH_TEMPLATE_MAX_PAD_WIDTH - 1)}7.m4s`);
+});
+
+test('parseIsoDurationSecExact keeps fractional seconds while parseIsoDurationSec still rounds', () => {
+  assert.equal(parseIsoDurationSecExact('PT6.4S'), 6.4);
+  assert.equal(parseIsoDurationSecExact('PT1H2M3.5S'), 3723.5);
+  assert.equal(parseIsoDurationSec('PT6.4S'), 6);
+  assert.equal(parseIsoDurationSecExact(''), 0);
+});
+
+test('duration-based SegmentTemplate counts segments from the exact period duration', () => {
+  const tpl = '<SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="s-$Number$.m4s" />';
+  const frac = parseDashManifest(buildTemplateMpd('duration="PT6.4S"', tpl), 'https://cdn.example.com/a/m.mpd');
+  assert.equal(frac.variants[0].segments.length, 4);
+  const exact = parseDashManifest(buildTemplateMpd('duration="PT6S"', tpl), 'https://cdn.example.com/a/m.mpd');
+  assert.equal(exact.variants[0].segments.length, 3);
+  assert.equal(frac.totalDurationSec, 3600);
+});
+
+test('SegmentTimeline keeps exact $Time$ values above Number.MAX_SAFE_INTEGER', () => {
+  const tpl = '<SegmentTemplate timescale="10000000" media="s-$Time$.m4s">' +
+    '<SegmentTimeline><S t="17000000000000001" d="20000000" r="2" /></SegmentTimeline>' +
+    '</SegmentTemplate>';
+  const mpd = parseDashManifest(buildTemplateMpd('', tpl), 'https://cdn.example.com/a/m.mpd');
+  assert.deepEqual(
+    mpd.variants[0].segments.map((seg) => seg.url),
+    [
+      'https://cdn.example.com/a/s-17000000000000001.m4s',
+      'https://cdn.example.com/a/s-17000000020000001.m4s',
+      'https://cdn.example.com/a/s-17000000040000001.m4s'
+    ]
+  );
+  assert.equal(mpd.variants[0].segments[0].duration, 2);
 });
