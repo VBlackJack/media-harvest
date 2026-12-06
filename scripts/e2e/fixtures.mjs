@@ -29,7 +29,7 @@ export const SEGMENT_PAYLOAD_BYTES = 512;
 /** Zero-based playlist GET number from which the "liveend" stream freezes and ends. */
 export const LIVE_END_AFTER_GETS = 6;
 /** Number of segments listed in every live playlist window. */
-export const LIVE_WINDOW_SEGMENTS = 3;
+const LIVE_WINDOW_SEGMENTS = 3;
 /** Number of segments of the VOD stream. */
 export const VOD_SEGMENT_COUNT = 4;
 /** Default total size of the direct MP4 fixture. */
@@ -67,8 +67,10 @@ const PNG_CHANNELS = 3;
 const PNG_FILTER_NONE = 0;
 const PNG_IHDR_BYTES = 13;
 const PNG_CHUNK_OVERHEAD_BYTES = 12;
-const PNG_IMAGE_A = Object.freeze({ width: 40, height: 30, color: Object.freeze([200, 30, 30]) });
-const PNG_IMAGE_B = Object.freeze({ width: 64, height: 48, color: Object.freeze([30, 30, 200]) });
+/** Specification of the first PNG image served at PATH_IMAGE_A. */
+export const PNG_IMAGE_A = Object.freeze({ width: 40, height: 30, color: Object.freeze([200, 30, 30]) });
+/** Specification of the second PNG image served at PATH_IMAGE_B. */
+export const PNG_IMAGE_B = Object.freeze({ width: 64, height: 48, color: Object.freeze([30, 30, 200]) });
 
 const MIME_HLS = 'application/vnd.apple.mpegurl';
 const MIME_MP4 = 'video/mp4';
@@ -83,11 +85,18 @@ const LIVE_PLAYLIST_PATH = /^\/live\/(live|liveend)\/index\.m3u8$/;
 const LIVE_INIT_PATH = /^\/live\/(live|liveend)\/init\.mp4$/;
 const LIVE_SEGMENT_PATH = /^\/live\/(live|liveend)\/seg\/(\d+)\.m4s$/;
 const VOD_SEGMENT_PATH = /^\/vod\/seg\/(\d+)\.m4s$/;
-const PATH_VOD_PLAYLIST = '/vod/index.m3u8';
 const PATH_VOD_INIT = '/vod/init.mp4';
-const PATH_DIRECT_MP4 = '/media/direct.mp4';
-const PATH_IMAGE_A = '/img/a.png';
-const PATH_IMAGE_B = '/img/b.png';
+
+/** Name of the OPFS directory the extension uses for its live spool files. */
+export const OPFS_SPOOL_DIR = 'media-harvest-spool';
+/** Playlist path of the endless live stream. */
+export const PATH_LIVE_PLAYLIST = `/live/${STREAM_LIVE}/index.m3u8`;
+/** Playlist path of the live stream that ends by itself. */
+export const PATH_LIVE_END_PLAYLIST = `/live/${STREAM_LIVE_END}/index.m3u8`;
+export const PATH_VOD_PLAYLIST = '/vod/index.m3u8';
+export const PATH_DIRECT_MP4 = '/media/direct.mp4';
+export const PATH_IMAGE_A = '/img/a.png';
+export const PATH_IMAGE_B = '/img/b.png';
 
 const textEncoder = new TextEncoder();
 
@@ -341,15 +350,13 @@ function renderPlaylist({ first, count, extraTags, endList }) {
 /**
  * Creates the media route handler used by the end-to-end HTTP server.
  * Live playlists advance per request (not by clock), which keeps runs deterministic.
- * @param {{ liveEndAfterGets?: number }} [options]
  * @returns {{
  *   handle: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => boolean,
  *   stats: { live: LiveStats, liveend: LiveStats, vod: { segmentsServed: Set<number> } },
  *   reset: () => void
  * }}
  */
-export function createMediaRoutes(options = {}) {
-  const liveEndAfterGets = options.liveEndAfterGets ?? LIVE_END_AFTER_GETS;
+export function createMediaRoutes() {
   const stats = {
     [STREAM_LIVE]: { playlistGets: 0, segmentsServed: new Set(), highestExposed: -1 },
     [STREAM_LIVE_END]: { playlistGets: 0, segmentsServed: new Set(), highestExposed: -1 },
@@ -385,8 +392,8 @@ export function createMediaRoutes(options = {}) {
     const stream = stats[name];
     const getNumber = stream.playlistGets;
     stream.playlistGets += 1;
-    const ended = name === STREAM_LIVE_END && getNumber >= liveEndAfterGets;
-    const first = ended ? liveEndAfterGets : getNumber;
+    const ended = name === STREAM_LIVE_END && getNumber >= LIVE_END_AFTER_GETS;
+    const first = ended ? LIVE_END_AFTER_GETS : getNumber;
     stream.highestExposed = Math.max(stream.highestExposed, first + LIVE_WINDOW_SEGMENTS - 1);
     send(res, HTTP_OK, MIME_HLS, renderPlaylist({
       first,

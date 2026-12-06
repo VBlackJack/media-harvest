@@ -15,7 +15,10 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { boxPayload, parseTopLevelBoxes } from '../scripts/e2e/mp4_boxes.mjs';
 import {
@@ -31,9 +34,12 @@ import {
   expectedVodFile,
   readSegmentIndices
 } from '../scripts/e2e/fixtures.mjs';
+import { assertContiguousIndices, findBuild, normalizePath } from '../scripts/e2e/flows.mjs';
 import { crc32, readZipEntries } from '../scripts/e2e/zip_reader.mjs';
 import { buildZipUint8Array, buildZipUint8ArrayAsync } from '../src/shared/zip_builder.js';
 
+// The constants below deliberately duplicate the fixture values: they are an independent oracle,
+// so a wrong edit in scripts/e2e/fixtures.mjs cannot silently change what these tests expect.
 const HTTP_NOT_FOUND = 404;
 const HTTP_TEAPOT = 418;
 const HTTP_OK = 200;
@@ -290,7 +296,7 @@ describe('createMediaRoutes', () => {
     assert.equal((await fetch(`${base}/live/live/seg/3.m4s`)).status, HTTP_NOT_FOUND);
     await getText('/live/live/index.m3u8');
     assert.equal((await fetch(`${base}/live/live/seg/3.m4s`)).status, HTTP_OK);
-    assert.deepEqual([...routes.stats.live.segmentsServed].sort(), [2, 3]);
+    assert.deepEqual([...routes.stats.live.segmentsServed].sort((a, b) => a - b), [2, 3]);
     assert.equal(routes.stats.liveend.segmentsServed.size, 0);
   });
 
@@ -319,7 +325,7 @@ describe('createMediaRoutes', () => {
       chunks.push(new Uint8Array(await segRes.arrayBuffer()));
     }
     assert.equal((await fetch(`${base}/vod/seg/${VOD_SEGMENTS}.m4s`)).status, HTTP_NOT_FOUND);
-    assert.deepEqual([...routes.stats.vod.segmentsServed].sort(), [0, 1, 2, 3]);
+    assert.deepEqual([...routes.stats.vod.segmentsServed].sort((a, b) => a - b), [0, 1, 2, 3]);
     assert.deepEqual(
       Buffer.concat(chunks),
       Buffer.from(expectedVodFile())
@@ -370,5 +376,37 @@ describe('createMediaRoutes', () => {
     const { text } = await getText('/live/live/index.m3u8');
     assert.equal(parsePlaylist(text).first, 0);
     assert.equal((await fetch(`${base}/live/live/seg/5.m4s`)).status, HTTP_NOT_FOUND);
+  });
+});
+
+describe('flows helpers', () => {
+  it('normalizePath resolves existing paths and falls back to an absolute path', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-e2e-helpers-'));
+    try {
+      assert.equal(normalizePath(dir), normalizePath(`${dir}${path.sep}.`));
+      assert.equal(normalizePath(dir), normalizePath(path.join(dir, 'child', '..')));
+      const missing = path.join(dir, 'does-not-exist');
+      assert.equal(normalizePath(missing), normalizePath(path.join(dir, 'x', '..', 'does-not-exist')));
+      assert.ok(path.isAbsolute(normalizePath(missing)));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('assertContiguousIndices returns contiguous indices and rejects gaps or duplicates', () => {
+    assert.deepEqual(assertContiguousIndices(expectedLiveFile([0, 1, 2])), [0, 1, 2]);
+    assert.deepEqual(assertContiguousIndices(expectedLiveFile([])), []);
+    assert.throws(() => assertContiguousIndices(expectedLiveFile([0, 2])), /not contiguous/);
+    assert.throws(() => assertContiguousIndices(expectedLiveFile([0, 1, 1])), /not contiguous/);
+    assert.throws(() => assertContiguousIndices(expectedLiveFile([1, 2])), /not contiguous/);
+  });
+
+  it('findBuild finds a build by request id and tolerates malformed responses', () => {
+    const response = { builds: [{ requestId: 'a', bytes: 1 }, { requestId: 'b', bytes: 2 }] };
+    assert.equal(findBuild(response, 'b').bytes, 2);
+    assert.equal(findBuild(response, 'c'), undefined);
+    assert.equal(findBuild({ builds: 'nope' }, 'a'), undefined);
+    assert.equal(findBuild(null, 'a'), undefined);
+    assert.equal(findBuild(undefined, 'a'), undefined);
   });
 });

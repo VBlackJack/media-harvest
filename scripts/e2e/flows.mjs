@@ -24,10 +24,17 @@
  *
  * What the live flows cover: the raw hand-off path, where a single-track fragmented MP4
  * live stream is spooled to the OPFS live spool once per playlist poll and then handed
- * off verbatim as the final file. The stop flow also proves mid-recording that the spool
- * exists and grows, and that it is cleaned up afterwards.
+ * off verbatim as the final file. The stop flow proves mid-recording that the build is
+ * live, makes progress and that a spool entry exists. Because OPFS createWritable only
+ * publishes data when the stream is closed, the same flow also samples the spool file
+ * size from inside the page every few milliseconds and requires that its largest observed
+ * size equals the final recorded file length: a spool that fell back to memory never
+ * produces such a file, so it fails the check. Spool cleanup is asserted for both live
+ * recordings.
  *
- * What they do NOT cover: dual-track or WebM muxing and the MPEG-TS transmux paths.
+ * What they do NOT prove: that data reached the disk before the stop (the spool file is
+ * only readable after finalize, so a spool that buffered everything until finalize still
+ * passes), and nothing about dual-track or WebM muxing or the MPEG-TS transmux paths.
  */
 
 import assert from 'node:assert/strict';
@@ -41,6 +48,15 @@ import {
   expectedVodFile,
   readSegmentIndices,
   DIRECT_MP4_DEFAULT_BYTES,
+  OPFS_SPOOL_DIR,
+  PATH_DIRECT_MP4,
+  PATH_IMAGE_A,
+  PATH_IMAGE_B,
+  PATH_LIVE_END_PLAYLIST,
+  PATH_LIVE_PLAYLIST,
+  PATH_VOD_PLAYLIST,
+  PNG_IMAGE_A,
+  PNG_IMAGE_B,
   VOD_SEGMENT_COUNT
 } from './fixtures.mjs';
 import { readZipEntries } from './zip_reader.mjs';
@@ -49,13 +65,6 @@ const MSG_DOWNLOAD_MEDIA = 'DOWNLOAD_MEDIA';
 const MSG_EXPORT_BATCH_ZIP = 'EXPORT_BATCH_ZIP';
 const MSG_STOP_LIVE_RECORD = 'STOP_LIVE_RECORD';
 const MSG_GET_ACTIVE_BUILDS = 'GET_ACTIVE_BUILDS';
-
-const PATH_LIVE_PLAYLIST = '/live/live/index.m3u8';
-const PATH_LIVE_END_PLAYLIST = '/live/liveend/index.m3u8';
-const PATH_VOD_PLAYLIST = '/vod/index.m3u8';
-const PATH_DIRECT_MP4 = '/media/direct.mp4';
-const PATH_IMAGE_A = '/img/a.png';
-const PATH_IMAGE_B = '/img/b.png';
 
 const FILE_DIRECT = 'e2e_direct.mp4';
 const FILE_VOD = 'e2e_vod.mp4';
@@ -73,16 +82,15 @@ const REQUEST_LIVE_NEG = 'e2eliveneg';
 const REQUEST_VOD = 'e2evod1';
 const REQUEST_DIRECT = 'e2edirect1';
 const REQUEST_ZIP = 'e2ezip1';
-const OPFS_SPOOL_DIR = 'media-harvest-spool';
 const SPOOL_PREFIX = `${REQUEST_LIVE}_v_`;
+const PAGE_STATE_KEY = '__e2e';
+const RESPONSE_KEY_LIVE = 'live';
 const SPOOL_SUFFIX = '.bin';
 
 const LIVE_POLL_INTERVAL_MS = 300;
 const LIVE_PLAYLIST_GETS_BEFORE_PROOF = 7;
 const LIVE_MIN_SEGMENTS = 6;
 const LIVE_MIN_DONE = 3;
-const PNG_A = Object.freeze({ width: 40, height: 30, color: [200, 30, 30] });
-const PNG_B = Object.freeze({ width: 64, height: 48, color: [30, 30, 200] });
 const MP4_HEAD_BOX_TYPES = ['ftyp', 'moov'];
 const MP4_FRAGMENT_BOX_TYPES = ['moof', 'mdat'];
 const LIVE_ERROR_NOT_RECORDING = 'LIVE_STREAM';
@@ -96,6 +104,10 @@ const SPOOL_CLEANUP_TIMEOUT_MS = 10000;
 const SHORT_POLL_MS = 150;
 const DOWNLOAD_POLL_MS = 250;
 const BUILDS_PAIR_GAP_MS = 600;
+const SPOOL_SAMPLE_INTERVAL_MS = 10;
+const SPOOL_SAMPLER_MAX_MS = 15000;
+const SPOOL_POST_RESPONSE_SAMPLES = 50;
+const SPOOL_SAMPLER_STOP_TIMEOUT_MS = 5000;
 const READ_RETRY_COUNT = 3;
 const READ_RETRY_DELAY_MS = 200;
 
@@ -271,13 +283,19 @@ async function readFileWithRetry(filePath) {
 }
 
 /**
- * Normalizes a path for comparison (case-insensitive on Windows).
+ * Normalizes a path for comparison: symlinks and 8.3 short names are resolved when the path
+ * exists (otherwise it is only made absolute), and the result is case-folded on Windows.
  * @param {string} value
  * @returns {string}
  */
-function normalizePath(value) {
-  const normalized = path.normalize(value);
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+export function normalizePath(value) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(value);
+  } catch {
+    resolved = path.resolve(value);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 /**
@@ -329,7 +347,7 @@ async function describeBuilds(ctx) {
  * @param {object} ctx
  * @param {string} name
  * @param {() => Promise<void>} body
- * @returns {Promise<number>} Elapsed milliseconds.
+ * @returns {Promise<void>}
  */
 async function runFlow(ctx, name, body) {
   const started = Date.now();
@@ -343,9 +361,7 @@ async function runFlow(ctx, name, body) {
     wrapped.cause = err;
     throw wrapped;
   }
-  const elapsed = Date.now() - started;
-  ctx.log(`  flow ${name}: ok (${elapsed} ms)`);
-  return elapsed;
+  ctx.log(`  flow ${name}: ok (${Date.now() - started} ms)`);
 }
 
 /**
@@ -394,7 +410,7 @@ function assertFragmentedLayout(bytes, fragmentCount) {
  * @param {Uint8Array} bytes
  * @returns {Array<number>}
  */
-function assertContiguousIndices(bytes) {
+export function assertContiguousIndices(bytes) {
   const indices = readSegmentIndices(bytes);
   indices.forEach((value, position) => {
     assert.equal(value, position, `segment indices are not contiguous from 0 (gap or duplicate at position ${position}): ${JSON.stringify(indices)}`);
@@ -428,7 +444,7 @@ async function pollUntil(probe, timeoutMs, intervalMs) {
  * @param {string} requestId
  * @returns {object|undefined}
  */
-function findBuild(response, requestId) {
+export function findBuild(response, requestId) {
   return response && Array.isArray(response.builds)
     ? response.builds.find((entry) => entry.requestId === requestId)
     : undefined;
@@ -464,6 +480,95 @@ async function proveLiveSpool(ctx) {
     return names.some((name) => name.startsWith(SPOOL_PREFIX) && name.endsWith(SPOOL_SUFFIX));
   }, BUILDS_PROOF_TIMEOUT_MS, SHORT_POLL_MS);
   assert.ok(spoolOk, `no OPFS spool file "${SPOOL_PREFIX}*${SPOOL_SUFFIX}" while recording; OPFS spool directory: ${JSON.stringify(names)}`);
+}
+
+/**
+ * Asserts that no spool file of a request is left in the OPFS spool directory.
+ * @param {object} ctx
+ * @param {string} requestId
+ */
+async function assertSpoolCleaned(ctx, requestId) {
+  let leftovers = [];
+  const clean = await pollUntil(async () => {
+    const names = await listSpoolDir(ctx);
+    leftovers = names.filter((name) => name.startsWith(`${requestId}_`));
+    return leftovers.length === 0;
+  }, SPOOL_CLEANUP_TIMEOUT_MS, SHORT_POLL_MS);
+  assert.ok(clean, `OPFS spool of "${requestId}" not cleaned up after the recording: ${JSON.stringify(leftovers)}`);
+}
+
+/**
+ * Starts an in-page loop that samples the size of the live spool file. It runs without any
+ * CDP round trip until the response stored under the given key arrived and, after that, a non-empty
+ * spool file was seen or a bounded number of samples found none (the response can arrive
+ * before the first sample taken after the spool was closed), or until the cap expires.
+ * It records the largest size ever observed. A file that vanishes between two samples
+ * (cleanup race) is tolerated and simply looked up again.
+ * @param {object} ctx
+ * @param {string} responseKey Key given to startMessage for the recording request.
+ * @returns {Promise<void>}
+ */
+async function startSpoolSampler(ctx, responseKey) {
+  await evalInPage(ctx, `(() => {
+    const state = { maxSize: 0, found: false, samples: 0, done: false };
+    window[${JSON.stringify(PAGE_STATE_KEY)}] = window[${JSON.stringify(PAGE_STATE_KEY)}] || {};
+    window[${JSON.stringify(PAGE_STATE_KEY)}].spoolSampler = state;
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    (async () => {
+      const deadline = Date.now() + ${SPOOL_SAMPLER_MAX_MS};
+      let handle = null;
+      let samplesAfterResponse = 0;
+      try {
+        const root = await navigator.storage.getDirectory();
+        while (Date.now() < deadline) {
+          if (samplesAfterResponse >= 1 && (state.maxSize > 0 || samplesAfterResponse > ${SPOOL_POST_RESPONSE_SAMPLES})) {
+            break;
+          }
+          try {
+            if (!handle) {
+              const dir = await root.getDirectoryHandle(${JSON.stringify(OPFS_SPOOL_DIR)});
+              for await (const [name, entry] of dir.entries()) {
+                if (name.startsWith(${JSON.stringify(SPOOL_PREFIX)}) && name.endsWith(${JSON.stringify(SPOOL_SUFFIX)})) {
+                  handle = entry;
+                  break;
+                }
+              }
+            }
+            if (handle) {
+              const file = await handle.getFile();
+              state.found = true;
+              state.maxSize = Math.max(state.maxSize, file.size);
+            }
+          } catch (err) {
+            handle = null;
+          }
+          state.samples += 1;
+          if (window[${JSON.stringify(PAGE_STATE_KEY)}][${JSON.stringify(`${responseKey}_r`)}] !== undefined) {
+            samplesAfterResponse += 1;
+          }
+          await sleepMs(${SPOOL_SAMPLE_INTERVAL_MS});
+        }
+      } finally {
+        state.done = true;
+      }
+    })();
+    return true;
+  })()`);
+}
+
+/**
+ * Waits for the spool sampler to finish and returns what it observed.
+ * @param {object} ctx
+ * @returns {Promise<{maxSize: number, found: boolean, samples: number, done: boolean}>}
+ */
+async function readSpoolSampler(ctx) {
+  const expression = `(window[${JSON.stringify(PAGE_STATE_KEY)}] || {}).spoolSampler`;
+  const state = await pollUntil(async () => {
+    const current = await evalInPage(ctx, expression);
+    return current && current.done ? current : null;
+  }, SPOOL_SAMPLER_STOP_TIMEOUT_MS, SHORT_POLL_MS);
+  assert.ok(state, 'spool sampler did not stop after the recording response arrived');
+  return state;
 }
 
 /**
@@ -512,8 +617,8 @@ async function flowZip(ctx) {
   }, ZIP_FILE_NAME);
   const entries = readZipEntries(bytes);
   assert.deepEqual(entries.map((entry) => entry.name), [ZIP_ENTRY_A, ZIP_ENTRY_B], 'ZIP entry names');
-  const expectedA = buildPng(PNG_A.width, PNG_A.height, PNG_A.color);
-  const expectedB = buildPng(PNG_B.width, PNG_B.height, PNG_B.color);
+  const expectedA = buildPng(PNG_IMAGE_A.width, PNG_IMAGE_A.height, PNG_IMAGE_A.color);
+  const expectedB = buildPng(PNG_IMAGE_B.width, PNG_IMAGE_B.height, PNG_IMAGE_B.color);
   entries.forEach((entry) => assert.equal(entry.crcOk, true, `CRC mismatch for ${entry.name}`));
   assert.ok(expectedA.equals(Buffer.from(entries[0].data)), 'a.png content differs');
   assert.ok(expectedB.equals(Buffer.from(entries[1].data)), 'b.png content differs');
@@ -547,7 +652,7 @@ async function flowLiveRefused(ctx) {
  * @param {object} ctx
  */
 async function flowLiveStop(ctx) {
-  await startMessage(ctx, 'live', {
+  await startMessage(ctx, RESPONSE_KEY_LIVE, {
     type: MSG_DOWNLOAD_MEDIA,
     payload: {
       url: `${ctx.baseUrl}${PATH_LIVE_PLAYLIST}`,
@@ -567,10 +672,11 @@ async function flowLiveStop(ctx) {
 
   await proveLiveSpool(ctx);
 
+  await startSpoolSampler(ctx, RESPONSE_KEY_LIVE);
   const stopResponse = await sendShort(ctx, { type: MSG_STOP_LIVE_RECORD, requestId: REQUEST_LIVE });
   assert.ok(stopResponse && stopResponse.ok === true, `STOP_LIVE_RECORD answered ${JSON.stringify(stopResponse)}`);
 
-  const response = await waitResponse(ctx, 'live', RESPONSE_TIMEOUT_MS);
+  const response = await waitResponse(ctx, RESPONSE_KEY_LIVE, RESPONSE_TIMEOUT_MS);
   const downloadId = requireDownloadId(response);
   const done = await waitDownloadComplete(ctx, downloadId);
   assertDownloadLocation(ctx, done, FILE_LIVE);
@@ -587,13 +693,16 @@ async function flowLiveStop(ctx) {
   assert.deepEqual(indices, served, 'recorded segments differ from the segments the server delivered');
   assert.ok(Buffer.from(expectedLiveFile(indices)).equals(bytes), 'live recording bytes differ from init + recorded segments');
 
-  let leftovers = [];
-  const clean = await pollUntil(async () => {
-    const names = await listSpoolDir(ctx);
-    leftovers = names.filter((name) => name.startsWith(`${REQUEST_LIVE}_`));
-    return leftovers.length === 0;
-  }, SPOOL_CLEANUP_TIMEOUT_MS, SHORT_POLL_MS);
-  assert.ok(clean, `OPFS spool not cleaned up after the recording: ${JSON.stringify(leftovers)}`);
+  // After finalize the raw spool file is the output, so its largest observed size must equal
+  // the recorded file length. An in-memory fallback never produces such a file (max stays 0).
+  const sampled = await readSpoolSampler(ctx);
+  const expectedLength = expectedLiveFile(indices).length;
+  assert.equal(
+    sampled.maxSize,
+    expectedLength,
+    `largest observed OPFS spool file size is ${sampled.maxSize} bytes (spool file seen: ${sampled.found}, samples: ${sampled.samples}), expected the final recording length ${expectedLength}`
+  );
+  await assertSpoolCleaned(ctx, REQUEST_LIVE);
 }
 
 /**
@@ -617,6 +726,7 @@ async function flowLiveEnds(ctx) {
   assert.equal(indices[indices.length - 1], stats.highestExposed, 'last recorded segment must be the highest one the playlist exposed');
   assert.deepEqual(indices, [...stats.segmentsServed].sort((a, b) => a - b), 'recorded segments differ from the served set');
   assert.ok(Buffer.from(expectedLiveFile(indices)).equals(bytes), 'live-end recording bytes differ from init + recorded segments');
+  await assertSpoolCleaned(ctx, REQUEST_LIVE_END);
 }
 
 /**
@@ -629,10 +739,9 @@ async function flowLiveEnds(ctx) {
  *   routes: object,
  *   log: (line: string) => void
  * }} ctx
- * @returns {Promise<Array<{name: string, ms: number}>>}
+ * @returns {Promise<void>}
  */
 export async function runDownloadFlows(ctx) {
-  const timings = [];
   const flows = [
     ['direct-mp4', flowDirect],
     ['hls-vod', flowVod],
@@ -646,8 +755,6 @@ export async function runDownloadFlows(ctx) {
     if (LIVE_RESET_FLOWS.has(name)) {
       ctx.routes.reset();
     }
-    const ms = await runFlow(ctx, name, () => fn(ctx));
-    timings.push({ name, ms });
+    await runFlow(ctx, name, () => fn(ctx));
   }
-  return timings;
 }
