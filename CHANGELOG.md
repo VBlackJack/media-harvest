@@ -2,6 +2,17 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Firefox background fallback:** the Firefox build now runs the work Chrome does in its offscreen document (HLS/DASH builds and live recording, MSE exports, video+audio mux, HLS subtitles, image conversion and SVG symbols, audio export, GIF/WebP/APNG and sticker exports, packs, ZIP) inside its background page. `src/background/offscreen_transport.js` picks the transport from capability (`chrome.offscreen.createDocument`), dispatches the same `OFFSCREEN_*` messages in-process (structured-cloned, explicit sender), bridges content-script messages, forwards progress through a local sink, and keeps the event page alive with a `runtime.getPlatformInfo()` ping every 20 s from build start until the download completes. The Chrome path is unchanged.
+- **Headless Firefox smoke test:** `npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`) installs the Firefox archive through WebDriver BiDi in a throwaway profile whose idle timeout is the keep-alive period plus 5 s (25 s) and checks image conversion, HLS subtitles, WAV export, GIF export, ZIP and the tab capture error; manual checklist in `docs/FIREFOX_TESTING.md`.
+
+### Changed
+- **Offscreen module:** `src/offscreen/offscreen.js` has no top-level side effects and exports `dispatchOffscreenMessage`, `setLocalMessageSink` and `initOffscreenRuntime`; the Chrome offscreen document loads it through `src/offscreen/offscreen_entry.js`.
+- **Firefox packaging:** the Firefox manifest uses `background.page` (`src/background/background.html`: vendored `mux-mp4.min.js`, then the service worker module) and still drops `offscreen`, `tabCapture` and `sidePanel`.
+- **Stream Saver:** the "save large" button is hidden where `showSaveFilePicker` is missing (Firefox, Brave), and the popup shows a localized message instead of opening a dead tab.
+
 ## [1.7.1] - 2026-12-06
 
 ### Changed

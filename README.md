@@ -104,20 +104,23 @@ Requires Chrome `116` or later.
 
 ## Firefox Build (Experimental)
 
-The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or later) is published with each release but is **experimental**: Firefox has no `offscreen`, `tabCapture`, or `sidePanel` API and no File System Access save picker, and the CI end-to-end test runs on Chromium only.
+The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or later) is published with each release. Firefox has no `offscreen` API, so the Firefox build runs the work that Chrome does in its offscreen document (stream assembly, live recording, MSE export, conversions, audio export, animated exports, packs, and ZIP) inside its background page (`src/background/background.html`), which has a DOM. The build stays **experimental**: the archive is not signed by Mozilla, and CI runs the end-to-end test on Chromium only (`npm run test:e2e:firefox` runs a headless Firefox smoke test locally, see [Firefox testing](docs/FIREFOX_TESTING.md)).
 
-- **Not available in-browser on Firefox:** HLS/DASH stream downloads and live recording, MSE (MediaSource) captures, videos with a separate audio track, the Stream Saver (`>512` MB to disk), HLS subtitle tracks (VTT/SRT), image conversion and resizing (PNG/JPG, SVG symbols), audio export (WAV and other formats), GIF/WebP/APNG and sticker exports, Sticker & GIF Pack and ZIP batch exports, **Capture tab**, and the Side Panel. The optional local companion still handles stream, MP3 audio, and single GIF/sticker exports (not packs) through `yt-dlp` and `ffmpeg`.
-- **Expected to work:** media detection and preview, direct downloads of original files (including standalone subtitle files), download history, settings, and the optional local companion.
+- **Works in-browser on Firefox:** media detection and preview, direct downloads, HLS/DASH stream downloads and live recording, MSE (MediaSource) captures, videos with a separate audio track, HLS subtitle tracks (VTT/SRT), image conversion and resizing (PNG/JPG, SVG symbols), audio export (`.m4a`, `.wav`, and `.opus` where WebCodecs `AudioEncoder` exists, `.wav` otherwise), GIF/WebP/APNG and sticker exports, Sticker & GIF Pack and ZIP batch exports, download history, settings, and the optional local companion.
+- **Not available on Firefox (no browser API):** **Capture tab** (no `tabCapture`: the popup shows a localized "Tab capture is unavailable" message), the Side Panel (button hidden), and the Stream Saver (`>512` MB straight to disk, no `showSaveFilePicker`: the button is hidden, regular downloads keep the `512` MB cap, and the companion still handles larger streams).
+- **Background lifetime:** Firefox unloads an idle background page after about `30` s. While a build runs, and until its download completes, the extension calls a cheap extension API every `20` s so Firefox keeps the page loaded (each such call resets the idle timer since Firefox `121`).
 - **Install (temporary):** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select the Firefox archive. The archive is not signed by Mozilla, so the add-on is removed when Firefox restarts.
+- **Site access:** Firefox does not grant host permissions at install. Open `about:addons`, select Media Harvest, **Permissions**, and allow access to all websites, otherwise cross-origin media fetches fail.
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`329` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`378` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`) and a headless Firefox smoke test (`npm run test:e2e:firefox`):
 
 ```powershell
 npm run check
 npm test
 npm run test:e2e
+npm run test:e2e:firefox
 npm run test:coverage
 npm run package
 npm run package:firefox
