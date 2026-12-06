@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome Manifest V3 extension (`v1.7.0`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome Manifest V3 extension (`v1.7.1`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 
@@ -112,7 +112,7 @@ The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or la
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`295` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging (Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`329` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`):
 
 ```powershell
 npm run check

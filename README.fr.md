@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Extension Chrome Manifest V3 (`v1.7.0`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
+Extension Chrome Manifest V3 (`v1.7.1`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
 
 ## Fonctionnalités
 
@@ -112,7 +112,7 @@ L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus
 
 ## Tests, intégration continue et distribution
 
-Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`295` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
+Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`329` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
 
 ```powershell
 npm run check
