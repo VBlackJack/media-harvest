@@ -133,12 +133,17 @@ function sleep(ms) {
 /**
  * Evaluates an expression in the popup page and returns its JSON-serializable value.
  * Only short operations may await a promise here (CdpClient has a 15 s request timeout).
- * @param {{cdp: object, sessionId: string}} ctx
+ * A runner without CDP (Firefox over WebDriver BiDi) supplies ctx.evaluate(expression,
+ * awaitPromise) instead of ctx.cdp and ctx.sessionId.
+ * @param {{cdp?: object, sessionId?: string, evaluate?: (expression: string, awaitPromise: boolean) => Promise<*>}} ctx
  * @param {string} expression
  * @param {boolean} [awaitPromise=false]
  * @returns {Promise<*>}
  */
 async function evalInPage(ctx, expression, awaitPromise = false) {
+  if (typeof ctx.evaluate === 'function') {
+    return ctx.evaluate(expression, awaitPromise);
+  }
   const res = await ctx.cdp.send('Runtime.evaluate', {
     expression,
     awaitPromise,

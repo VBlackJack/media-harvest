@@ -27,9 +27,18 @@
  * image conversion, HLS subtitles, audio export, animated GIF, ZIP batch, and
  * the clean TAB_CAPTURE_UNAVAILABLE error code.
  *
+ * It then grants the <all_urls> host permission (content scripts and cross-origin fetches
+ * need it on Firefox) and runs the extended cases of scripts/e2e/firefox_flows.mjs: the
+ * shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
+ * capture, progressive video + audio merge, GIF and WhatsApp sticker export and Sticker &
+ * GIF Pack export, all on media recorded inside Firefox itself.
+ *
  * Strict mode (--strict flag or CI_E2E_STRICT=1): the run fails (non-zero exit)
  * when no Firefox binary is found. Outside strict mode that case is reported as
  * SKIPPED and exits 0. Any failed smoke case always fails the run.
+ *
+ * Set E2E_FIREFOX_SKIP_SMOKE=1 to skip the six smoke cases (the slow subtitle case lasts
+ * about a minute) while iterating on the extended cases.
  *
  * Binary lookup: the FIREFOX_PATH environment variable takes precedence over
  * every built-in candidate path.
@@ -44,6 +53,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LIMITS } from '../src/config/constants.js';
 import { packageExtension } from './package_extension.mjs';
+import { createMediaRoutes } from './e2e/fixtures.mjs';
+import { createRecordedMediaRoutes, runExtendedCases } from './e2e/firefox_flows.mjs';
 
 const FIREFOX_CANDIDATES = [
   process.env.FIREFOX_PATH || '',
@@ -68,6 +79,12 @@ const PAGE_READY_POLL_MS = 150;
 const DOWNLOAD_WAIT_TIMEOUT_MS = 20000;
 const DOWNLOAD_POLL_MS = 200;
 const BROWSER_CLOSE_GRACE_MS = 1500;
+const EXTENSION_EVAL_TIMEOUT_MS = 120000;
+const MS_PER_SECOND = 1000;
+// Recent Firefox versions refuse BiDi navigation to and scripting of moz-extension pages
+// unless the remote agent is started with system access (environment variable, no CLI flag).
+const REMOTE_ALLOW_SYSTEM_ACCESS_ENV = 'MOZ_REMOTE_ALLOW_SYSTEM_ACCESS';
+const REMOTE_ALLOW_SYSTEM_ACCESS_VALUE = '1';
 const CLEANUP_RETRIES = 10;
 const CLEANUP_RETRY_DELAY_MS = 300;
 
@@ -165,6 +182,8 @@ function buildWavBuffer() {
 }
 
 function createFixtureServer() {
+  const routes = createMediaRoutes();
+  const recorded = createRecordedMediaRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const wavBuffer = buildWavBuffer();
   const html = `<!DOCTYPE html>
@@ -185,6 +204,9 @@ ${VTT_SEGMENTS.map((_, index) => `#EXTINF:${VTT_SEGMENT_DURATION_SEC}.0,\nseg${i
   const server = http.createServer((req, res) => {
     const reqUrl = String(req.url || '/');
     const cors = { 'Access-Control-Allow-Origin': '*' };
+    if (recorded.handle(req, res) || routes.handle(req, res)) {
+      return;
+    }
     if (reqUrl.startsWith('/media/banner.png')) {
       res.writeHead(200, { ...cors, 'Content-Type': 'image/png', 'Content-Length': pngBuffer.length });
       res.end(pngBuffer);
@@ -216,7 +238,7 @@ ${VTT_SEGMENTS.map((_, index) => `#EXTINF:${VTT_SEGMENT_DURATION_SEC}.0,\nseg${i
     server.once('error', reject);
     server.listen(0, LOCALHOST, () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://${LOCALHOST}:${addr.port}` });
+      resolve({ server, baseUrl: `http://${LOCALHOST}:${addr.port}`, routes, recorded });
     });
   });
 }
@@ -256,6 +278,9 @@ function writeProfile(profileDir, downloadsDir) {
     'app.update.auto': false,
     'extensions.background.idle.timeout': BACKGROUND_IDLE_TIMEOUT_MS,
     'extensions.autoDisableScopes': 0,
+    'extensions.webextOptionalPermissionPrompts': false,
+    'media.autoplay.default': 0,
+    'media.autoplay.blocking_policy': 0,
     'extensions.originControls.grantByDefault': true,
     'extensions.update.enabled': false,
     'extensions.getAddons.cache.enabled': false,
@@ -399,6 +424,10 @@ async function connectBidi(port, proc) {
 /**
  * Evaluates a function in a browsing context and returns its JSON-serialized result.
  * The function receives one JSON argument and returns a value that is JSON-stringified.
+ * @param {BidiClient} bidi
+ * @param {string} context
+ * @param {string} fnSource
+ * @param {*} [arg]
  */
 async function callInContext(bidi, context, fnSource, arg) {
   const res = await bidi.send('script.callFunction', {
@@ -473,6 +502,7 @@ function describeResponse(response) {
 
 async function runE2E() {
   const strictMode = process.argv.includes('--strict') || process.env.CI_E2E_STRICT === '1';
+  const skipSmoke = process.env.E2E_FIREFOX_SKIP_SMOKE === '1';
   const firefoxPath = findFirefoxBinary();
   if (!firefoxPath) {
     if (strictMode) {
@@ -494,12 +524,14 @@ async function runE2E() {
   let bidi = null;
   let sessionStarted = false;
   const results = [];
+  const runStarted = Date.now();
 
   try {
     const packaged = packageExtension({ target: 'firefox', outDir: packageDir });
     const fixture = await createFixtureServer();
     server = fixture.server;
     const baseUrl = fixture.baseUrl;
+    const { routes, recorded } = fixture;
     writeProfile(profileDir, downloadsDir);
 
     const port = await getFreePort();
@@ -508,7 +540,11 @@ async function runE2E() {
       '-no-remote',
       '-profile', profileDir,
       '--remote-debugging-port', String(port)
-    ], { stdio: ['ignore', 'pipe', 'pipe'], cwd: ROOT_DIR });
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: ROOT_DIR,
+      env: { ...process.env, [REMOTE_ALLOW_SYSTEM_ACCESS_ENV]: REMOTE_ALLOW_SYSTEM_ACCESS_VALUE }
+    });
     proc.stdout.on('data', () => {});
     proc.stderr.on('data', () => {});
 
@@ -606,7 +642,7 @@ async function runE2E() {
       }
     ];
 
-    for (const testCase of downloadCases) {
+    for (const testCase of skipSmoke ? [] : downloadCases) {
       const known = new Set(listDownloads(downloadsDir));
       let response;
       try {
@@ -633,6 +669,9 @@ async function runE2E() {
 
     const captureName = 'tab capture unavailable error code';
     try {
+      if (skipSmoke) {
+        throw new Error('skipped');
+      }
       const response = await sendMessage({
         type: 'START_TAB_CAPTURE',
         payload: { tabId: tabInfo.tabId, tabUrl: tabInfo.tabUrl }
@@ -640,7 +679,61 @@ async function runE2E() {
       const ok = Boolean(response) && response.ok === false && response.error === TAB_CAPTURE_ERROR_CODE;
       results.push({ name: captureName, ok, detail: `response: ${describeResponse(response)}` });
     } catch (err) {
-      results.push({ name: captureName, ok: false, detail: `harness error: ${err.message}` });
+      if (!skipSmoke) {
+        results.push({ name: captureName, ok: false, detail: `harness error: ${err.message}` });
+      }
+    }
+
+    for (const result of results) {
+      console.log(`${result.ok ? 'PASS' : 'FAIL'} ${result.name} - ${result.detail}`);
+    }
+
+    /**
+     * Evaluates an expression in the extension page, like Runtime.evaluate on Chromium.
+     * @param {string} expression
+     * @param {boolean} awaitPromise
+     * @returns {Promise<*>}
+     */
+    const evaluateInExtension = async (expression, awaitPromise) => {
+      const wrapped = awaitPromise
+        ? `(async () => { const v = await (${expression}); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`
+        : `(() => { const v = (${expression}); return JSON.stringify(v === undefined ? { u: 1 } : { v }); })()`;
+      const res = await bidi.send('script.evaluate', {
+        expression: wrapped,
+        target: { context: extContext },
+        awaitPromise: Boolean(awaitPromise),
+        resultOwnership: 'none'
+      }, EXTENSION_EVAL_TIMEOUT_MS);
+      if (res.type === 'exception') {
+        const details = res.exceptionDetails || {};
+        throw new Error(`Page evaluation failed: ${details.text || JSON.stringify(details)}`);
+      }
+      const parsed = JSON.parse(res.result.value);
+      return parsed.u ? undefined : parsed.v;
+    };
+
+    try {
+      await runExtendedCases({
+        bidi,
+        extContext,
+        baseUrl,
+        downloadsDir,
+        routes,
+        recorded,
+        callInContext,
+        openTab,
+        waitForPage,
+        sendMessage,
+        evaluateInExtension,
+        report: (name, ok, detail) => {
+          results.push({ name, ok, detail });
+          console.log(`${ok ? 'PASS' : 'FAIL'} ${name} - ${detail}`);
+        },
+        log: (line) => console.log(line)
+      });
+    } catch (err) {
+      results.push({ name: 'extended cases', ok: false, detail: `harness error: ${err.message}` });
+      console.log(`FAIL extended cases - harness error: ${err.message}`);
     }
   } finally {
     if (bidi) {
@@ -674,12 +767,16 @@ async function runE2E() {
     if (!result.ok) {
       failed += 1;
     }
-    console.log(`${result.ok ? 'PASS' : 'FAIL'} ${result.name} - ${result.detail}`);
+  }
+  const elapsedSec = Math.round((Date.now() - runStarted) / MS_PER_SECOND);
+  console.log('Summary:');
+  for (const result of results) {
+    console.log(`  ${result.ok ? 'PASS' : 'FAIL'} ${result.name}`);
   }
   if (failed > 0) {
-    throw new Error(`Firefox E2E: ${failed} of ${results.length} smoke cases failed.`);
+    throw new Error(`Firefox E2E: ${failed} of ${results.length} cases failed (${elapsedSec} s).`);
   }
-  console.log(`Firefox E2E passed (${results.length} smoke cases).`);
+  console.log(`Firefox E2E passed (${results.length} cases, ${elapsedSec} s).`);
 }
 
 runE2E().catch((err) => {
