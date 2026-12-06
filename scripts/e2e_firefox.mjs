@@ -27,8 +27,8 @@
  * image conversion, HLS subtitles, audio export, animated GIF, ZIP batch, and
  * the clean TAB_CAPTURE_UNAVAILABLE error code.
  *
- * It then grants the <all_urls> host permission (content scripts and cross-origin fetches
- * need it on Firefox) and runs the extended cases of scripts/e2e/firefox_flows.mjs: the
+ * It then grants the <all_urls> host permission (content scripts and cross-origin fetches need
+ * it on Firefox) by clicking the Allow access button of the popup banner, and runs the extended cases of scripts/e2e/firefox_flows.mjs: the
  * shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
  * capture, progressive video + audio merge, GIF and WhatsApp sticker export and Sticker &
  * GIF Pack export, all on media recorded inside Firefox itself.
@@ -67,11 +67,6 @@ const FIREFOX_CANDIDATES = [
 const GECKO_ID = 'media-harvest@julienbombled.dev';
 const EXTENSION_UUID = '5b1c7e0a-3f1d-4c8e-9a62-0d4f6b7a1e23';
 const OPTIONS_PAGE_PATH = '/src/options/options.html';
-const POPUP_PAGE_PATH = '/src/popup/popup.html';
-const HOST_ACCESS_CASE_NAME = 'host access grant from popup banner';
-const HOST_ACCESS_BANNER_ID = 'hostAccessBanner';
-const HOST_ACCESS_BUTTON_ID = 'hostAccessGrantBtn';
-const HOST_ACCESS_ORIGIN = '<all_urls>';
 const FIXTURE_PAGE_PATH = '/page.html';
 const FIXTURE_TITLE = 'Media Harvest Firefox E2E Fixture';
 const LOCALHOST = '127.0.0.1';
@@ -81,8 +76,6 @@ const BIDI_CONNECT_RETRY_MS = 250;
 const BIDI_COMMAND_TIMEOUT_MS = 120000;
 const PAGE_READY_TIMEOUT_MS = 15000;
 const PAGE_READY_POLL_MS = 150;
-const HOST_ACCESS_POLL_TIMEOUT_MS = 10000;
-const HOST_ACCESS_POLL_MS = 200;
 const DOWNLOAD_WAIT_TIMEOUT_MS = 20000;
 const DOWNLOAD_POLL_MS = 200;
 const BROWSER_CLOSE_GRACE_MS = 1500;
@@ -285,12 +278,11 @@ function writeProfile(profileDir, downloadsDir) {
     'app.update.auto': false,
     'extensions.background.idle.timeout': BACKGROUND_IDLE_TIMEOUT_MS,
     'extensions.autoDisableScopes': 0,
+    // Test pref: optional permission requests are granted without showing a prompt.
     'extensions.webextOptionalPermissionPrompts': false,
     'media.autoplay.default': 0,
     'media.autoplay.blocking_policy': 0,
     'extensions.originControls.grantByDefault': true,
-    // Test pref: optional permission requests are granted without showing a prompt.
-    'extensions.webextOptionalPermissionPrompts': false,
     'extensions.update.enabled': false,
     'extensions.getAddons.cache.enabled': false,
     'network.captive-portal-service.enabled': false,
@@ -507,145 +499,6 @@ async function waitForDownloadFile(downloadsDir, knownNames, expectedExts) {
 
 function describeResponse(response) {
   return JSON.stringify(response);
-}
-
-/**
- * Polls a page predicate until it is truthy or the host access timeout elapses.
- * Returns the last predicate value (falsy on timeout); never throws on page errors.
- */
-async function pollInContext(bidi, context, fnSource, arg) {
-  const deadline = Date.now() + HOST_ACCESS_POLL_TIMEOUT_MS;
-  let last = null;
-  while (Date.now() < deadline) {
-    try {
-      last = await callInContext(bidi, context, fnSource, arg);
-      if (last && last.done) {
-        return last;
-      }
-    } catch (err) {
-      last = { done: false, error: err.message };
-    }
-    await sleep(HOST_ACCESS_POLL_MS);
-  }
-  return last;
-}
-
-/**
- * Opens the real popup page, clicks the real host access button with a genuine pointer
- * input over BiDi, and checks that <all_urls> gets granted and the banner hides.
- */
-async function runHostAccessCase(bidi, baseUrl) {
-  const name = HOST_ACCESS_CASE_NAME;
-  const fixtureUrl = `${baseUrl}${FIXTURE_PAGE_PATH}`;
-  const popupContext = await openTab(bidi, `moz-extension://${EXTENSION_UUID}${POPUP_PAGE_PATH}`);
-  await waitForPage(
-    bidi,
-    popupContext,
-    `() => document.readyState === 'complete' && Boolean(document.getElementById(${JSON.stringify(HOST_ACCESS_BANNER_ID)}))`
-  );
-
-  const stateSource = `async (cfg) => {
-    const banner = document.getElementById(cfg.bannerId);
-    const granted = await chrome.permissions.contains({ origins: [cfg.origin] });
-    const hidden = Boolean(banner) && banner.classList.contains('hidden');
-    return { granted, hidden };
-  }`;
-  const cfg = { bannerId: HOST_ACCESS_BANNER_ID, buttonId: HOST_ACCESS_BUTTON_ID, origin: HOST_ACCESS_ORIGIN };
-
-  const before = await callInContext(bidi, popupContext, stateSource, cfg);
-  let detail = `before=${before.granted}`;
-
-  if (before.granted) {
-    // Wait for the popup's own async check to resolve before judging the banner.
-    const settled = await pollInContext(
-      bidi,
-      popupContext,
-      `async (cfg) => { const s = await (${stateSource})(cfg); return { done: s.hidden, ...s }; }`,
-      cfg
-    );
-    const ok = Boolean(settled && settled.done);
-    return { name, ok, detail: `${detail}, access already granted, banner hidden=${Boolean(settled && settled.hidden)}` };
-  }
-
-  const shown = await pollInContext(
-    bidi,
-    popupContext,
-    `async (cfg) => { const b = document.getElementById(cfg.bannerId); return { done: Boolean(b) && !b.classList.contains('hidden') }; }`,
-    cfg
-  );
-  if (!shown || !shown.done) {
-    return { name, ok: false, detail: `${detail}, banner never became visible` };
-  }
-
-  const center = await callInContext(
-    bidi,
-    popupContext,
-    `async (cfg) => {
-      const btn = document.getElementById(cfg.buttonId);
-      if (!btn) { return null; }
-      btn.scrollIntoView({ block: 'center', inline: 'center' });
-      const rect = btn.getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    }`,
-    cfg
-  );
-  if (!center) {
-    return { name, ok: false, detail: `${detail}, #${HOST_ACCESS_BUTTON_ID} not found` };
-  }
-
-  await bidi.send('input.performActions', {
-    context: popupContext,
-    actions: [{
-      type: 'pointer',
-      id: 'mouse',
-      parameters: { pointerType: 'mouse' },
-      actions: [
-        { type: 'pointerMove', x: Math.round(center.x), y: Math.round(center.y), origin: 'viewport' },
-        { type: 'pointerDown', button: 0 },
-        { type: 'pointerUp', button: 0 }
-      ]
-    }]
-  });
-  await bidi.send('input.releaseActions', { context: popupContext });
-
-  const after = await pollInContext(
-    bidi,
-    popupContext,
-    `async (cfg) => { const s = await (${stateSource})(cfg); return { done: s.granted && s.hidden, ...s }; }`,
-    cfg
-  );
-  detail += `, after granted=${Boolean(after && after.granted)} bannerHidden=${Boolean(after && after.hidden)}`;
-
-  if (!after || !after.granted) {
-    // Diagnostic only: the case still fails because the real button must work.
-    let diagnostic;
-    try {
-      const res = await bidi.send('script.callFunction', {
-        functionDeclaration: `async (origin) => { try { return JSON.stringify(await chrome.permissions.request({ origins: [origin] })); } catch (err) { return 'ERROR: ' + String(err && err.message ? err.message : err); } }`,
-        target: { context: popupContext },
-        awaitPromise: true,
-        userActivation: true,
-        resultOwnership: 'none',
-        arguments: [{ type: 'string', value: HOST_ACCESS_ORIGIN }]
-      });
-      diagnostic = res.type === 'exception' ? `exception ${JSON.stringify(res.exceptionDetails || {})}` : String(res.result && res.result.value);
-    } catch (err) {
-      diagnostic = `bidi error ${err.message}`;
-    }
-    return { name, ok: false, detail: `${detail}, real click did not grant; scripted request with userActivation: ${diagnostic}` };
-  }
-  if (!after.hidden) {
-    return { name, ok: false, detail };
-  }
-
-  const tabs = await callInContext(
-    bidi,
-    popupContext,
-    `async (url) => { const tabs = await chrome.tabs.query({ url }); return tabs.filter((t) => t.url === url).length; }`,
-    fixtureUrl
-  );
-  detail += `, fixture tabs with exposed url=${tabs}`;
-  return { name, ok: typeof tabs === 'number' && tabs >= 1, detail };
 }
 
 async function runE2E() {
@@ -868,6 +721,8 @@ ${expression}
       await runExtendedCases({
         bidi,
         extContext,
+        extensionBaseUrl: `moz-extension://${EXTENSION_UUID}`,
+        fixtureUrl: `${baseUrl}${FIXTURE_PAGE_PATH}`,
         baseUrl,
         downloadsDir,
         routes,
@@ -886,13 +741,6 @@ ${expression}
     } catch (err) {
       results.push({ name: 'extended cases', ok: false, detail: `harness error: ${err.message}` });
       console.log(`FAIL extended cases - harness error: ${err.message}`);
-    }
-
-    // Runs last so it does not change the conditions of the cases above.
-    try {
-      results.push(await runHostAccessCase(bidi, baseUrl));
-    } catch (err) {
-      results.push({ name: HOST_ACCESS_CASE_NAME, ok: false, detail: `harness error: ${err.message}` });
     }
   } finally {
     if (bidi) {

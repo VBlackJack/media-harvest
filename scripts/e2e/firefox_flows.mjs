@@ -16,7 +16,8 @@
 
 /*
  * Extended end-to-end cases of the headless Firefox run. They need the host permission
- * grant (content scripts and cross-origin fetches) and run after the smoke cases:
+ * grant (content scripts and cross-origin fetches), obtained by clicking the real "Allow
+ * access" button of the popup banner, and run after the smoke cases:
  *
  *   - the shared PR #15 flows (direct MP4, HLS VOD, ZIP, live refused, live stop, live end),
  *     driven from the extension page through a BiDi-backed evaluate;
@@ -70,9 +71,11 @@ const PERMISSION_ORIGINS = ['<all_urls>'];
 const CONTENT_SCRIPT_SETTLE_MS = 500;
 const PERMISSION_TIMEOUT_MS = 15000;
 const PERMISSION_POLL_MS = 150;
-const GRANT_BUTTON_STYLE = 'position:fixed;left:0;top:0;width:200px;height:100px;z-index:2147483647';
-const GRANT_CLICK_X = 50;
-const GRANT_CLICK_Y = 50;
+const POPUP_PAGE_PATH = '/src/popup/popup.html';
+const HOST_ACCESS_BANNER_ID = 'hostAccessBanner';
+const HOST_ACCESS_BUTTON_ID = 'hostAccessGrantBtn';
+const HOST_ACCESS_HIDDEN_CLASS = 'hidden';
+const GRANT_CASE_NAME = 'host permission grant from popup banner';
 const MEDIA_LOOKUP_TIMEOUT_MS = 20000;
 const MEDIA_LOOKUP_POLL_MS = 300;
 const RESPONSE_TIMEOUT_MS = 90000;
@@ -436,59 +439,111 @@ async function runCase(env, name, body) {
 }
 
 /**
- * Grants the <all_urls> host permission from the extension page. The profile auto-accepts
- * the permission prompt (extensions.webextOptionalPermissionPrompts), but permissions.request
- * needs a real user gesture. The BiDi userActivation option of script.callFunction does not
- * provide one in Firefox, so a button is injected into the extension page and clicked with
- * input.performActions.
+ * Grants the <all_urls> host permission through the real "Allow access" button of the popup
+ * banner. Firefox grants the manifest host permissions to a temporary add-on at install, so they
+ * are revoked first and the banner must then become visible.
+ * The profile auto-accepts the permission prompt (extensions.webextOptionalPermissionPrompts),
+ * but permissions.request needs a real user gesture: the BiDi userActivation option of
+ * script.callFunction does not provide one in Firefox, so the button is clicked with
+ * input.performActions. The grant is then confirmed by permissions.contains, by the hidden
+ * banner and by the fixture tab url becoming visible to chrome.tabs.query.
  * @param {object} env
  * @returns {Promise<string>}
  */
 async function grantHostPermission(env) {
-  await env.callInContext(env.bidi, env.extContext, `(origins) => {
-    const button = document.createElement('button');
-    button.style.cssText = ${JSON.stringify(GRANT_BUTTON_STYLE)};
-    button.textContent = 'grant';
-    window.__e2eGrant = { state: 'pending' };
-    button.addEventListener('click', () => {
-      chrome.permissions.request({ origins })
-        .then((granted) => { window.__e2eGrant = { state: 'done', granted }; })
-        .catch((err) => { window.__e2eGrant = { state: 'error', message: String(err && err.message ? err.message : err) }; });
-    });
-    document.body.appendChild(button);
-    return true;
-  }`, PERMISSION_ORIGINS);
-  await env.bidi.send('input.performActions', {
-    context: env.extContext,
-    actions: [{
-      type: 'pointer',
-      id: 'e2e-mouse',
-      parameters: { pointerType: 'mouse' },
-      actions: [
-        { type: 'pointerMove', x: GRANT_CLICK_X, y: GRANT_CLICK_Y, origin: 'viewport' },
-        { type: 'pointerDown', button: 0 },
-        { type: 'pointerUp', button: 0 }
-      ]
-    }]
-  });
-  const deadline = Date.now() + PERMISSION_TIMEOUT_MS;
-  let outcome = { state: 'pending' };
-  while (outcome.state === 'pending' && Date.now() < deadline) {
-    outcome = await env.callInContext(env.bidi, env.extContext, '() => window.__e2eGrant');
-    if (outcome.state === 'pending') {
+  const cfg = {
+    bannerId: HOST_ACCESS_BANNER_ID,
+    buttonId: HOST_ACCESS_BUTTON_ID,
+    hiddenClass: HOST_ACCESS_HIDDEN_CLASS,
+    origins: PERMISSION_ORIGINS
+  };
+  const stateSource = `async (cfg) => {
+    const banner = document.getElementById(cfg.bannerId);
+    const granted = await chrome.permissions.contains({ origins: cfg.origins });
+    const hidden = Boolean(banner) && banner.classList.contains(cfg.hiddenClass);
+    return { found: Boolean(banner), granted, hidden };
+  }`;
+  const poll = async (predicate, describe) => {
+    const deadline = Date.now() + PERMISSION_TIMEOUT_MS;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await env.callInContext(env.bidi, popupContext, stateSource, cfg);
+      if (predicate(last)) {
+        return last;
+      }
       await sleep(PERMISSION_POLL_MS);
     }
+    assert.fail(`${describe}; last state ${JSON.stringify(last)}`);
+  };
+
+  // Firefox grants the manifest host permissions to a temporary add-on at install, so they are
+  // revoked first to reach the state of a user who has not allowed site access yet.
+  const revoked = await env.callInContext(env.bidi, env.extContext, `async (origins) => {
+    const removed = await chrome.permissions.remove({ origins });
+    const contains = await chrome.permissions.contains({ origins });
+    return { removed, contains };
+  }`, PERMISSION_ORIGINS);
+  assert.deepEqual(revoked, { removed: true, contains: false }, `host permission revoke outcome: ${JSON.stringify(revoked)}`);
+
+  const popupContext = await env.openTab(env.bidi, `${env.extensionBaseUrl}${POPUP_PAGE_PATH}`);
+  try {
+    await env.waitForPage(
+      env.bidi,
+      popupContext,
+      `() => document.readyState === 'complete' && Boolean(document.getElementById(${JSON.stringify(HOST_ACCESS_BANNER_ID)}))`
+    );
+    const before = await poll(
+      (state) => state.found && !state.hidden,
+      'host access banner never became visible (host access was revoked)'
+    );
+    assert.equal(before.granted, false, `permissions.contains is already true before the click: ${JSON.stringify(before)}`);
+
+    const center = await env.callInContext(env.bidi, popupContext, `(cfg) => {
+      const button = document.getElementById(cfg.buttonId);
+      if (!button) { return null; }
+      button.scrollIntoView({ block: 'center', inline: 'center' });
+      const rect = button.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }`, cfg);
+    assert.ok(center, `#${HOST_ACCESS_BUTTON_ID} not found in the popup`);
+
+    await env.bidi.send('input.performActions', {
+      context: popupContext,
+      actions: [{
+        type: 'pointer',
+        id: 'e2e-mouse',
+        parameters: { pointerType: 'mouse' },
+        actions: [
+          { type: 'pointerMove', x: Math.round(center.x), y: Math.round(center.y), origin: 'viewport' },
+          { type: 'pointerDown', button: 0 },
+          { type: 'pointerUp', button: 0 }
+        ]
+      }]
+    });
+    await env.bidi.send('input.releaseActions', { context: popupContext });
+
+    const after = await poll(
+      (state) => state.granted === true && state.hidden === true,
+      'real click on the popup button did not grant <all_urls> and hide the banner'
+    );
+    const queryTabs = () => env.callInContext(
+      env.bidi,
+      popupContext,
+      `async (url) => { const tabs = await chrome.tabs.query({}); return tabs.filter((tab) => tab.url === url).length; }`,
+      env.fixtureUrl
+    );
+    const tabsDeadline = Date.now() + PERMISSION_TIMEOUT_MS;
+    let tabCount = await queryTabs();
+    while (!(tabCount >= 1) && Date.now() < tabsDeadline) {
+      await sleep(PERMISSION_POLL_MS);
+      tabCount = await queryTabs();
+    }
+    assert.ok(typeof tabCount === 'number' && tabCount >= 1, `chrome.tabs.query found no fixture tab with exactly ${env.fixtureUrl} (count ${tabCount})`);
+    await sleep(CONTENT_SCRIPT_SETTLE_MS);
+    return `real popup button click (input.performActions); host access revoked first, banner hidden ${before.hidden} -> ${after.hidden}, contains ${before.granted} -> ${after.granted}; tabs.query count ${tabCount}`;
+  } finally {
+    await env.bidi.send('browsingContext.close', { context: popupContext }).catch(() => {});
   }
-  assert.deepEqual(outcome, { state: 'done', granted: true }, `permissions.request outcome: ${JSON.stringify(outcome)}`);
-  const contains = await env.callInContext(
-    env.bidi,
-    env.extContext,
-    '(origins) => chrome.permissions.contains({ origins })',
-    PERMISSION_ORIGINS
-  );
-  assert.equal(contains, true, 'permissions.contains is false after the grant');
-  await sleep(CONTENT_SCRIPT_SETTLE_MS);
-  return 'permissions.request({ origins: ["<all_urls>"] }) returned true after a real click (input.performActions)';
 }
 
 /**
@@ -793,6 +848,8 @@ async function caseStickerPacks(env) {
  * @param {{
  *   bidi: object,
  *   extContext: string,
+ *   extensionBaseUrl: string,
+ *   fixtureUrl: string,
  *   baseUrl: string,
  *   downloadsDir: string,
  *   routes: object,
@@ -808,7 +865,7 @@ async function caseStickerPacks(env) {
  * @returns {Promise<void>}
  */
 export async function runExtendedCases(env) {
-  const granted = await runCase(env, 'host permission grant', () => grantHostPermission(env));
+  const granted = await runCase(env, GRANT_CASE_NAME, () => grantHostPermission(env));
   if (!granted) {
     return;
   }

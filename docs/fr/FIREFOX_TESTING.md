@@ -16,7 +16,7 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 | GIF animé depuis un PNG | `OFFSCREEN_CONVERT_ANIMATED` | `.gif` non vide |
 | ZIP par lot | `OFFSCREEN_BUILD_ZIP_BLOB` | `.zip` non vide |
 | Capture d'onglet | pas de `tabCapture` | `TAB_CAPTURE_UNAVAILABLE` |
-| Accès aux sites | vrai clic sur le bouton **Autoriser l'accès** du bandeau de la fenêtre (`permissions.request`) | bandeau affiché avant et masqué après, accordé (`permissions.contains`), `tabs.query({ url })` trouve l'onglet de test ; l'injection des scripts de contenu est prouvée par le cas MSE |
+| Accès aux sites | `permissions.remove`, puis vrai clic sur le bouton **Autoriser l'accès** du bandeau de la fenêtre (`permissions.request`) | bandeau affiché avant et masqué après, accordé (`permissions.contains`), adresse de l'onglet de test visible par `tabs.query` ; l'injection des scripts de contenu est prouvée par le cas MSE |
 | MP4 direct, HLS à la demande (fMP4), ZIP | parcours partagés avec l'exécution Chromium | octets exacts, structure des boîtes, entrées ZIP et CRC |
 | HLS en direct : refus sans enregistrement, **Enregistrer** puis **Arrêter & sauver**, flux qui se termine seul | `OFFSCREEN_RECORD_HLS_LIVE`, fichier tampon OPFS | nombre d'octets croissant pendant l'enregistrement, fichier tampon, segments contigus, octets exacts, tampon nettoyé |
 | Capture MSE | hook du monde MAIN -> pont de contenu -> écouteur de pont de l'arrière-plan | sortie WebM depuis un `MediaSource` alimenté par un extrait enregistré dans le navigateur |
@@ -30,7 +30,7 @@ Le profil fixe `extensions.background.idle.timeout` à la période d'appel de ma
 
 Particularités du banc Firefox : Firefox est lancé avec `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` (sinon BiDi refuse d'ouvrir les pages `moz-extension://`), et l'accès aux sites est accordé avec `extensions.webextOptionalPermissionPrompts` à `false` et un vrai clic via `input.performActions` (`permissions.request` refuse le `userActivation` de `script.callFunction`).
 
-Le cas d'accès aux sites ouvre `popup.html` dans un onglet, vérifie que le bandeau est visible, clique sur **Autoriser l'accès** à la position du bouton, attend que `permissions.contains` soit vrai et que le bandeau soit masqué, puis vérifie que `tabs.query({ url })` trouve l'onglet de test ; les cas étendus s'exécutent avec cet accès. `npm run test:e2e` (Chromium, qui empaquette aussi `HEAD`) vérifie l'inverse : le bandeau reste masqué.
+Le cas d'accès aux sites retire d'abord `<all_urls>` avec `permissions.remove` (sous Firefox `161`, le module temporaire l'a déjà à l'installation), ouvre `popup.html` dans un onglet, vérifie que le bandeau est visible, clique sur **Autoriser l'accès** à la position du bouton, attend que `permissions.contains` soit vrai et que le bandeau soit masqué, puis vérifie que `tabs.query({})` renvoie un onglet dont l'adresse est exactement celle de la page de test (une requête `{ url }` avec cette adresse ne trouvait rien : elle contient un port, qu'un motif de correspondance n'accepte pas) ; les cas étendus s'exécutent avec cet accès. `npm run test:e2e` (Chromium, qui empaquette aussi `HEAD`) vérifie l'inverse : le bandeau reste masqué.
 
 - `FIREFOX_PATH` remplace la recherche de l'exécutable Firefox.
 - `E2E_FIREFOX_SKIP_SMOKE=1` saute les six premiers cas (dont la construction lente des sous-titres) pendant la mise au point.
@@ -40,7 +40,7 @@ Le cas d'accès aux sites ouvre `popup.html` dans un onglet, vérifie que le ban
 
 Ce que l'exécution automatisée ne peut pas juger. Installer l'archive comme indiqué dans le README, puis :
 
-- [ ] Ouvrir la fenêtre sur une page web : le bandeau d'avertissement ("Media Harvest n'a pas encore accès aux sites web...") et le bouton **Autoriser l'accès** s'affichent (un module temporaire démarre sans accès aux sites).
+- [ ] Ouvrir la fenêtre sur une page web : le bandeau d'avertissement ("Media Harvest n'a pas encore accès aux sites web...") et le bouton **Autoriser l'accès** s'affichent. Si l'accès est déjà accordé (Firefox `161` l'accorde à l'installation), le retirer d'abord depuis le menu Extensions ou `about:addons` pour voir le bandeau.
 - [ ] Cliquer sur **Autoriser l'accès** et accepter l'invite de Firefox : la fenêtre se ferme.
 - [ ] Rouvrir la fenêtre : le bandeau a disparu.
 - [ ] Recharger la page : ses médias sont détectés (les médias chargés avant l'autorisation ne sont pas capturés).
