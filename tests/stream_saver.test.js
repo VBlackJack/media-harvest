@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STORAGE_KEYS } from '../src/config/constants.js';
+import { LIMITS, STORAGE_KEYS } from '../src/config/constants.js';
 import {
   buildIsoBox,
   countTracksInInit,
@@ -30,6 +30,7 @@ import {
 } from '../src/shared/webm_muxer.js';
 import {
   createStreamSaverController,
+  formatRangeHeader,
   streamPlaylistToWritable,
   streamProgressiveResponseToWritable
 } from '../src/saver/stream_saver.js';
@@ -497,4 +498,369 @@ test('streamPlaylistToWritable retries transient HTTP 503 segment fetches and st
   const merged = Buffer.concat(writable.chunks.map((c) => Buffer.from(c)));
   assert.equal(countTracksInWebmInit(merged), 2);
   assert.equal(splitWebmInitAndClusters(merged).clusters.length, 2);
+});
+
+function createChunkedBody(bytes, chunkSize, stats = {}) {
+  let pos = 0;
+  return {
+    getReader() {
+      return {
+        async read() {
+          stats.reads = (stats.reads || 0) + 1;
+          if (pos >= bytes.length) {
+            return { value: undefined, done: true };
+          }
+          const value = bytes.slice(pos, pos + chunkSize);
+          pos += chunkSize;
+          return { value, done: false };
+        },
+        async cancel() {
+          stats.cancelled = true;
+        }
+      };
+    }
+  };
+}
+
+function mergedBytes(writable) {
+  return Array.from(Buffer.concat(writable.chunks.map((c) => Buffer.from(c))));
+}
+
+test('formatRangeHeader builds an inclusive HTTP Range value from a parsed byte range', () => {
+  assert.equal(formatRangeHeader({ offset: 2, length: 3 }), 'bytes=2-4');
+  assert.equal(formatRangeHeader({ offset: 0, length: 1 }), 'bytes=0-0');
+  assert.equal(formatRangeHeader(null), '');
+  assert.equal(formatRangeHeader(''), '');
+  assert.equal(formatRangeHeader({ offset: 5, length: 0 }), '');
+});
+
+test('streamPlaylistToWritable sends a bytes= Range header and honors 206 answers', async () => {
+  const writable = createMemoryWritable();
+  const playlist = ['#EXTM3U', '#EXTINF:2.0,', '#EXT-X-BYTERANGE:3@2', 'https://cdn.example.com/big.ts', '#EXT-X-ENDLIST'].join('\n');
+  const seenRanges = [];
+  await streamPlaylistToWritable(
+    { url: 'https://cdn.example.com/i.m3u8', playlistUrl: 'https://cdn.example.com/i.m3u8', isStream: true },
+    writable,
+    {
+      fetchFn: async (url, opts) => {
+        if (url.endsWith('.m3u8')) {
+          return { ok: true, status: 200, text: async () => playlist };
+        }
+        seenRanges.push(opts.headers && opts.headers.Range);
+        return { ok: true, status: 206, body: createChunkedBody(new Uint8Array([12, 13, 14]), 2) };
+      }
+    }
+  );
+  assert.deepEqual(seenRanges, ['bytes=2-4']);
+  assert.deepEqual(mergedBytes(writable), [12, 13, 14]);
+});
+
+test('streamPlaylistToWritable slices the byte window out of a 200 answer without reading the whole body', async () => {
+  const writable = createMemoryWritable();
+  const playlist = ['#EXTM3U', '#EXTINF:2.0,', '#EXT-X-BYTERANGE:3@2', 'https://cdn.example.com/big.ts', '#EXT-X-ENDLIST'].join('\n');
+  const stats = {};
+  const fullBody = new Uint8Array(1000).map((_, i) => i % 251);
+  await streamPlaylistToWritable(
+    { url: 'https://cdn.example.com/i.m3u8', playlistUrl: 'https://cdn.example.com/i.m3u8', isStream: true },
+    writable,
+    {
+      fetchFn: async (url) => {
+        if (url.endsWith('.m3u8')) {
+          return { ok: true, status: 200, text: async () => playlist };
+        }
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => { throw new Error('arrayBuffer must not be used'); },
+          body: createChunkedBody(fullBody, 2, stats)
+        };
+      }
+    }
+  );
+  assert.deepEqual(mergedBytes(writable), [2, 3, 4]);
+  assert.equal(stats.cancelled, true);
+  assert.ok(stats.reads <= 4, `read only the head of the body (reads=${stats.reads})`);
+});
+
+test('streamPlaylistToWritable streams a BaseURL-only DASH video from segments[0].url', async () => {
+  const writable = createMemoryWritable();
+  const mpd = `<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+    <Representation id="v" bandwidth="1000000" width="640" height="360"><BaseURL>movie.mp4</BaseURL></Representation>
+  </AdaptationSet></Period></MPD>`;
+  const requested = [];
+  const written = await streamPlaylistToWritable(
+    { url: 'https://cdn.example.com/d/a.mpd', playlistUrl: 'https://cdn.example.com/d/a.mpd', isStream: true },
+    writable,
+    {
+      fetchFn: async (url) => {
+        requested.push(url);
+        if (url.endsWith('.mpd')) {
+          return { ok: true, status: 200, text: async () => mpd };
+        }
+        return { ok: true, status: 200, body: createChunkedBody(new Uint8Array([9, 8, 7, 6]), 3) };
+      }
+    }
+  );
+  assert.equal(written, 4);
+  assert.deepEqual(mergedBytes(writable), [9, 8, 7, 6]);
+  assert.ok(requested.includes('https://cdn.example.com/d/movie.mp4'));
+});
+
+test('streamPlaylistToWritable rejects progressive video with separate audio before writing anything', async () => {
+  const writable = createMemoryWritable();
+  const mpd = `<MPD type="static"><Period>
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" bandwidth="1000000" width="640" height="360"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="96000"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet>
+  </Period></MPD>`;
+  await assert.rejects(
+    streamPlaylistToWritable(
+      { url: 'https://cdn.example.com/d/b.mpd', playlistUrl: 'https://cdn.example.com/d/b.mpd', isStream: true },
+      writable,
+      { fetchFn: async () => ({ ok: true, status: 200, text: async () => mpd }) }
+    ),
+    /PROGRESSIVE_AUDIO_UNSUPPORTED/
+  );
+  assert.equal(writable.chunks.length, 0);
+});
+
+test('streamPlaylistToWritable propagates EXT-X-DISCONTINUITY to the TS transmuxer', async () => {
+  const playlist = [
+    '#EXTM3U', '#EXTINF:4.0,', 'https://cdn.example.com/s0.ts',
+    '#EXT-X-DISCONTINUITY', '#EXTINF:4.0,', 'https://cdn.example.com/s1.ts',
+    '#EXTINF:4.0,', 'https://cdn.example.com/s2.ts', '#EXT-X-ENDLIST'
+  ].join('\n');
+  const events = [];
+  class RecordingTransmuxer {
+    on() {}
+    push(chunk) { events.push(`push${chunk[0]}`); }
+    flush() {}
+    endTimeline() { events.push('endTimeline'); }
+  }
+  await streamPlaylistToWritable(
+    { url: 'https://cdn.example.com/p.m3u8', playlistUrl: 'https://cdn.example.com/p.m3u8', isStream: true, concurrency: 1 },
+    createMemoryWritable(),
+    {
+      TransmuxerCtor: RecordingTransmuxer,
+      fetchFn: async (url) => {
+        if (url.endsWith('.m3u8')) {
+          return { ok: true, status: 200, text: async () => playlist };
+        }
+        const n = Number(url.match(/s(\d)\.ts/)[1]);
+        return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([n]).buffer };
+      }
+    }
+  );
+  assert.deepEqual(events, ['push0', 'endTimeline', 'push1', 'push2']);
+});
+
+test('streamPlaylistToWritable keeps audio state across segments in the dual fMP4 + ADTS path', async () => {
+  const writable = createMemoryWritable();
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="aud"',
+    'video.m3u8'
+  ].join('\n');
+  const videoM3u8 = ['#EXTM3U', '#EXT-X-MAP:URI="v_init.mp4"', '#EXTINF:2.0,', 'v0.m4s', '#EXTINF:2.0,', 'v1.m4s', '#EXTINF:2.0,', 'v2.m4s', '#EXT-X-ENDLIST'].join('\n');
+  const audioM3u8 = ['#EXTM3U', '#EXTINF:2.0,', 'a0.aac', '#EXTINF:2.0,', 'a1.aac', '#EXTINF:2.0,', 'a2.aac', '#EXT-X-ENDLIST'].join('\n');
+  function adtsFrame() {
+    const frameLen = 19;
+    const f = new Uint8Array(frameLen).fill(0x5a);
+    f[0] = 0xff; f[1] = 0xf1; f[2] = (1 << 6) | (3 << 2); f[3] = (2 << 6) | ((frameLen >> 11) & 0x03);
+    f[4] = (frameLen >> 3) & 0xff; f[5] = ((frameLen & 0x07) << 5) | 0x1f; f[6] = 0xfc;
+    return f;
+  }
+  const adtsSegment = new Uint8Array(38);
+  adtsSegment.set(adtsFrame(), 0);
+  adtsSegment.set(adtsFrame(), 19);
+  const base = 'https://cdn.example.com/m/';
+  const vInit = makeSaverFmp4Init(1);
+  const files = new Map([
+    [`${base}master.m3u8`, { text: master }],
+    [`${base}video.m3u8`, { text: videoM3u8 }],
+    [`${base}audio.m3u8`, { text: audioM3u8 }],
+    [`${base}v_init.mp4`, { buf: vInit.buffer }],
+    [`${base}v0.m4s`, { buf: makeSaverFmp4Frag(1, 1).buffer }],
+    [`${base}v1.m4s`, { buf: makeSaverFmp4Frag(1, 2).buffer }],
+    [`${base}v2.m4s`, { buf: makeSaverFmp4Frag(1, 3).buffer }],
+    [`${base}a0.aac`, { buf: adtsSegment.buffer }],
+    [`${base}a1.aac`, { buf: adtsSegment.buffer }],
+    [`${base}a2.aac`, { buf: adtsSegment.buffer }]
+  ]);
+  await streamPlaylistToWritable(
+    { url: `${base}master.m3u8`, playlistUrl: `${base}video.m3u8`, isStream: true, concurrency: 2 },
+    writable,
+    {
+      fetchFn: async (url) => {
+        const entry = files.get(url);
+        return entry
+          ? { ok: true, status: 200, text: async () => entry.text, arrayBuffer: async () => entry.buf }
+          : { ok: false, status: 404 };
+      }
+    }
+  );
+  const merged = Buffer.concat(writable.chunks.map((c) => Buffer.from(c)));
+  const split = splitFmp4InitAndFragments(merged);
+  assert.equal(countTracksInInit(split.initSegment), 2);
+  const audioFragments = [];
+  for (const frag of split.fragments) {
+    const moof = parseIsoBoxes(frag).find((b) => b.type === 'moof');
+    const children = parseIsoBoxes(frag, moof.start + 8, moof.end);
+    const traf = children.find((b) => b.type === 'traf');
+    const tfdt = parseIsoBoxes(frag, traf.start + 8, traf.end).find((b) => b.type === 'tfdt');
+    if (tfdt) {
+      const mfhd = children.find((b) => b.type === 'mfhd');
+      const mfhdView = new DataView(mfhd.data.buffer, mfhd.data.byteOffset, mfhd.data.byteLength);
+      const tfdtView = new DataView(tfdt.data.buffer, tfdt.data.byteOffset, tfdt.data.byteLength);
+      audioFragments.push({ seq: mfhdView.getUint32(12, false), time: Number(tfdtView.getBigUint64(12, false)) });
+    }
+  }
+  assert.equal(audioFragments.length, 3);
+  assert.deepEqual(audioFragments.map((f) => f.seq), [1, 2, 3]);
+  assert.equal(audioFragments[0].time, 0);
+  assert.ok(audioFragments[1].time > audioFragments[0].time);
+  assert.ok(audioFragments[2].time > audioFragments[1].time);
+  assert.equal(audioFragments[2].time - audioFragments[1].time, audioFragments[1].time - audioFragments[0].time);
+});
+
+test('streamProgressiveResponseToWritable cancel interrupts a stalled body read', async () => {
+  const writable = createMemoryWritable();
+  const controller = new AbortController();
+  const stats = {};
+  let reads = 0;
+  const fetchFn = async () => ({
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          read() {
+            reads += 1;
+            return reads === 1
+              ? Promise.resolve({ value: new Uint8Array([1, 2]), done: false })
+              : new Promise(() => {});
+          },
+          async cancel() { stats.cancelled = true; }
+        };
+      }
+    }
+  });
+  const pending = streamProgressiveResponseToWritable('https://cdn.example.com/x.mp4', writable, {
+    fetchFn,
+    signal: controller.signal
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(pending, /DOWNLOAD_CANCELLED/);
+  assert.equal(stats.cancelled, true);
+});
+
+test('streamProgressiveResponseToWritable fails with FETCH_TIMEOUT, without retry, when the body stalls after bytes were written', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writable = createMemoryWritable();
+  let fetchCalls = 0;
+  const fetchFn = async () => {
+    fetchCalls += 1;
+    let reads = 0;
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader() {
+          return {
+            read() {
+              reads += 1;
+              return reads === 1
+                ? Promise.resolve({ value: new Uint8Array([1, 2]), done: false })
+                : new Promise(() => {});
+            },
+            async cancel() {}
+          };
+        }
+      }
+    };
+  };
+  const pending = streamProgressiveResponseToWritable('https://cdn.example.com/x.mp4', writable, { fetchFn });
+  const outcome = assert.rejects(pending, /FETCH_TIMEOUT/);
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(LIMITS.FETCH_TIMEOUT_MS);
+  await outcome;
+  assert.equal(fetchCalls, 1);
+  assert.deepEqual(mergedBytes(writable), [1, 2]);
+});
+
+test('streamProgressiveResponseToWritable retries a body that stalls before any byte was written', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writable = createMemoryWritable();
+  let fetchCalls = 0;
+  const fetchFn = async () => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}), async cancel() {} }) } };
+    }
+    return { ok: true, status: 200, body: createChunkedBody(new Uint8Array([5, 6]), 2) };
+  };
+  const pending = streamProgressiveResponseToWritable('https://cdn.example.com/x.mp4', writable, { fetchFn });
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(LIMITS.FETCH_TIMEOUT_MS);
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(LIMITS.SEGMENT_RETRY_DELAY_MS);
+  const written = await pending;
+  assert.equal(written, 2);
+  assert.equal(fetchCalls, 2);
+});
+
+test('streamPlaylistToWritable refuses an oversized manifest with STREAM_TOO_LARGE', async () => {
+  const hugeChunk = new Uint8Array(LIMITS.MAX_TEXT_FETCH_BYTES + 1);
+  await assert.rejects(
+    streamPlaylistToWritable(
+      { url: 'https://cdn.example.com/h.m3u8', playlistUrl: 'https://cdn.example.com/h.m3u8', isStream: true },
+      createMemoryWritable(),
+      { fetchFn: async () => ({ ok: true, status: 200, body: createChunkedBody(hugeChunk, hugeChunk.length) }) }
+    ),
+    /STREAM_TOO_LARGE/
+  );
+});
+
+test('createStreamSaverController shows a bare localized reason and maps picker failures to codes', async () => {
+  const messages = (key, subs = []) => `${key}|${subs.join(',')}`;
+  function makeController(pickerImpl) {
+    const elements = new Map();
+    const doc = {
+      documentElement: {},
+      getElementById(id) {
+        if (!elements.has(id)) {
+          elements.set(id, { classList: { toggle() {}, add() {}, remove() {} }, style: {}, setAttribute() {}, addEventListener() {} });
+        }
+        return elements.get(id);
+      }
+    };
+    const controller = createStreamSaverController({
+      documentRef: doc,
+      windowRef: { location: { search: '?jobId=1' }, showSaveFilePicker: pickerImpl },
+      chromeApi: { storage: { session: { get: async () => ({ [`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}1`]: { url: 'https://cdn.example.com/a.m3u8', isStream: true } }) } } },
+      translateFn: messages,
+      getUiLanguageFn: () => 'en',
+      applyTranslationsFn: () => {},
+      fetchFn: async () => ({ ok: false, status: 404 })
+    });
+    return { controller, statusEl: doc.getElementById('statusText') };
+  }
+
+  const picker = makeController(async () => { throw new Error('Browser English text'); });
+  await picker.controller.init();
+  await picker.controller.handleStartClick();
+  assert.ok(!picker.statusEl.textContent.includes('Browser English text'));
+  assert.ok(picker.statusEl.textContent.startsWith('saver_error_failed|'));
+
+  const dismissed = makeController(async () => { throw Object.assign(new Error('x'), { name: 'AbortError' }); });
+  await dismissed.controller.init();
+  await dismissed.controller.handleStartClick();
+  assert.equal(dismissed.statusEl.textContent, 'saver_status_cancelled|');
+
+  const failing = makeController(async () => ({ createWritable: async () => createMemoryWritable() }));
+  await failing.controller.init();
+  await failing.controller.handleStartClick();
+  assert.ok(failing.statusEl.textContent.startsWith('saver_error_failed|'));
+  assert.ok(!failing.statusEl.textContent.includes('Failed to fetch'));
 });
