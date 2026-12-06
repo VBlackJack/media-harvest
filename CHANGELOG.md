@@ -2,7 +2,7 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-06
 
 ### Added
 - **Giphy and Tenor inline overlay:** download button and GIF/WhatsApp/Signal preset menu on GIF and sticker images (`src/content/site_overlay.js`).
