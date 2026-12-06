@@ -18,6 +18,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SETTINGS,
+  HOST_ACCESS_ORIGINS,
   IMAGE_CONVERT_FORMATS,
   LIMITS,
   MESSAGE_TYPES,
@@ -195,6 +196,8 @@ function createFakePopupDocument() {
 
   makeTracked('main', 'mediaList');
   makeTracked('div', 'hintBanner', ['hidden']);
+  makeTracked('div', 'hostAccessBanner', ['hidden']);
+  makeTracked('button', 'hostAccessGrantBtn');
   makeTracked('div', 'statusBanner', ['hidden']);
   makeTracked('div', 'statusAnnouncer');
   makeTracked('button', 'cancelZipBtn', ['hidden']);
@@ -236,7 +239,11 @@ function createFakePopupDocument() {
   makeTracked('button', 'batchConfirmBtn');
   makeTracked('button', 'batchCancelBtn');
   makeTracked('button', 'refreshBtn');
-  makeTracked('button', 'reloadTabBtn');
+  const reloadTabBtn = makeTracked('button', 'reloadTabBtn');
+  reloadTabBtn.focusCount = 0;
+  reloadTabBtn.focus = () => {
+    reloadTabBtn.focusCount += 1;
+  };
   makeTracked('button', 'tabCaptureBtn');
   makeTracked('span', 'tabCaptureLabel');
   makeTracked('button', 'clearBtn');
@@ -1852,4 +1859,209 @@ test('popup controller hides save-large and refuses OPEN_STREAM_SAVER without sh
     `popup_error_stream_saver_unsupported:${expectedLimitMb}`
   );
   assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true);
+});
+
+/**
+ * Builds a fake chrome.permissions object that records calls and captures change listeners.
+ * @param {object} [overrides]
+ * @returns {object}
+ */
+function createFakePermissions(overrides = {}) {
+  const calls = { contains: [], request: [] };
+  const listeners = { onAdded: [], onRemoved: [] };
+  return {
+    calls,
+    listeners,
+    contains: async (arg) => {
+      calls.contains.push(arg);
+      return false;
+    },
+    request: async (arg) => {
+      calls.request.push(arg);
+      return true;
+    },
+    onAdded: { addListener: (fn) => listeners.onAdded.push(fn) },
+    onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
+    ...overrides
+  };
+}
+
+/**
+ * Creates a popup controller wired to a fake permissions API for host access banner tests.
+ * @param {object|undefined} permissions
+ * @returns {{ controller: object, sentMessages: object[], announcer: object }}
+ */
+function createHostAccessHarness(permissions) {
+  const doc = createFakePopupDocument();
+  const sentMessages = [];
+  const chromeApi = {
+    tabs: { query: async () => [{ id: 31, url: 'https://example.com/page', title: 'Page' }] },
+    runtime: {
+      onMessage: { addListener: () => {} },
+      sendMessage: async (msg) => {
+        sentMessages.push(msg);
+        if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+          return { ok: true, items: [], hasBlobVideo: false };
+        }
+        if (msg.type === MESSAGE_TYPES.GET_ACTIVE_BUILDS) {
+          return { ok: true, builds: [] };
+        }
+        return { ok: true };
+      }
+    },
+    storage: {
+      local: { get: async () => ({}), set: async () => {} },
+      sync: { get: async () => ({}) }
+    }
+  };
+  if (permissions) {
+    chromeApi.permissions = permissions;
+  }
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi,
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  return { controller, sentMessages, announcer: controller.els.statusAnnouncer };
+}
+
+const countMediaLoads = (sentMessages) => sentMessages
+  .filter((m) => m.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB).length;
+const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+test('host access banner stays hidden when the permissions API is unavailable', async () => {
+  const { controller } = createHostAccessHarness(undefined);
+  await controller.init();
+  await settle();
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+});
+
+test('host access banner stays hidden and silent when access is already granted', async () => {
+  const permissions = createFakePermissions({
+    contains: async () => true
+  });
+  const { controller, announcer } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+  assert.equal(permissions.calls.request.length, 0);
+  assert.notEqual(announcer.textContent, 'popup_host_access_message');
+});
+
+test('host access banner requests permission synchronously on click and reloads media once granted', async () => {
+  let hasAccess = false;
+  const permissions = createFakePermissions({ contains: async () => hasAccess });
+  permissions.request = async (arg) => {
+    permissions.calls.request.push(arg);
+    hasAccess = true;
+    return true;
+  };
+  const { controller, sentMessages, announcer } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+
+  const { hostAccessBanner, hostAccessGrantBtn, statusBanner, reloadTabBtn } = controller.els;
+  assert.equal(hostAccessBanner.classList.contains('hidden'), false);
+  assert.equal(announcer.textContent, 'popup_host_access_message');
+  assert.equal(countMediaLoads(sentMessages), 1);
+
+  const clickPromise = hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  assert.equal(permissions.calls.request.length, 1);
+  assert.deepEqual(permissions.calls.request[0], { origins: [...HOST_ACCESS_ORIGINS] });
+  assert.deepEqual(permissions.calls.request[0], { origins: ['<all_urls>'] });
+  assert.equal(hostAccessGrantBtn.disabled, true);
+  await clickPromise;
+  await settle();
+
+  assert.equal(hostAccessBanner.classList.contains('hidden'), true);
+  assert.equal(statusBanner.textContent, 'popup_status_host_access_granted');
+  assert.equal(countMediaLoads(sentMessages), 2);
+  assert.equal(hostAccessGrantBtn.disabled, false);
+  assert.equal(reloadTabBtn.focusCount, 1);
+});
+
+test('host access banner reports a denied request and keeps the banner visible', async () => {
+  const permissions = createFakePermissions({ request: async () => false });
+  const { controller, sentMessages } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+
+  await controller.els.hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  await settle();
+
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_host_access_denied');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true);
+  assert.equal(controller.els.hostAccessGrantBtn.disabled, false);
+  assert.equal(countMediaLoads(sentMessages), 1);
+});
+
+test('host access banner reports an error when the request rejects or throws synchronously', async () => {
+  const rejecting = createFakePermissions({
+    request: async () => {
+      throw new Error('boom');
+    }
+  });
+  const first = createHostAccessHarness(rejecting);
+  await first.controller.init();
+  await settle();
+  await first.controller.els.hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  await settle();
+  assert.equal(first.controller.els.statusBanner.textContent, 'popup_status_host_access_error');
+  assert.equal(first.controller.els.statusBanner.classList.contains('banner-error'), true);
+  assert.equal(first.controller.els.hostAccessGrantBtn.disabled, false);
+
+  const throwing = createFakePermissions({
+    request: () => {
+      throw new Error('sync boom');
+    }
+  });
+  const second = createHostAccessHarness(throwing);
+  await second.controller.init();
+  await settle();
+  await second.controller.els.hostAccessGrantBtn.dispatchEvent({ type: 'click' });
+  await settle();
+  assert.equal(second.controller.els.statusBanner.textContent, 'popup_status_host_access_error');
+  assert.equal(second.controller.els.hostAccessGrantBtn.disabled, false);
+});
+
+test('host access banner stays hidden when the permission check rejects', async () => {
+  const permissions = createFakePermissions({
+    contains: async () => {
+      throw new Error('unsupported');
+    }
+  });
+  const { controller } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+});
+
+test('host access banner reacts to permissions.onAdded and reloads media exactly once', async () => {
+  let hasAccess = false;
+  const permissions = createFakePermissions({ contains: async () => hasAccess });
+  const { controller, sentMessages } = createHostAccessHarness(permissions);
+  await controller.init();
+  await settle();
+  assert.equal(permissions.listeners.onAdded.length, 1);
+  assert.equal(permissions.listeners.onRemoved.length, 1);
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), false);
+  assert.equal(countMediaLoads(sentMessages), 1);
+
+  hasAccess = true;
+  permissions.listeners.onAdded[0]();
+  await settle();
+
+  assert.equal(controller.els.hostAccessBanner.classList.contains('hidden'), true);
+  assert.equal(countMediaLoads(sentMessages), 2);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_host_access_granted');
+
+  // A second notification without a state change must not reload again.
+  permissions.listeners.onAdded[0]();
+  await settle();
+  assert.equal(countMediaLoads(sentMessages), 2);
 });

@@ -69,6 +69,8 @@ const PREDICATE_POLL_INTERVAL_MS = 100;
 const EXTENSION_POLL_INTERVAL_MS = 150;
 const BROWSER_CLOSE_RACE_MS = 1500;
 const CHROME_EXIT_WAIT_MS = 5000;
+const HOST_ACCESS_SETTLE_MS = 1000;
+const HOST_ACCESS_ORIGIN = '<all_urls>';
 const REMOVE_DIR_OPTIONS = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 const DOWNLOAD_DIR_PREFIX = 'media-harvest-e2e-dl-';
 const USER_DATA_DIR_PREFIX = 'media-harvest-e2e-';
@@ -597,6 +599,30 @@ async function executeE2E(state, chromePath, strictMode) {
     assert.equal(popupState.hasLightboxPalette, true, popupCheck.result.value);
     assert.equal(popupState.orientationOptions, 4, popupCheck.result.value);
     assert.equal(popupState.scaleOptions, 4, popupCheck.result.value);
+
+    // The banner ships hidden, so give the popup's async permissions check time to resolve
+    // before asserting it stayed hidden.
+    await new Promise((r) => setTimeout(r, HOST_ACCESS_SETTLE_MS));
+    const hostAccessCheck = await cdp.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const banner = document.getElementById('hostAccessBanner');
+        const granted = await chrome.permissions.contains({ origins: [${JSON.stringify(HOST_ACCESS_ORIGIN)}] });
+        return JSON.stringify({
+          hasBanner: Boolean(banner),
+          bannerHidden: Boolean(banner) && banner.classList.contains('hidden'),
+          granted
+        });
+      })()`,
+      awaitPromise: true,
+      returnByValue: true
+    }, popupSessionId);
+    const hostAccessState = JSON.parse(hostAccessCheck.result.value);
+    assert.equal(hostAccessState.hasBanner, true, `Host access banner is missing from the popup: ${hostAccessCheck.result.value}`);
+    assert.equal(
+      hostAccessState.bannerHidden,
+      true,
+      `Host access banner was shown on Chromium although ${HOST_ACCESS_ORIGIN} is granted at install: ${hostAccessCheck.result.value}`
+    );
 
     const lightboxToggleCheck = await cdp.send('Runtime.evaluate', {
       expression: `(() => {

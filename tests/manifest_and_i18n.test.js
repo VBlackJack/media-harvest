@@ -227,3 +227,21 @@ test('every scanned text file contains only ASCII plus French accented letters (
     'Typography guard must not scan .claude/ or dist/'
   );
 });
+
+test('host access banner i18n keys exist with non-empty messages in en and fr', () => {
+  const en = JSON.parse(fs.readFileSync(path.join(ROOT, '_locales/en/messages.json'), 'utf8'));
+  const fr = JSON.parse(fs.readFileSync(path.join(ROOT, '_locales/fr/messages.json'), 'utf8'));
+  const keys = [
+    'popup_host_access_message',
+    'popup_host_access_grant',
+    'popup_status_host_access_granted',
+    'popup_status_host_access_denied',
+    'popup_status_host_access_error'
+  ];
+  for (const key of keys) {
+    for (const [lang, bundle] of [['en', en], ['fr', fr]]) {
+      assert.ok(Object.hasOwn(bundle, key), `Missing ${key} in ${lang}`);
+      assert.ok(bundle[key].message.trim().length > 0, `Empty ${key} in ${lang}`);
+    }
+  }
+});

@@ -97,6 +97,26 @@
     "message": "Streamed video (blob:) detected. Play or reload the post so the network stream (.m3u8 / .mp4) is captured.",
     "description": "Hint shown when a blob video element is found without a captured stream yet."
   },
+  "popup_host_access_message": {
+    "message": "Media Harvest cannot access websites yet, so it cannot detect media. Click Allow access, then reopen Media Harvest and reload the page.",
+    "description": "Banner shown when the host permission for websites is missing."
+  },
+  "popup_host_access_grant": {
+    "message": "Allow access",
+    "description": "Button in the host access banner that requests the host permission."
+  },
+  "popup_status_host_access_granted": {
+    "message": "Access to websites granted. Reload the page to capture its media.",
+    "description": "Status shown after the host permission was granted."
+  },
+  "popup_status_host_access_denied": {
+    "message": "Access to websites was not granted. Media detection stays limited until you allow it.",
+    "description": "Status shown when the user declined the host permission request."
+  },
+  "popup_status_host_access_error": {
+    "message": "Could not request access to websites. Allow it from the browser's extension settings instead.",
+    "description": "Status shown when the host permission request failed."
+  },
   "popup_status_hls_preparing": {
     "message": "Fetching HLS playlist...",
     "description": "Progress text when fetching HLS playlist."
