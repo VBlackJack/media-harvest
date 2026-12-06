@@ -6,6 +6,18 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Changed
 - **Firefox build marked experimental:** README (EN/FR) and ARCHITECTURE no longer present Firefox as a full target; a new README section lists the offscreen, Tab Capture, Side Panel and Stream Saver features missing on Firefox, what the companion still covers, and the temporary install steps.
+- **Build and CI:** `minimum_chrome_version` `116` (removed from the Firefox build, which declares `data_collection_permissions` none); `.gitattributes` keeps text files LF so local and CI archives match; workflow actions bumped to Node 24 majors and pinned by commit SHA, with Dependabot; `check_syntax` fails in CI without Python; `engines.node >= 22`.
+- **Companion:** writes to `MediaHarvest` inside the platform Downloads folder (Windows Known Folder, XDG `user-dirs.dirs`) instead of a fixed `~/Downloads`; cookies follow the running browser, Firefox included; host version `1.3.0`.
+
+### Fixed
+- **Offscreen pipeline:** sticker packs get a byte budget per item instead of one shared `512` MB budget; tab capture settles once, stops the recorder on error and fails with `TAB_CAPTURE_FAILED` on an OPFS write error instead of losing the recording; audio decode input and WAV output are size-checked (`STREAM_TOO_LARGE`).
+- **DASH:** exact ISO durations for segment counts (`PT6.4S` at 2 s now gives 4 segments); `SegmentTimeline` `t`/`d` handled as 64-bit integers so `$Time$` URLs stay exact on live streams; `$Number%0Nd$` padding width capped.
+- **Filenames:** `~`, DEL, Unicode format characters, leading dots and Windows reserved names no longer produce Chrome "Invalid filename" errors.
+- **Overlays:** animated exports no longer send MSE sources to the converter (localized "Animated export unavailable" instead of `INVALID_URL`, "Play first" kept for unplayed videos); X overlay gains the DRM and no-audio messages and a visible keyboard focus in fullscreen; each GIF in a shared Giphy/Tenor container gets its own button; overlays send a valid quality preference and set `lang`.
+- **Popup accessibility and UX:** progress reaches screen readers only at start, finish, errors and 25% steps; Escape in search clears only the search; armed Clear confirmations expire; focus moves to a stable control when the focused one is hidden; named batch group; preview label keeps the filename; pack count announced; SVG recolor survives re-render; non-HLS builds say "Preparing download..."; dark `color-scheme`, 3:1 control borders and 24 px targets; ZIP export can be cancelled; history load and clipboard failures are reported; two FR label fixes.
+
+### Tests
+- Encoder tests check GIF palette, PNG/IHDR, chunk CRCs, `acTL`/`fcTL` and WebP structure; content-script tests report coverage; the typography guard scans git-tracked files with an ASCII plus French accents allowlist (release notes and CHANGELOG pure ASCII); companion tests run Python with `-B`.
 
 ## [1.7.0] - 2026-12-06
 

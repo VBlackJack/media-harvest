@@ -37,7 +37,7 @@ Ouvrir les paramètres via l'icône engrenage dans la popup ou depuis Chrome (D�
 | Capture MSE (`MediaSource`) | Activé | `true` / `false` | Capture en secours les flux `MediaSource` en MP4/WebM sans DRM (plafond `150` Mo) |
 | Cookies Chrome pour le compagnon | Désactivé | `true` / `false` | Transmet `--cookies-from-browser chrome` au compagnon local `yt-dlp` pour les pages nécessitant une session |
 | Boîte Enregistrer sous | Désactivé | `true` / `false` | Demande où enregistrer chaque téléchargement individuel |
-| Dossier par défaut par type de média | Vide (5 champs) | Sous-dossier de Téléchargements, max `3` niveaux et `64` caractères (ex. `Media/Videos`) | Dossiers optionnels pour Vidéos et flux, Images, Audio, GIF et stickers, et Sous-titres. Vide : les fichiers restent dans Téléchargements. Les chemins absolus (`C:\...`, `/...`, `~`), `..`, les noms réservés Windows et les caractères invalides sont refusés avec une erreur dans les options. Se combine avec le modèle de nommage (modèle hôte-dossier : `Téléchargements/Videos/example.com/clip.mp4`). Le dossier suit le résultat final (une vidéo exportée en GIF va dans le dossier GIF, l'audio extrait d'une vidéo va dans Audio). Un lot ZIP va dans un dossier de type seulement si tous ses fichiers sont du même type ; un lot mixte va à la racine de Téléchargements. Si le navigateur refuse le dossier, le téléchargement est relancé sans lui. Non concernés : l'enregistrement direct sur disque des flux `>512` Mo (sélecteur de fichiers système ; quand un dossier vidéo est défini, il s'ouvre dans Téléchargements et retient le dernier dossier, sinon son comportement est inchangé) et le compagnon `yt-dlp` (écrit toujours dans `Téléchargements/MediaHarvest`) |
+| Dossier par défaut par type de média | Vide (5 champs) | Sous-dossier de Téléchargements, max `3` niveaux et `64` caractères (ex. `Media/Videos`) | Dossiers optionnels pour Vidéos et flux, Images, Audio, GIF et stickers, et Sous-titres. Vide : les fichiers restent dans Téléchargements. Les chemins absolus (`C:\...`, `/...`, `~`), `..`, les noms réservés Windows et les caractères invalides sont refusés avec une erreur dans les options. Se combine avec le modèle de nommage (modèle hôte-dossier : `Téléchargements/Videos/example.com/clip.mp4`). Le dossier suit le résultat final (une vidéo exportée en GIF va dans le dossier GIF, l'audio extrait d'une vidéo va dans Audio). Un lot ZIP va dans un dossier de type seulement si tous ses fichiers sont du même type ; un lot mixte va à la racine de Téléchargements. Si le navigateur refuse le dossier, le téléchargement est relancé sans lui. Non concernés : l'enregistrement direct sur disque des flux `>512` Mo (sélecteur de fichiers système ; quand un dossier vidéo est défini, il s'ouvre dans Téléchargements et retient le dernier dossier, sinon son comportement est inchangé) et le compagnon `yt-dlp` (écrit toujours dans `MediaHarvest` du dossier Téléchargements du système) |
 | Domaines exclus des boutons intégrés | `[]` | Domaines séparés par virgule (max `100`) | Désactive les boutons intégrés sur les domaines listés et leurs sous-domaines |
 
 ## Compagnon local optionnel (`companion/`)
@@ -53,7 +53,7 @@ Pour les vidéos dépassant la limite mémoire navigateur (`512` Mo) ou les form
   ./companion/install_companion.sh <ID_DE_L_EXTENSION>
   ```
 
-Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond. Les téléchargements compagnon sont enregistrés dans `Téléchargements\MediaHarvest`.
+Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond. Les téléchargements compagnon sont enregistrés dans un dossier `MediaHarvest` du dossier Téléchargements du système (dossier connu Windows, `user-dirs.dirs` XDG sous Linux, `~/Downloads` sinon). Un dossier de téléchargement personnalisé dans le navigateur n'est pas détecté.
 
 ## Raccourcis et contrôles
 
@@ -95,6 +95,8 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 
 ## Installation dans Chrome
 
+Nécessite Chrome `116` ou plus récent.
+
 1. Ouvrir `chrome://extensions` dans Chrome.
 2. Activer le **Mode développeur** en haut à droite.
 3. Cliquer sur **Charger l'extension non empaquetée** et sélectionner ce dossier.
@@ -110,7 +112,7 @@ L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus
 
 ## Tests, intégration continue et distribution
 
-Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`264` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
+Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe (Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`295` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
 
 ```powershell
 npm run check
