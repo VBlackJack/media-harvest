@@ -60,7 +60,7 @@ import {
   mergeWebmVideoAndFmp4AacParts,
   transmuxWebmOpusToFmp4Parts
 } from '../shared/mixed_mse_muxer.js';
-import { mergeWebmVideoAndAudioParts } from '../shared/webm_muxer.js';
+import { countTracksInWebmInit, mergeWebmVideoAndAudioParts } from '../shared/webm_muxer.js';
 import { parseHlsPlaylist } from '../shared/hls_parser.js';
 import {
   isBlockedPlaylistEncryption,
@@ -103,6 +103,10 @@ import { buildZipBlobAsync, resolveZipEntryFilename } from '../shared/zip_builde
 const activeBlobUrls = new Set();
 const blobCleanupByUrl = new Map();
 const BUILD_FINISHED_REASON = 'BUILD_FINISHED';
+const WEBM_VIDEO_MIME = 'video/webm';
+const MATROSKA_EXT = 'mkv';
+const MATROSKA_MIME = 'video/x-matroska';
+const PROGRESSIVE_MUXED_MIN_TRACKS = 2;
 const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
@@ -535,6 +539,51 @@ function tryAssembleProgressiveParts(videoBuffers, audioBuffers) {
 }
 
 /**
+ * Muxes a progressive single-file WebM video with its separate audio file.
+ * WebM audio gives a two-track WebM; fMP4 AAC audio gives a Matroska file. A video that already
+ * carries audio is returned untouched.
+ * @param {Array<ArrayBuffer | Uint8Array>} videoBuffers
+ * @param {Array<ArrayBuffer | Uint8Array>} audioBuffers
+ * @returns {{ outputParts: Array<ArrayBuffer | Uint8Array>, outputExtension: string, mimeType: string } | null}
+ */
+function tryAssembleProgressiveWebmParts(videoBuffers, audioBuffers) {
+  if (countTracksInWebmInit(videoBuffers) >= PROGRESSIVE_MUXED_MIN_TRACKS) {
+    return { outputParts: videoBuffers, outputExtension: DEFAULT_FILENAMES.WEBM_EXT, mimeType: WEBM_VIDEO_MIME };
+  }
+  try {
+    if (looksLikeWebmBuffer(audioBuffers[0])) {
+      return {
+        outputParts: mergeWebmVideoAndAudioParts(videoBuffers, audioBuffers),
+        outputExtension: DEFAULT_FILENAMES.WEBM_EXT,
+        mimeType: WEBM_VIDEO_MIME
+      };
+    }
+    return {
+      outputParts: mergeWebmVideoAndFmp4AacParts(videoBuffers, audioBuffers),
+      outputExtension: MATROSKA_EXT,
+      mimeType: MATROSKA_MIME
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reports whether a progressive video file already carries an audio track.
+ * @param {ArrayBuffer | Uint8Array} videoBuffer
+ * @returns {boolean}
+ */
+function progressiveVideoHasAudio(videoBuffer) {
+  try {
+    return looksLikeWebmBuffer(videoBuffer)
+      ? countTracksInWebmInit(videoBuffer) >= PROGRESSIVE_MUXED_MIN_TRACKS
+      : hasAudioTrackInInit(videoBuffer);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Collects zero-based segment indices marked with HLS discontinuity tags.
  * @param {object} playlist
  * @returns {Array<number>}
@@ -690,9 +739,15 @@ function assembleOutputParts(mediaPlaylist, audioPlaylist, videoBuffers, audioBu
     hasAudioBuffers &&
     videoBuffers.length === 1
   ) {
-    const progressiveResult = tryAssembleProgressiveParts(videoBuffers, audioBuffers);
+    const progressiveResult = looksLikeWebmBuffer(videoBuffers[0])
+      ? tryAssembleProgressiveWebmParts(videoBuffers, audioBuffers)
+      : tryAssembleProgressiveParts(videoBuffers, audioBuffers);
     if (progressiveResult) {
       return progressiveResult;
+    }
+    if (!progressiveVideoHasAudio(videoBuffers[0])) {
+      // A separate audio track was requested but cannot be merged: fail instead of dropping it silently
+      throw new Error('MISSING_AUDIO_TRACK');
     }
   }
 

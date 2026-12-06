@@ -1651,6 +1651,66 @@ test('offscreen muxes dual-track WebM MSE streams, DASH WebM audio, HLS fMP4+ADT
   assert.equal(countTracksInWebmInit(await createdBlobs.get(mixedMkvResp.blobUrl).arrayBuffer()), 2);
 });
 
+/**
+ * Serves fixed progressive video and audio bodies and runs a progressiveMux build.
+ * @param {string} requestId
+ * @param {Uint8Array} videoBytes
+ * @param {Uint8Array} audioBytes
+ * @returns {Promise<object>}
+ */
+async function runProgressiveMuxBuild(requestId, videoBytes, audioBytes) {
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    const body = target.endsWith('video.bin') ? videoBytes : audioBytes;
+    return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => toExactArrayBuffer(body) };
+  };
+  return dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId,
+    originalUrl: 'https://cdn.example.com/clip/video.bin',
+    playlistUrl: 'https://cdn.example.com/clip/video.bin',
+    audioUrl: 'https://cdn.example.com/clip/audio.bin',
+    progressiveMux: true
+  });
+}
+
+test('progressiveMux merges a WebM video with a WebM audio file into a two-track .webm', async () => {
+  const resp = await runProgressiveMuxBuild('prog-webm-webm', buildTestWebm(1, 0, 0xaa), buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(countTracksInWebmInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
+test('progressiveMux merges a WebM video with an fMP4 AAC audio file into a two-track .mkv', async () => {
+  const audio = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x44)]));
+  const resp = await runProgressiveMuxBuild('prog-webm-aac', buildTestWebm(1, 0, 0xaa), audio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(countTracksInWebmInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
+test('progressiveMux reports MISSING_AUDIO_TRACK instead of saving a silent video when audio cannot be merged', async () => {
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const webmResp = await runProgressiveMuxBuild('prog-webm-bad-audio', buildTestWebm(1, 0, 0xaa), garbageAudio);
+  assert.equal(webmResp.ok, false);
+  assert.match(String(webmResp.error), /MISSING_AUDIO_TRACK/);
+
+  const mp4Video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const mp4Resp = await runProgressiveMuxBuild('prog-mp4-bad-audio', mp4Video, garbageAudio);
+  assert.equal(mp4Resp.ok, false);
+  assert.match(String(mp4Resp.error), /MISSING_AUDIO_TRACK/);
+});
+
+test('progressiveMux fMP4 video and audio files still merge into a two-track .mp4', async () => {
+  const video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const audio = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x44)]));
+  const resp = await runProgressiveMuxBuild('prog-mp4-mp4', video, audio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+  assert.equal(countTracksInInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
 test('live DASH refresh falls back to pickStreamVariant when the representation id changes between polls', async () => {
   const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]);
   const moov = buildIsoBox('moov', [new Uint8Array(12)]);
