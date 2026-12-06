@@ -243,6 +243,8 @@ export const LIMITS = Object.freeze({
   DNR_RULE_BASE_ID: 9000,
   DNR_MAX_RULE_OFFSET: 4000,
   OFFSCREEN_QUERY_TIMEOUT_MS: 1500,
+  /** Event page keep-alive ping period; Firefox idles an event page after 30 s without extension API activity. */
+  EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
   MAX_DOWNLOAD_HISTORY: 15,
   MAX_STICKER_PACK_ITEMS: 200,
@@ -306,6 +308,21 @@ export const STORAGE_KEYS = Object.freeze({
 
 export const DOM_SCANNER_SCRIPT_PATH = 'src/content/dom_scanner.js';
 export const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen/offscreen.html';
+export const OFFSCREEN_DOCUMENT_REASONS = Object.freeze(['BLOBS']);
+export const OFFSCREEN_DOCUMENT_JUSTIFICATION = 'Assemble non-DRM HLS segments into a downloadable Blob URL.';
+/** Context type reported by runtime.getContexts for a Chrome offscreen document. */
+export const OFFSCREEN_CONTEXT_TYPE = 'OFFSCREEN_DOCUMENT';
+/** Value of the `target` field that routes a runtime message to the offscreen handlers. */
+export const OFFSCREEN_MESSAGE_TARGET = 'offscreen';
+/** Error code used when the offscreen runtime cannot be reached or loaded. */
+export const OFFSCREEN_UNAVAILABLE_ERROR = 'OFFSCREEN_UNAVAILABLE';
+/** Firefox background page (MV3 event page hosting the service worker module and the offscreen handlers). */
+export const FIREFOX_BACKGROUND_PAGE_PATH = 'src/background/background.html';
+/** DOCUMENT: Chrome offscreen document. IN_PROCESS: handlers run inside the background page (Firefox). */
+export const OFFSCREEN_TRANSPORT_MODES = Object.freeze({
+  DOCUMENT: 'document',
+  IN_PROCESS: 'in-process'
+});
 export const STREAM_SAVER_PATH = 'src/saver/stream_saver.html';
 
 export const MESSAGE_TYPES = Object.freeze({
@@ -572,6 +589,7 @@ export const DEFAULT_FILENAMES = Object.freeze({
   SVG_EXT: 'svg',
   ZIP_EXT: 'zip',
   WEBM_EXT: 'webm',
+  MKV_EXT: 'mkv',
   GIF_EXT: 'gif',
   WEBP_EXT: 'webp',
   PNG_EXT: 'png',

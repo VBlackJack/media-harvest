@@ -239,6 +239,19 @@ export function renderBadges(badgesEl, item, entry = null, context = {}) {
 }
 
 /**
+ * Tells whether the direct-to-disk saver may be offered. An absent flag keeps the default (allowed).
+ * @param {object} context
+ * @returns {boolean}
+ */
+function isStreamToDiskAllowed(context) {
+  const flag = context ? context.canStreamToDisk : undefined;
+  if (flag === undefined || flag === null) {
+    return true;
+  }
+  return Boolean(typeof flag === 'function' ? flag() : flag);
+}
+
+/**
  * Updates inline cap-exceeded warning banner on a stream card without clobbering active errors.
  * @param {object} entry
  * @param {object} context
@@ -258,7 +271,7 @@ export function updateStreamLimitWarning(entry, context = {}) {
   const estBytes = getEstimatedStreamBytes(entry, context.hlsMetaByUrl);
   const exceedsCap = estBytes > LIMITS.MAX_HLS_BUFFER_BYTES;
   if (entry.saveLargeBtn) {
-    entry.saveLargeBtn.classList.toggle('hidden', !exceedsCap || Boolean(entry.item.isMse));
+    entry.saveLargeBtn.classList.toggle('hidden', !exceedsCap || Boolean(entry.item.isMse) || !isStreamToDiskAllowed(context));
   }
   if (exceedsCap) {
     const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));

@@ -55,7 +55,8 @@ URL.revokeObjectURL = (url) => {
   revokedUrls.push(url);
 };
 
-await import('../src/offscreen/offscreen.js');
+await import('../src/offscreen/offscreen_entry.js');
+const offscreenModule = await import('../src/offscreen/offscreen.js');
 
 function dispatchOffscreenMessage(msg) {
   return new Promise((resolve) => {
@@ -1650,6 +1651,178 @@ test('offscreen muxes dual-track WebM MSE streams, DASH WebM audio, HLS fMP4+ADT
   assert.equal(countTracksInWebmInit(await createdBlobs.get(mixedMkvResp.blobUrl).arrayBuffer()), 2);
 });
 
+/**
+ * Serves fixed progressive video and audio bodies and runs a progressiveMux build.
+ * @param {string} requestId
+ * @param {Uint8Array} videoBytes
+ * @param {Uint8Array} audioBytes
+ * @returns {Promise<object>}
+ */
+async function runProgressiveMuxBuild(requestId, videoBytes, audioBytes) {
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    const body = target.endsWith('video.bin') ? videoBytes : audioBytes;
+    return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => toExactArrayBuffer(body) };
+  };
+  return dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId,
+    originalUrl: 'https://cdn.example.com/clip/video.bin',
+    playlistUrl: 'https://cdn.example.com/clip/video.bin',
+    audioUrl: 'https://cdn.example.com/clip/audio.bin',
+    progressiveMux: true
+  });
+}
+
+test('progressiveMux merges a WebM video with a WebM audio file into a two-track .webm', async () => {
+  const resp = await runProgressiveMuxBuild('prog-webm-webm', buildTestWebm(1, 0, 0xaa), buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(countTracksInWebmInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
+test('progressiveMux merges a WebM video with an fMP4 AAC audio file into a two-track .mkv', async () => {
+  const audio = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x44)]));
+  const resp = await runProgressiveMuxBuild('prog-webm-aac', buildTestWebm(1, 0, 0xaa), audio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(countTracksInWebmInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
+test('progressiveMux reports MISSING_AUDIO_TRACK instead of saving a silent video when audio cannot be merged', async () => {
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const webmResp = await runProgressiveMuxBuild('prog-webm-bad-audio', buildTestWebm(1, 0, 0xaa), garbageAudio);
+  assert.equal(webmResp.ok, false);
+  assert.match(String(webmResp.error), /MISSING_AUDIO_TRACK/);
+
+  const mp4Video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const mp4Resp = await runProgressiveMuxBuild('prog-mp4-bad-audio', mp4Video, garbageAudio);
+  assert.equal(mp4Resp.ok, false);
+  assert.match(String(mp4Resp.error), /MISSING_AUDIO_TRACK/);
+});
+
+test('progressiveMux fMP4 video and audio files still merge into a two-track .mp4', async () => {
+  const video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const audio = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x44)]));
+  const resp = await runProgressiveMuxBuild('prog-mp4-mp4', video, audio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+  assert.equal(countTracksInInit(await createdBlobs.get(resp.blobUrl).arrayBuffer()), 2);
+});
+
+/**
+ * Builds a minimal EBML file declaring the given track types and DocType.
+ * @param {Array<number>} trackTypes
+ * @param {string} docType
+ * @returns {Uint8Array}
+ */
+function buildTestEbmlWithTracks(trackTypes, docType) {
+  const ebml = buildEbmlElement(0x1a45dfa3, [
+    buildEbmlElement(0x4282, [new Uint8Array(Buffer.from(docType, 'ascii'))])
+  ]);
+  const info = buildEbmlElement(0x1549a966, [buildEbmlElement(0x2ad7b1, [new Uint8Array([0x0f, 0x42, 0x40])])]);
+  const tracks = buildEbmlElement(0x1654ae6b, trackTypes.map((trackType, index) => buildEbmlElement(0xae, [
+    buildEbmlElement(0xd7, [new Uint8Array([index + 1])]),
+    buildEbmlElement(0x83, [new Uint8Array([trackType])])
+  ])));
+  const cluster = buildEbmlElement(0x1f43b675, [
+    buildEbmlElement(0xe7, [new Uint8Array([0])]),
+    buildEbmlElement(0xa3, [new Uint8Array([0x81, 0x00, 0x00, 0x80, 0xaa])])
+  ]);
+  return new Uint8Array(Buffer.concat([ebml, buildEbmlElement(0x18538067, [info, tracks, cluster])]));
+}
+
+test('progressiveMux returns a WebM video that already has an audio track untouched as .webm', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'webm');
+  const resp = await runProgressiveMuxBuild('prog-webm-muxed', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/webm');
+  const saved = new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+  assert.deepEqual(Array.from(saved), Array.from(video));
+});
+
+test('progressiveMux names a Matroska DocType progressive video .mkv', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'matroska');
+  const resp = await runProgressiveMuxBuild('prog-mkv-muxed', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/x-matroska');
+});
+
+test('progressiveMux maps a NUL-padded Matroska DocType to .mkv', async () => {
+  const video = buildTestEbmlWithTracks([1, 2], 'matroska\0');
+  const resp = await runProgressiveMuxBuild('prog-mkv-nul-doctype', video, buildTestWebm(2, 10, 0xbb));
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mkv');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/x-matroska');
+});
+
+test('progressiveMux saves a WebM video without a track list as-is when the audio cannot be merged', async () => {
+  const ebmlOnly = buildEbmlElement(0x1a45dfa3, [
+    buildEbmlElement(0x4282, [new Uint8Array(Buffer.from('webm', 'ascii'))])
+  ]);
+  const video = new Uint8Array(ebmlOnly);
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const resp = await runProgressiveMuxBuild('prog-webm-no-tracks', video, garbageAudio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'webm');
+  assert.equal(createdBlobs.get(resp.blobUrl).type, 'video/webm');
+  const saved = new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+  assert.deepEqual(Array.from(saved), Array.from(video));
+});
+
+test('progressiveMux saves an MP4 video whose audio cannot be detected because parsing fails', async () => {
+  const unparsableVideo = new Uint8Array(32);
+  unparsableVideo.set([0x66, 0x74, 0x79, 0x70], 4);
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  const resp = await runProgressiveMuxBuild('prog-mp4-unparsable', unparsableVideo, garbageAudio);
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+});
+
+test('DASH BaseURL-only MP4 video with unmergeable audio still saves the video', async () => {
+  const mpdXml = `
+    <MPD type="static" mediaPresentationDuration="PT4S">
+      <Period>
+        <AdaptationSet mimeType="video/mp4">
+          <Representation id="v720" bandwidth="1500000" width="1280" height="720">
+            <BaseURL>video.bin</BaseURL>
+            <SegmentBase indexRange="0-1"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet mimeType="audio/mp4" lang="en">
+          <Representation id="a128" bandwidth="128000">
+            <BaseURL>audio.bin</BaseURL>
+            <SegmentBase indexRange="0-1"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+  const video = new Uint8Array(Buffer.concat([makeFmp4Init(1), makeMediaChunk(1, 0x33)]));
+  const garbageAudio = new Uint8Array(32).fill(0x7f);
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith('.mpd')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpdXml };
+    }
+    const body = target.endsWith('video.bin') ? video : garbageAudio;
+    return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => toExactArrayBuffer(body) };
+  };
+  const resp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId: 'dash-segmentbase-bad-audio',
+    playlistUrl: 'https://cdn.example.com/dash/vod.mpd#dash-video-v720',
+    originalUrl: 'https://cdn.example.com/dash/vod.mpd',
+    audioUrl: 'https://cdn.example.com/dash/vod.mpd#dash-audio-a128',
+    concurrency: 1
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.outputExtension, 'mp4');
+});
+
 test('live DASH refresh falls back to pickStreamVariant when the representation id changes between polls', async () => {
   const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]);
   const moov = buildIsoBox('moov', [new Uint8Array(12)]);
@@ -2975,5 +3148,143 @@ test('without OPFS a failed dual TS attempt surfaces its own error, not the cons
     }
     globalThis.muxjs = prevMux;
     globalThis.fetch = prevFetch;
+  }
+});
+
+function installSimpleHlsFetch() {
+  const fullData = new Uint8Array(40);
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-MAP:URI="combined.mp4",BYTERANGE="20@0"',
+          '#EXTINF:2.0,',
+          '#EXT-X-BYTERANGE:20@20',
+          'combined.mp4',
+          '#EXT-X-ENDLIST'
+        ].join('\n')
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => String(fullData.byteLength) },
+      arrayBuffer: async () => fullData.slice().buffer
+    };
+  };
+}
+
+function buildSimpleHlsViaModule(requestId) {
+  return new Promise((resolve) => {
+    offscreenModule.dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId,
+      playlistUrl: 'https://cdn.example.com/hls/sink.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/sink.m3u8',
+      concurrency: 1
+    }, {}, resolve);
+  });
+}
+
+test('initOffscreenRuntime returns the same cached promise', async () => {
+  const first = offscreenModule.initOffscreenRuntime();
+  const second = offscreenModule.initOffscreenRuntime();
+  assert.equal(first, second);
+  await first;
+});
+
+test('dispatchOffscreenMessage answers GET_ACTIVE_BUILDS synchronously', () => {
+  let response = null;
+  const handled = offscreenModule.dispatchOffscreenMessage(
+    { target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS },
+    {},
+    (resp) => { response = resp; }
+  );
+  assert.equal(handled, false);
+  assert.equal(response.ok, true);
+  assert.equal(response.activeCount, 0);
+});
+
+test('dispatchOffscreenMessage ignores messages not targeted at offscreen', () => {
+  let called = false;
+  const handled = offscreenModule.dispatchOffscreenMessage(
+    { type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS },
+    {},
+    () => { called = true; }
+  );
+  assert.equal(handled, false);
+  assert.equal(called, false);
+});
+
+test('dispatchOffscreenMessage handles async message types by returning true', async () => {
+  globalThis.fetch = async () => {
+    throw new Error('network down');
+  };
+  const result = await new Promise((resolve) => {
+    const handled = offscreenModule.dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
+      requestId: 'sub-async-test',
+      subtitleUrl: 'https://cdn.example.com/sub.vtt',
+      subtitleFormat: 'vtt'
+    }, {}, (resp) => resolve({ handled, resp }));
+  });
+  assert.equal(result.handled, true);
+  assert.equal(result.resp.ok, false);
+});
+
+test('local message sink receives progress while runtime.sendMessage still does', async () => {
+  installSimpleHlsFetch();
+  const runtimeMessages = [];
+  const sinkMessages = [];
+  const prevSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    runtimeMessages.push(msg);
+    return { ok: true };
+  };
+  offscreenModule.setLocalMessageSink((msg) => sinkMessages.push(msg));
+  try {
+    const resp = await buildSimpleHlsViaModule('sink-test');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resp.ok, true);
+    const progressRuntime = runtimeMessages.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS);
+    assert.ok(progressRuntime.length > 0);
+    assert.deepEqual(sinkMessages, progressRuntime);
+  } finally {
+    offscreenModule.setLocalMessageSink(null);
+    globalThis.chrome.runtime.sendMessage = prevSend;
+  }
+});
+
+test('clearing the local message sink stops delivery', async () => {
+  installSimpleHlsFetch();
+  const sinkMessages = [];
+  offscreenModule.setLocalMessageSink((msg) => sinkMessages.push(msg));
+  offscreenModule.setLocalMessageSink(null);
+  const resp = await buildSimpleHlsViaModule('sink-cleared-test');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(resp.ok, true);
+  assert.equal(sinkMessages.length, 0);
+});
+
+test('a throwing local message sink does not break the build', async () => {
+  installSimpleHlsFetch();
+  let calls = 0;
+  offscreenModule.setLocalMessageSink(() => {
+    calls += 1;
+    throw new Error('sink failure');
+  });
+  try {
+    const resp = await buildSimpleHlsViaModule('sink-throws-test');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resp.ok, true);
+    assert.ok(calls > 0);
+  } finally {
+    offscreenModule.setLocalMessageSink(null);
   }
 });

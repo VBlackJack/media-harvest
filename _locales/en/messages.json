@@ -531,6 +531,16 @@
     "message": "Browser refused or interrupted the download.",
     "description": "Error when chrome.downloads fails."
   },
+  "popup_error_stream_saver_unsupported": {
+    "message": "Saving straight to disk is not available in this browser. Use a regular download (up to $LIMIT_MB$ MB) or the companion.",
+    "description": "Error shown when the direct-to-disk saver is requested in a browser without the save file picker (Firefox, Brave).",
+    "placeholders": {
+      "limit_mb": {
+        "content": "$1",
+        "example": "512"
+      }
+    }
+  },
   "popup_error_inspect_failed": {
     "message": "Could not load stream qualities ($REASON$).",
     "description": "Error shown beside Retry info when manifest inspection fails.",

@@ -57,6 +57,7 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   COMPANION_FAILED: 'popup_error_companion_failed',
   COMPANION_OUTDATED: 'popup_error_companion_outdated',
   DOWNLOAD_FAILED: 'popup_error_generic_download',
+  OFFSCREEN_UNAVAILABLE: 'popup_error_generic_download',
   DRM_PROTECTED: 'popup_error_encrypted_stream',
   HLS_EMPTY: 'popup_error_empty_playlist',
   STREAM_ERROR: 'popup_error_stream_failed',

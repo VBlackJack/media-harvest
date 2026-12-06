@@ -29,6 +29,8 @@ const downloadChangedHandlers = [];
 const downloads = [];
 const cancelledDownloads = [];
 const offscreenMessages = [];
+const offscreenCallLog = [];
+const createDocumentArgs = [];
 let downloadSearchState = 'complete';
 let badgeText = '';
 let badgeColor = '';
@@ -158,10 +160,11 @@ globalThis.chrome = {
   runtime: {
     id: 'test-ext-id',
     getURL: (rel) => `chrome-extension://test-id/${rel}`,
-    getContexts: async () => (offscreenExists ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
+    getContexts: async () => (offscreenCallLog.push('getContexts'), offscreenExists ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
     sendMessage: async (msg) => {
       if (msg && msg.target === 'offscreen') {
         offscreenMessages.push(msg);
+        offscreenCallLog.push(`sendMessage:${msg.type}`);
         return offscreenResponder(msg);
       }
       runtimeBroadcasts.push(msg);
@@ -177,7 +180,9 @@ globalThis.chrome = {
   },
   offscreen: {
     Reason: { BLOBS: 'BLOBS' },
-    createDocument: async () => {
+    createDocument: async (args) => {
+      offscreenCallLog.push('createDocument');
+      createDocumentArgs.push(args);
       offscreenExists = true;
     },
     closeDocument: async () => {
@@ -213,6 +218,8 @@ beforeEach(() => {
   downloads.length = 0;
   cancelledDownloads.length = 0;
   offscreenMessages.length = 0;
+  offscreenCallLog.length = 0;
+  createDocumentArgs.length = 0;
   runtimeBroadcasts.length = 0;
   nativePorts.length = 0;
   delete globalThis.chrome.runtime.connectNative;
@@ -1760,6 +1767,47 @@ test('service_worker sends the detected cookie browser (edge, firefox, chrome) t
   }
 });
 
+test('service_worker offscreen transport stays in document mode and keeps the Chrome call order', async () => {
+  const realSetInterval = globalThis.setInterval;
+  let intervalStarts = 0;
+  globalThis.setInterval = (...args) => {
+    intervalStarts += 1;
+    return realSetInterval(...args);
+  };
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: {
+        url: 'https://cdn.example.com/hls/playlist.m3u8',
+        playlistUrl: 'https://cdn.example.com/hls/playlist.m3u8',
+        isStream: true,
+        filename: 'clip.ts',
+        requestId: 'req-doc-mode'
+      }
+    });
+    assert.equal(resp.ok, true);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
+
+  assert.equal(offscreenCallLog[0], 'getContexts');
+  assert.equal(offscreenCallLog[1], 'createDocument');
+  assert.equal(offscreenCallLog[2], `sendMessage:${MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB}`);
+  assert.equal(createDocumentArgs.length, 1);
+  assert.deepEqual(createDocumentArgs[0].reasons, ['BLOBS']);
+  assert.equal(
+    createDocumentArgs[0].justification,
+    'Assemble non-DRM HLS segments into a downloadable Blob URL.'
+  );
+  assert.equal(intervalStarts, 0);
+});
+
+test('service_worker GET_ACTIVE_BUILDS queries getContexts in document mode', async () => {
+  const resp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_ACTIVE_BUILDS });
+  assert.deepEqual(resp, { ok: true, builds: [] });
+  assert.deepEqual(offscreenCallLog, ['getContexts']);
+});
+
 const companionDownloadMessage = () => ({
   type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
   payload: { url: 'https://vimeo.com/123456', referer: 'https://vimeo.com/' }
@@ -1904,6 +1952,8 @@ test('service_worker auto-routed animated exports skip an outdated companion and
   assert.equal(outdated.ok, true);
   assert.deepEqual(nativeActions(), ['ping']);
   assert.ok(offscreenMessages.length > 0);
+  // Let the first export's fire-and-forget offscreen lifecycle check finish before resetting the log.
+  await new Promise((resolve) => setImmediate(resolve));
 
   resetCompanionStatusCache();
   nativeResponder = defaultNativeResponder;

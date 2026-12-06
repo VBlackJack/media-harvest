@@ -21,6 +21,7 @@
     DEFAULT_BUFFER_CAP_BYTES: 150 * 1024 * 1024,
     DEFAULT_SLICE_BYTES: 2 * 1024 * 1024,
     BASE64_SLICE_BYTES: 0x8000,
+    ARRAY_BUFFER_TAG: '[object ArrayBuffer]',
     MAX_KNOWN_STREAMS: 32,
     MAX_MSE_ID_LENGTH: 128,
     EXPORT_TIMEOUT_MS: 30000,
@@ -40,6 +41,13 @@
       OFFSCREEN_BUILD_MSE_BLOB: 'OFFSCREEN_BUILD_MSE_BLOB'
     })
   });
+
+  // Stream summary fields the background reads (recordMseMedia), grouped by expected type.
+  const STREAM_STRING_FIELDS = Object.freeze([
+    'mseId', 'url', 'mimeType', 'videoMime', 'audioMime', 'blobUrl', 'title', 'pageUrl'
+  ]);
+  const STREAM_NUMBER_FIELDS = Object.freeze(['totalBytes', 'duration']);
+  const STREAM_BOOLEAN_FIELDS = Object.freeze(['capped']);
 
   if (typeof window === 'undefined' || window.__mediaHarvestMseBridgeInstalled) {
     return;
@@ -121,8 +129,61 @@
     }
   }
 
-  function arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
+  /**
+   * Realm-safe ArrayBuffer check. A buffer transferred from the MAIN world belongs to another
+   * compartment in Firefox content scripts, where `instanceof ArrayBuffer` is false.
+   * @param {unknown} value
+   * @returns {boolean}
+   */
+  function isArrayBufferLike(value) {
+    return Object.prototype.toString.call(value) === BRIDGE_CONFIG.ARRAY_BUFFER_TAG;
+  }
+
+  /**
+   * Copies page-provided bytes into a freshly allocated content-script Uint8Array. Firefox wraps
+   * page-compartment objects in Xray wrappers that deny reads such as `constructor` (used by
+   * subarray species lookup), so only local values may be processed further.
+   * @param {ArrayBuffer} source
+   * @returns {Uint8Array}
+   */
+  function copyBytesToLocal(source) {
+    const length = source.byteLength;
+    const local = new Uint8Array(length);
+    local.set(new Uint8Array(source, 0, length));
+    return local;
+  }
+
+  /**
+   * Builds a content-script-owned stream summary from a page-provided payload. Only the known
+   * fields are read, each one type-checked; invalid values are dropped and unknown fields
+   * (including BigInt or cyclic values that a JSON round trip would choke on) are never touched.
+   * @param {object} payload
+   * @returns {object}
+   */
+  function pickStreamFields(payload) {
+    const local = {};
+    for (const field of STREAM_STRING_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'string') {
+        local[field] = value;
+      }
+    }
+    for (const field of STREAM_NUMBER_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        local[field] = value;
+      }
+    }
+    for (const field of STREAM_BOOLEAN_FIELDS) {
+      const value = payload[field];
+      if (typeof value === 'boolean') {
+        local[field] = value;
+      }
+    }
+    return local;
+  }
+
+  function bytesToBase64(bytes) {
     const chunkSize = BRIDGE_CONFIG.BASE64_SLICE_BYTES;
     const parts = [];
     for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -203,28 +264,52 @@
       if (!captureEnabled || !isValidStreamUpdatePayload(payload)) {
         return;
       }
-      rememberStreamLru(payload.mseId, payload);
+      const localStream = pickStreamFields(payload);
+      if (!isValidStreamUpdatePayload(localStream)) {
+        return;
+      }
+      rememberStreamLru(localStream.mseId, localStream);
       sendRuntimeMessageSafe({
         type: BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_STREAM_UPDATED,
-        stream: payload
+        stream: localStream
       });
       return;
     }
 
     if (kind === BRIDGE_CONFIG.EVENTS.EXPORT_CHUNK) {
-      const pending = pendingExports.get(payload.requestId);
-      if (!pending || pending.settled || pending.queueError || !(payload.buffer instanceof ArrayBuffer)) {
+      const chunkRequestId = String(payload.requestId);
+      const chunkTrack = String(payload.track);
+      const pending = pendingExports.get(chunkRequestId);
+      if (!pending || pending.settled || pending.queueError || !isArrayBufferLike(payload.buffer)) {
         return;
       }
-      if (payload.track !== 'video' && payload.track !== 'audio') {
+      if (chunkTrack !== 'video' && chunkTrack !== 'audio') {
         pending.queueError = new Error('MSE_INVALID_TRACK');
         return;
       }
-      if (pending.receivedBytes + payload.buffer.byteLength > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
+      // byteLength is readable through Xray wrappers: reject before allocating a local copy.
+      const declaredBytes = payload.buffer.byteLength;
+      if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
+        pending.queueError = new Error('MSE_EXPORT_FAILED');
+        return;
+      }
+      if (pending.receivedBytes + declaredBytes > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
         pending.queueError = new Error('MSE_BUFFER_LIMIT');
         return;
       }
-      pending.receivedBytes += payload.buffer.byteLength;
+      let chunkBytes;
+      try {
+        chunkBytes = copyBytesToLocal(payload.buffer);
+      } catch {
+        // A page object faking the ArrayBuffer tag makes the typed-array copy throw
+        pending.queueError = new Error('MSE_EXPORT_FAILED');
+        return;
+      }
+      if (pending.receivedBytes + chunkBytes.length > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
+        pending.queueError = new Error('MSE_BUFFER_LIMIT');
+        return;
+      }
+      pending.receivedBytes += chunkBytes.length;
       pending.queue = pending.queue
         .then(() => {
           if (pending.settled || pending.queueError) {
@@ -234,9 +319,9 @@
             target: 'offscreen',
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
             action: 'append',
-            requestId: payload.requestId,
-            track: payload.track,
-            chunkBase64: arrayBufferToBase64(payload.buffer)
+            requestId: chunkRequestId,
+            track: chunkTrack,
+            chunkBase64: bytesToBase64(chunkBytes)
           }, { propagateError: true });
         })
         .catch((err) => {
@@ -246,7 +331,12 @@
     }
 
     if (kind === BRIDGE_CONFIG.EVENTS.EXPORT_DONE) {
-      const pending = pendingExports.get(payload.requestId);
+      const doneRequestId = String(payload.requestId);
+      const doneOk = Boolean(payload.ok);
+      const doneError = typeof payload.error === 'string' ? payload.error : '';
+      const doneVideoMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
+      const doneAudioMime = typeof payload.audioMime === 'string' ? payload.audioMime : '';
+      const pending = pendingExports.get(doneRequestId);
       if (!pending || pending.settled) {
         return;
       }
@@ -255,16 +345,16 @@
           if (pending.settled) {
             return;
           }
-          if (!payload.ok || pending.queueError) {
+          if (!doneOk || pending.queueError) {
             await sendRuntimeMessageSafe({
               target: 'offscreen',
               type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
               action: 'abort',
-              requestId: payload.requestId
+              requestId: doneRequestId
             });
             const errMsg = pending.queueError
               ? (pending.queueError.message || 'MSE_EXPORT_FAILED')
-              : (payload.error || 'MSE_NOT_FOUND');
+              : (doneError || 'MSE_NOT_FOUND');
             pending.resolve({ ok: false, error: errMsg });
             return;
           }
@@ -272,11 +362,11 @@
             target: 'offscreen',
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
             action: 'finalize',
-            requestId: payload.requestId,
+            requestId: doneRequestId,
             audioOnly: Boolean(pending.audioOnly),
             audioFormat: pending.audioFormat || 'm4a',
-            videoMime: typeof payload.videoMime === 'string' ? payload.videoMime : '',
-            audioMime: typeof payload.audioMime === 'string' ? payload.audioMime : ''
+            videoMime: doneVideoMime,
+            audioMime: doneAudioMime
           }, { propagateError: true });
           pending.resolve(result || { ok: false, error: 'MSE_EXPORT_FAILED' });
         })
@@ -284,7 +374,7 @@
           pending.resolve({ ok: false, error: (err && err.message) || 'MSE_EXPORT_FAILED' });
         })
         .finally(() => {
-          cleanupPendingExport(payload.requestId);
+          cleanupPendingExport(doneRequestId);
         });
     }
   }

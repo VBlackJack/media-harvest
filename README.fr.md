@@ -109,20 +109,23 @@ Nécessite Chrome `116` ou plus récent.
 
 ## Version Firefox (expérimentale)
 
-L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus récent) est publiée avec chaque version mais reste **expérimentale** : Firefox ne fournit ni les API `offscreen`, `tabCapture` et `sidePanel`, ni le sélecteur d'enregistrement File System Access, et le test de bout en bout de la CI ne tourne que sous Chromium.
+L'archive Firefox (`media-harvest-v<version>-firefox.zip`, Firefox `128` ou plus récent) est publiée avec chaque version. Firefox ne fournit pas l'API `offscreen` : la version Firefox exécute donc le travail que Chrome confie à son document hors écran (assemblage des flux, enregistrement en direct, export MSE, conversions, export audio, exports animés, packs et ZIP) dans sa page d'arrière-plan (`src/background/background.html`), qui dispose d'un DOM. Elle reste **expérimentale** : l'archive n'est pas signée par Mozilla et la CI n'exécute le test de bout en bout que sous Chromium (`npm run test:e2e:firefox` lance en local le test de bout en bout Firefox sans interface, voir [Tests sous Firefox](docs/fr/FIREFOX_TESTING.md)).
 
-- **Indisponible dans le navigateur sous Firefox :** téléchargement des flux HLS/DASH et enregistrement en direct, captures MSE (MediaSource), vidéos à piste audio séparée, écriture directe sur disque (`>512` Mo), pistes de sous-titres HLS (VTT/SRT), conversion et redimensionnement d'images (PNG/JPG, symboles SVG), export audio (WAV et autres formats), exports GIF/WebP/APNG et stickers, exports Pack Stickers & GIF et ZIP par lot, **Capturer onglet** et panneau latéral. Le compagnon local optionnel prend toujours en charge les flux, l'audio MP3 et les exports GIF/stickers unitaires (hors packs) via `yt-dlp` et `ffmpeg`.
-- **Censé fonctionner :** détection et aperçu des médias, téléchargement direct des fichiers d'origine (y compris les fichiers de sous-titres autonomes), historique, réglages et compagnon local optionnel.
+- **Fonctionne dans le navigateur sous Firefox :** détection et aperçu des médias, téléchargements directs, téléchargement des flux HLS/DASH et enregistrement en direct, captures MSE (MediaSource), vidéos à piste audio séparée, pistes de sous-titres HLS (VTT/SRT), conversion et redimensionnement d'images (PNG/JPG, symboles SVG), export audio (`.m4a`, `.wav`, et `.opus` là où WebCodecs `AudioEncoder` existe, `.wav` sinon), exports GIF/WebP/APNG et stickers, exports Pack Stickers & GIF et ZIP par lot, historique, réglages et compagnon local optionnel.
+- **Indisponible sous Firefox (pas d'API dans le navigateur) :** **Capturer onglet** (pas de `tabCapture` : la fenêtre affiche un message traduit "capture d'onglet indisponible"), le panneau latéral (bouton masqué) et l'écriture directe sur disque (`>512` Mo, pas de `showSaveFilePicker` : le bouton est masqué, les téléchargements classiques gardent le plafond de `512` Mo et le compagnon prend toujours en charge les flux plus lourds).
+- **Durée de vie de l'arrière-plan :** Firefox décharge une page d'arrière-plan inactive au bout d'environ `30` s. Pendant une construction, et jusqu'à la fin de son téléchargement, l'extension appelle toutes les `20` s une API d'extension peu coûteuse pour que Firefox garde la page chargée (chaque appel remet à zéro le délai d'inactivité depuis Firefox `121`).
 - **Installation (temporaire) :** ouvrir `about:debugging#/runtime/this-firefox`, cliquer sur **Charger un module complémentaire temporaire...** et sélectionner l'archive Firefox. L'archive n'est pas signée par Mozilla : le module est retiré au redémarrage de Firefox.
+- **Accès aux sites :** un module temporaire ne reçoit aucune permission d'hôte (mesuré sous Firefox `147`), et l'utilisateur peut les retirer plus tard ; une installation signée les affiche dans la demande d'installation depuis Firefox `127`. Sans elles, les scripts de contenu (boutons intégrés, capture MSE) ne s'exécutent pas et les téléchargements de médias d'une autre origine échouent : ouvrir `about:addons`, sélectionner Media Harvest, **Permissions**, et autoriser l'accès à tous les sites.
 
 ## Tests, intégration continue et distribution
 
-Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe des fichiers commités (`HEAD`, Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`395` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) :
+Aucune dépendance npm externe n'est nécessaire : la vérification syntaxique, l'empaquetage déterministe des fichiers commités (`HEAD`, Chromium et Firefox MV3) et la suite de tests reposent uniquement sur `node --check`, `node:test` et `node:assert/strict` (`464` tests dans `tests/`, exécutés en CI sous Node 22 via `.github/workflows/ci.yml` avec publication automatique sur tag via `.github/workflows/release.yml`), ainsi qu'un test E2E MV3 sous Chromium/Edge headless (`npm run test:e2e`) et un test de fumée Firefox sans interface (`npm run test:e2e:firefox`) :
 
 ```powershell
 npm run check
 npm test
 npm run test:e2e
+npm run test:e2e:firefox
 npm run test:coverage
 npm run package
 npm run package:firefox

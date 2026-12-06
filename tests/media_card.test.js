@@ -980,3 +980,43 @@ test('updateCardEntry keeps an SVG recolor in sync with the refreshed item and t
   assert.ok(thumbImg);
   assert.equal(thumbImg.src, entry.recoloredSvgUrl);
 });
+
+test('save-large button honors the canStreamToDisk context flag (boolean, function, absent)', () => {
+  const hugeMeta = {
+    encrypted: false,
+    isDynamic: false,
+    variants: [{ url: 'https://cdn.example.com/4k/2160.m3u8', resolution: '3840x2160', bandwidth: 12000000, estimatedBytes: 800 * 1024 * 1024 }],
+    audioTracks: []
+  };
+  const buildHidden = (flagContext) => {
+    const doc = createFakeDoc();
+    const metaMap = new Map();
+    const context = {
+      documentRef: doc,
+      translateFn: (k) => k,
+      hlsMetaByUrl: metaMap,
+      getSettings: () => DEFAULT_SETTINGS,
+      ...flagContext
+    };
+    const card = createMediaCard(
+      {
+        url: 'https://cdn.example.com/4k/master.m3u8',
+        type: 'stream',
+        ext: 'm3u8',
+        isStream: true,
+        source: 'network',
+        suggestedFilename: 'movie_4k.mp4'
+      },
+      context
+    );
+    metaMap.set(card.item.url, hugeMeta);
+    applyStreamMetadata(card, hugeMeta, context);
+    return card.saveLargeBtn.classList.contains('hidden');
+  };
+
+  assert.equal(buildHidden({}), false);
+  assert.equal(buildHidden({ canStreamToDisk: true }), false);
+  assert.equal(buildHidden({ canStreamToDisk: () => true }), false);
+  assert.equal(buildHidden({ canStreamToDisk: false }), true);
+  assert.equal(buildHidden({ canStreamToDisk: () => false }), true);
+});
