@@ -299,9 +299,9 @@ test('sanitizeFilename neutralizes Windows reserved names, leading dots, tilde, 
   assert.equal(sanitizeFilename('..  . spaced', 'mp4'), 'spaced.mp4');
   assert.equal(sanitizeFilename('a~b', 'mp4'), 'a_b.mp4');
   // Zero-width joiner inside an emoji sequence must not reach Chrome as a raw format character
-  const zwjName = sanitizeFilename('clip \u{1F468}‍\u{1F469} end', 'mp4');
+  const zwjName = sanitizeFilename('clip \u{1F468}\u200D\u{1F469} end', 'mp4');
   assert.ok(!/\p{Cf}/u.test(zwjName), zwjName);
-  assert.ok(!zwjName.includes('‍'));
+  assert.ok(!zwjName.includes('\u200D'));
   assert.equal(sanitizeFilename('del\x7Fchar', 'mp4'), 'del_char.mp4');
   assert.equal(
     sanitizeFilename('CON/clip', 'mp4', { allowFolders: true }),

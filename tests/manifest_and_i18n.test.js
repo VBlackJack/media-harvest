@@ -16,6 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -104,60 +105,125 @@ test('en and fr locale files have matching valid Chrome i18n keys used by popup.
   assert.ok(jsKeysChecked.length > 15, 'Expected JS i18n key validation to scan t()/msg() calls');
 });
 
-test('no forbidden typographic characters exist in tracked text files (recursively)', () => {
-  const forbidden = /[\u2010\u2013\u2014\u2212\u2018\u2019\u201c\u201d\u00ab\u00bb\u2026\u00a0\u202f\u200b\ufeff\u0152\u0153\u00c6\u00e6]/;
-  const scannedFiles = [];
+// Allowlist: tab, LF, CR, printable ASCII, plus the French accented letters in use.
+// The ligatures (oe, ae) are deliberately absent: they are not AZERTY accents.
+const ALLOWED_NON_ASCII = new Set([...'àâäçéèêëîïôöùûüÿÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸ'].map((ch) => ch.codePointAt(0)));
+const ASCII_ONLY_PATTERNS = [/^docs\/release-notes\/[^/]+\.md$/, /^CHANGELOG\.md$/];
+const BINARY_SNIFF_BYTES = 8192;
+const GUARD_SKIP_DIRS = new Set(['.git', '.claude', 'dist', 'node_modules', 'coverage', 'local']);
 
+// Remedy table: only improves the failure message, never grants permission.
+const TYPOGRAPHY_REMEDIES = new Map([
+  [0x2010, '-'], [0x2011, '-'], [0x2012, '-'], [0x2013, '-'], [0x2014, '-'], [0x2212, '-'],
+  [0x2018, "'"], [0x2019, "'"], [0x201c, '"'], [0x201d, '"'],
+  [0x00ab, '"'], [0x00bb, '"'], [0x201e, '"'],
+  [0x2026, '...'],
+  [0x00a0, ' '], [0x202f, ' '], [0x2009, ' '], [0x200b, ''], [0xfeff, ''],
+  [0x0152, 'OE'], [0x0153, 'oe'], [0x00c6, 'AE'], [0x00e6, 'ae']
+]);
+
+function isAllowedCodePoint(cp) {
+  return cp === 0x09 || cp === 0x0a || cp === 0x0d || (cp >= 0x20 && cp <= 0x7e) || ALLOWED_NON_ASCII.has(cp);
+}
+
+function listGuardCandidates() {
+  try {
+    const out = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const files = out.split('\0').filter(Boolean).map((rel) => rel.replaceAll('\\', '/'));
+    if (files.length > 0) {
+      return files;
+    }
+  } catch {
+    // git unavailable: fall back to a filesystem walk below.
+  }
+  const found = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) {
+        if (!GUARD_SKIP_DIRS.has(entry.name)) {
           walk(path.join(dir, entry.name));
         }
-        continue;
-      }
-      if (/\.(js|mjs|json|html|css|md|yml|yaml|py|ps1|sh)$/i.test(entry.name)) {
-        const full = path.join(dir, entry.name);
-        const rel = path.relative(ROOT, full).replace(/\\/g, '/');
-        scannedFiles.push(rel);
-        const content = fs.readFileSync(full, 'utf8');
-        const match = content.match(forbidden);
-        assert.equal(
-          match,
-          null,
-          `Forbidden typography character U+${match ? match[0].codePointAt(0).toString(16).toUpperCase() : ''} found in ${rel}`
-        );
+      } else if (entry.isFile()) {
+        found.push(path.relative(ROOT, path.join(dir, entry.name)).replaceAll('\\', '/'));
       }
     }
   };
-
   walk(ROOT);
+  return found;
+}
+
+function isBinaryBuffer(buffer) {
+  return buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0);
+}
+
+function describeCodePoint(cp) {
+  const hex = `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+  const remedy = TYPOGRAPHY_REMEDIES.get(cp);
+  return remedy === undefined ? hex : `${hex} (suggest ASCII ${JSON.stringify(remedy)})`;
+}
+
+test('every scanned text file contains only ASCII plus French accented letters (recursively)', () => {
+  const scannedFiles = [];
+  const violations = [];
+
+  for (const rel of listGuardCandidates()) {
+    if (rel.split('/').some((segment) => GUARD_SKIP_DIRS.has(segment))) {
+      continue;
+    }
+    const full = path.join(ROOT, rel);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      continue;
+    }
+    const buffer = fs.readFileSync(full);
+    if (isBinaryBuffer(buffer)) {
+      continue;
+    }
+    scannedFiles.push(rel);
+    const asciiOnly = ASCII_ONLY_PATTERNS.some((pattern) => pattern.test(rel));
+    const lines = buffer.toString('utf8').split('\n');
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+      let col = 0;
+      for (const ch of lines[lineIdx]) {
+        col += 1;
+        const cp = ch.codePointAt(0);
+        const ok = asciiOnly ? (cp === 0x09 || cp === 0x0d || (cp >= 0x20 && cp <= 0x7e)) : isAllowedCodePoint(cp);
+        if (!ok) {
+          violations.push(`${rel}:${lineIdx + 1}:${col} ${describeCodePoint(cp)}${asciiOnly ? ' [ASCII-only file]' : ''}`);
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Forbidden characters found:\n${violations.join('\n')}`);
+
+  const mustScan = [
+    'src/shared/media_classifier.js',
+    '_locales/fr/messages.json',
+    'companion/media_harvest_host.py',
+    'companion/install_companion.ps1',
+    'companion/install_companion.sh',
+    'docs/fr/ARCHITECTURE.md',
+    'docs/release-notes/v1.3.1.md'
+  ];
+  for (const rel of mustScan) {
+    assert.ok(scannedFiles.includes(rel), `Recursive typography guard must reach ${rel}`);
+  }
   assert.ok(
-    scannedFiles.includes('src/shared/media_classifier.js'),
-    'Recursive typography guard must traverse nested subdirectories (src/shared/)'
+    scannedFiles.some((rel) => rel.startsWith('docs/fr/release-notes/')),
+    'Typography guard must reach docs/fr/release-notes/'
   );
   assert.ok(
-    scannedFiles.includes('_locales/fr/messages.json'),
-    'Recursive typography guard must traverse _locales/fr/'
+    scannedFiles.some((rel) => rel.startsWith('src/content/')),
+    'Typography guard must reach src/content/'
   );
-  assert.ok(
-    scannedFiles.includes('companion/media_harvest_host.py'),
-    'Recursive typography guard must traverse companion Python script'
-  );
-  assert.ok(
-    scannedFiles.includes('companion/install_companion.ps1'),
-    'Recursive typography guard must traverse companion PowerShell installer'
-  );
-  assert.ok(
-    scannedFiles.includes('companion/install_companion.sh'),
-    'Recursive typography guard must traverse companion Shell installer'
-  );
-  assert.ok(
-    scannedFiles.includes('docs/fr/ARCHITECTURE.md'),
-    'Recursive typography guard must traverse docs/fr/'
-  );
-  assert.ok(
-    scannedFiles.includes('docs/release-notes/v1.3.1.md'),
-    'Recursive typography guard must traverse docs/release-notes/'
+  assert.equal(
+    scannedFiles.some((rel) => rel.startsWith('.claude/') || rel.startsWith('dist/')),
+    false,
+    'Typography guard must not scan .claude/ or dist/'
   );
 });
