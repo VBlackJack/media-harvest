@@ -422,6 +422,22 @@ test('mse_bridge accepts export chunks whose ArrayBuffer comes from another real
   assert.equal(Buffer.from(appends[0].chunkBase64, 'base64').length, 40 * 1024);
 });
 
+test('mse_bridge never reads properties denied by Xray wrappers on a page-provided buffer', async () => {
+  const appends = await exportWithChunkTransform((buffer) => {
+    const foreign = new FOREIGN_ARRAY_BUFFER(buffer.byteLength);
+    new Uint8Array(foreign).set(new Uint8Array(buffer));
+    Object.defineProperty(foreign, 'constructor', {
+      get() {
+        throw new Error('Permission denied to access property "constructor"');
+      }
+    });
+    return foreign;
+  });
+  assert.equal(appends.length, 1);
+  assert.equal(typeof appends[0].chunkBase64, 'string');
+  assert.equal(Buffer.from(appends[0].chunkBase64, 'base64').length, 40 * 1024);
+});
+
 test('mse_bridge still rejects export chunks whose buffer is not an ArrayBuffer', async () => {
   const appends = await exportWithChunkTransform((buffer) => new Uint8Array(buffer));
   assert.equal(appends.length, 0);

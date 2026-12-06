@@ -132,8 +132,30 @@
     return Object.prototype.toString.call(value) === BRIDGE_CONFIG.ARRAY_BUFFER_TAG;
   }
 
-  function arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
+  /**
+   * Copies page-provided bytes into a freshly allocated content-script Uint8Array. Firefox wraps
+   * page-compartment objects in Xray wrappers that deny reads such as `constructor` (used by
+   * subarray species lookup), so only local values may be processed further.
+   * @param {ArrayBuffer} source
+   * @returns {Uint8Array}
+   */
+  function copyBytesToLocal(source) {
+    const length = source.byteLength;
+    const local = new Uint8Array(length);
+    local.set(new Uint8Array(source, 0, length));
+    return local;
+  }
+
+  /**
+   * Deep-copies plain page-provided data into content-script-owned values.
+   * @param {object} value
+   * @returns {object}
+   */
+  function copyPlainData(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function bytesToBase64(bytes) {
     const chunkSize = BRIDGE_CONFIG.BASE64_SLICE_BYTES;
     const parts = [];
     for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -214,28 +236,32 @@
       if (!captureEnabled || !isValidStreamUpdatePayload(payload)) {
         return;
       }
-      rememberStreamLru(payload.mseId, payload);
+      const localStream = copyPlainData(payload);
+      rememberStreamLru(localStream.mseId, localStream);
       sendRuntimeMessageSafe({
         type: BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_STREAM_UPDATED,
-        stream: payload
+        stream: localStream
       });
       return;
     }
 
     if (kind === BRIDGE_CONFIG.EVENTS.EXPORT_CHUNK) {
-      const pending = pendingExports.get(payload.requestId);
+      const chunkRequestId = String(payload.requestId);
+      const chunkTrack = String(payload.track);
+      const pending = pendingExports.get(chunkRequestId);
       if (!pending || pending.settled || pending.queueError || !isArrayBufferLike(payload.buffer)) {
         return;
       }
-      if (payload.track !== 'video' && payload.track !== 'audio') {
+      if (chunkTrack !== 'video' && chunkTrack !== 'audio') {
         pending.queueError = new Error('MSE_INVALID_TRACK');
         return;
       }
-      if (pending.receivedBytes + payload.buffer.byteLength > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
+      const chunkBytes = copyBytesToLocal(payload.buffer);
+      if (pending.receivedBytes + chunkBytes.length > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
         pending.queueError = new Error('MSE_BUFFER_LIMIT');
         return;
       }
-      pending.receivedBytes += payload.buffer.byteLength;
+      pending.receivedBytes += chunkBytes.length;
       pending.queue = pending.queue
         .then(() => {
           if (pending.settled || pending.queueError) {
@@ -245,9 +271,9 @@
             target: 'offscreen',
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
             action: 'append',
-            requestId: payload.requestId,
-            track: payload.track,
-            chunkBase64: arrayBufferToBase64(payload.buffer)
+            requestId: chunkRequestId,
+            track: chunkTrack,
+            chunkBase64: bytesToBase64(chunkBytes)
           }, { propagateError: true });
         })
         .catch((err) => {
@@ -257,7 +283,12 @@
     }
 
     if (kind === BRIDGE_CONFIG.EVENTS.EXPORT_DONE) {
-      const pending = pendingExports.get(payload.requestId);
+      const doneRequestId = String(payload.requestId);
+      const doneOk = Boolean(payload.ok);
+      const doneError = typeof payload.error === 'string' ? payload.error : '';
+      const doneVideoMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
+      const doneAudioMime = typeof payload.audioMime === 'string' ? payload.audioMime : '';
+      const pending = pendingExports.get(doneRequestId);
       if (!pending || pending.settled) {
         return;
       }
@@ -266,16 +297,16 @@
           if (pending.settled) {
             return;
           }
-          if (!payload.ok || pending.queueError) {
+          if (!doneOk || pending.queueError) {
             await sendRuntimeMessageSafe({
               target: 'offscreen',
               type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
               action: 'abort',
-              requestId: payload.requestId
+              requestId: doneRequestId
             });
             const errMsg = pending.queueError
               ? (pending.queueError.message || 'MSE_EXPORT_FAILED')
-              : (payload.error || 'MSE_NOT_FOUND');
+              : (doneError || 'MSE_NOT_FOUND');
             pending.resolve({ ok: false, error: errMsg });
             return;
           }
@@ -283,11 +314,11 @@
             target: 'offscreen',
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
             action: 'finalize',
-            requestId: payload.requestId,
+            requestId: doneRequestId,
             audioOnly: Boolean(pending.audioOnly),
             audioFormat: pending.audioFormat || 'm4a',
-            videoMime: typeof payload.videoMime === 'string' ? payload.videoMime : '',
-            audioMime: typeof payload.audioMime === 'string' ? payload.audioMime : ''
+            videoMime: doneVideoMime,
+            audioMime: doneAudioMime
           }, { propagateError: true });
           pending.resolve(result || { ok: false, error: 'MSE_EXPORT_FAILED' });
         })
@@ -295,7 +326,7 @@
           pending.resolve({ ok: false, error: (err && err.message) || 'MSE_EXPORT_FAILED' });
         })
         .finally(() => {
-          cleanupPendingExport(payload.requestId);
+          cleanupPendingExport(doneRequestId);
         });
     }
   }
