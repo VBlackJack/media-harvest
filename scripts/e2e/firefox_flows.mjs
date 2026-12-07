@@ -924,6 +924,7 @@ async function caseStickerPacks(env) {
 async function caseStickerPackMse(env) {
   const imageUrl = `${env.baseUrl}${PATH_IMAGE_A}`;
   const { context, pageUrl, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_PACK, recordedUrl(env, RECORDED_VIDEO_NAME));
+  let succeeded = false;
   try {
     await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
     const packItems = [
@@ -967,10 +968,16 @@ async function caseStickerPackMse(env) {
       distinct >= MIN_DISTINCT_GIF_FRAMES,
       `MSE pack sticker "${mseEntry.name}" has ${distinct} distinct frame(s) out of ${gif.frameCount}, expected at least ${MIN_DISTINCT_GIF_FRAMES}`
     );
+    succeeded = true;
     return `pack ${name}: entries ${JSON.stringify(names)}, ${mseEntry.name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${distinct} distinct, stickerCount ${info.stickerCount}`;
   } finally {
     try {
       await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
+    } catch (err) {
+      if (succeeded) {
+        throw err;
+      }
+      env.log(`  pack cleanup after a failure: ${err.message}`);
     } finally {
       await env.bidi.send('browsingContext.close', { context }).catch(() => {});
     }
