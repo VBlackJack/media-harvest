@@ -892,3 +892,57 @@ test('mse_hook never stores a SharedArrayBuffer view the native append rejects',
   await sleep(CAPTURE_SETTLE_MS);
   assert.equal(latestStream(harness).totalBytes, FRAGMENT_BYTES);
 });
+
+/* ------------------------------------------------------------ cap handling */
+
+const MIN_BUFFER_CAP_BYTES = 1024 * 1024;
+const CONFIG_SETTLE_MS = 20;
+const CAP_TEST_CHUNK_BYTES = 900 * 1024;
+
+/**
+ * Replaces exactly one occurrence of a text in a source, so a drifting config line fails loudly.
+ * @param {string} code
+ * @param {string} from
+ * @param {string} to
+ * @returns {string}
+ */
+function replaceExactlyOnce(code, from, to) {
+  assert.equal(code.split(from).length - 1, 1, `expected exactly one match for: ${from}`);
+  return code.replace(from, () => to);
+}
+
+/** Forces the per-stream cap the bridge advertises down to the hook minimum. */
+const minimumCapTransform = (payload) => ({ ...payload, bufferCapBytes: MIN_BUFFER_CAP_BYTES });
+
+test('mse_hook evicts no other capture for a chunk its own capped stream refuses', async () => {
+  const harness = createMseHarness({
+    configTransform: minimumCapTransform,
+    hookCodeTransform: (code) => replaceExactlyOnce(
+      code,
+      'GLOBAL_BUFFER_CAP_BYTES: 300 * 1024 * 1024',
+      'GLOBAL_BUFFER_CAP_BYTES: 2 * 1024 * 1024'
+    )
+  });
+  await sleep(CONFIG_SETTLE_MS);
+  const first = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(first);
+  first.addSourceBuffer(VIDEO_MIME).appendBuffer(new Uint8Array(CAP_TEST_CHUNK_BYTES).fill(0x41));
+  // A first append is announced immediately, so the latest summary here is the first stream.
+  await sleep(CONFIG_SETTLE_MS);
+  const firstStream = latestStream(harness);
+  assert.equal(firstStream.totalBytes, CAP_TEST_CHUNK_BYTES);
+  const second = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(second);
+  const secondSb = second.addSourceBuffer(VIDEO_MIME);
+  secondSb.appendBuffer(new Uint8Array(CAP_TEST_CHUNK_BYTES).fill(0x42));
+  // This append would push the second stream over its cap and the pair over the global cap.
+  secondSb.appendBuffer(new Uint8Array(CAP_TEST_CHUNK_BYTES).fill(0x43));
+  await sleep(CAPTURE_SETTLE_MS);
+  const streams = harness.runtimeMessages
+    .filter((m) => m.type === 'MSE_STREAM_UPDATED')
+    .map((m) => m.stream);
+  const exported = await exportBytes(harness, firstStream.mseId);
+  assert.equal(exported.result.ok, true);
+  assert.equal(exported.video.length, CAP_TEST_CHUNK_BYTES);
+  assert.equal(streams.some((stream) => stream.capped === true), true);
+});

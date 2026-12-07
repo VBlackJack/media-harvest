@@ -391,12 +391,13 @@
     if (entry.capped) {
       return;
     }
-    enforceGlobalStreamCaps(copy.byteLength, entry.mseId);
     if (entry.totalBytes + copy.byteLength > bufferCapBytes) {
       entry.capped = true;
       emitStreamSummary(entry, true);
       return;
     }
+    // Other captures are evicted only for a chunk this capture actually stores.
+    enforceGlobalStreamCaps(copy.byteLength, entry.mseId);
     if (isAudio) {
       entry.audioChunks.push(copy);
       entry.audioBytes += copy.byteLength;
