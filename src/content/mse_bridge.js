@@ -288,21 +288,32 @@
     pending.queueError = error;
     postToHook(BRIDGE_CONFIG.EVENTS.EXPORT_CANCEL, { requestId });
     pending.queue
-      .then(async () => {
-        if (pending.settled) {
-          return;
-        }
-        await sendRuntimeMessageSafe({
-          target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
-          type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-          action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
-          requestId
-        });
-        pending.resolve({ ok: false, error: error.message || BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED });
-      })
+      .then(() => reportExportFailure(requestId, pending))
       .finally(() => {
         cleanupPendingExport(requestId);
       });
+  }
+
+  /**
+   * Answers a failed export exactly once: releases the offscreen buffer and resolves the caller with
+   * the recorded error. Both the failure path and the DONE path call it, whichever comes first wins.
+   * @param {string} requestId
+   * @param {object} pending
+   * @returns {Promise<void>}
+   */
+  async function reportExportFailure(requestId, pending) {
+    if (pending.settled || pending.failureReported) {
+      return;
+    }
+    pending.failureReported = true;
+    await sendRuntimeMessageSafe({
+      target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
+      type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
+      requestId
+    });
+    const message = pending.queueError && pending.queueError.message;
+    pending.resolve({ ok: false, error: message || BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED });
   }
 
   /**
@@ -478,8 +489,12 @@
       }
       pending.queue
         .then(async () => {
-          // A failed export is answered by failExport, which also cancelled the hook cursor.
-          if (pending.settled || pending.queueError) {
+          if (pending.settled) {
+            return;
+          }
+          // A failed export is answered here directly; failExport already cancelled the hook cursor.
+          if (pending.queueError) {
+            await reportExportFailure(doneRequestId, pending);
             return;
           }
           if (!doneOk) {

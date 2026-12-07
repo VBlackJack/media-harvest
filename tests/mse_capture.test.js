@@ -110,6 +110,7 @@ function createMseHarness({
   bridgeCodeTransform = null,
   supportsChangeType = true,
   ackGate = null,
+  uniqueBlobUrls = false,
   timerLog = null
 } = {}) {
   const messageListeners = [];
@@ -118,6 +119,7 @@ function createMseHarness({
   const runtimeMessages = [];
   const postedMessages = [];
   const portMessages = [];
+  let blobUrlCounter = 0;
 
   class FakeSourceBuffer {
     constructor() {
@@ -169,7 +171,12 @@ function createMseHarness({
     MediaSource: FakeMediaSource,
     SourceBuffer: FakeSourceBuffer,
     URL: {
-      createObjectURL: () => 'blob:https://player.example.com/1111',
+      createObjectURL: () => {
+        blobUrlCounter += 1;
+        return uniqueBlobUrls
+          ? `blob:https://player.example.com/unique-${blobUrlCounter}`
+          : 'blob:https://player.example.com/1111';
+      },
       revokeObjectURL: () => {}
     },
     addEventListener: (ev, fn) => {
@@ -990,12 +997,12 @@ const singleStreamTransform = (code) => replaceExactlyOnce(code, 'MAX_ACTIVE_STR
  * Opens a MediaSource with the requested SourceBuffers and a blob URL.
  * @param {object} harness
  * @param {{ video?: string, audio?: string }} mimes
- * @returns {{ ms: object, videoSb?: object, audioSb?: object }}
+ * @returns {{ ms: object, url: string, videoSb?: object, audioSb?: object }}
  */
 function openSource(harness, { video = VIDEO_MIME, audio = '' } = {}) {
   const ms = new harness.fakeWindow.MediaSource();
-  harness.fakeWindow.URL.createObjectURL(ms);
-  const source = { ms };
+  const url = harness.fakeWindow.URL.createObjectURL(ms);
+  const source = { ms, url };
   if (video) {
     source.videoSb = ms.addSourceBuffer(video);
   }
@@ -1673,4 +1680,107 @@ test('mse_hook keeps a separate moov box in the init run but closes it on anythi
   await sleep(CAPTURE_SETTLE_MS);
   const { video } = await exportBytes(harness, latestStream(harness).mseId);
   assert.equal(video.length, 2 * INIT_BYTES + FRAGMENT_BYTES);
+});
+
+/* ------------------------------------------------------------ memory bounds and live capture safety */
+
+const TRACKED_URL_LIMIT = 2;
+const ACTIVITY_GAP_MS = 5;
+const OVER_CAP_INIT_BYTES = 1100 * 1024;
+
+test('mse_hook forgets the oldest tracked blob URLs so a late revoke cannot mark a capture stale', async () => {
+  const harness = createMseHarness({
+    uniqueBlobUrls: true,
+    hookCodeTransform: (code) => replaceExactlyOnce(
+      replaceExactlyOnce(code, 'MAX_ACTIVE_STREAMS: 16', 'MAX_ACTIVE_STREAMS: 2'),
+      'MAX_TRACKED_BLOB_URLS: 64',
+      `MAX_TRACKED_BLOB_URLS: ${TRACKED_URL_LIMIT}`
+    )
+  });
+  const first = openSource(harness);
+  first.videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x01));
+  await sleep(ACTIVITY_GAP_MS);
+  const second = openSource(harness);
+  second.videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x02));
+  await sleep(ACTIVITY_GAP_MS);
+  first.videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x03));
+  await sleep(CONFIG_SETTLE_MS);
+  const [firstId, secondId] = [...new Set(
+    harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED').map((m) => m.stream.mseId)
+  )];
+  assert.notEqual(firstId, secondId);
+
+  // A third URL pushes the first one out of the tracked set; revoking it must not make the first capture stale.
+  const third = openSource(harness, { video: WEBM_MIME });
+  harness.fakeWindow.URL.revokeObjectURL(first.url);
+  third.videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x04));
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal((await exportBytes(harness, firstId)).result.ok, true);
+  assert.equal((await exportBytes(harness, secondId)).result.ok, false);
+});
+
+test('mse_hook drops the stored inits of a closed MediaSource', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const source = openSource(harness);
+  source.videoSb.appendBuffer(initSegment(INIT_BYTES));
+  source.videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  source.ms.readyState = 'closed';
+  const filler = await evictThroughClosedStream(harness);
+  assert.equal(filler.readyState, 'closed');
+  // Even if the source looks open again, nothing is left to re-attach from.
+  source.ms.readyState = 'open';
+  source.videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(countOwnStreams(harness), 1);
+});
+
+test('mse_hook reports a removal when a capped stream releases an emptied entry', async () => {
+  const harness = createMseHarness({ configTransform: minimumCapTransform });
+  await sleep(CONFIG_SETTLE_MS);
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CONFIG_SETTLE_MS);
+  const announcedId = latestStream(harness).mseId;
+  // A quality-switch init larger than the cap empties the track and cannot be stored.
+  videoSb.appendBuffer(initSegment(OVER_CAP_INIT_BYTES));
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  const removals = removalMessages(harness);
+  assert.equal(removals.length, 1);
+  assert.deepEqual([...removals[0].mseIds], [announcedId]);
+});
+
+test('mse_hook re-attach evicts a closed capture but never one that is only revoked', async () => {
+  const harness = createMseHarness({ uniqueBlobUrls: true, hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const other = openSource(harness, { video: WEBM_MIME });
+  other.videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x7a));
+  await sleep(CONFIG_SETTLE_MS);
+  harness.fakeWindow.URL.revokeObjectURL(other.url);
+
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(countOwnStreams(harness), 1);
+
+  other.ms.readyState = 'closed';
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(countOwnStreams(harness), 2);
+});
+
+test('mse_bridge answers a failed export once even when EXPORT_DONE arrives after the failure', async () => {
+  const harness = createMseHarness({
+    chunkTransform: () => ({ [Symbol.toStringTag]: 'ArrayBuffer', byteLength: -1 })
+  });
+  const stream = await captureFragments(harness);
+  const result = await harness.dispatchExport(exportMessage('req_done_after_failure', stream.mseId));
+  assert.equal(result.error, 'MSE_EXPORT_FAILED');
+  harness.forgeFromHook(EXPORT_DONE_KIND, { requestId: 'req_done_after_failure', ok: true, videoBytes: 1 });
+  await sleep(ACK_SETTLE_MS);
+  assert.equal(blobMessages(harness, 'abort').length, 1);
+  assert.equal(blobMessages(harness, 'finalize').length, 0);
 });

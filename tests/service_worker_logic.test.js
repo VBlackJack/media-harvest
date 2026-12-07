@@ -2895,3 +2895,40 @@ test('service_worker removes MSE captures even when MSE capture is disabled', as
   await reportMseRemoval(MSE_REMOVAL_TAB, 0, ['mse_disabled']);
   assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), []);
 });
+
+test('service_worker pack matches the capture record by frame as well as mseId', async () => {
+  const frameZeroMime = 'video/webm; codecs="vp8"';
+  const frameTwoMime = 'video/webm; codecs="vp9"';
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}41`, [
+    { url: 'mse://mse_twin', type: 'video', isMse: true, mseId: 'mse_twin', frameId: 0, videoMime: frameZeroMime, audioMime: '', mimeType: 'video/webm' },
+    { url: 'mse://mse_twin', type: 'video', isMse: true, mseId: 'mse_twin', frameId: 2, videoMime: frameTwoMime, audioMime: '', mimeType: 'video/webm' }
+  ]);
+  let matched;
+  await runMsePackScenario({}, async () => {
+    matched = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_twin_frame_match',
+        items: [packMseItem('mse_twin', 41, { frameId: 2 })]
+      }
+    });
+  });
+  assert.equal(matched.ok, true, matched.error);
+  assert.equal(tabMessages.length, 1);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 2 });
+  assert.equal(convertMessages()[0].codecMime, frameTwoMime);
+
+  // A frame that matches neither record is not guessed: the item is skipped.
+  await runMsePackScenario({}, async () => {
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_twin_frame_miss',
+        items: [packMseItem('mse_twin', 41, { frameId: 5 })]
+      }
+    });
+  });
+  assert.equal(tabMessages.length, 0);
+});

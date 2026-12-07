@@ -25,6 +25,7 @@
     MAX_ACTIVE_STREAMS: 16,
     MAX_INIT_SEGMENT_BYTES: 256 * 1024,
     MAX_REATTACH_PER_SOURCE: 3,
+    MAX_TRACKED_BLOB_URLS: 64,
     MAX_ACTIVE_EXPORTS: 4,
     DEFAULT_CREDIT_SLICES: 2,
     MAX_CREDIT_SLICES: 8,
@@ -175,6 +176,16 @@
   }
 
   /**
+   * Frees the stored init segments of a context whose MediaSource closed: nothing can re-attach from it.
+   * @param {object} ctx
+   */
+  function dropContextInits(ctx) {
+    for (const track of Object.values(ctx.tracks)) {
+      clearTrackInit(track);
+    }
+  }
+
+  /**
    * Forgets everything a context captured so capture resumes at the next init segment.
    * @param {object} ctx
    */
@@ -189,13 +200,21 @@
   }
 
   /**
+   * Tells whether an entry's MediaSource is closed.
+   * @param {object} entry
+   * @returns {boolean}
+   */
+  function isClosedEntry(entry) {
+    return Boolean(entry.mediaSource && entry.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED);
+  }
+
+  /**
    * Tells whether an entry belongs to a revoked blob URL or to a closed MediaSource.
    * @param {object} entry
    * @returns {boolean}
    */
   function isStaleEntry(entry) {
-    return Boolean(entry.revokedAt)
-      || Boolean(entry.mediaSource && entry.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED);
+    return Boolean(entry.revokedAt) || isClosedEntry(entry);
   }
 
   /**
@@ -229,12 +248,16 @@
     if (ctx && resetContext) {
       resetContextCapture(ctx);
     }
+    if (ctx && isClosedEntry(entry)) {
+      dropContextInits(ctx);
+    }
   }
 
   /**
    * Evicts one capture: stale ones first, then the least recently active.
    * @param {string} [excludeMseId]
-   * @param {{ staleOnly?: boolean }} [options] With staleOnly only revoked or closed captures qualify.
+   * @param {{ staleOnly?: boolean }} [options] With staleOnly only captures of a closed MediaSource
+   * qualify: a revoked blob URL alone does not mean the page stopped playing the stream.
    * @returns {boolean} Whether an entry was evicted.
    */
   function evictOldestStream(excludeMseId = '', { staleOnly = false } = {}) {
@@ -244,7 +267,7 @@
         continue;
       }
       const isStale = isStaleEntry(entry);
-      if (staleOnly && !isStale) {
+      if (staleOnly && !isClosedEntry(entry)) {
         continue;
       }
       if (!candidate) {
@@ -399,9 +422,12 @@
       }
       return createStreamEntry(ctx);
     }
+    if (ctx.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED) {
+      dropContextInits(ctx);
+      return null;
+    }
     if (
       ctx.reattachCount >= MSE_HOOK_CONFIG.MAX_REATTACH_PER_SOURCE
-      || ctx.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED
       || !isSegmentStart
       || (!isInit && !hasUsableInit(ctx.tracks[trackKind]))
     ) {
@@ -705,7 +731,7 @@
       if (entry.totalBytes > 0) {
         emitStreamSummary(entry, true);
       } else {
-        releaseStreamEntry(entry);
+        releaseStreamEntry(entry, { notify: true });
       }
       return;
     }
@@ -824,6 +850,10 @@
         ctx.blobUrl = resultUrl;
         ctx.revokedAt = 0;
         contextsByBlobUrl.set(resultUrl, ctx);
+        // Bound the map for pages that never revoke: forget the oldest URL first.
+        while (contextsByBlobUrl.size > MSE_HOOK_CONFIG.MAX_TRACKED_BLOB_URLS) {
+          contextsByBlobUrl.delete(contextsByBlobUrl.keys().next().value);
+        }
         const entry = ctx.entry;
         if (entry && streamsById.get(entry.mseId) === entry) {
           entry.blobUrl = resultUrl;

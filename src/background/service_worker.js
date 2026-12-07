@@ -2079,7 +2079,11 @@ async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMod
   const isCancelled = () => Boolean(buildState && buildState.cancelled);
   // The mseId must be one this tab really captured; the stored pack item alone is not trusted.
   const tabRecords = await getTabMseMedia(item.tabId).catch(() => []);
-  const record = tabRecords.find((entry) => entry && entry.mseId === item.mseId);
+  // The same mseId can exist in two frames: prefer the record of the item's frame, and accept another
+  // frame's record only when it is the only one with that id.
+  const sameIdRecords = tabRecords.filter((entry) => entry && entry.mseId === item.mseId);
+  const record = sameIdRecords.find((entry) => (entry.frameId ?? 0) === item.frameId)
+    || (sameIdRecords.length === 1 ? sameIdRecords[0] : undefined);
   if (!record) {
     return true;
   }
