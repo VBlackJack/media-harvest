@@ -2,6 +2,12 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Tests
+- **Firefox MSE pack export:** a new headless Firefox E2E case, `Sticker & GIF Pack with an MSE capture (GIF)`, stores a PNG then the listed WebM MSE item (built with the popup `buildStickerPackItem`) in the pack and exports it with `EXPORT_STICKER_PACK` and no `items`, so the stored-pack branch runs; it requires two GIF entries, `pack_info.json` with `stickerCount` `2`, correct CRCs and an animated MSE sticker with at least `3` distinct frames. A cleanup failure no longer hides the original assertion failure. The run now has 22 cases (84 s measured locally on Windows with Firefox `161.0.1`).
+- **Firefox MSE GIF payloads:** the two Firefox MSE to GIF cases build their payload with the popup `buildAnimatedExportPayload` instead of the E2E-only `buildMseAnimatedPayload` (kept, with its unit test).
+
 ## [1.9.0] - 2026-12-07
 
 ### Added
