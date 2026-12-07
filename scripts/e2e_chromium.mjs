@@ -37,6 +37,8 @@
  * strict mode) when this build cannot record or play MP4 through MediaRecorder or MSE. A last
  * flow (scripts/e2e/popup_ui_flows.mjs) opens the real action popup and drives it with trusted
  * mouse clicks for an MSE capture: the card GIF button, "+ Pack", then the pack drawer export.
+ * Another flow (mse-iframe-prune) checks that captures of a reloaded or removed iframe leave
+ * the tab listing.
  *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
@@ -742,7 +744,7 @@ async function executeE2E(state, chromePath, strictMode) {
       log: (line) => console.log(line)
     });
 
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF and popup UI flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }
