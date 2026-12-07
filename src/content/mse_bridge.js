@@ -32,6 +32,7 @@
     TOTAL_BYTES_CAP_FACTOR: 2,
     TRACKS: Object.freeze({ VIDEO: 'video', AUDIO: 'audio' }),
     OFFSCREEN_TARGET: 'offscreen',
+    OFFSCREEN_ACTIONS: Object.freeze({ APPEND: 'append', ABORT: 'abort', FINALIZE: 'finalize' }),
     DEFAULT_AUDIO_FORMAT: 'm4a',
     ERRORS: Object.freeze({
       MSE_NOT_FOUND: 'MSE_NOT_FOUND',
@@ -384,6 +385,7 @@
         return;
       }
       pending.receivedBytes += chunkBytes.length;
+      pending.receivedByTrack[chunkTrack] += chunkBytes.length;
       pending.queue = pending.queue
         .then(() => {
           if (pending.settled || pending.queueError) {
@@ -392,7 +394,7 @@
           return sendRuntimeMessageSafe({
             target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-            action: 'append',
+            action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.APPEND,
             requestId: chunkRequestId,
             track: chunkTrack,
             chunkBase64: bytesToBase64(chunkBytes)
@@ -413,6 +415,9 @@
       const doneVideoBytes = typeof payload.videoBytes === 'number' && Number.isFinite(payload.videoBytes)
         ? payload.videoBytes
         : 0;
+      const doneAudioBytes = typeof payload.audioBytes === 'number' && Number.isFinite(payload.audioBytes)
+        ? payload.audioBytes
+        : 0;
       const pending = pendingExports.get(doneRequestId);
       if (!pending || pending.settled) {
         return;
@@ -426,7 +431,7 @@
             await sendRuntimeMessageSafe({
               target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
               type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-              action: 'abort',
+              action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
               requestId: doneRequestId
             });
             const errMsg = pending.queueError
@@ -435,12 +440,26 @@
             pending.resolve({ ok: false, error: errMsg });
             return;
           }
+          // The hook swallows port failures: a slice that never arrived must fail the export, not truncate it.
+          const received = pending.receivedByTrack;
+          const videoMatches = received[BRIDGE_CONFIG.TRACKS.VIDEO] === doneVideoBytes;
+          const audioMatches = pending.videoOnly || received[BRIDGE_CONFIG.TRACKS.AUDIO] === doneAudioBytes;
+          if (!videoMatches || !audioMatches) {
+            await sendRuntimeMessageSafe({
+              target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
+              type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
+              action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
+              requestId: doneRequestId
+            });
+            pending.resolve({ ok: false, error: BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED });
+            return;
+          }
           if (pending.videoOnly && !(doneVideoBytes > 0)) {
             // A video-only export of a stream without a picture track has nothing to animate.
             await sendRuntimeMessageSafe({
               target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
               type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-              action: 'abort',
+              action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
               requestId: doneRequestId
             });
             pending.resolve({ ok: false, error: BRIDGE_CONFIG.ERRORS.ANIMATED_SOURCE_UNAVAILABLE });
@@ -449,7 +468,7 @@
           const result = await sendRuntimeMessageSafe({
             target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-            action: 'finalize',
+            action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.FINALIZE,
             requestId: doneRequestId,
             audioOnly: Boolean(pending.audioOnly),
             videoOnly: Boolean(pending.videoOnly),
@@ -583,7 +602,7 @@
           sendRuntimeMessageSafe({
             target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
             type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
-            action: 'abort',
+            action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
             requestId
           });
           resolve({ ok: false, error: BRIDGE_CONFIG.ERRORS.MSE_TIMEOUT });
@@ -594,6 +613,7 @@
           settled: false,
           queueError: null,
           receivedBytes: 0,
+          receivedByTrack: { [BRIDGE_CONFIG.TRACKS.VIDEO]: 0, [BRIDGE_CONFIG.TRACKS.AUDIO]: 0 },
           audioOnly: Boolean(message.audioOnly),
           videoOnly,
           audioFormat: typeof message.audioFormat === 'string' ? message.audioFormat : BRIDGE_CONFIG.DEFAULT_AUDIO_FORMAT,

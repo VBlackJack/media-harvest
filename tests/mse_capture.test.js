@@ -1339,3 +1339,38 @@ test('mse_bridge reports every known stream as removed when capture is disabled'
   assert.equal(harness.portMessages.filter((m) => m && m.kind === STREAM_REMOVED_KIND).length, 0);
   assert.equal((await exportBytes(harness, first.mseId)).result.error, 'NOT_HANDLED');
 });
+
+/* ------------------------------------------------------------ export totals */
+
+test('mse_bridge fails an export whose received bytes do not match the hook totals', async () => {
+  let chunkCount = 0;
+  // The second slice (the audio track) never reaches the bridge, like a swallowed port failure.
+  const harness = createMseHarness({
+    chunkTransform: (buffer) => {
+      chunkCount += 1;
+      return chunkCount === 2 ? 'lost-in-transit' : buffer;
+    }
+  });
+  const stream = await captureTracks(harness);
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_totals_mismatch',
+    mseId: stream.mseId
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'MSE_EXPORT_FAILED');
+  assert.equal(blobMessages(harness, 'finalize').length, 0);
+  assert.equal(blobMessages(harness, 'abort').length, 1);
+});
+
+test('mse_bridge checks only the video total for a video-only export', async () => {
+  const harness = createMseHarness();
+  const stream = await captureTracks(harness);
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_totals_video_only',
+    mseId: stream.mseId,
+    videoOnly: true
+  });
+  assert.equal(result.ok, true);
+});
