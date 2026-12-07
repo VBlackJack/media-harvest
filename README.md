@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome Manifest V3 extension (`v1.9.2`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome Manifest V3 extension (`v1.9.3`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 

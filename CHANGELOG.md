@@ -2,7 +2,7 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
-## [Unreleased]
+## [1.9.3] - 2026-12-07
 
 ### Fixed
 - **MSE captures of reloaded, navigated or removed iframes:** they no longer stay in the list. When the media list is read (`collectMediaForTab`), the service worker probes each frame that holds MSE items with `MSE_LIST_STREAMS` (`tabs.sendMessage` with `frameId`, in parallel, `FRAME_PROBE_TIMEOUT_MS` each, concurrent calls per tab coalesced); the bridge answers with the ids it can still export. Items recorded before the probe started are dropped when their frame no longer has a bridge (the message is rejected) or no longer lists them; a frame that times out or gives no usable answer keeps its items. Storage and badge change only when something was removed. An MSE export failure (other than a cancel) runs the same check and sends `MEDIA_UPDATED`, with one follow-up run when it joins a check already in flight. If the check fails (for example a storage write error), the listing falls back to the stored items. No new permission.
