@@ -2,6 +2,17 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Firefox E2E in CI:** a new `e2e-firefox` job in `.github/workflows/ci.yml`, parallel to the `test` job, downloads a pinned Firefox `161.0.1` from the official Mozilla archive, checks it against its SHA-256 (the computed hash is printed on a mismatch), installs Ubuntu's `libavcodec60` (the Mozilla build decodes H.264 only through the system FFmpeg libraries) and runs `npm run test:e2e:firefox -- --strict`. Actions are pinned to the same commit SHAs as the main job.
+- **Firefox MSE capture to GIF on H.264 fMP4:** a new Firefox E2E case feeds a `MediaSource` `SourceBuffer` with a synthetic H.264 Constrained Baseline clip (all I_PCM macroblocks, built byte by byte by `scripts/e2e/h264_fmp4.mjs`, no encoder or npm package), exports the listed MSE item with `EXPORT_ANIMATED_MEDIA` and the GIF preset, and requires the exact type `video/mp4; codecs="avc1.42E01E"`. When `MediaSource` rejects `avc1`, the case reports SKIPPED with the `isTypeSupported` and `canPlayType` results. The run now has 21 cases (89 s measured locally on Windows with Firefox `161.0.1`).
+- **GIF distinct-frame check:** `scripts/e2e/containers.mjs` hashes each GIF image (descriptor, local color table and LZW data, not the Graphic Control Extension) and counts the distinct ones; the H.264 case requires at least 3 distinct frames, which proves the samples were decoded.
+
+### Changed
+- **Firefox E2E strict mode:** a SKIPPED case now fails the run in strict mode, `E2E_FIREFOX_SKIP_SMOKE=1` with `--strict` is refused, and every expected case (the six smoke cases plus `EXTENDED_CASE_NAMES`) must report a result, so a case that never ran is a failure. Outside strict mode a skip still exits 0 and a case that never ran is listed as NOT RUN.
+- **Firefox E2E runner robustness:** Firefox stdout and stderr are kept in a bounded ring buffer and printed only when the run fails, with `MOZ_LOG` set to the media decoder modules unless the caller sets it; the run fails at once when Firefox exits mid-run; a global watchdog (300 s by default, `E2E_FIREFOX_TIMEOUT_MS` to override, positive integer) fails the run, closes BiDi and kills Firefox; BiDi commands reject at once after the connection closes instead of waiting for their timeout. No case is retried.
+
 ## [1.8.0] - 2026-12-07
 
 ### Added

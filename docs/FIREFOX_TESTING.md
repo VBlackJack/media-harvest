@@ -6,7 +6,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 
 ## Automated run
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cases in `scripts/e2e/firefox_flows.mjs`, shared flows in `scripts/e2e/flows.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it. It starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and drives the background with runtime messages from an extension page. Every download case asserts the file Firefox wrote to the temporary download folder, not only the response; the tab capture and site access cases assert the API result.
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cases in `scripts/e2e/firefox_flows.mjs`, shared flows in `scripts/e2e/flows.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it. It starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and drives the background with runtime messages from an extension page. Every download case asserts the file Firefox wrote to the temporary download folder, not only the response; the tab capture and site access cases assert the API result. The run has `21` cases and took `89` s locally on Windows with Firefox `161.0.1`.
 
 | Case | Path exercised | Output asserted |
 |---|---|---|
@@ -17,15 +17,18 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 | ZIP batch | `OFFSCREEN_BUILD_ZIP_BLOB` | non-empty `.zip` |
 | Tab capture | no `tabCapture` | `TAB_CAPTURE_UNAVAILABLE` |
 | Site access grant | `permissions.remove`, then a real click on the popup **Allow access** button (`permissions.request`) | banner shown before and hidden after, granted (`permissions.contains`), the fixture tab URL visible to `tabs.query`; content script injection is proven by the MSE case |
+| MSE capture -> GIF (fMP4 H.264) | synthetic H.264 Baseline clip (all I_PCM macroblocks, built by `scripts/e2e/h264_fmp4.mjs`, no encoder) fed to a `MediaSource` `SourceBuffer`, then `EXPORT_ANIMATED_MEDIA` with the listed item | animated GIF89a with at least `3` distinct frames; the MSE type used must be exactly `video/mp4; codecs="avc1.42E01E"` |
 | Direct MP4, HLS VOD (fMP4), ZIP | shared flows from the Chromium run | exact bytes, box structure, ZIP entries and CRCs |
 | Live HLS: refused without Record, **Record** then **Stop & Save**, stream that ends by itself | `OFFSCREEN_RECORD_HLS_LIVE`, OPFS live spool | growing byte count while live, spool file, contiguous segments, exact bytes, spool cleaned up |
 | MSE capture | MAIN-world hook -> content bridge -> background bridge listener | WebM output from a `MediaSource` fed with a clip recorded in the browser |
-| MSE capture -> GIF | `EXPORT_ANIMATED_MEDIA` with the listed MSE item: video-only export, in-process staging, trim and conversion | GIF89a with several frames and a non-zero size |
+| MSE capture -> GIF (WebM) | `EXPORT_ANIMATED_MEDIA` with the listed MSE item: video-only export, in-process staging, trim and conversion | GIF89a with several frames and a non-zero size |
 | Separate video and audio tracks | progressive mux | merged file with a video and an audio track, each carrying media blocks |
 | Video -> GIF and WhatsApp sticker | `<video>` decoding in the background page, GIF and WebP encoders | GIF89a with several frames; RIFF/WEBP with `ANIM` and `ANMF` chunks |
 | Sticker & GIF Pack (`.zip` and `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entries, tray icon, metadata files, CRCs |
 
-The video and audio clips are recorded inside headless Firefox (canvas and oscillator through `MediaRecorder`), uploaded to the local fixture server, then served back to the extension; Firefox's `MediaRecorder` cannot produce MP4, so the MP4 variants of the separate-track merge are covered by the unit tests only.
+The video and audio clips are recorded inside headless Firefox (canvas and oscillator through `MediaRecorder`), uploaded to the local fixture server, then served back to the extension; Firefox's `MediaRecorder` cannot produce MP4, so the MP4 variants of the separate-track merge are covered by the unit tests only. The H.264 clip of the fMP4 MSE to GIF case is not recorded: `scripts/e2e/h264_fmp4.mjs` writes it byte by byte (a moving bar on a gradient, `64x64`, `30` frames), so it needs neither an encoder nor an npm package.
+
+If Firefox cannot decode H.264 (`MediaSource` rejects the `avc1` type), the fMP4 H.264 case reports `SKIPPED` with the `isTypeSupported` and `canPlayType` results. Locally that exits `0`; in strict mode, as in CI, it fails, and CI installs `libavcodec` so that Firefox decodes it. This deliberately differs from the Chromium fMP4 flow, which stays `SKIPPED` even in strict mode.
 
 The profile sets `extensions.background.idle.timeout` to the keep-alive ping period plus `5` s (`25000` ms), and the fixture server delays each subtitle segment by half the extension fetch timeout over enough segments that the build lasts about `60` s, so the background page survives only if each ping resets the idle timer. The check can fail: with an idle timeout below the ping period (`5000` ms), the same case failed with `Could not establish connection. Receiving end does not exist.`, which also shows that a pending `runtime.sendMessage` reply does not keep the page alive. Firefox never unloads a background page while DevTools inspects it, so a manual check with **Inspect** open cannot catch that failure.
 
@@ -35,7 +38,25 @@ The site access case first revokes `<all_urls>` with `permissions.remove` (on Fi
 
 - `FIREFOX_PATH` overrides the Firefox binary lookup.
 - `E2E_FIREFOX_SKIP_SMOKE=1` skips the first six cases (including the slow subtitle build) while iterating.
-- Without Firefox the script prints `SKIPPED` and exits `0`; `--strict` (or `CI_E2E_STRICT=1`) turns that into a failure.
+- `E2E_FIREFOX_TIMEOUT_MS` overrides the run watchdog (positive integer in ms, default `300000`, that is `300` s). On expiry the run fails, the BiDi connection is closed and Firefox is killed.
+- `MOZ_LOG` is passed to Firefox as is when set; otherwise the runner logs the media decoder modules, so a decoding failure reaches the output.
+
+Outside strict mode, a missing Firefox binary prints `SKIPPED` and exits `0`, a skipped case prints `SKIPPED` without failing the run, and a case that never ran is listed as `NOT RUN`. Strict mode (`--strict` or `CI_E2E_STRICT=1`) must not shrink coverage:
+
+- a missing Firefox binary is a failure;
+- a `SKIPPED` case is a failure;
+- `E2E_FIREFOX_SKIP_SMOKE=1` together with `--strict` is an error;
+- every expected case (the six smoke cases plus the extended cases) must report a result: a case that never ran is a failure.
+
+A failed case always fails the run. Robustness of the runner:
+
+- Firefox stdout and stderr are kept in a bounded buffer (the last `200` lines) and printed only when the run fails.
+- If Firefox exits mid-run, the run fails at once instead of waiting for a timeout; BiDi commands sent after the connection closed fail immediately.
+- No case is retried.
+
+## Continuous integration
+
+The `e2e-firefox` job of `.github/workflows/ci.yml` runs in parallel with the main `test` job on every push to `main` and every pull request. It downloads Firefox `161.0.1` from the official Mozilla archive (`archive.mozilla.org`), checks the archive against its pinned SHA-256, installs `libavcodec60` from Ubuntu (the Mozilla build decodes H.264 only through the system FFmpeg libraries), then runs `npm run test:e2e:firefox -- --strict`.
 
 ## Manual checklist
 
@@ -49,5 +70,5 @@ What the automated run cannot judge. Install the archive as described in the REA
 - [ ] Do not open **Inspect** on the add-on during the checks.
 - [ ] On a real site, download a stream and a live recording, and check that the files play with sound.
 - [ ] On a real site whose player feeds separate fMP4 video and audio `SourceBuffer`s, run an MSE capture and check that the file plays with sound (the automated MSE case uses a single WebM track).
-- [ ] On the same kind of site (fMP4 `SourceBuffer`s), export the capture as a GIF from the overlay and check that the GIF follows the video for the preset length instead of freezing on one frame (the automated MSE to GIF case in Firefox uses WebM; fMP4 is automated in Chromium only).
+- [ ] On the same kind of site (fMP4 `SourceBuffer`s), export the capture as a GIF from the overlay and check that the GIF follows the video for the preset length instead of freezing on one frame (the synthetic single-track H.264 fMP4 case is automated in Firefox too; what stays manual is a real site with separate fMP4 video and audio `SourceBuffer`s: a real encoder, ABR switches, audio).
 - [ ] Open the popup: no **Stream >512 MB to disk** or Side Panel button is shown, and **Capture tab** shows the localized "unavailable" message.

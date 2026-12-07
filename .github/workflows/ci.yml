@@ -32,3 +32,43 @@ jobs:
           echo "CHROME_PATH=$CHROME_PATH" >> "$GITHUB_ENV"
       - run: npm run test:e2e -- --strict
         timeout-minutes: 6
+
+  e2e-firefox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FIREFOX_VERSION: '161.0.1'
+      FIREFOX_SHA256: '9ea2b36e5d7e5d2b73893d632dee3a74a6d3f35216a2f609b938cb1a8f5f91e9'
+      FIREFOX_ARCHIVE_BASE_URL: 'https://archive.mozilla.org/pub/firefox/releases'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Install Firefox
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/firefox.tar.xz"
+          INSTALL_DIR="$RUNNER_TEMP/firefox-$FIREFOX_VERSION"
+          curl --fail --location --silent --show-error --retry 3 --retry-all-errors \
+            -o "$ARCHIVE" \
+            "$FIREFOX_ARCHIVE_BASE_URL/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz"
+          if ! echo "$FIREFOX_SHA256  $ARCHIVE" | sha256sum -c -; then
+            echo "Firefox archive SHA-256 mismatch, computed: $(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)" >&2
+            exit 1
+          fi
+          mkdir -p "$INSTALL_DIR"
+          tar -xJf "$ARCHIVE" -C "$INSTALL_DIR"
+          FIREFOX_PATH="$INSTALL_DIR/firefox/firefox"
+          test -x "$FIREFOX_PATH"
+          echo "FIREFOX_PATH=$FIREFOX_PATH" >> "$GITHUB_ENV"
+          "$FIREFOX_PATH" --version
+      # The Mozilla build decodes H.264 only through the system FFmpeg libraries.
+      - name: Install H.264 decoder (libavcodec)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libavcodec60
+          ldconfig -p | grep -E 'libav(codec|util)'
+      - run: npm run test:e2e:firefox -- --strict
+        timeout-minutes: 8
