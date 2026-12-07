@@ -946,3 +946,216 @@ test('mse_hook evicts no other capture for a chunk its own capped stream refuses
   assert.equal(exported.video.length, CAP_TEST_CHUNK_BYTES);
   assert.equal(streams.some((stream) => stream.capped === true), true);
 });
+
+/* ------------------------------------------------------------ lazy entries and re-attach */
+
+const WEBM_MIME = 'video/webm; codecs="vp9"';
+const AUDIO_FILL = 0x61;
+const VIDEO_INIT_FILL = 0x11;
+const AUDIO_INIT_FILL = 0x21;
+const INIT_BYTES = 64;
+const OVERSIZED_INIT_BYTES = 300 * 1024;
+const REATTACH_LIMIT = 3;
+const NOTIFY_SETTLE_MS = 40;
+
+/** Lowers the active stream limit to one so any second capture evicts the first. */
+const singleStreamTransform = (code) => replaceExactlyOnce(code, 'MAX_ACTIVE_STREAMS: 16', 'MAX_ACTIVE_STREAMS: 1');
+
+/**
+ * Opens a MediaSource with the requested SourceBuffers and a blob URL.
+ * @param {object} harness
+ * @param {{ video?: string, audio?: string }} mimes
+ * @returns {{ ms: object, videoSb?: object, audioSb?: object }}
+ */
+function openSource(harness, { video = VIDEO_MIME, audio = '' } = {}) {
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const source = { ms };
+  if (video) {
+    source.videoSb = ms.addSourceBuffer(video);
+  }
+  if (audio) {
+    source.audioSb = ms.addSourceBuffer(audio);
+  }
+  return source;
+}
+
+/**
+ * Pushes a closed filler capture that evicts every other stream (single stream limit) yet stays stale.
+ * @param {object} harness
+ * @returns {Promise<object>} The closed MediaSource.
+ */
+async function evictThroughClosedStream(harness) {
+  const filler = openSource(harness, { video: WEBM_MIME });
+  filler.videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x7a));
+  filler.ms.readyState = 'closed';
+  await sleep(NOTIFY_SETTLE_MS);
+  return filler.ms;
+}
+
+test('mse_hook creates no stream entry before the first append and empty sources never evict a capture', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  for (let i = 0; i < 4; i += 1) {
+    openSource(harness, { video: WEBM_MIME, audio: AUDIO_MIME });
+  }
+  await sleep(CAPTURE_SETTLE_MS);
+  const streams = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  assert.equal(new Set(streams.map((m) => m.stream.mseId)).size, 1);
+  const { result, video } = await exportBytes(harness, streams[0].stream.mseId);
+  assert.equal(result.ok, true);
+  assert.equal(video.length, INIT_BYTES + FRAGMENT_BYTES);
+});
+
+test('mse_hook re-attaches an evicted capture and exports the stored init segments first', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb, audioSb } = openSource(harness, { audio: AUDIO_MIME });
+  videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x01));
+  audioSb.appendBuffer(initSegment(INIT_BYTES, AUDIO_INIT_FILL));
+  audioSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, AUDIO_FILL));
+  await sleep(CAPTURE_SETTLE_MS);
+  const originalId = latestStream(harness).mseId;
+  await evictThroughClosedStream(harness);
+
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x02));
+  audioSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, AUDIO_FILL + 1));
+  await sleep(CAPTURE_SETTLE_MS);
+  const reattached = latestStream(harness);
+  assert.notEqual(reattached.mseId, originalId);
+  assert.equal(reattached.videoMime, VIDEO_MIME);
+  assert.equal(reattached.audioMime, AUDIO_MIME);
+
+  const { result, video, audio } = await exportBytes(harness, reattached.mseId);
+  assert.equal(result.ok, true);
+  assert.equal(video.length, INIT_BYTES + FRAGMENT_BYTES);
+  assert.deepEqual([...video.subarray(BOX_TYPE_OFFSET, BOX_TYPE_OFFSET + FTYP_HEADER.length)], FTYP_HEADER);
+  assert.equal(video[INIT_BYTES - 1], VIDEO_INIT_FILL);
+  assert.equal(video[INIT_BYTES + FRAGMENT_BYTES - 1], 0x02);
+  assert.equal(audio.length, INIT_BYTES + FRAGMENT_BYTES);
+  assert.deepEqual([...audio.subarray(BOX_TYPE_OFFSET, BOX_TYPE_OFFSET + FTYP_HEADER.length)], FTYP_HEADER);
+  assert.equal(audio[audio.length - 1], AUDIO_FILL + 1);
+  // The evicted id is gone for good: re-attach never reuses it.
+  const stale = await exportBytes(harness, originalId);
+  assert.equal(stale.result.ok, false);
+});
+
+test('mse_hook re-attach never steals a live capture and retries on the next append', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+
+  // A second, live capture evicts the first one.
+  const other = openSource(harness, { video: WEBM_MIME });
+  other.videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x7a));
+  await sleep(CAPTURE_SETTLE_MS);
+  const otherId = latestStream(harness).mseId;
+
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const idsAfterBlockedAppend = new Set(
+    harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED').map((m) => m.stream.mseId)
+  );
+  assert.equal(idsAfterBlockedAppend.size, 2);
+  assert.equal((await exportBytes(harness, otherId)).result.ok, true);
+
+  // Once the other capture turns stale the next append re-attaches.
+  other.ms.readyState = 'closed';
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const reattached = latestStream(harness);
+  assert.equal(reattached.videoMime, VIDEO_MIME);
+  assert.equal(idsAfterBlockedAppend.has(reattached.mseId), false);
+  assert.equal((await exportBytes(harness, otherId)).result.ok, false);
+});
+
+test('mse_hook re-attaches at most MAX_REATTACH_PER_SOURCE times per MediaSource', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  for (let cycle = 0; cycle < REATTACH_LIMIT + 1; cycle += 1) {
+    await evictThroughClosedStream(harness);
+    videoSb.appendBuffer(mediaFragment());
+    await sleep(CAPTURE_SETTLE_MS);
+  }
+  const ownIds = new Set(
+    harness.runtimeMessages
+      .filter((m) => m.type === 'MSE_STREAM_UPDATED' && m.stream.videoMime === VIDEO_MIME)
+      .map((m) => m.stream.mseId)
+  );
+  assert.equal(ownIds.size, 1 + REATTACH_LIMIT);
+});
+
+test('mse_hook does not re-attach from a closed MediaSource', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { ms, videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  await evictThroughClosedStream(harness);
+  ms.readyState = 'closed';
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const ownIds = new Set(
+    harness.runtimeMessages
+      .filter((m) => m.type === 'MSE_STREAM_UPDATED' && m.stream.videoMime === VIDEO_MIME)
+      .map((m) => m.stream.mseId)
+  );
+  assert.equal(ownIds.size, 1);
+});
+
+test('mse_hook blocks re-attach after an oversized init until the next init header', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(OVERSIZED_INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  await evictThroughClosedStream(harness);
+  const ownIds = () => new Set(
+    harness.runtimeMessages
+      .filter((m) => m.type === 'MSE_STREAM_UPDATED' && m.stream.videoMime === VIDEO_MIME)
+      .map((m) => m.stream.mseId)
+  );
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(ownIds().size, 1);
+
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(ownIds().size, 2);
+});
+
+test('mse_hook follows a stream registered while capture was disabled and resumes at the next init', async () => {
+  const harness = createMseHarness();
+  const toggle = (enabled) => {
+    for (const listener of harness.storageListeners) {
+      listener({ user_settings: { newValue: { enableMseCapture: enabled } } }, 'sync');
+    }
+  };
+  toggle(false);
+  await sleep(CONFIG_SETTLE_MS);
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  toggle(true);
+  await sleep(CONFIG_SETTLE_MS);
+
+  // Fragments whose init was missed are skipped.
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(latestStream(harness), undefined);
+
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const stream = latestStream(harness);
+  assert.equal(stream.totalBytes, INIT_BYTES + FRAGMENT_BYTES);
+  assert.equal(stream.videoMime, VIDEO_MIME);
+});

@@ -23,6 +23,8 @@
     MAX_BUFFER_CAP_BYTES: 256 * 1024 * 1024,
     GLOBAL_BUFFER_CAP_BYTES: 300 * 1024 * 1024,
     MAX_ACTIVE_STREAMS: 16,
+    MAX_INIT_SEGMENT_BYTES: 256 * 1024,
+    MAX_REATTACH_PER_SOURCE: 3,
     MAX_PENDING_OUTBOUND: 16,
     DEFAULT_SLICE_BYTES: 2 * 1024 * 1024,
     NOTIFY_THROTTLE_MS: 600,
@@ -95,11 +97,93 @@
   let bridgePort = null;
   const pendingOutbound = [];
 
+  // MediaSource -> capture context, SourceBuffer -> { ctx, trackKind }; both survive the eviction of a stream entry.
   const mediaSourceMap = new WeakMap();
   const sourceBufferMeta = new WeakMap();
+  const contextsByBlobUrl = new Map();
   const streamsById = new Map();
 
-  function releaseStreamEntry(entry) {
+  /**
+   * Creates the per-track capture state of a MediaSource.
+   * @returns {{ mime: string, initChunks: Uint8Array[], initBytes: number, initOpen: boolean, awaitingInit: boolean, skipUntilInit: boolean }}
+   */
+  function createTrackState() {
+    return {
+      mime: '',
+      initChunks: [],
+      initBytes: 0,
+      initOpen: false,
+      awaitingInit: false,
+      skipUntilInit: false
+    };
+  }
+
+  /**
+   * Returns the capture context of a MediaSource, creating it on first use.
+   * @param {MediaSource} mediaSource
+   * @returns {object}
+   */
+  function getOrCreateContext(mediaSource) {
+    let ctx = mediaSourceMap.get(mediaSource);
+    if (!ctx) {
+      ctx = {
+        mediaSource,
+        blobUrl: '',
+        revokedAt: 0,
+        entry: null,
+        hadEntry: false,
+        reattachCount: 0,
+        tracks: {
+          [MSE_HOOK_CONFIG.TRACKS.VIDEO]: createTrackState(),
+          [MSE_HOOK_CONFIG.TRACKS.AUDIO]: createTrackState()
+        }
+      };
+      mediaSourceMap.set(mediaSource, ctx);
+    }
+    return ctx;
+  }
+
+  /**
+   * Drops the stored initialization segment of a track and blocks re-attach from it until the next init.
+   * @param {object} track
+   */
+  function clearTrackInit(track) {
+    track.initChunks = [];
+    track.initBytes = 0;
+    track.initOpen = false;
+    track.awaitingInit = true;
+  }
+
+  /**
+   * Forgets everything a context captured so capture resumes at the next init segment.
+   * @param {object} ctx
+   */
+  function resetContextCapture(ctx) {
+    for (const track of Object.values(ctx.tracks)) {
+      clearTrackInit(track);
+      track.skipUntilInit = true;
+    }
+    ctx.entry = null;
+    ctx.hadEntry = false;
+    ctx.reattachCount = 0;
+  }
+
+  /**
+   * Tells whether an entry belongs to a revoked blob URL or to a closed MediaSource.
+   * @param {object} entry
+   * @returns {boolean}
+   */
+  function isStaleEntry(entry) {
+    return Boolean(entry.revokedAt)
+      || Boolean(entry.mediaSource && entry.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED);
+  }
+
+  /**
+   * Frees a stream entry and its byte accounting.
+   * @param {object} entry
+   * @param {{ resetContext?: boolean }} [options] With resetContext the owning context forgets its inits (capture disabled).
+   */
+  function releaseStreamEntry(entry, { resetContext = false } = {}) {
     if (!entry) {
       return;
     }
@@ -114,15 +198,31 @@
     entry.audioBytes = 0;
     entry.totalBytes = 0;
     streamsById.delete(entry.mseId);
+    const ctx = entry.ctx;
+    if (ctx && ctx.entry === entry) {
+      ctx.entry = null;
+    }
+    if (ctx && resetContext) {
+      resetContextCapture(ctx);
+    }
   }
 
-  function evictOldestStream(excludeMseId = '') {
+  /**
+   * Evicts one capture: stale ones first, then the least recently active.
+   * @param {string} [excludeMseId]
+   * @param {{ staleOnly?: boolean }} [options] With staleOnly only revoked or closed captures qualify.
+   * @returns {boolean} Whether an entry was evicted.
+   */
+  function evictOldestStream(excludeMseId = '', { staleOnly = false } = {}) {
     let candidate = null;
     for (const entry of streamsById.values()) {
       if (entry.mseId === excludeMseId) {
         continue;
       }
-      const isStale = Boolean(entry.revokedAt) || (entry.mediaSource && entry.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED);
+      const isStale = isStaleEntry(entry);
+      if (staleOnly && !isStale) {
+        continue;
+      }
       if (!candidate) {
         candidate = { entry, isStale };
         continue;
@@ -153,21 +253,52 @@
     }
   }
 
-  function getOrCreateStreamEntry(mediaSource) {
-    let entry = mediaSourceMap.get(mediaSource);
-    if (entry && streamsById.has(entry.mseId)) {
-      entry.lastActivityAt = Date.now();
-      return entry;
+  /**
+   * Makes room for a re-attached stream by evicting stale captures only, never a live one.
+   * @param {number} incomingBytes Bytes the new entry will hold right away.
+   * @returns {boolean} Whether the new entry fits.
+   */
+  function makeRoomWithoutStealing(incomingBytes) {
+    while (streamsById.size >= MSE_HOOK_CONFIG.MAX_ACTIVE_STREAMS) {
+      if (!evictOldestStream('', { staleOnly: true })) {
+        return false;
+      }
     }
+    while (globalCapturedBytes + incomingBytes > MSE_HOOK_CONFIG.GLOBAL_BUFFER_CAP_BYTES) {
+      if (!evictOldestStream('', { staleOnly: true })) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Tells whether a track holds a complete initialization segment a new entry can start from.
+   * @param {object} track
+   * @returns {boolean}
+   */
+  function hasUsableInit(track) {
+    return track.initBytes > 0 && !track.awaitingInit && !track.initOpen;
+  }
+
+  /**
+   * Builds a registered stream entry for a context.
+   * @param {object} ctx
+   * @returns {object}
+   */
+  function createStreamEntry(ctx) {
     streamCounter += 1;
-    const randomPart = Math.random().toString(MSE_HOOK_CONFIG.ID.RADIX).slice(MSE_HOOK_CONFIG.ID.RANDOM_START, MSE_HOOK_CONFIG.ID.RANDOM_END);
+    const randomPart = Math.random()
+      .toString(MSE_HOOK_CONFIG.ID.RADIX)
+      .slice(MSE_HOOK_CONFIG.ID.RANDOM_START, MSE_HOOK_CONFIG.ID.RANDOM_END);
     const mseId = `mse_${Date.now()}_${streamCounter}_${randomPart}`;
-    entry = {
+    const entry = {
       mseId,
-      mediaSource,
-      blobUrl: '',
-      videoMime: '',
-      audioMime: '',
+      ctx,
+      mediaSource: ctx.mediaSource,
+      blobUrl: ctx.blobUrl,
+      videoMime: ctx.tracks[MSE_HOOK_CONFIG.TRACKS.VIDEO].mime,
+      audioMime: ctx.tracks[MSE_HOOK_CONFIG.TRACKS.AUDIO].mime,
       videoChunks: [],
       audioChunks: [],
       videoBytes: 0,
@@ -178,13 +309,90 @@
       lastNotifiedBytes: 0,
       lastNotifiedAt: 0,
       lastActivityAt: Date.now(),
-      revokedAt: 0,
+      revokedAt: ctx.revokedAt,
       notifyTimer: null,
       capped: false
     };
-    mediaSourceMap.set(mediaSource, entry);
+    ctx.entry = entry;
+    ctx.hadEntry = true;
     streamsById.set(mseId, entry);
-    enforceGlobalStreamCaps(0, mseId);
+    return entry;
+  }
+
+  /**
+   * Seeds a re-attached entry with the stored initialization segments, sharing the stored chunk references.
+   * @param {object} entry
+   * @param {object} ctx
+   * @param {string} triggerKind Track whose append triggered the re-attach.
+   * @param {boolean} triggerIsInit Whether that append is itself an init header (it replaces the old init).
+   */
+  function seedEntryWithInits(entry, ctx, triggerKind, triggerIsInit) {
+    for (const [trackKind, track] of Object.entries(ctx.tracks)) {
+      if (trackKind === triggerKind && triggerIsInit) {
+        continue;
+      }
+      if (!hasUsableInit(track)) {
+        // Fragments without their init segment are useless: wait for the next init header.
+        if (track.mime) {
+          track.skipUntilInit = true;
+        }
+        continue;
+      }
+      const isAudio = trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
+      for (const chunk of track.initChunks) {
+        if (isAudio) {
+          entry.audioChunks.push(chunk);
+          entry.audioBytes += chunk.byteLength;
+        } else {
+          entry.videoChunks.push(chunk);
+          entry.videoBytes += chunk.byteLength;
+        }
+        entry.totalBytes += chunk.byteLength;
+        globalCapturedBytes += chunk.byteLength;
+      }
+    }
+  }
+
+  /**
+   * Returns the live stream entry of a context for an append that will be stored, creating it lazily
+   * on the first stored append and re-attaching a new one after the previous entry was evicted.
+   * Returns null when the append must be skipped.
+   * @param {object} ctx
+   * @param {string} trackKind
+   * @param {boolean} isInit
+   * @param {number} incomingBytes
+   * @returns {object|null}
+   */
+  function acquireLiveEntry(ctx, trackKind, isInit, incomingBytes) {
+    if (ctx.entry && streamsById.get(ctx.entry.mseId) === ctx.entry) {
+      return ctx.entry;
+    }
+    ctx.entry = null;
+    if (!ctx.hadEntry) {
+      if (incomingBytes > bufferCapBytes) {
+        return null;
+      }
+      return createStreamEntry(ctx);
+    }
+    if (
+      ctx.reattachCount >= MSE_HOOK_CONFIG.MAX_REATTACH_PER_SOURCE
+      || ctx.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED
+      || (!isInit && !hasUsableInit(ctx.tracks[trackKind]))
+    ) {
+      return null;
+    }
+    let seedBytes = 0;
+    for (const [kind, track] of Object.entries(ctx.tracks)) {
+      if (!(kind === trackKind && isInit) && hasUsableInit(track)) {
+        seedBytes += track.initBytes;
+      }
+    }
+    if (!makeRoomWithoutStealing(seedBytes + incomingBytes)) {
+      return null;
+    }
+    ctx.reattachCount += 1;
+    const entry = createStreamEntry(ctx);
+    seedEntryWithInits(entry, ctx, trackKind, isInit);
     return entry;
   }
 
@@ -290,22 +498,25 @@
   const origAddSourceBuffer = NativeMediaSource.prototype.addSourceBuffer;
   NativeMediaSource.prototype.addSourceBuffer = function wrappedAddSourceBuffer(mimeType) {
     const sb = origAddSourceBuffer.apply(this, arguments);
-    if (captureEnabled && sb) {
-      const entry = getOrCreateStreamEntry(this);
+    if (sb) {
+      // Always register the context and the SourceBuffer, even while capture is disabled, so a
+      // later re-enable can follow the stream.
+      const ctx = getOrCreateContext(this);
       const normalizedMime = typeof mimeType === 'string' ? mimeType.trim() : '';
       const isAudio = normalizedMime.toLowerCase().startsWith(MSE_HOOK_CONFIG.MIME.AUDIO_PREFIX);
-      if (isAudio) {
-        if (!entry.audioMime) {
-          entry.audioMime = normalizedMime;
+      const trackKind = isAudio ? MSE_HOOK_CONFIG.TRACKS.AUDIO : MSE_HOOK_CONFIG.TRACKS.VIDEO;
+      const track = ctx.tracks[trackKind];
+      if (!track.mime) {
+        track.mime = normalizedMime;
+        if (ctx.entry) {
+          if (isAudio) {
+            ctx.entry.audioMime = normalizedMime;
+          } else {
+            ctx.entry.videoMime = normalizedMime;
+          }
         }
-      } else if (!entry.videoMime) {
-        entry.videoMime = normalizedMime;
       }
-      sourceBufferMeta.set(sb, {
-        entry,
-        trackKind: isAudio ? MSE_HOOK_CONFIG.TRACKS.AUDIO : MSE_HOOK_CONFIG.TRACKS.VIDEO,
-        mimeType: normalizedMime
-      });
+      sourceBufferMeta.set(sb, { ctx, trackKind });
     }
     return sb;
   };
@@ -373,27 +584,86 @@
   }
 
   /**
-   * Commits a copy of bytes the native append accepted into the stream entry.
+   * Records an accepted append in the initialization-segment bookkeeping of its track. An init
+   * header opens a run, appends stay in the run until the first media fragment closes it, and a
+   * run that outgrows MAX_INIT_SEGMENT_BYTES is dropped (no re-attach from that track).
+   * @param {object} track
+   * @param {Uint8Array} copy The stored chunk (the same reference the entry holds).
+   * @param {boolean} isInit
+   * @param {boolean} isFragment
+   */
+  function recordInitRun(track, copy, isInit, isFragment) {
+    if (isInit) {
+      track.initChunks = [copy];
+      track.initBytes = copy.byteLength;
+      track.initOpen = true;
+      track.awaitingInit = false;
+      track.skipUntilInit = false;
+    } else if (track.initOpen) {
+      if (isFragment) {
+        track.initOpen = false;
+      } else {
+        track.initChunks.push(copy);
+        track.initBytes += copy.byteLength;
+      }
+    }
+    if (track.initOpen && track.initBytes > MSE_HOOK_CONFIG.MAX_INIT_SEGMENT_BYTES) {
+      clearTrackInit(track);
+    }
+  }
+
+  /**
+   * Keeps the init bookkeeping honest when an append is not stored.
+   * @param {object} track
+   * @param {boolean} isInit
+   * @param {boolean} isFragment
+   */
+  function noteSkippedAppend(track, isInit, isFragment) {
+    if (isFragment) {
+      track.initOpen = false;
+    } else if (isInit || track.initOpen) {
+      // The init header or a part of the open init run is missing: the stored init is unusable.
+      clearTrackInit(track);
+    }
+  }
+
+  /**
+   * Commits a copy of bytes the native append accepted into the stream entry, honouring the
+   * per-stream cap first and evicting other captures only for a chunk that will be stored.
    * @param {object} meta SourceBuffer metadata.
    * @param {Uint8Array} copy
    */
   function storeAppendedChunk(meta, copy) {
-    const entry = meta.entry;
-    if (!streamsById.has(entry.mseId)) {
+    const { ctx, trackKind } = meta;
+    const track = ctx.tracks[trackKind];
+    const isInit = looksLikeInitHeader(copy);
+    const isFragment = !isInit && looksLikeMediaFragment(copy);
+    if (!isInit && track.skipUntilInit) {
+      return;
+    }
+    const entry = acquireLiveEntry(ctx, trackKind, isInit, copy.byteLength);
+    if (!entry) {
+      noteSkippedAppend(track, isInit, isFragment);
       return;
     }
     entry.lastActivityAt = Date.now();
-    const isAudio = meta.trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
+    const isAudio = trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
     const hadFragment = isAudio ? entry.hasAudioFragment : entry.hasVideoFragment;
-    if (hadFragment && looksLikeInitHeader(copy)) {
-      resetTrackBuffer(entry, meta.trackKind);
+    if (hadFragment && isInit) {
+      resetTrackBuffer(entry, trackKind);
     }
     if (entry.capped) {
+      noteSkippedAppend(track, isInit, isFragment);
       return;
     }
     if (entry.totalBytes + copy.byteLength > bufferCapBytes) {
+      noteSkippedAppend(track, isInit, isFragment);
       entry.capped = true;
-      emitStreamSummary(entry, true);
+      if (entry.totalBytes > 0) {
+        emitStreamSummary(entry, true);
+      } else {
+        releaseStreamEntry(entry);
+      }
       return;
     }
     // Other captures are evicted only for a chunk this capture actually stores.
@@ -401,26 +671,40 @@
     if (isAudio) {
       entry.audioChunks.push(copy);
       entry.audioBytes += copy.byteLength;
-      if (looksLikeMediaFragment(copy)) {
+      if (isFragment) {
         entry.hasAudioFragment = true;
       }
     } else {
       entry.videoChunks.push(copy);
       entry.videoBytes += copy.byteLength;
-      if (looksLikeMediaFragment(copy)) {
+      if (isFragment) {
         entry.hasVideoFragment = true;
       }
     }
     entry.totalBytes += copy.byteLength;
     globalCapturedBytes += copy.byteLength;
+    recordInitRun(track, copy, isInit, isFragment);
     scheduleStreamNotify(entry);
+  }
+
+  /**
+   * Notes an append that capture cannot observe (capture disabled), so capture resumes at the next init.
+   * @param {object} meta
+   */
+  function markMissedAppend(meta) {
+    const track = meta.ctx.tracks[meta.trackKind];
+    clearTrackInit(track);
+    track.skipUntilInit = true;
   }
 
   const origAppendBuffer = NativeSourceBuffer.prototype.appendBuffer;
   NativeSourceBuffer.prototype.appendBuffer = function wrappedAppendBuffer(data) {
+    const meta = sourceBufferMeta.get(this);
+    if (meta && !captureEnabled) {
+      markMissedAppend(meta);
+    }
     // Copy before the native call (the page may reuse its buffer), commit only if the native append accepted the bytes.
-    const meta = captureEnabled ? sourceBufferMeta.get(this) : null;
-    const copy = meta && streamsById.has(meta.entry.mseId) ? copyBufferSlice(data) : null;
+    const copy = meta && captureEnabled ? copyBufferSlice(data) : null;
     const result = origAppendBuffer.apply(this, arguments);
     if (copy && copy.byteLength > 0 && captureEnabled) {
       storeAppendedChunk(meta, copy);
@@ -433,8 +717,9 @@
     NativeMediaSource.prototype.endOfStream = function wrappedEndOfStream() {
       const res = origEndOfStream.apply(this, arguments);
       if (captureEnabled) {
-        const entry = mediaSourceMap.get(this);
-        if (entry && streamsById.has(entry.mseId) && entry.totalBytes > 0) {
+        const ctx = mediaSourceMap.get(this);
+        const entry = ctx && ctx.entry;
+        if (entry && streamsById.get(entry.mseId) === entry && entry.totalBytes > 0) {
           if (entry.notifyTimer) {
             clearTimeout(entry.notifyTimer);
             entry.notifyTimer = null;
@@ -450,12 +735,18 @@
     const origCreateObjectUrl = window.URL.createObjectURL.bind(window.URL);
     window.URL.createObjectURL = function wrappedCreateObjectUrl(obj) {
       const resultUrl = origCreateObjectUrl(obj);
-      if (captureEnabled && obj instanceof NativeMediaSource) {
-        const entry = getOrCreateStreamEntry(obj);
-        entry.blobUrl = resultUrl;
-        entry.revokedAt = 0;
-        if (entry.totalBytes > 0) {
-          emitStreamSummary(entry, true);
+      if (obj instanceof NativeMediaSource) {
+        const ctx = getOrCreateContext(obj);
+        ctx.blobUrl = resultUrl;
+        ctx.revokedAt = 0;
+        contextsByBlobUrl.set(resultUrl, ctx);
+        const entry = ctx.entry;
+        if (entry && streamsById.get(entry.mseId) === entry) {
+          entry.blobUrl = resultUrl;
+          entry.revokedAt = 0;
+          if (captureEnabled && entry.totalBytes > 0) {
+            emitStreamSummary(entry, true);
+          }
         }
       }
       return resultUrl;
@@ -466,9 +757,12 @@
     const origRevokeObjectUrl = window.URL.revokeObjectURL.bind(window.URL);
     window.URL.revokeObjectURL = function wrappedRevokeObjectUrl(url) {
       if (typeof url === 'string' && url) {
-        for (const entry of streamsById.values()) {
-          if (entry.blobUrl === url) {
-            entry.revokedAt = Date.now();
+        const ctx = contextsByBlobUrl.get(url);
+        contextsByBlobUrl.delete(url);
+        if (ctx && ctx.blobUrl === url) {
+          ctx.revokedAt = Date.now();
+          if (ctx.entry) {
+            ctx.entry.revokedAt = ctx.revokedAt;
           }
         }
       }
@@ -504,7 +798,7 @@
         captureEnabled = payload.enabled;
         if (!captureEnabled) {
           for (const entry of Array.from(streamsById.values())) {
-            releaseStreamEntry(entry);
+            releaseStreamEntry(entry, { resetContext: true });
           }
         }
       }
