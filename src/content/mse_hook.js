@@ -25,6 +25,11 @@
     MAX_ACTIVE_STREAMS: 16,
     MAX_INIT_SEGMENT_BYTES: 256 * 1024,
     MAX_REATTACH_PER_SOURCE: 3,
+    MAX_ACTIVE_EXPORTS: 4,
+    DEFAULT_CREDIT_SLICES: 2,
+    MAX_CREDIT_SLICES: 8,
+    // Must stay at least twice the bridge export timeout so a slow export never loses its cursor.
+    EXPORT_CURSOR_IDLE_TTL_MS: 60000,
     MAX_PENDING_OUTBOUND: 16,
     DEFAULT_SLICE_BYTES: 2 * 1024 * 1024,
     NOTIFY_THROTTLE_MS: 600,
@@ -56,7 +61,9 @@
       STREAM_REMOVED: 'MSE_STREAM_REMOVED',
       EXPORT_REQUEST: 'MSE_EXPORT_REQUEST',
       EXPORT_CHUNK: 'MSE_EXPORT_CHUNK',
-      EXPORT_DONE: 'MSE_EXPORT_DONE'
+      EXPORT_DONE: 'MSE_EXPORT_DONE',
+      EXPORT_ACK: 'MSE_EXPORT_ACK',
+      EXPORT_CANCEL: 'MSE_EXPORT_CANCEL'
     })
   });
 
@@ -103,6 +110,7 @@
   const sourceBufferMeta = new WeakMap();
   const contextsByBlobUrl = new Map();
   const streamsById = new Map();
+  const exportCursors = new Map();
 
   /**
    * Creates the per-track capture state of a MediaSource.
@@ -814,21 +822,152 @@
     };
   }
 
-  function exportTrackChunks(requestId, track, chunks, sliceBytes) {
-    for (const chunk of chunks) {
-      let offset = 0;
-      while (offset < chunk.byteLength) {
-        const end = Math.min(offset + sliceBytes, chunk.byteLength);
-        const sliceView = chunk.subarray(offset, end);
-        const sliceCopy = sliceView.buffer.slice(sliceView.byteOffset, sliceView.byteOffset + sliceView.byteLength);
-        postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_CHUNK, {
-          requestId,
-          track,
-          buffer: sliceCopy
-        }, [sliceCopy]);
-        offset = end;
+  /**
+   * Drops an export cursor and its idle timer.
+   * @param {string} cursorKey
+   */
+  function dropExportCursor(cursorKey) {
+    const cursor = exportCursors.get(cursorKey);
+    if (!cursor) {
+      return;
+    }
+    if (cursor.idleTimer) {
+      clearTimeout(cursor.idleTimer);
+      cursor.idleTimer = null;
+    }
+    exportCursors.delete(cursorKey);
+  }
+
+  /**
+   * Re-arms the idle timer of a cursor: a bridge that stops acking loses its cursor.
+   * @param {object} cursor
+   */
+  function touchExportCursor(cursor) {
+    if (cursor.idleTimer) {
+      clearTimeout(cursor.idleTimer);
+    }
+    cursor.idleTimer = setTimeout(() => {
+      cursor.idleTimer = null;
+      dropExportCursor(cursor.cursorKey);
+    }, MSE_HOOK_CONFIG.EXPORT_CURSOR_IDLE_TTL_MS);
+  }
+
+  /**
+   * Skips exhausted chunks and tracks so the cursor points at the next byte to send.
+   * @param {object} cursor
+   * @returns {boolean} Whether every slice was already taken.
+   */
+  function isExportExhausted(cursor) {
+    while (cursor.trackIndex < cursor.tracks.length) {
+      const chunks = cursor.tracks[cursor.trackIndex].chunks;
+      if (cursor.chunkIndex < chunks.length && cursor.offset < chunks[cursor.chunkIndex].byteLength) {
+        return false;
+      }
+      if (cursor.chunkIndex < chunks.length) {
+        cursor.chunkIndex += 1;
+        cursor.offset = 0;
+      } else {
+        cursor.trackIndex += 1;
+        cursor.chunkIndex = 0;
+        cursor.offset = 0;
       }
     }
+    return true;
+  }
+
+  /**
+   * Copies the next slice out of the snapshot chunks.
+   * @param {object} cursor
+   * @returns {{ track: string, buffer: ArrayBuffer }|null}
+   */
+  function takeExportSlice(cursor) {
+    if (isExportExhausted(cursor)) {
+      return null;
+    }
+    const { track, chunks } = cursor.tracks[cursor.trackIndex];
+    const chunk = chunks[cursor.chunkIndex];
+    const end = Math.min(cursor.offset + cursor.sliceBytes, chunk.byteLength);
+    const view = chunk.subarray(cursor.offset, end);
+    const buffer = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+    cursor.offset = end;
+    return { track, buffer };
+  }
+
+  /**
+   * Posts slices while the bridge has granted credits, then closes the export once every slice is out.
+   * @param {object} cursor
+   */
+  function pumpExport(cursor) {
+    while (cursor.credits > 0) {
+      const slice = takeExportSlice(cursor);
+      if (!slice) {
+        break;
+      }
+      cursor.credits -= 1;
+      postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_CHUNK, {
+        requestId: cursor.requestId,
+        track: slice.track,
+        buffer: slice.buffer
+      }, [slice.buffer]);
+    }
+    if (isExportExhausted(cursor)) {
+      dropExportCursor(cursor.cursorKey);
+      postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, { requestId: cursor.requestId, ok: true, ...cursor.totals });
+    }
+  }
+
+  /**
+   * Starts a pull-based export: the cursor walks array copies of the stored chunks (no byte copy), so
+   * appends, resets and evictions while the export runs cannot change what it sends.
+   * @param {object} payload EXPORT_REQUEST payload.
+   */
+  function startExport(payload) {
+    const { requestId, mseId, sliceBytes } = payload;
+    const failExport = (error) => postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, { requestId, ok: false, error });
+    // Animated exports only decode the picture: skip the audio track entirely.
+    const videoOnly = payload.videoOnly === true;
+    const entry = streamsById.get(mseId);
+    if (!entry || entry.totalBytes === 0) {
+      failExport(MSE_HOOK_CONFIG.ERRORS.MSE_NOT_FOUND);
+      return;
+    }
+    const cursorKey = String(requestId);
+    if (exportCursors.has(cursorKey) || exportCursors.size >= MSE_HOOK_CONFIG.MAX_ACTIVE_EXPORTS) {
+      failExport(MSE_HOOK_CONFIG.ERRORS.MSE_EXPORT_FAILED);
+      return;
+    }
+    const tracks = [{ track: MSE_HOOK_CONFIG.TRACKS.VIDEO, chunks: Array.from(entry.videoChunks) }];
+    if (!videoOnly) {
+      tracks.push({ track: MSE_HOOK_CONFIG.TRACKS.AUDIO, chunks: Array.from(entry.audioChunks) });
+    }
+    const credits = Number.isFinite(payload.creditSlices) && payload.creditSlices >= 1
+      ? Math.min(MSE_HOOK_CONFIG.MAX_CREDIT_SLICES, Math.floor(payload.creditSlices))
+      : MSE_HOOK_CONFIG.DEFAULT_CREDIT_SLICES;
+    const cursor = {
+      cursorKey,
+      requestId,
+      tracks,
+      trackIndex: 0,
+      chunkIndex: 0,
+      offset: 0,
+      credits,
+      sliceBytes: Number.isFinite(sliceBytes) && sliceBytes > 0
+        ? Math.min(MSE_HOOK_CONFIG.MAX_BUFFER_CAP_BYTES, Math.floor(sliceBytes))
+        : MSE_HOOK_CONFIG.DEFAULT_SLICE_BYTES,
+      idleTimer: null,
+      // The totals the bridge verifies, frozen with the snapshot.
+      totals: {
+        videoMime: entry.videoMime,
+        audioMime: entry.audioMime,
+        videoBytes: entry.videoBytes,
+        audioBytes: entry.audioBytes,
+        totalBytes: entry.totalBytes,
+        capped: entry.capped
+      }
+    };
+    exportCursors.set(cursorKey, cursor);
+    touchExportCursor(cursor);
+    pumpExport(cursor);
   }
 
   function handleBridgeCommand(data) {
@@ -856,35 +995,22 @@
     }
 
     if (kind === MSE_HOOK_CONFIG.EVENTS.EXPORT_REQUEST) {
-      const { requestId, mseId, sliceBytes } = payload;
-      // Animated exports only decode the picture: skip the audio track entirely.
-      const videoOnly = payload.videoOnly === true;
-      const entry = streamsById.get(mseId);
-      if (!entry || entry.totalBytes === 0) {
-        postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
-          requestId,
-          ok: false,
-          error: MSE_HOOK_CONFIG.ERRORS.MSE_NOT_FOUND
-        });
-        return;
+      startExport(payload);
+      return;
+    }
+
+    if (kind === MSE_HOOK_CONFIG.EVENTS.EXPORT_ACK) {
+      const cursor = exportCursors.get(String(payload.requestId));
+      if (cursor) {
+        cursor.credits += 1;
+        touchExportCursor(cursor);
+        pumpExport(cursor);
       }
-      const chunkLimit = Number.isFinite(sliceBytes) && sliceBytes > 0
-        ? Math.min(MSE_HOOK_CONFIG.MAX_BUFFER_CAP_BYTES, Math.floor(sliceBytes))
-        : MSE_HOOK_CONFIG.DEFAULT_SLICE_BYTES;
-      exportTrackChunks(requestId, MSE_HOOK_CONFIG.TRACKS.VIDEO, entry.videoChunks, chunkLimit);
-      if (!videoOnly) {
-        exportTrackChunks(requestId, MSE_HOOK_CONFIG.TRACKS.AUDIO, entry.audioChunks, chunkLimit);
-      }
-      postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
-        requestId,
-        ok: true,
-        videoMime: entry.videoMime,
-        audioMime: entry.audioMime,
-        videoBytes: entry.videoBytes,
-        audioBytes: entry.audioBytes,
-        totalBytes: entry.totalBytes,
-        capped: entry.capped
-      });
+      return;
+    }
+
+    if (kind === MSE_HOOK_CONFIG.EVENTS.EXPORT_CANCEL) {
+      dropExportCursor(String(payload.requestId));
     }
   }
 

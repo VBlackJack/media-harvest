@@ -28,6 +28,8 @@
     MAX_CANDIDATE_PORTS: 4,
     REMOVAL_FLUSH_MS: 200,
     EXPORT_TIMEOUT_MS: 30000,
+    // Slices the hook may post before the bridge acknowledged one (pull-based export).
+    EXPORT_CREDIT_SLICES: 2,
     // A reported stream total may exceed the capture cap by at most this factor (two tracks).
     TOTAL_BYTES_CAP_FACTOR: 2,
     TRACKS: Object.freeze({ VIDEO: 'video', AUDIO: 'audio' }),
@@ -51,7 +53,9 @@
       STREAM_REMOVED: 'MSE_STREAM_REMOVED',
       EXPORT_REQUEST: 'MSE_EXPORT_REQUEST',
       EXPORT_CHUNK: 'MSE_EXPORT_CHUNK',
-      EXPORT_DONE: 'MSE_EXPORT_DONE'
+      EXPORT_DONE: 'MSE_EXPORT_DONE',
+      EXPORT_ACK: 'MSE_EXPORT_ACK',
+      EXPORT_CANCEL: 'MSE_EXPORT_CANCEL'
     }),
     RUNTIME_MESSAGES: Object.freeze({
       MSE_STREAM_UPDATED: 'MSE_STREAM_UPDATED',
@@ -270,6 +274,49 @@
     pendingExports.delete(requestId);
   }
 
+  /**
+   * Fails a running export at once: tells the hook to stop sending, releases the offscreen buffer
+   * once the already queued appends settled, and answers the caller with the error.
+   * @param {string} requestId
+   * @param {object} pending
+   * @param {Error} error
+   */
+  function failExport(requestId, pending, error) {
+    if (pending.settled || pending.queueError) {
+      return;
+    }
+    pending.queueError = error;
+    postToHook(BRIDGE_CONFIG.EVENTS.EXPORT_CANCEL, { requestId });
+    pending.queue
+      .then(async () => {
+        if (pending.settled) {
+          return;
+        }
+        await sendRuntimeMessageSafe({
+          target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
+          type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
+          action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
+          requestId
+        });
+        pending.resolve({ ok: false, error: error.message || BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED });
+      })
+      .finally(() => {
+        cleanupPendingExport(requestId);
+      });
+  }
+
+  /**
+   * Grants the hook one more slice. Sent for every slice, including the ones this bridge drops,
+   * so the pull-based export never stalls.
+   * @param {string} requestId
+   * @param {object} pending
+   */
+  function acknowledgeSlice(requestId, pending) {
+    if (!pending.settled && !pending.queueError) {
+      postToHook(BRIDGE_CONFIG.EVENTS.EXPORT_ACK, { requestId });
+    }
+  }
+
   function isValidStreamUpdatePayload(payload) {
     if (!payload || typeof payload !== 'object') {
       return false;
@@ -351,25 +398,31 @@
       const chunkRequestId = String(payload.requestId);
       const chunkTrack = String(payload.track);
       const pending = pendingExports.get(chunkRequestId);
-      if (!pending || pending.settled || pending.queueError || !isArrayBufferLike(payload.buffer)) {
+      if (!pending || pending.settled || pending.queueError) {
+        return;
+      }
+      if (!isArrayBufferLike(payload.buffer)) {
+        // Ignored, but still acknowledged: the totals check fails the export if bytes went missing.
+        acknowledgeSlice(chunkRequestId, pending);
         return;
       }
       if (chunkTrack !== BRIDGE_CONFIG.TRACKS.VIDEO && chunkTrack !== BRIDGE_CONFIG.TRACKS.AUDIO) {
-        pending.queueError = new Error(BRIDGE_CONFIG.ERRORS.MSE_INVALID_TRACK);
+        failExport(chunkRequestId, pending, new Error(BRIDGE_CONFIG.ERRORS.MSE_INVALID_TRACK));
         return;
       }
       if (pending.videoOnly && chunkTrack === BRIDGE_CONFIG.TRACKS.AUDIO) {
         // Video-only exports never forward audio: not counted against the cap, not sent.
+        acknowledgeSlice(chunkRequestId, pending);
         return;
       }
       // byteLength is readable through Xray wrappers: reject before allocating a local copy.
       const declaredBytes = payload.buffer.byteLength;
       if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
-        pending.queueError = new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED);
+        failExport(chunkRequestId, pending, new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED));
         return;
       }
       if (pending.receivedBytes + declaredBytes > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
-        pending.queueError = new Error(BRIDGE_CONFIG.ERRORS.MSE_BUFFER_LIMIT);
+        failExport(chunkRequestId, pending, new Error(BRIDGE_CONFIG.ERRORS.MSE_BUFFER_LIMIT));
         return;
       }
       let chunkBytes;
@@ -377,11 +430,11 @@
         chunkBytes = copyBytesToLocal(payload.buffer);
       } catch {
         // A page object faking the ArrayBuffer tag makes the typed-array copy throw
-        pending.queueError = new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED);
+        failExport(chunkRequestId, pending, new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED));
         return;
       }
       if (pending.receivedBytes + chunkBytes.length > BRIDGE_CONFIG.DEFAULT_BUFFER_CAP_BYTES) {
-        pending.queueError = new Error(BRIDGE_CONFIG.ERRORS.MSE_BUFFER_LIMIT);
+        failExport(chunkRequestId, pending, new Error(BRIDGE_CONFIG.ERRORS.MSE_BUFFER_LIMIT));
         return;
       }
       pending.receivedBytes += chunkBytes.length;
@@ -400,9 +453,10 @@
             chunkBase64: bytesToBase64(chunkBytes)
           }, { propagateError: true });
         })
-        .catch((err) => {
-          pending.queueError = err || new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED);
-        });
+        .then(
+          () => acknowledgeSlice(chunkRequestId, pending),
+          (err) => failExport(chunkRequestId, pending, err || new Error(BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED))
+        );
       return;
     }
 
@@ -424,20 +478,18 @@
       }
       pending.queue
         .then(async () => {
-          if (pending.settled) {
+          // A failed export is answered by failExport, which also cancelled the hook cursor.
+          if (pending.settled || pending.queueError) {
             return;
           }
-          if (!doneOk || pending.queueError) {
+          if (!doneOk) {
             await sendRuntimeMessageSafe({
               target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
               type: BRIDGE_CONFIG.RUNTIME_MESSAGES.OFFSCREEN_BUILD_MSE_BLOB,
               action: BRIDGE_CONFIG.OFFSCREEN_ACTIONS.ABORT,
               requestId: doneRequestId
             });
-            const errMsg = pending.queueError
-              ? (pending.queueError.message || BRIDGE_CONFIG.ERRORS.MSE_EXPORT_FAILED)
-              : (doneError || BRIDGE_CONFIG.ERRORS.MSE_NOT_FOUND);
-            pending.resolve({ ok: false, error: errMsg });
+            pending.resolve({ ok: false, error: doneError || BRIDGE_CONFIG.ERRORS.MSE_NOT_FOUND });
             return;
           }
           // The hook swallows port failures: a slice that never arrived must fail the export, not truncate it.
@@ -598,6 +650,7 @@
       new Promise((resolve) => {
         const timer = setTimeout(() => {
           cleanupPendingExport(requestId);
+          postToHook(BRIDGE_CONFIG.EVENTS.EXPORT_CANCEL, { requestId });
           // Release whatever the offscreen document already buffered for this export.
           sendRuntimeMessageSafe({
             target: BRIDGE_CONFIG.OFFSCREEN_TARGET,
@@ -623,6 +676,7 @@
           requestId,
           mseId: message.mseId,
           sliceBytes: BRIDGE_CONFIG.DEFAULT_SLICE_BYTES,
+          creditSlices: BRIDGE_CONFIG.EXPORT_CREDIT_SLICES,
           videoOnly
         });
       }).then((result) => {

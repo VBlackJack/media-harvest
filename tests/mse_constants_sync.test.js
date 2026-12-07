@@ -82,3 +82,12 @@ test('bridge id bounds match MSE_CONSTANTS', () => {
 test('hook and bridge agree on track names', () => {
   assert.deepEqual({ ...hookConfig.TRACKS }, { ...bridgeConfig.TRACKS });
 });
+
+test('the hook keeps an export cursor at least twice as long as the bridge export timeout', () => {
+  assert.equal(hookConfig.EXPORT_CURSOR_IDLE_TTL_MS >= 2 * bridgeConfig.EXPORT_TIMEOUT_MS, true);
+});
+
+test('the credits the bridge grants fit the hook credit bounds', () => {
+  assert.equal(bridgeConfig.EXPORT_CREDIT_SLICES >= 1, true);
+  assert.equal(bridgeConfig.EXPORT_CREDIT_SLICES <= hookConfig.MAX_CREDIT_SLICES, true);
+});

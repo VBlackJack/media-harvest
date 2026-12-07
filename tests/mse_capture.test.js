@@ -35,7 +35,8 @@ function createFakeMessageChannel({
   sentLog = null,
   requestTransform = null,
   configTransform = null,
-  channelLog = null
+  channelLog = null,
+  ackGate = null
 } = {}) {
   class FakeMessagePort {
     constructor() {
@@ -68,6 +69,11 @@ function createFakeMessageChannel({
           return;
         }
         delivered = { ...data, payload };
+      }
+      if (ackGate && ackGate.hold && data && data.kind === EXPORT_ACK_KIND) {
+        // Held until the test releases the gate, so a pull-based export can be observed mid-flight.
+        ackGate.held.push({ target, data: delivered });
+        return;
       }
       queueMicrotask(() => {
         if (!target.closed && typeof target.onmessage === 'function') {
@@ -103,6 +109,7 @@ function createMseHarness({
   hookCodeTransform = null,
   bridgeCodeTransform = null,
   supportsChangeType = true,
+  ackGate = null,
   timerLog = null
 } = {}) {
   const messageListeners = [];
@@ -205,6 +212,7 @@ function createMseHarness({
   const channelLog = [];
   const FakeMessageChannel = createFakeMessageChannel({
     channelLog,
+    ackGate,
     chunkTransform,
     streamTransform,
     sentLog: portMessages,
@@ -1373,4 +1381,194 @@ test('mse_bridge checks only the video total for a video-only export', async () 
     videoOnly: true
   });
   assert.equal(result.ok, true);
+});
+
+/* ------------------------------------------------------------ pull-based export */
+
+const EXPORT_ACK_KIND = 'MSE_EXPORT_ACK';
+const EXPORT_CANCEL_KIND = 'MSE_EXPORT_CANCEL';
+const EXPORT_DONE_KIND = 'MSE_EXPORT_DONE';
+const PULL_FRAGMENT_COUNT = 5;
+const PULL_SLICE_COUNT = PULL_FRAGMENT_COUNT + 1;
+const MAX_ACTIVE_EXPORTS_PROBE = 4;
+const ACK_SETTLE_MS = 60;
+
+/**
+ * Builds a gate that holds back the bridge acknowledgements until released.
+ * @returns {{ hold: boolean, held: object[], release: () => void }}
+ */
+function createAckGate() {
+  const gate = {
+    hold: true,
+    held: [],
+    release() {
+      gate.hold = false;
+      for (const { target, data } of gate.held.splice(0)) {
+        queueMicrotask(() => {
+          if (!target.closed && typeof target.onmessage === 'function') {
+            target.onmessage({ data });
+          }
+        });
+      }
+    }
+  };
+  return gate;
+}
+
+/**
+ * Captures one video track made of an init segment and several media fragments (one slice each).
+ * @param {object} harness
+ * @param {{ audio?: boolean }} [options]
+ * @returns {Promise<object>} The stream summary.
+ */
+async function captureFragments(harness, { audio = false } = {}) {
+  const { videoSb, audioSb } = openSource(harness, { audio: audio ? AUDIO_MIME : '' });
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  if (audio) {
+    audioSb.appendBuffer(initSegment(INIT_BYTES));
+  }
+  for (let i = 0; i < PULL_FRAGMENT_COUNT; i += 1) {
+    videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, i + 1));
+    if (audio) {
+      audioSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, i + 1));
+    }
+  }
+  await sleep(CAPTURE_SETTLE_MS);
+  return latestStream(harness);
+}
+
+const exportMessage = (requestId, mseId, extra = {}) => ({
+  type: 'EXPORT_MSE_STREAM',
+  requestId,
+  mseId,
+  ...extra
+});
+const portKindCount = (harness, kind, requestId = '') => harness.portMessages.filter(
+  (m) => m && m.kind === kind && (!requestId || (m.payload && m.payload.requestId === requestId))
+).length;
+
+test('mse_hook posts at most the granted credits before an acknowledgement and finishes once acked', async () => {
+  const gate = createAckGate();
+  const harness = createMseHarness({ ackGate: gate });
+  const stream = await captureFragments(harness);
+  const pendingResult = harness.dispatchExport(exportMessage('req_pull_credits', stream.mseId));
+  await sleep(ACK_SETTLE_MS);
+  const request = harness.portMessages.find((m) => m && m.kind === EXPORT_REQUEST_KIND);
+  const credits = request.payload.creditSlices;
+  assert.equal(credits >= 1, true);
+  assert.equal(credits < PULL_SLICE_COUNT, true);
+  assert.equal(portKindCount(harness, EXPORT_CHUNK_KIND), credits);
+  assert.equal(portKindCount(harness, EXPORT_DONE_KIND), 0);
+
+  gate.release();
+  const result = await pendingResult;
+  assert.equal(result.ok, true);
+  assert.equal(portKindCount(harness, EXPORT_CHUNK_KIND), PULL_SLICE_COUNT);
+  const appends = blobMessages(harness, 'append');
+  assert.equal(appends.length, PULL_SLICE_COUNT);
+  const bytes = appends.reduce((sum, m) => sum + Buffer.from(m.chunkBase64, 'base64').length, 0);
+  assert.equal(bytes, INIT_BYTES + PULL_FRAGMENT_COUNT * FRAGMENT_BYTES);
+});
+
+test('mse_bridge acknowledges the slices it drops so a video-only export never stalls', async () => {
+  // The hook ignores the video-only flag and sends the audio slices too.
+  const harness = createMseHarness({ requestTransform: (payload) => ({ ...payload, videoOnly: false }) });
+  const stream = await captureFragments(harness, { audio: true });
+  const result = await Promise.race([
+    harness.dispatchExport(exportMessage('req_pull_dropped', stream.mseId, { videoOnly: true })),
+    sleep(EXPORT_DECLINED_WAIT_MS).then(() => ({ ok: false, error: 'STALLED' }))
+  ]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(blobMessages(harness, 'append').map((m) => m.track), Array(PULL_SLICE_COUNT).fill('video'));
+});
+
+test('mse_bridge cancels the hook cursor when the export times out', async () => {
+  const gate = createAckGate();
+  const timerLog = [];
+  const harness = createMseHarness({ ackGate: gate, timerLog });
+  const stream = await captureFragments(harness);
+  const timersBefore = timerLog.length;
+  const pendingResult = harness.dispatchExport(exportMessage('req_pull_timeout', stream.mseId));
+  const exportTimer = timerLog[timersBefore];
+  await sleep(ACK_SETTLE_MS);
+  const chunksBeforeTimeout = portKindCount(harness, EXPORT_CHUNK_KIND);
+  exportTimer.fn();
+  const result = await pendingResult;
+  assert.equal(result.error, 'MSE_TIMEOUT');
+  assert.equal(portKindCount(harness, EXPORT_CANCEL_KIND, 'req_pull_timeout'), 1);
+  gate.release();
+  await sleep(ACK_SETTLE_MS);
+  assert.equal(portKindCount(harness, EXPORT_CHUNK_KIND), chunksBeforeTimeout);
+});
+
+test('mse_bridge cancels the hook cursor when a slice cannot be queued', async () => {
+  let chunkCount = 0;
+  const harness = createMseHarness({
+    chunkTransform: (buffer) => {
+      chunkCount += 1;
+      return chunkCount === 1 ? { [Symbol.toStringTag]: 'ArrayBuffer', byteLength: -1 } : buffer;
+    }
+  });
+  const stream = await captureFragments(harness);
+  const result = await harness.dispatchExport(exportMessage('req_pull_queue_error', stream.mseId));
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'MSE_EXPORT_FAILED');
+  assert.equal(portKindCount(harness, EXPORT_CANCEL_KIND, 'req_pull_queue_error'), 1);
+  await sleep(ACK_SETTLE_MS);
+  assert.equal(portKindCount(harness, EXPORT_CHUNK_KIND) < PULL_SLICE_COUNT, true);
+  assert.equal(blobMessages(harness, 'abort').length, 1);
+});
+
+test('mse_hook refuses an export beyond MAX_ACTIVE_EXPORTS and serves the others', async () => {
+  const gate = createAckGate();
+  const harness = createMseHarness({ ackGate: gate });
+  const stream = await captureFragments(harness);
+  const running = [];
+  for (let i = 0; i < MAX_ACTIVE_EXPORTS_PROBE; i += 1) {
+    running.push(harness.dispatchExport(exportMessage(`req_pull_many_${i}`, stream.mseId)));
+  }
+  await sleep(ACK_SETTLE_MS);
+  const refused = await Promise.race([
+    harness.dispatchExport(exportMessage('req_pull_many_extra', stream.mseId)),
+    sleep(EXPORT_DECLINED_WAIT_MS).then(() => ({ ok: false, error: 'STALLED' }))
+  ]);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error, 'MSE_EXPORT_FAILED');
+  gate.release();
+  const results = await Promise.all(running);
+  assert.deepEqual(results.map((result) => result.ok), Array(MAX_ACTIVE_EXPORTS_PROBE).fill(true));
+});
+
+test('mse_hook exports the snapshot it started with when the capture changes mid-export', async () => {
+  const gate = createAckGate();
+  const harness = createMseHarness({ ackGate: gate });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  for (let i = 0; i < PULL_FRAGMENT_COUNT; i += 1) {
+    videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, i + 1));
+  }
+  await sleep(CAPTURE_SETTLE_MS);
+  const stream = latestStream(harness);
+  const pendingResult = harness.dispatchExport(exportMessage('req_pull_snapshot', stream.mseId));
+  await sleep(ACK_SETTLE_MS);
+  // A quality switch resets the track while the export is still being pulled.
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x7f));
+  gate.release();
+  const result = await pendingResult;
+  assert.equal(result.ok, true);
+  const appended = blobMessages(harness, 'append')
+    .reduce((sum, m) => sum + Buffer.from(m.chunkBase64, 'base64').length, 0);
+  assert.equal(appended, INIT_BYTES + PULL_FRAGMENT_COUNT * FRAGMENT_BYTES);
+});
+
+test('mse_hook serves a second export of the same stream after the first one finished', async () => {
+  const harness = createMseHarness();
+  const stream = await captureFragments(harness);
+  const first = await exportBytes(harness, stream.mseId);
+  const second = await exportBytes(harness, stream.mseId);
+  assert.equal(first.result.ok, true);
+  assert.equal(second.result.ok, true);
+  assert.equal(first.video.length, INIT_BYTES + PULL_FRAGMENT_COUNT * FRAGMENT_BYTES);
+  assert.deepEqual(second.video, first.video);
 });
