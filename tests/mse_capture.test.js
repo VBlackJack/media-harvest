@@ -1572,3 +1572,105 @@ test('mse_hook serves a second export of the same stream after the first one fin
   assert.equal(first.video.length, INIT_BYTES + PULL_FRAGMENT_COUNT * FRAGMENT_BYTES);
   assert.deepEqual(second.video, first.video);
 });
+
+/* ------------------------------------------------------------ CMAF segment starts */
+
+const STYP_HEADER = [0x73, 0x74, 0x79, 0x70];
+const SIDX_HEADER = [0x73, 0x69, 0x64, 0x78];
+const EMSG_HEADER = [0x65, 0x6d, 0x73, 0x67];
+const SMALL_SEGMENT_BYTES = FRAGMENT_BYTES;
+const SEGMENT_STARTS = Object.freeze([
+  ['styp', STYP_HEADER],
+  ['sidx', SIDX_HEADER],
+  ['emsg', EMSG_HEADER]
+]);
+
+/**
+ * Counts the distinct streams announced with the test video mime.
+ * @param {object} harness
+ * @returns {number}
+ */
+function countOwnStreams(harness) {
+  return new Set(
+    harness.runtimeMessages
+      .filter((m) => m.type === 'MSE_STREAM_UPDATED' && m.stream.videoMime === VIDEO_MIME)
+      .map((m) => m.stream.mseId)
+  ).size;
+}
+
+for (const [name, header] of SEGMENT_STARTS) {
+  test(`mse_hook closes the init run at a ${name} segment and re-attaches from it with the init only`, async () => {
+    const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+    const { videoSb } = openSource(harness);
+    videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+    videoSb.appendBuffer(boxOfType(header, SMALL_SEGMENT_BYTES, 0x01));
+    videoSb.appendBuffer(boxOfType(header, SMALL_SEGMENT_BYTES, 0x02));
+    await sleep(CAPTURE_SETTLE_MS);
+    await evictThroughClosedStream(harness);
+
+    videoSb.appendBuffer(boxOfType(header, SMALL_SEGMENT_BYTES, 0x03));
+    await sleep(CAPTURE_SETTLE_MS);
+    assert.equal(countOwnStreams(harness), 2);
+    const { result, video } = await exportBytes(harness, latestStream(harness).mseId);
+    assert.equal(result.ok, true);
+    // The init alone is seeded: earlier media segments never leak into it.
+    assert.equal(video.length, INIT_BYTES + SMALL_SEGMENT_BYTES);
+    assert.equal(video[INIT_BYTES - 1], VIDEO_INIT_FILL);
+    assert.equal(video[video.length - 1], 0x03);
+  });
+}
+
+test('mse_hook re-attaches from a sidx segment that is followed by its moof', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+  videoSb.appendBuffer(boxOfType(SIDX_HEADER, SMALL_SEGMENT_BYTES, 0x01));
+  videoSb.appendBuffer(mediaFragment(SMALL_SEGMENT_BYTES, 0x01));
+  await sleep(CAPTURE_SETTLE_MS);
+  await evictThroughClosedStream(harness);
+  videoSb.appendBuffer(boxOfType(SIDX_HEADER, SMALL_SEGMENT_BYTES, 0x02));
+  videoSb.appendBuffer(mediaFragment(SMALL_SEGMENT_BYTES, 0x02));
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(countOwnStreams(harness), 2);
+  const { video } = await exportBytes(harness, latestStream(harness).mseId);
+  assert.equal(video.length, INIT_BYTES + 2 * SMALL_SEGMENT_BYTES);
+});
+
+test('mse_hook resets the track on a quality-switch init after styp segments', async () => {
+  const harness = createMseHarness();
+  const { ms, videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(boxOfType(STYP_HEADER, SMALL_SEGMENT_BYTES, 0x01));
+  videoSb.appendBuffer(boxOfType(STYP_HEADER, SMALL_SEGMENT_BYTES, 0x02));
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(boxOfType(STYP_HEADER, SMALL_SEGMENT_BYTES, 0x03));
+  ms.endOfStream();
+  await sleep(NOTIFY_SETTLE_MS);
+  assert.equal(latestStream(harness).totalBytes, INIT_BYTES + SMALL_SEGMENT_BYTES);
+});
+
+test('mse_hook never re-attaches on an append that does not start a segment', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES));
+  videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  await evictThroughClosedStream(harness);
+  videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x55));
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(countOwnStreams(harness), 1);
+});
+
+test('mse_hook keeps a separate moov box in the init run but closes it on anything else', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+  videoSb.appendBuffer(boxOfType([0x6d, 0x6f, 0x6f, 0x76], INIT_BYTES, VIDEO_INIT_FILL + 1));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x01));
+  await sleep(CAPTURE_SETTLE_MS);
+  await evictThroughClosedStream(harness);
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x02));
+  await sleep(CAPTURE_SETTLE_MS);
+  const { video } = await exportBytes(harness, latestStream(harness).mseId);
+  assert.equal(video.length, 2 * INIT_BYTES + FRAGMENT_BYTES);
+});

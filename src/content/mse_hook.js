@@ -40,7 +40,18 @@
     SIGNATURES: Object.freeze({
       BOX_TYPE_OFFSET: 4,
       FTYP: Object.freeze([0x66, 0x74, 0x79, 0x70]),
-      MOOF: Object.freeze([0x6d, 0x6f, 0x6f, 0x66]),
+      // Boxes that can start a media segment: moof, styp, sidx, ssix, emsg and prft (CMAF and DASH).
+      FRAGMENT_START_BOXES: Object.freeze([
+        Object.freeze([0x6d, 0x6f, 0x6f, 0x66]),
+        Object.freeze([0x73, 0x74, 0x79, 0x70]),
+        Object.freeze([0x73, 0x69, 0x64, 0x78]),
+        Object.freeze([0x73, 0x73, 0x69, 0x78]),
+        Object.freeze([0x65, 0x6d, 0x73, 0x67]),
+        Object.freeze([0x70, 0x72, 0x66, 0x74])
+      ]),
+      // An init segment may continue with a separate moov box or a WebM Segment element.
+      MOOV: Object.freeze([0x6d, 0x6f, 0x6f, 0x76]),
+      WEBM_SEGMENT: Object.freeze([0x18, 0x53, 0x80, 0x67]),
       EBML_HEADER: Object.freeze([0x1a, 0x45, 0xdf, 0xa3]),
       WEBM_CLUSTER: Object.freeze([0x1f, 0x43, 0xb6, 0x75])
     }),
@@ -373,10 +384,11 @@
    * @param {object} ctx
    * @param {string} trackKind
    * @param {boolean} isInit
+   * @param {boolean} isSegmentStart Whether the append is an init header or a detected segment start.
    * @param {number} incomingBytes
    * @returns {object|null}
    */
-  function acquireLiveEntry(ctx, trackKind, isInit, incomingBytes) {
+  function acquireLiveEntry(ctx, trackKind, isInit, isSegmentStart, incomingBytes) {
     if (ctx.entry && streamsById.get(ctx.entry.mseId) === ctx.entry) {
       return ctx.entry;
     }
@@ -390,6 +402,7 @@
     if (
       ctx.reattachCount >= MSE_HOOK_CONFIG.MAX_REATTACH_PER_SOURCE
       || ctx.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED
+      || !isSegmentStart
       || (!isInit && !hasUsableInit(ctx.tracks[trackKind]))
     ) {
       return null;
@@ -565,7 +578,8 @@
   }
 
   /**
-   * Detects a media fragment (ISO BMFF moof box or WebM Cluster element).
+   * Detects the start of a media segment (an ISO BMFF moof, styp, sidx, ssix, emsg or prft box, or a
+   * WebM Cluster element).
    * @param {Uint8Array} bytes
    * @returns {boolean}
    */
@@ -574,8 +588,23 @@
       return false;
     }
     const { SIGNATURES } = MSE_HOOK_CONFIG;
-    return matchesSignature(bytes, SIGNATURES.BOX_TYPE_OFFSET, SIGNATURES.MOOF)
-      || matchesSignature(bytes, 0, SIGNATURES.WEBM_CLUSTER);
+    return SIGNATURES.FRAGMENT_START_BOXES.some(
+      (box) => matchesSignature(bytes, SIGNATURES.BOX_TYPE_OFFSET, box)
+    ) || matchesSignature(bytes, 0, SIGNATURES.WEBM_CLUSTER);
+  }
+
+  /**
+   * Detects an append that continues an init segment (a separate ISO BMFF moov box or a WebM Segment).
+   * @param {Uint8Array} bytes
+   * @returns {boolean}
+   */
+  function looksLikeInitContinuation(bytes) {
+    if (!bytes || bytes.byteLength < MSE_HOOK_CONFIG.MIN_PROBE_BYTES) {
+      return false;
+    }
+    const { SIGNATURES } = MSE_HOOK_CONFIG;
+    return matchesSignature(bytes, SIGNATURES.BOX_TYPE_OFFSET, SIGNATURES.MOOV)
+      || matchesSignature(bytes, 0, SIGNATURES.WEBM_SEGMENT);
   }
 
   function resetTrackBuffer(entry, trackKind) {
@@ -598,14 +627,14 @@
 
   /**
    * Records an accepted append in the initialization-segment bookkeeping of its track. An init
-   * header opens a run, appends stay in the run until the first media fragment closes it, and a
-   * run that outgrows MAX_INIT_SEGMENT_BYTES is dropped (no re-attach from that track).
+   * header opens a run; only a moov box or a WebM Segment continues it, any other append closes it;
+   * a run that outgrows MAX_INIT_SEGMENT_BYTES is dropped (no re-attach from that track).
    * @param {object} track
    * @param {Uint8Array} copy The stored chunk (the same reference the entry holds).
    * @param {boolean} isInit
-   * @param {boolean} isFragment
+   * @param {boolean} isContinuation
    */
-  function recordInitRun(track, copy, isInit, isFragment) {
+  function recordInitRun(track, copy, isInit, isContinuation) {
     if (isInit) {
       track.initChunks = [copy];
       track.initBytes = copy.byteLength;
@@ -613,11 +642,11 @@
       track.awaitingInit = false;
       track.skipUntilInit = false;
     } else if (track.initOpen) {
-      if (isFragment) {
-        track.initOpen = false;
-      } else {
+      if (isContinuation) {
         track.initChunks.push(copy);
         track.initBytes += copy.byteLength;
+      } else {
+        track.initOpen = false;
       }
     }
     if (track.initOpen && track.initBytes > MSE_HOOK_CONFIG.MAX_INIT_SEGMENT_BYTES) {
@@ -629,14 +658,14 @@
    * Keeps the init bookkeeping honest when an append is not stored.
    * @param {object} track
    * @param {boolean} isInit
-   * @param {boolean} isFragment
+   * @param {boolean} isContinuation
    */
-  function noteSkippedAppend(track, isInit, isFragment) {
-    if (isFragment) {
-      track.initOpen = false;
-    } else if (isInit || track.initOpen) {
+  function noteSkippedAppend(track, isInit, isContinuation) {
+    if (isInit || (track.initOpen && isContinuation)) {
       // The init header or a part of the open init run is missing: the stored init is unusable.
       clearTrackInit(track);
+    } else {
+      track.initOpen = false;
     }
   }
 
@@ -650,13 +679,14 @@
     const { ctx, trackKind } = meta;
     const track = ctx.tracks[trackKind];
     const isInit = looksLikeInitHeader(copy);
-    const isFragment = !isInit && looksLikeMediaFragment(copy);
+    const isContinuation = !isInit && looksLikeInitContinuation(copy);
+    const isSegmentStart = isInit || looksLikeMediaFragment(copy);
     if (!isInit && track.skipUntilInit) {
       return;
     }
-    const entry = acquireLiveEntry(ctx, trackKind, isInit, copy.byteLength);
+    const entry = acquireLiveEntry(ctx, trackKind, isInit, isSegmentStart, copy.byteLength);
     if (!entry) {
-      noteSkippedAppend(track, isInit, isFragment);
+      noteSkippedAppend(track, isInit, isContinuation);
       return;
     }
     entry.lastActivityAt = Date.now();
@@ -666,11 +696,11 @@
       resetTrackBuffer(entry, trackKind);
     }
     if (entry.capped) {
-      noteSkippedAppend(track, isInit, isFragment);
+      noteSkippedAppend(track, isInit, isContinuation);
       return;
     }
     if (entry.totalBytes + copy.byteLength > bufferCapBytes) {
-      noteSkippedAppend(track, isInit, isFragment);
+      noteSkippedAppend(track, isInit, isContinuation);
       entry.capped = true;
       if (entry.totalBytes > 0) {
         emitStreamSummary(entry, true);
@@ -684,19 +714,21 @@
     if (isAudio) {
       entry.audioChunks.push(copy);
       entry.audioBytes += copy.byteLength;
-      if (isFragment) {
-        entry.hasAudioFragment = true;
-      }
     } else {
       entry.videoChunks.push(copy);
       entry.videoBytes += copy.byteLength;
-      if (isFragment) {
-        entry.hasVideoFragment = true;
-      }
     }
     entry.totalBytes += copy.byteLength;
     globalCapturedBytes += copy.byteLength;
-    recordInitRun(track, copy, isInit, isFragment);
+    recordInitRun(track, copy, isInit, isContinuation);
+    // Any stored append after the init run is media: this also arms the quality-switch reset.
+    if (!isInit && !track.initOpen) {
+      if (isAudio) {
+        entry.hasAudioFragment = true;
+      } else {
+        entry.hasVideoFragment = true;
+      }
+    }
     scheduleStreamNotify(entry);
   }
 
