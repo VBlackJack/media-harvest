@@ -29,19 +29,36 @@
  *
  * It then grants the <all_urls> host permission (content scripts and cross-origin fetches need
  * it on Firefox) by clicking the Allow access button of the popup banner, and runs the
- * extended cases of scripts/e2e/firefox_flows.mjs: the shared real download flows (direct, HLS VOD, ZIP, live record and stop, live end), MSE
- * capture download, MSE capture to GIF, progressive video + audio merge, GIF and WhatsApp
- * sticker export and Sticker & GIF Pack export, all on media recorded inside Firefox itself.
+ * extended cases of scripts/e2e/firefox_flows.mjs (EXTENDED_CASE_NAMES): MSE capture to GIF
+ * on a generated fragmented MP4 H.264 clip, the shared real download flows (direct, HLS VOD,
+ * ZIP, live refused, live stop, live end), recording video and audio inside Firefox, then on
+ * that recorded media MSE capture download, MSE capture to GIF, progressive video + audio
+ * merge, GIF and WhatsApp sticker export and Sticker & GIF Pack export.
  *
- * Strict mode (--strict flag or CI_E2E_STRICT=1): the run fails (non-zero exit)
- * when no Firefox binary is found. Outside strict mode that case is reported as
- * SKIPPED and exits 0. Any failed case always fails the run.
+ * Each case ends as PASS, FAIL or SKIPPED (a case that cannot run in this browser, for example
+ * H.264 without a decoder). The flows never know about strict mode; the runner decides.
  *
- * Set E2E_FIREFOX_SKIP_SMOKE=1 to skip the six smoke cases (the slow subtitle case lasts
- * about a minute) while iterating on the extended cases.
+ * Strict mode (--strict flag or CI_E2E_STRICT=1) must not shrink coverage. The run fails
+ * (non-zero exit) when no Firefox binary is found, when E2E_FIREFOX_SKIP_SMOKE=1 is set,
+ * when a case is skipped, and when any expected case (the six smoke cases plus
+ * EXTENDED_CASE_NAMES) has no result. Outside strict mode a missing binary is reported as
+ * SKIPPED and exits 0, a skipped case does not fail the run, and cases that never ran are
+ * listed as NOT RUN without failing the run by themselves. Any failed case always fails the run.
  *
- * Binary lookup: the FIREFOX_PATH environment variable takes precedence over
- * every built-in candidate path.
+ * Environment:
+ *   FIREFOX_PATH              Firefox binary; takes precedence over every built-in candidate.
+ *   E2E_FIREFOX_SKIP_SMOKE=1  Skips the six smoke cases (the slow subtitle case lasts about a
+ *                             minute) while iterating on the extended cases. Refused in strict mode.
+ *   E2E_FIREFOX_TIMEOUT_MS    Global watchdog in ms (positive integer, default 300000). On
+ *                             expiry the run is marked failed, BiDi is closed and Firefox killed.
+ *
+ * Once the run is aborted (watchdog expiry or Firefox exit mid-run), no further case starts and
+ * page waits stop at once; the remaining cases are reported as not run.
+ *   MOZ_LOG                   Passed to Firefox as is when set; otherwise the media decoder
+ *                             modules are logged so that decoding failures reach the output.
+ *
+ * Firefox stdout and stderr are kept in a bounded ring buffer that is printed only when the
+ * run fails (failed case, strict failure, thrown error, Firefox exit mid-run, watchdog).
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -54,7 +71,7 @@ import { fileURLToPath } from 'node:url';
 import { LIMITS } from '../src/config/constants.js';
 import { packageExtension } from './package_extension.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
-import { runExtendedCases } from './e2e/firefox_flows.mjs';
+import { EXTENDED_CASE_NAMES, runExtendedCases } from './e2e/firefox_flows.mjs';
 import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
 const FIREFOX_CANDIDATES = [
@@ -86,6 +103,36 @@ const MS_PER_SECOND = 1000;
 // unless the remote agent is started with system access (environment variable, no CLI flag).
 const REMOTE_ALLOW_SYSTEM_ACCESS_ENV = 'MOZ_REMOTE_ALLOW_SYSTEM_ACCESS';
 const REMOTE_ALLOW_SYSTEM_ACCESS_VALUE = '1';
+// No crash reporter dialog or minidump upload attempt when Firefox crashes in CI.
+const CRASH_REPORTER_DISABLE_ENV = 'MOZ_CRASHREPORTER_DISABLE';
+const CRASH_REPORTER_DISABLE_VALUE = '1';
+// Media decoder failures (for example a missing H.264 decoder) are logged to stderr, which
+// lands in the Firefox output ring buffer. A MOZ_LOG set by the caller is kept as is.
+const MOZ_LOG_ENV = 'MOZ_LOG';
+const MEDIA_DECODER_MOZ_LOG = 'PlatformDecoderModule:4,FFmpegVideo:4';
+const FIREFOX_OUTPUT_MAX_LINES = 200;
+const FIREFOX_OUTPUT_MAX_LINE_LENGTH = 1000;
+const FIREFOX_OUTPUT_LINE_PATTERN = /\r?\n/;
+const FIREFOX_OUTPUT_TRAILING_CR_PATTERN = /\r$/;
+const FIREFOX_STREAM_STDOUT = 'out';
+const FIREFOX_STREAM_STDERR = 'err';
+const FIREFOX_OUTPUT_ENCODING = 'utf8';
+const WATCHDOG_ENV = 'E2E_FIREFOX_TIMEOUT_MS';
+const WATCHDOG_DEFAULT_MS = 300000;
+const WATCHDOG_VALUE_PATTERN = /^\d+$/;
+// After a watchdog expiry the run gets this long to unwind and clean up before the process
+// exits on its own, so that a hang outside BiDi cannot keep a CI job alive.
+const WATCHDOG_EXIT_GRACE_MS = 30000;
+const EXIT_CODE_FAILURE = 1;
+const SKIP_SMOKE_ENV = 'E2E_FIREFOX_SKIP_SMOKE';
+const STRICT_ENV = 'CI_E2E_STRICT';
+const STRICT_FLAG = '--strict';
+const ENV_FLAG_ON = '1';
+const STATUS_PASS = 'pass';
+const STATUS_FAIL = 'fail';
+const STATUS_SKIP = 'skip';
+const STATUS_LABELS = Object.freeze({ [STATUS_PASS]: 'PASS', [STATUS_FAIL]: 'FAIL', [STATUS_SKIP]: 'SKIPPED' });
+const NOT_RUN_LABEL = 'NOT RUN';
 const CLEANUP_RETRIES = 10;
 const CLEANUP_RETRY_DELAY_MS = 300;
 
@@ -141,6 +188,22 @@ Segment ${index + 1}
 
 const STRICT_ERROR_PREFIX = 'STRICT_E2E_FAILED';
 const TAB_CAPTURE_ERROR_CODE = 'TAB_CAPTURE_UNAVAILABLE';
+
+const SMOKE_CASE_IMAGE_CONVERSION = 'image conversion PNG to JPG';
+const SMOKE_CASE_HLS_SUBTITLE = 'HLS subtitle to SRT';
+const SMOKE_CASE_AUDIO_EXPORT = 'audio export to WAV';
+const SMOKE_CASE_ANIMATED_GIF = 'animated GIF export';
+const SMOKE_CASE_ZIP_BATCH = 'ZIP batch (PNG + WAV)';
+const SMOKE_CASE_TAB_CAPTURE = 'tab capture unavailable error code';
+const SMOKE_CASE_NAMES = Object.freeze([
+  SMOKE_CASE_IMAGE_CONVERSION,
+  SMOKE_CASE_HLS_SUBTITLE,
+  SMOKE_CASE_AUDIO_EXPORT,
+  SMOKE_CASE_ANIMATED_GIF,
+  SMOKE_CASE_ZIP_BATCH,
+  SMOKE_CASE_TAB_CAPTURE
+]);
+const EXTENDED_HARNESS_CASE_NAME = 'extended cases';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -332,12 +395,131 @@ async function removeDirWithRetry(dir) {
   return !fs.existsSync(dir);
 }
 
+/**
+ * Reads the global watchdog duration from E2E_FIREFOX_TIMEOUT_MS, or returns the default.
+ * @returns {number}
+ * @throws {Error} When the variable is set to anything but a positive integer.
+ */
+function resolveWatchdogMs() {
+  const raw = process.env[WATCHDOG_ENV];
+  if (raw === undefined || raw === '') {
+    return WATCHDOG_DEFAULT_MS;
+  }
+  const value = Number(raw);
+  if (!WATCHDOG_VALUE_PATTERN.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${WATCHDOG_ENV} must be a positive integer number of milliseconds, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/**
+ * Keeps the last lines written by Firefox on stdout and stderr, bounded in line count and line
+ * length. Chunks may end in the middle of a line: each stream keeps its own partial line until
+ * the line ends or the output is flushed. Empty and whitespace-only lines are skipped, so that
+ * they do not push the useful ones out of the ring.
+ */
+class OutputRing {
+  /**
+   * @param {number} maxLines
+   * @param {number} maxLineLength
+   */
+  constructor(maxLines, maxLineLength) {
+    this.maxLines = maxLines;
+    this.maxLineLength = maxLineLength;
+    this.lines = [];
+    this.dropped = 0;
+    this.partials = new Map();
+  }
+
+  /**
+   * Appends a chunk of text written by one stream.
+   * @param {string} stream Short stream label, prefixed to each line.
+   * @param {string} chunk
+   */
+  push(stream, chunk) {
+    const pieces = String(chunk).split(FIREFOX_OUTPUT_LINE_PATTERN);
+    for (let index = 0; index < pieces.length; index += 1) {
+      this.appendPartial(stream, pieces[index]);
+      if (index < pieces.length - 1) {
+        this.endLine(stream);
+      }
+    }
+  }
+
+  /**
+   * Ends every pending partial line, for example once the process has exited.
+   */
+  flush() {
+    for (const [stream, partial] of this.partials.entries()) {
+      if (partial.text || partial.overflow) {
+        this.endLine(stream);
+      }
+    }
+  }
+
+  /**
+   * @returns {boolean} True when at least one line was captured.
+   */
+  hasOutput() {
+    return this.lines.length > 0 || this.dropped > 0;
+  }
+
+  /**
+   * Prints the captured lines under a labelled header.
+   * @param {(line: string) => void} print
+   */
+  print(print) {
+    this.flush();
+    const dropped = this.dropped ? `, ${this.dropped} earlier lines dropped` : '';
+    print(`--- Firefox output (last ${this.lines.length} lines${dropped}) ---`);
+    for (const line of this.lines) {
+      print(line);
+    }
+    print('--- end of Firefox output ---');
+  }
+
+  /**
+   * Adds text to the partial line of a stream, keeping at most maxLineLength characters and
+   * counting the rest.
+   * @param {string} stream
+   * @param {string} text
+   */
+  appendPartial(stream, text) {
+    const partial = this.partials.get(stream) || { text: '', overflow: 0 };
+    const room = Math.max(0, this.maxLineLength - partial.text.length);
+    partial.text += text.slice(0, room);
+    partial.overflow += Math.max(0, text.length - room);
+    this.partials.set(stream, partial);
+  }
+
+  /**
+   * Moves the partial line of a stream into the ring, dropping the oldest line when full.
+   * @param {string} stream
+   */
+  endLine(stream) {
+    const partial = this.partials.get(stream) || { text: '', overflow: 0 };
+    this.partials.set(stream, { text: '', overflow: 0 });
+    if (!partial.overflow && !partial.text.trim()) {
+      return;
+    }
+    const suffix = partial.overflow ? ` [${partial.overflow} more chars]` : '';
+    // A CRLF split across two chunks leaves the CR at the end of the first one.
+    this.lines.push(`[${stream}] ${partial.text.replace(FIREFOX_OUTPUT_TRAILING_CR_PATTERN, '')}${suffix}`);
+    if (this.lines.length > this.maxLines) {
+      this.lines.shift();
+      this.dropped += 1;
+    }
+  }
+}
+
 class BidiClient {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
     this.nextId = 1;
     this.pending = new Map();
     this.ws = null;
+    this.closed = false;
+    this.closeReason = '';
   }
 
   async connect() {
@@ -346,6 +528,10 @@ class BidiClient {
       this.ws.addEventListener('open', resolve, { once: true });
       this.ws.addEventListener('error', () => reject(new Error('BiDi WebSocket error')), { once: true });
     });
+    // Node's WebSocket.send silently drops data on a closed socket, so a lost connection must
+    // fail every pending and later command at once instead of letting each one time out.
+    this.ws.addEventListener('close', () => this.markClosed('BiDi WebSocket closed'));
+    this.ws.addEventListener('error', () => this.markClosed('BiDi WebSocket error'));
     this.ws.addEventListener('message', (event) => {
       let msg;
       try {
@@ -365,7 +551,19 @@ class BidiClient {
     });
   }
 
+  /**
+   * Sends a command and resolves with its result. Rejects at once, without a timer or a
+   * pending entry, when the connection is closed or not open.
+   * @param {string} method
+   * @param {object} [params]
+   * @param {number} [timeoutMs]
+   * @returns {Promise<object>}
+   */
   send(method, params = {}, timeoutMs = BIDI_COMMAND_TIMEOUT_MS) {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      const reason = this.closeReason || 'connection is not open';
+      return Promise.reject(new Error(`BiDi command ${method} not sent: ${reason}`));
+    }
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
@@ -374,6 +572,7 @@ class BidiClient {
           reject(new Error(`BiDi command ${method} timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
+      timer.unref();
       this.pending.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
@@ -384,15 +583,33 @@ class BidiClient {
           reject(err);
         }
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new Error(`BiDi command ${method} not sent: ${err && err.message ? err.message : err}`));
+      }
     });
   }
 
-  close() {
+  /**
+   * Marks the client closed and rejects every pending command. Later sends reject at once.
+   * @param {string} reason
+   */
+  markClosed(reason) {
+    if (!this.closed) {
+      this.closed = true;
+      this.closeReason = reason;
+    }
     for (const [id, entry] of this.pending.entries()) {
       this.pending.delete(id);
-      entry.reject(new Error('BiDi connection closed'));
+      entry.reject(new Error(`BiDi connection closed (${this.closeReason})`));
     }
+  }
+
+  close(reason = 'closed by the runner') {
+    this.markClosed(reason);
     if (this.ws) {
       try {
         this.ws.close();
@@ -403,12 +620,26 @@ class BidiClient {
   }
 }
 
-async function connectBidi(port, proc) {
+/**
+ * Connects to the BiDi endpoint of the spawned Firefox, retrying until it listens.
+ * @param {number} port
+ * @param {import('node:child_process').ChildProcess} proc
+ * @param {{ spawnError: Error|null, aborted: string }} state Set by the process listeners and
+ *   the watchdog; either one ends the wait at once.
+ * @returns {Promise<BidiClient>}
+ */
+async function connectBidi(port, proc, state) {
   const deadline = Date.now() + BIDI_CONNECT_TIMEOUT_MS;
   let lastError = null;
   while (Date.now() < deadline) {
-    if (proc.exitCode !== null) {
-      throw new Error(`Firefox exited prematurely with code ${proc.exitCode}`);
+    if (state.spawnError) {
+      throw state.spawnError;
+    }
+    if (state.aborted) {
+      throw new Error(`BiDi connection abandoned: ${state.aborted}`);
+    }
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      throw new Error(`Firefox exited prematurely with code ${proc.exitCode} (signal ${proc.signalCode})`);
     }
     const client = new BidiClient(`ws://${LOCALHOST}:${port}/session`);
     try {
@@ -447,10 +678,21 @@ async function callInContext(bidi, context, fnSource, arg) {
   return typeof value === 'string' ? JSON.parse(value) : undefined;
 }
 
-async function waitForPage(bidi, context, predicateSource) {
+/**
+ * Polls a predicate in a browsing context until it returns true.
+ * @param {BidiClient} bidi
+ * @param {string} context
+ * @param {string} predicateSource
+ * @param {{ aborted: string }} state Run state; once the run is aborted the wait stops at once.
+ * @returns {Promise<true>}
+ */
+async function waitForPage(bidi, context, predicateSource, state) {
   const deadline = Date.now() + PAGE_READY_TIMEOUT_MS;
   let lastError = '';
   while (Date.now() < deadline) {
+    if (state.aborted) {
+      throw new Error(`Page wait abandoned, the run was aborted: ${state.aborted}`);
+    }
     try {
       if (await callInContext(bidi, context, predicateSource)) {
         return true;
@@ -503,8 +745,12 @@ function describeResponse(response) {
 }
 
 async function runE2E() {
-  const strictMode = process.argv.includes('--strict') || process.env.CI_E2E_STRICT === '1';
-  const skipSmoke = process.env.E2E_FIREFOX_SKIP_SMOKE === '1';
+  const strictMode = process.argv.includes(STRICT_FLAG) || process.env[STRICT_ENV] === ENV_FLAG_ON;
+  const skipSmoke = process.env[SKIP_SMOKE_ENV] === ENV_FLAG_ON;
+  if (strictMode && skipSmoke) {
+    throw new Error(`${STRICT_ERROR_PREFIX}: ${SKIP_SMOKE_ENV}=${ENV_FLAG_ON} skips the smoke cases, which strict mode does not allow.`);
+  }
+  const watchdogMs = resolveWatchdogMs();
   const firefoxPath = findFirefoxBinary();
   if (!firefoxPath) {
     if (strictMode) {
@@ -513,6 +759,7 @@ async function runE2E() {
     console.log('Firefox E2E SKIPPED (Firefox binary not found; set FIREFOX_PATH).');
     return;
   }
+  console.log(`Firefox binary: ${firefoxPath}`);
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'media-harvest-ff-e2e-'));
   const profileDir = path.join(workDir, 'profile');
@@ -525,8 +772,54 @@ async function runE2E() {
   let proc = null;
   let bidi = null;
   let sessionStarted = false;
+  let shuttingDown = false;
+  let runError = null;
+  let watchdogExitTimer = null;
   const results = [];
+  const runFailures = [];
+  const firefoxState = { spawnError: null, aborted: '' };
+  // Once the run is aborted (watchdog expiry, Firefox exit mid-run), no further case starts.
+  const isAborted = () => Boolean(firefoxState.aborted);
+  const waitForPageInRun = (client, context, predicateSource) => waitForPage(client, context, predicateSource, firefoxState);
+  const output =new OutputRing(FIREFOX_OUTPUT_MAX_LINES, FIREFOX_OUTPUT_MAX_LINE_LENGTH);
   const runStarted = Date.now();
+
+  /**
+   * Records a case result and prints it at once.
+   * @param {string} name
+   * @param {string} status STATUS_PASS, STATUS_FAIL or STATUS_SKIP.
+   * @param {string} detail
+   */
+  const record = (name, status, detail) => {
+    results.push({ name, status, detail });
+    console.log(`${STATUS_LABELS[status]} ${name} - ${detail}`);
+  };
+
+  /**
+   * Records a failure of the run itself (not of one case) and aborts the BiDi session, so that
+   * pending and later commands fail at once.
+   * @param {string} message
+   */
+  const abortRun = (message) => {
+    console.error(message);
+    runFailures.push(message);
+    firefoxState.aborted = message;
+    if (bidi) {
+      bidi.close(message);
+    }
+  };
+
+  const watchdog = setTimeout(() => {
+    abortRun(`Firefox E2E exceeded ${watchdogMs} ms`);
+    process.exitCode = EXIT_CODE_FAILURE;
+    terminateProcessTree(proc);
+    watchdogExitTimer = setTimeout(() => {
+      console.error(`Firefox E2E did not unwind within ${WATCHDOG_EXIT_GRACE_MS} ms after the watchdog expired; exiting.`);
+      output.print((line) => console.log(line));
+      process.exit(EXIT_CODE_FAILURE);
+    }, WATCHDOG_EXIT_GRACE_MS);
+    watchdogExitTimer.unref();
+  }, watchdogMs);
 
   try {
     const packaged = packageExtension({ target: 'firefox', outDir: packageDir });
@@ -538,6 +831,15 @@ async function runE2E() {
     const { routes, recorded } = fixture;
     writeProfile(profileDir, downloadsDir);
 
+    const firefoxEnv = {
+      ...process.env,
+      [REMOTE_ALLOW_SYSTEM_ACCESS_ENV]: REMOTE_ALLOW_SYSTEM_ACCESS_VALUE,
+      [CRASH_REPORTER_DISABLE_ENV]: CRASH_REPORTER_DISABLE_VALUE
+    };
+    if (!process.env[MOZ_LOG_ENV]) {
+      firefoxEnv[MOZ_LOG_ENV] = MEDIA_DECODER_MOZ_LOG;
+    }
+
     const port = await getFreePort();
     proc = spawn(firefoxPath, [
       '-headless',
@@ -547,14 +849,39 @@ async function runE2E() {
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
       cwd: ROOT_DIR,
-      env: { ...process.env, [REMOTE_ALLOW_SYSTEM_ACCESS_ENV]: REMOTE_ALLOW_SYSTEM_ACCESS_VALUE }
+      env: firefoxEnv
     });
-    proc.stdout.on('data', () => {});
-    proc.stderr.on('data', () => {});
+    proc.on('error', (err) => {
+      const reason = err && err.message ? err.message : String(err);
+      if (!proc.pid) {
+        const message = `Could not start Firefox at ${firefoxPath}: ${reason}`;
+        firefoxState.spawnError = new Error(message);
+        abortRun(message);
+        return;
+      }
+      if (!shuttingDown) {
+        abortRun(`Firefox process error (${firefoxPath}): ${reason}`);
+      }
+    });
+    proc.on('close', (code, signal) => {
+      output.flush();
+      if (shuttingDown || firefoxState.aborted || firefoxState.spawnError) {
+        return;
+      }
+      abortRun(`Firefox exited mid-run (code ${code}, signal ${signal})`);
+    });
+    for (const [stream, label] of [[proc.stdout, FIREFOX_STREAM_STDOUT], [proc.stderr, FIREFOX_STREAM_STDERR]]) {
+      if (stream) {
+        stream.setEncoding(FIREFOX_OUTPUT_ENCODING);
+        stream.on('data', (chunk) => output.push(label, chunk));
+      }
+    }
 
-    bidi = await connectBidi(port, proc);
-    await bidi.send('session.new', { capabilities: {} });
+    bidi = await connectBidi(port, proc, firefoxState);
+    const session = await bidi.send('session.new', { capabilities: {} });
     sessionStarted = true;
+    const capabilities = session.capabilities || {};
+    console.log(`Browser: ${capabilities.browserName || '(unknown name)'} ${capabilities.browserVersion || '(unknown version)'}`);
 
     const installed = await bidi.send('webExtension.install', {
       extensionData: { type: 'archivePath', path: packaged.zipFilePath }
@@ -562,10 +889,10 @@ async function runE2E() {
     console.log(`Installed temporary add-on ${installed.extension || '(unknown id)'}`);
 
     const fixtureContext = await openTab(bidi, fixtureUrl);
-    await waitForPage(bidi, fixtureContext, `() => document.readyState === 'complete' && document.title === ${JSON.stringify(FIXTURE_TITLE)}`);
+    await waitForPageInRun(bidi, fixtureContext, `() => document.readyState === 'complete' && document.title === ${JSON.stringify(FIXTURE_TITLE)}`);
 
     const extContext = await openTab(bidi, `${extensionBaseUrl}${OPTIONS_PAGE_PATH}`);
-    await waitForPage(bidi, extContext, `() => document.readyState === 'complete' && location.protocol === 'moz-extension:' && typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage)`);
+    await waitForPageInRun(bidi, extContext, `() => document.readyState === 'complete' && location.protocol === 'moz-extension:' && typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage)`);
 
     const sendMessage = (message) => callInContext(
       bidi,
@@ -597,7 +924,7 @@ async function runE2E() {
 
     const downloadCases = [
       {
-        name: 'image conversion PNG to JPG',
+        name: SMOKE_CASE_IMAGE_CONVERSION,
         exts: ['jpg', 'jpeg'],
         message: {
           type: 'DOWNLOAD_MEDIA',
@@ -605,7 +932,7 @@ async function runE2E() {
         }
       },
       {
-        name: 'HLS subtitle to SRT',
+        name: SMOKE_CASE_HLS_SUBTITLE,
         exts: ['srt', 'vtt'],
         message: {
           type: 'DOWNLOAD_HLS_SUBTITLE',
@@ -613,7 +940,7 @@ async function runE2E() {
         }
       },
       {
-        name: 'audio export to WAV',
+        name: SMOKE_CASE_AUDIO_EXPORT,
         exts: ['wav'],
         message: {
           type: 'DOWNLOAD_MEDIA',
@@ -621,7 +948,7 @@ async function runE2E() {
         }
       },
       {
-        name: 'animated GIF export',
+        name: SMOKE_CASE_ANIMATED_GIF,
         exts: ['gif'],
         message: {
           type: 'EXPORT_ANIMATED_MEDIA',
@@ -629,7 +956,7 @@ async function runE2E() {
         }
       },
       {
-        name: 'ZIP batch (PNG + WAV)',
+        name: SMOKE_CASE_ZIP_BATCH,
         exts: ['zip'],
         message: {
           type: 'EXPORT_BATCH_ZIP',
@@ -646,50 +973,47 @@ async function runE2E() {
       }
     ];
 
-    for (const testCase of skipSmoke ? [] : downloadCases) {
-      const known = new Set(listDownloads(downloadsDir));
-      let response;
-      try {
-        response = await sendMessage(testCase.message);
-      } catch (err) {
-        results.push({ name: testCase.name, ok: false, detail: `harness error: ${err.message}` });
-        continue;
+    if (!skipSmoke) {
+      for (const testCase of downloadCases) {
+        if (isAborted()) {
+          break;
+        }
+        const known = new Set(listDownloads(downloadsDir));
+        let response;
+        try {
+          response = await sendMessage(testCase.message);
+        } catch (err) {
+          record(testCase.name, STATUS_FAIL, `harness error: ${err.message}`);
+          continue;
+        }
+        if (!response || response.ok !== true || typeof response.downloadId !== 'number') {
+          record(testCase.name, STATUS_FAIL, `response: ${describeResponse(response)}`);
+          continue;
+        }
+        const file = await waitForDownloadFile(downloadsDir, known, testCase.exts);
+        if (!file) {
+          record(
+            testCase.name,
+            STATUS_FAIL,
+            `no .${testCase.exts.join('/.')} file with size > 0 within ${DOWNLOAD_WAIT_TIMEOUT_MS}ms (response: ${describeResponse(response)})`
+          );
+          continue;
+        }
+        record(testCase.name, STATUS_PASS, `${file.name} (${file.size} bytes, downloadId ${response.downloadId})`);
       }
-      if (!response || response.ok !== true || typeof response.downloadId !== 'number') {
-        results.push({ name: testCase.name, ok: false, detail: `response: ${describeResponse(response)}` });
-        continue;
-      }
-      const file = await waitForDownloadFile(downloadsDir, known, testCase.exts);
-      if (!file) {
-        results.push({
-          name: testCase.name,
-          ok: false,
-          detail: `no .${testCase.exts.join('/.')} file with size > 0 within ${DOWNLOAD_WAIT_TIMEOUT_MS}ms (response: ${describeResponse(response)})`
-        });
-        continue;
-      }
-      results.push({ name: testCase.name, ok: true, detail: `${file.name} (${file.size} bytes, downloadId ${response.downloadId})` });
-    }
 
-    const captureName = 'tab capture unavailable error code';
-    try {
-      if (skipSmoke) {
-        throw new Error('skipped');
+      if (!isAborted()) {
+        try {
+          const response = await sendMessage({
+            type: 'START_TAB_CAPTURE',
+            payload: { tabId: tabInfo.tabId, tabUrl: tabInfo.tabUrl }
+          });
+          const ok = Boolean(response) && response.ok === false && response.error === TAB_CAPTURE_ERROR_CODE;
+          record(SMOKE_CASE_TAB_CAPTURE, ok ? STATUS_PASS : STATUS_FAIL, `response: ${describeResponse(response)}`);
+        } catch (err) {
+          record(SMOKE_CASE_TAB_CAPTURE, STATUS_FAIL, `harness error: ${err.message}`);
+        }
       }
-      const response = await sendMessage({
-        type: 'START_TAB_CAPTURE',
-        payload: { tabId: tabInfo.tabId, tabUrl: tabInfo.tabUrl }
-      });
-      const ok = Boolean(response) && response.ok === false && response.error === TAB_CAPTURE_ERROR_CODE;
-      results.push({ name: captureName, ok, detail: `response: ${describeResponse(response)}` });
-    } catch (err) {
-      if (!skipSmoke) {
-        results.push({ name: captureName, ok: false, detail: `harness error: ${err.message}` });
-      }
-    }
-
-    for (const result of results) {
-      console.log(`${result.ok ? 'PASS' : 'FAIL'} ${result.name} - ${result.detail}`);
     }
 
     /**
@@ -732,20 +1056,29 @@ ${expression}
         recorded,
         callInContext,
         openTab,
-        waitForPage,
+        waitForPage: waitForPageInRun,
+        isAborted,
         sendMessage,
         evaluateInExtension,
-        report: (name, ok, detail) => {
-          results.push({ name, ok, detail });
-          console.log(`${ok ? 'PASS' : 'FAIL'} ${name} - ${detail}`);
+        report: (name, ok, detail) => record(name, ok ? STATUS_PASS : STATUS_FAIL, detail),
+        // The flows never know about strict mode: a skip is a failure here when strict.
+        reportSkip: (name, reason) => {
+          if (strictMode) {
+            record(name, STATUS_FAIL, `${STRICT_ERROR_PREFIX}: skipped in strict mode: ${reason}`);
+          } else {
+            record(name, STATUS_SKIP, reason);
+          }
         },
         log: (line) => console.log(line)
       });
     } catch (err) {
-      results.push({ name: 'extended cases', ok: false, detail: `harness error: ${err.message}` });
-      console.log(`FAIL extended cases - harness error: ${err.message}`);
+      record(EXTENDED_HARNESS_CASE_NAME, STATUS_FAIL, `harness error: ${err.message}`);
     }
+  } catch (err) {
+    runError = err;
   } finally {
+    clearTimeout(watchdog);
+    shuttingDown = true;
     if (bidi) {
       if (sessionStarted) {
         await Promise.race([
@@ -770,26 +1103,50 @@ ${expression}
     if (!removed) {
       console.warn(`Could not remove temp directory: ${workDir}`);
     }
+    clearTimeout(watchdogExitTimer);
   }
 
-  let failed = 0;
-  for (const result of results) {
-    if (!result.ok) {
-      failed += 1;
+  const reported = new Set(results.map((result) => result.name));
+  const missing = [...SMOKE_CASE_NAMES, ...EXTENDED_CASE_NAMES].filter((name) => !reported.has(name));
+  if (strictMode) {
+    for (const name of missing) {
+      record(name, STATUS_FAIL, `${STRICT_ERROR_PREFIX}: not run`);
     }
   }
+  const notRun = strictMode ? [] : missing;
+  const countOf = (status) => results.filter((result) => result.status === status).length;
+  const failedCount = countOf(STATUS_FAIL);
+  const failed = failedCount > 0 || runFailures.length > 0 || runError !== null;
   const elapsedSec = Math.round((Date.now() - runStarted) / MS_PER_SECOND);
+
   console.log('Summary:');
   for (const result of results) {
-    console.log(`  ${result.ok ? 'PASS' : 'FAIL'} ${result.name}`);
+    console.log(`  ${STATUS_LABELS[result.status]} ${result.name}`);
   }
-  if (failed > 0) {
-    throw new Error(`Firefox E2E: ${failed} of ${results.length} cases failed (${elapsedSec} s).`);
+  for (const name of notRun) {
+    console.log(`  ${NOT_RUN_LABEL} ${name}`);
   }
-  console.log(`Firefox E2E passed (${results.length} cases, ${elapsedSec} s).`);
+  for (const message of runFailures) {
+    console.log(`  FAIL run - ${message}`);
+  }
+  const counts = `${countOf(STATUS_PASS)} passed, ${failedCount} failed, ${countOf(STATUS_SKIP)} skipped`
+    + (notRun.length ? `, ${notRun.length} not run` : '');
+
+  if (failed && proc && output.hasOutput()) {
+    output.print((line) => console.log(line));
+  }
+  if (runError) {
+    console.log(`Firefox E2E failed: ${counts} (${elapsedSec} s).`);
+    throw runError;
+  }
+  if (failed) {
+    // Run failures were already printed by abortRun and in the summary above.
+    throw new Error(`Firefox E2E failed: ${counts} (${elapsedSec} s).`);
+  }
+  console.log(`Firefox E2E passed: ${counts} (${elapsedSec} s).`);
 }
 
 runE2E().catch((err) => {
   console.error(err);
-  process.exitCode = 1;
+  process.exitCode = EXIT_CODE_FAILURE;
 });

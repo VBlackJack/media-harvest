@@ -6,7 +6,7 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 
 ## Exécution automatisée
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cas dans `scripts/e2e/firefox_flows.mjs`, parcours partagés dans `scripts/e2e/flows.mjs`) empaquette l'archive Firefox à partir des fichiers commités (`HEAD`, comme tout empaquetage) dans un dossier temporaire, il faut donc commiter avant de le lancer. Le script lance Firefox sans interface avec un profil jetable, installe l'archive comme module temporaire via WebDriver BiDi (`webExtension.install`, Firefox `138` ou plus récent) et pilote l'arrière-plan par des messages d'exécution envoyés depuis une page de l'extension. Chaque cas de téléchargement vérifie le fichier que Firefox a écrit dans le dossier de téléchargement temporaire, pas seulement la réponse ; les cas de capture d'onglet et d'accès aux sites vérifient le résultat de l'API.
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cas dans `scripts/e2e/firefox_flows.mjs`, parcours partagés dans `scripts/e2e/flows.mjs`) empaquette l'archive Firefox à partir des fichiers commités (`HEAD`, comme tout empaquetage) dans un dossier temporaire, il faut donc commiter avant de le lancer. Le script lance Firefox sans interface avec un profil jetable, installe l'archive comme module temporaire via WebDriver BiDi (`webExtension.install`, Firefox `138` ou plus récent) et pilote l'arrière-plan par des messages d'exécution envoyés depuis une page de l'extension. Chaque cas de téléchargement vérifie le fichier que Firefox a écrit dans le dossier de téléchargement temporaire, pas seulement la réponse ; les cas de capture d'onglet et d'accès aux sites vérifient le résultat de l'API. L'exécution compte `21` cas et a duré `89` s en local sous Windows avec Firefox `161.0.1`.
 
 | Cas | Chemin exercé | Sortie vérifiée |
 |---|---|---|
@@ -17,15 +17,18 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 | ZIP par lot | `OFFSCREEN_BUILD_ZIP_BLOB` | `.zip` non vide |
 | Capture d'onglet | pas de `tabCapture` | `TAB_CAPTURE_UNAVAILABLE` |
 | Accès aux sites | `permissions.remove`, puis vrai clic sur le bouton **Autoriser l'accès** du bandeau de la fenêtre (`permissions.request`) | bandeau affiché avant et masqué après, accordé (`permissions.contains`), adresse de l'onglet de test visible par `tabs.query` ; l'injection des scripts de contenu est prouvée par le cas MSE |
+| Capture MSE -> GIF (fMP4 H.264) | extrait H.264 Baseline synthétique (uniquement des macroblocs I_PCM, construit par `scripts/e2e/h264_fmp4.mjs`, sans encodeur) fourni à un `SourceBuffer` de `MediaSource`, puis `EXPORT_ANIMATED_MEDIA` avec l'élément listé | GIF89a animé d'au moins `3` images distinctes ; le type MSE utilisé doit être exactement `video/mp4; codecs="avc1.42E01E"` |
 | MP4 direct, HLS à la demande (fMP4), ZIP | parcours partagés avec l'exécution Chromium | octets exacts, structure des boîtes, entrées ZIP et CRC |
 | HLS en direct : refus sans enregistrement, **Enregistrer** puis **Arrêter & sauver**, flux qui se termine seul | `OFFSCREEN_RECORD_HLS_LIVE`, fichier tampon OPFS | nombre d'octets croissant pendant l'enregistrement, fichier tampon, segments contigus, octets exacts, tampon nettoyé |
 | Capture MSE | hook du monde MAIN -> pont de contenu -> écouteur de pont de l'arrière-plan | sortie WebM depuis un `MediaSource` alimenté par un extrait enregistré dans le navigateur |
-| Capture MSE -> GIF | `EXPORT_ANIMATED_MEDIA` avec l'élément MSE listé : export de la vidéo seule, mise en attente dans le même processus, découpe et conversion | GIF89a de plusieurs images et de taille non nulle |
+| Capture MSE -> GIF (WebM) | `EXPORT_ANIMATED_MEDIA` avec l'élément MSE listé : export de la vidéo seule, mise en attente dans le même processus, découpe et conversion | GIF89a de plusieurs images et de taille non nulle |
 | Pistes vidéo et audio séparées | fusion progressive | fichier fusionné avec une piste vidéo et une piste audio, chacune avec des blocs de média |
 | Vidéo -> GIF et sticker WhatsApp | décodage `<video>` dans la page d'arrière-plan, encodeurs GIF et WebP | GIF89a à plusieurs images ; RIFF/WEBP avec blocs `ANIM` et `ANMF` |
 | Pack Stickers & GIF (`.zip` et `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entrées, icône de plateau, fichiers de métadonnées, CRC |
 
-Les extraits vidéo et audio sont enregistrés dans Firefox sans interface (canvas et oscillateur via `MediaRecorder`), envoyés au serveur de test local, puis servis à l'extension ; le `MediaRecorder` de Firefox ne produit pas de MP4, les variantes MP4 de la fusion de pistes séparées ne sont donc couvertes que par les tests unitaires.
+Les extraits vidéo et audio sont enregistrés dans Firefox sans interface (canvas et oscillateur via `MediaRecorder`), envoyés au serveur de test local, puis servis à l'extension ; le `MediaRecorder` de Firefox ne produit pas de MP4, les variantes MP4 de la fusion de pistes séparées ne sont donc couvertes que par les tests unitaires. L'extrait H.264 du cas capture MSE fMP4 vers GIF n'est pas enregistré : `scripts/e2e/h264_fmp4.mjs` l'écrit octet par octet (une barre qui se déplace sur un dégradé, `64x64`, `30` images), sans encodeur ni paquet npm.
+
+Le cas fMP4 H.264 n'est signalé `SKIPPED` que si `MediaSource` n'accepte aucun des types `avc1` candidats, avec les résultats de `isTypeSupported` et `canPlayType`. Si `MediaSource` accepte un autre profil `avc1` mais pas exactement `video/mp4; codecs="avc1.42E01E"`, le cas échoue : le type fourni au `SourceBuffer` doit être celui de l'extrait. En local, un cas `SKIPPED` laisse le script sortir avec le code `0` ; en mode strict, comme en CI, le cas échoue, et la CI installe `libavcodec` pour que Firefox le décode. C'est un choix délibérément différent du parcours fMP4 de Chromium, qui reste `SKIPPED` même en mode strict.
 
 Le profil fixe `extensions.background.idle.timeout` à la période d'appel de maintien en vie plus `5` s (`25000` ms), et le serveur de test retarde chaque segment de sous-titres de la moitié du délai de téléchargement de l'extension, sur assez de segments pour que la construction dure environ `60` s : la page d'arrière-plan ne survit que si chaque appel remet à zéro le délai d'inactivité. Le contrôle peut échouer : avec un délai d'inactivité inférieur à la période d'appel (`5000` ms), le même cas a échoué avec `Could not establish connection. Receiving end does not exist.`, ce qui montre aussi qu'une réponse `runtime.sendMessage` en attente ne garde pas la page en vie. Firefox ne décharge jamais une page d'arrière-plan inspectée par les outils de développement : une vérification manuelle avec **Examiner** ouvert ne peut pas détecter cet échec.
 
@@ -35,7 +38,26 @@ Le cas d'accès aux sites retire d'abord `<all_urls>` avec `permissions.remove` 
 
 - `FIREFOX_PATH` remplace la recherche de l'exécutable Firefox.
 - `E2E_FIREFOX_SKIP_SMOKE=1` saute les six premiers cas (dont la construction lente des sous-titres) pendant la mise au point.
-- Sans Firefox, le script affiche `SKIPPED` et sort avec le code `0` ; `--strict` (ou `CI_E2E_STRICT=1`) en fait un échec.
+- `E2E_FIREFOX_TIMEOUT_MS` remplace le délai de garde de l'exécution (entier positif en ms, `300000` par défaut, soit `300` s). À son expiration, l'exécution échoue, la connexion BiDi est fermée et Firefox est arrêté.
+- `MOZ_LOG` est transmis tel quel à Firefox s'il est défini ; sinon le script journalise les modules de décodage des médias, pour qu'un échec de décodage apparaisse dans la sortie.
+
+Hors mode strict, un exécutable Firefox introuvable affiche `SKIPPED` et sort avec le code `0`, un cas sauté affiche `SKIPPED` sans faire échouer l'exécution, et un cas jamais exécuté est listé `NOT RUN`. Le mode strict (`--strict` ou `CI_E2E_STRICT=1`) ne doit pas réduire la couverture :
+
+- un exécutable Firefox introuvable est un échec ;
+- un cas `SKIPPED` est un échec ;
+- `E2E_FIREFOX_SKIP_SMOKE=1` avec `--strict` est une erreur ;
+- chaque cas attendu (les six cas de fumée et les cas étendus) doit rendre un résultat : un cas jamais exécuté est un échec.
+
+Un cas en échec fait toujours échouer l'exécution. Robustesse du script :
+
+- la sortie standard et la sortie d'erreur de Firefox sont gardées dans un tampon borné (les `200` dernières lignes) et affichées seulement en cas d'échec ;
+- si Firefox s'arrête en cours d'exécution, l'exécution échoue aussitôt au lieu d'attendre un délai ; les commandes BiDi envoyées après la fermeture de la connexion échouent immédiatement ;
+- une fois l'exécution interrompue (expiration du délai de garde ou arrêt de Firefox en cours d'exécution), aucun autre cas ne démarre et les attentes de page s'arrêtent aussitôt ; les cas restants sont signalés comme non exécutés ;
+- aucun cas n'est relancé.
+
+## Intégration continue
+
+Le job `e2e-firefox` de `.github/workflows/ci.yml` s'exécute en parallèle du job principal `test` à chaque push sur `main` et à chaque pull request, sur un runner `ubuntu-24.04` épinglé en même temps que le paquet `libavcodec60`, qui n'existe que sous Ubuntu 24.04. Il télécharge Firefox `161.0.1` depuis l'archive officielle de Mozilla (`archive.mozilla.org`), vérifie l'archive par son SHA-256 épinglé, installe `libavcodec60` depuis Ubuntu (la version de Mozilla ne décode le H.264 qu'au travers des bibliothèques FFmpeg du système), puis lance `npm run test:e2e:firefox -- --strict`. Comme le runner n'a aucun périphérique audio, le job démarre aussi avant l'exécution un démon PulseAudio avec une sortie nulle (null sink) : l'enregistrement audio dans le navigateur a besoin d'un `AudioContext` en cours d'exécution.
 
 ## Liste de contrôle manuelle
 
@@ -49,5 +71,5 @@ Ce que l'exécution automatisée ne peut pas juger. Installer l'archive comme in
 - [ ] Ne pas ouvrir **Examiner** sur le module pendant les vérifications.
 - [ ] Sur un site réel, télécharger un flux et un enregistrement en direct, et vérifier que les fichiers se lisent avec le son.
 - [ ] Sur un site réel dont le lecteur alimente des `SourceBuffer` fMP4 séparés pour la vidéo et l'audio, lancer une capture MSE et vérifier que le fichier se lit avec le son (le cas MSE automatisé utilise une seule piste WebM).
-- [ ] Sur le même genre de site (`SourceBuffer` fMP4), exporter la capture en GIF depuis l'overlay et vérifier que le GIF suit la vidéo sur la durée du preset au lieu de rester figé sur une image (le cas automatisé capture MSE vers GIF sous Firefox utilise du WebM ; le fMP4 n'est automatisé que sous Chromium).
+- [ ] Sur le même genre de site (`SourceBuffer` fMP4), exporter la capture en GIF depuis l'overlay et vérifier que le GIF suit la vidéo sur la durée du preset au lieu de rester figé sur une image (le cas fMP4 H.264 synthétique à piste unique est désormais automatisé sous Firefox aussi ; ce qui reste manuel, c'est un site réel avec des `SourceBuffer` fMP4 séparés pour la vidéo et l'audio : un vrai encodeur, des changements de débit adaptatif, de l'audio).
 - [ ] Ouvrir la fenêtre : aucun bouton **Flux >512 Mo sur disque** ni de panneau latéral n'apparaît, et **Capturer onglet** affiche le message traduit "indisponible".

@@ -91,6 +91,17 @@ const CANVAS_FPS = 15;
 const RECORD_DURATION_MS = 2000;
 const RECORD_TIMESLICE_MS = 100;
 const RECORDER_TIMEOUT_MS = 30000;
+// Without a sound device or sound server an AudioContext may never reach "running", and its
+// close() may never settle either: both are bounded so that the page call fails with the
+// context state instead of hanging.
+const AUDIO_RESUME_TIMEOUT_MS = 10000;
+const AUDIO_CLOSE_TIMEOUT_MS = 10000;
+// Each recorder page function runs inside one BiDi script.callFunction, bounded at 120 s by the
+// Firefox runner. Its worst case (the upload to the local fixture server aside) must stay well
+// under that, so that the page reports its own error first.
+const RECORDER_CALL_BUDGET_MS = 60000;
+const RECORD_VIDEO_WORST_CASE_MS = RECORD_DURATION_MS + RECORDER_TIMEOUT_MS;
+const RECORD_AUDIO_WORST_CASE_MS = AUDIO_RESUME_TIMEOUT_MS + RECORD_DURATION_MS + RECORDER_TIMEOUT_MS + AUDIO_CLOSE_TIMEOUT_MS;
 const VIDEO_BITS_PER_SECOND = 600000;
 const NOISE_BLOCK_PX = 8;
 const TONE_FREQUENCY_HZ = 440;
@@ -99,6 +110,12 @@ const MARKER_TOP_PX = 40;
 const MARKER_WIDTH_PX = 30;
 const MARKER_HEIGHT_PX = 30;
 const MARKER_COLOR = '#fff';
+
+for (const [name, worstCaseMs] of [['recordVideo', RECORD_VIDEO_WORST_CASE_MS], ['recordAudio', RECORD_AUDIO_WORST_CASE_MS]]) {
+  if (worstCaseMs >= RECORDER_CALL_BUDGET_MS) {
+    throw new Error(`recorder page ${name} worst case ${worstCaseMs} ms exceeds the ${RECORDER_CALL_BUDGET_MS} ms budget`);
+  }
+}
 
 /**
  * Builds the ordered list of MediaSource types to try for a recorded MediaRecorder type.
@@ -213,7 +230,14 @@ const VIDEO_BPS = ${VIDEO_BITS_PER_SECOND};
 const DURATION_MS = ${RECORD_DURATION_MS};
 const TIMESLICE_MS = ${RECORD_TIMESLICE_MS};
 const TIMEOUT_MS = ${RECORDER_TIMEOUT_MS};
+const AUDIO_RESUME_TIMEOUT_MS = ${AUDIO_RESUME_TIMEOUT_MS};
+const AUDIO_CLOSE_TIMEOUT_MS = ${AUDIO_CLOSE_TIMEOUT_MS};
 const RECORDER_TYPES = ${JSON.stringify(RECORDER_TYPES)};
+const withTimeout = (promise, ms, describe) => {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(describe())), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
 const pickType = (candidates) => candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
 const upload = async (name, blob) => {
   const response = await fetch('${UPLOAD_PATH_PREFIX}' + name, { method: 'POST', headers: { 'Content-Type': blob.type.split(';')[0] }, body: blob });
@@ -230,7 +254,7 @@ const record = async (stream, mimeType, name, drive, bitsPerSecond) => {
   recorder.start(TIMESLICE_MS);
   await drive();
   recorder.stop();
-  await Promise.race([stopped, new Promise((_, reject) => setTimeout(() => reject(new Error('recorder did not stop')), TIMEOUT_MS))]);
+  await withTimeout(stopped, TIMEOUT_MS, () => 'recorder did not stop');
   const blob = new Blob(chunks, { type: recorder.mimeType });
   await upload(name, blob);
   return { size: blob.size, type: recorder.mimeType, visibility: document.visibilityState };
@@ -267,19 +291,29 @@ window.recordVideoMp4 = async () => {
 };
 window.recordAudio = async () => {
   const audio = new AudioContext();
-  await audio.resume();
-  const osc = audio.createOscillator();
-  osc.frequency.value = TONE_HZ;
-  const dest = audio.createMediaStreamDestination();
-  osc.connect(dest);
-  osc.start();
-  const type = pickType(RECORDER_TYPES.audio);
+  const audioState = () => '(state ' + audio.state + ', sampleRate ' + audio.sampleRate + ')';
+  const closeAudio = () => withTimeout(audio.close(), AUDIO_CLOSE_TIMEOUT_MS, () => 'AudioContext did not close within ' + AUDIO_CLOSE_TIMEOUT_MS + ' ms ' + audioState());
+  let result;
   try {
-    return await record(dest.stream, type, '${RECORDED_AUDIO_NAME}', () => new Promise((resolve) => setTimeout(resolve, DURATION_MS)));
-  } finally {
-    osc.stop();
-    await audio.close();
+    await withTimeout(audio.resume(), AUDIO_RESUME_TIMEOUT_MS, () => 'AudioContext did not start within ' + AUDIO_RESUME_TIMEOUT_MS + ' ms ' + audioState());
+    const osc = audio.createOscillator();
+    osc.frequency.value = TONE_HZ;
+    const dest = audio.createMediaStreamDestination();
+    osc.connect(dest);
+    osc.start();
+    const type = pickType(RECORDER_TYPES.audio);
+    try {
+      result = await record(dest.stream, type, '${RECORDED_AUDIO_NAME}', () => new Promise((resolve) => setTimeout(resolve, DURATION_MS)));
+    } finally {
+      osc.stop();
+    }
+  } catch (error) {
+    // The first failure is the one worth reporting: a close failure must not replace it.
+    await closeAudio().catch(() => {});
+    throw error;
   }
+  await closeAudio();
+  return result;
 };
 </script>
 </body>
@@ -330,9 +364,13 @@ window.startMse = async (url, requestedMime) => {
 /**
  * Creates the route handler of the recorder page, the MSE page, the upload endpoint and the
  * endpoint serving recorded media at a stable URL with its uploaded Content-Type.
+ * get(name) returns a stored file; put(name, type, bytes) stores a file generated by the test
+ * runner itself (for example a synthetic clip) in the same map, so that it is served by the
+ * same RECORDED_PATH_PREFIX route as an uploaded recording.
  * @returns {{
  *   handle: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => boolean,
- *   get: (name: string) => ({ type: string, bytes: Buffer }|undefined)
+ *   get: (name: string) => ({ type: string, bytes: Buffer }|undefined),
+ *   put: (name: string, type: string, bytes: Uint8Array) => void
  * }}
  */
 export function createRecordedMediaRoutes() {
@@ -394,5 +432,22 @@ export function createRecordedMediaRoutes() {
     return false;
   }
 
-  return { handle, get: (name) => store.get(name) };
+  /**
+   * Stores a file under a bare name (no directory part), replacing any previous one.
+   * @param {string} name File name served at RECORDED_PATH_PREFIX + name.
+   * @param {string} type Content-Type sent with the file.
+   * @param {Uint8Array} bytes File content.
+   */
+  function put(name, type, bytes) {
+    if (typeof name !== 'string' || !name || path.basename(name) !== name) {
+      throw new Error(`recorded media name must be a bare file name, got ${JSON.stringify(name)}`);
+    }
+    if (!(bytes instanceof Uint8Array)) {
+      throw new Error(`recorded media bytes for ${name} must be a Uint8Array`);
+    }
+    const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    store.set(name, { type: String(type || MIME_FALLBACK), bytes: buffer });
+  }
+
+  return { handle, get: (name) => store.get(name), put };
 }
