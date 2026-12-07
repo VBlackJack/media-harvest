@@ -3162,3 +3162,90 @@ test('service_worker prunes stale captures and broadcasts when an MSE export fin
   assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
   assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length, broadcastsBefore + 1);
 });
+
+test('service_worker listing still returns the stored captures when the reconcile write fails', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '2:gone_b']);
+  const originalSet = globalThis.chrome.storage.session.set;
+  globalThis.chrome.storage.session.set = async (entries) => {
+    if (Object.keys(entries).includes(`${STORAGE_KEYS.TAB_MSE_PREFIX}${FRAME_PROBE_TAB}`)) {
+      throw new Error('quota exceeded');
+    }
+    return originalSet(entries);
+  };
+  let resp;
+  try {
+    await withProbeResponder((_tabId, frameId) => ({ ok: true, mseIds: frameId === 0 ? ['keep_a'] : [] }), async () => {
+      resp = await listFrameProbeTab();
+    });
+  } finally {
+    globalThis.chrome.storage.session.set = originalSet;
+  }
+  assert.equal(resp.ok, true);
+  assert.deepEqual(listedMseKeys(resp), ['0:keep_a', '2:gone_b']);
+});
+
+test('service_worker prunes one id of a frame without touching the same id in another frame', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:dup', '2:dup']);
+  let resp;
+  await withProbeResponder((_tabId, frameId) => ({ ok: true, mseIds: frameId === 0 ? ['dup'] : [] }), async () => {
+    resp = await listFrameProbeTab();
+  });
+  assert.deepEqual(listedMseKeys(resp), ['0:dup']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:dup']);
+});
+
+test('service_worker listing never removes a capture that has no capturedAt', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:old_a', '0:undated']);
+  const records = sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${FRAME_PROBE_TAB}`);
+  delete records[1].capturedAt;
+  let resp;
+  await withProbeResponder(() => ({ ok: true, mseIds: [] }), async () => {
+    resp = await listFrameProbeTab();
+  });
+  assert.deepEqual(listedMseKeys(resp), ['0:undated']);
+});
+
+test('service_worker broadcasting caller joining an in-flight run broadcasts when that run removed something', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '2:gone_b']);
+  const broadcastsBefore = mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length;
+  await withProbeResponder(async (_tabId, frameId) => {
+    await new Promise((resolve) => setTimeout(resolve, FRAME_PROBE_RACE_DELAY_MS));
+    return { ok: true, mseIds: frameId === 0 ? ['keep_a'] : [] };
+  }, async () => {
+    const listing = listFrameProbeTab();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'mse://gone_b', mseId: 'gone_b', frameId: 2, isMse: true, tabId: FRAME_PROBE_TAB, filename: 'c.mp4', requestId: 'req-join-1' }
+    });
+    await listing;
+    await new Promise((resolve) => setTimeout(resolve, MSE_REMOVAL_SETTLE_MS));
+  });
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
+  assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length >= broadcastsBefore + 1, true);
+});
+
+test('service_worker export failure joining an in-flight listing still gets a fresh probe for a late dead capture', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a']);
+  const broadcastsBefore = mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length;
+  let gone = false;
+  await withProbeResponder(async (_tabId, frameId) => {
+    await new Promise((resolve) => setTimeout(resolve, FRAME_PROBE_RACE_DELAY_MS));
+    return frameId === 2 && gone ? Promise.reject(new Error('no receiver')) : { ok: true, mseIds: ['keep_a', 'late_b'] };
+  }, async () => {
+    const listing = listFrameProbeTab();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    // The frame dies and its capture shows up after the in-flight run took its snapshot.
+    gone = true;
+    const records = sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${FRAME_PROBE_TAB}`);
+    records.push({ url: 'mse://late_b', type: 'video', isMse: true, mseId: 'late_b', frameId: 2, videoMime: 'video/mp4', capturedAt: FRAME_PROBE_OLD_CAPTURED_AT });
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'mse://late_b', mseId: 'late_b', frameId: 2, isMse: true, tabId: FRAME_PROBE_TAB, filename: 'c.mp4', requestId: 'req-join-2' }
+    });
+    await listing;
+    await new Promise((resolve) => setTimeout(resolve, MSE_REMOVAL_SETTLE_MS * 2));
+  });
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
+  assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length >= broadcastsBefore + 1, true);
+});

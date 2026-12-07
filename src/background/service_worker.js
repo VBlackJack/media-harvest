@@ -573,53 +573,90 @@ async function probeFrameMseStreams(tabId, frameId) {
  * @returns {Promise<Array<object>>} the remaining MSE items
  */
 function reconcileTabMse(tabId, { broadcast = false } = {}) {
-  let run = mseReconcileInFlight.get(tabId);
-  if (!run) {
-    run = (async () => {
-      const probeStartedAt = Date.now();
-      const initial = await getTabMseMedia(tabId);
-      const frameIds = [...new Set(initial.map((item) => item.frameId ?? 0))];
-      if (frameIds.length === 0) {
-        return { remaining: initial, removedAny: false };
+  const entry = mseReconcileInFlight.get(tabId);
+  if (!entry) {
+    return startMseReconcileRun(tabId).run.then((outcome) => {
+      if (broadcast && outcome.removedAny) {
+        broadcastMediaUpdated(tabId);
       }
-      const probes = await Promise.all(frameIds.map((frameId) => probeFrameMseStreams(tabId, frameId)));
-      const outcomes = new Map(frameIds.map((frameId, index) => [frameId, probes[index]]));
-      let remaining = initial;
-      let removedAny = false;
-      await enqueueTabWrite(tabId, async () => {
-        const current = await getTabMseMedia(tabId);
-        remaining = current.filter((item) => {
-          const outcome = outcomes.get(item.frameId ?? 0);
-          if (!outcome || outcome.result === FRAME_PROBE_RESULT.UNKNOWN) {
-            return true;
-          }
-          if (!(item.capturedAt < probeStartedAt)) {
-            return true;
-          }
-          return outcome.result === FRAME_PROBE_RESULT.LIVE && outcome.mseIds.has(item.mseId);
-        });
-        if (remaining.length === current.length) {
-          return;
-        }
-        removedAny = true;
-        await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: remaining });
-        const networkItems = await getTabNetworkMedia(tabId);
-        await updateTabBadge(tabId, [...networkItems, ...remaining]);
-      });
-      return { remaining, removedAny };
-    })().finally(() => {
-      mseReconcileInFlight.delete(tabId);
+      return outcome.remaining;
     });
-    mseReconcileInFlight.set(tabId, run);
   }
-  return run.then((outcome) => {
-    if (broadcast && outcome.removedAny) {
-      chrome.runtime.sendMessage({ type: MESSAGE_TYPES.MEDIA_UPDATED, tabId }).catch(() => {
-        // Popup is not open
-      });
+  if (!broadcast) {
+    return entry.run.then((outcome) => outcome.remaining);
+  }
+  // A broadcasting caller (a failed export) needs a probe that started after its failure:
+  // one coalesced follow-up run is chained after the one in flight.
+  if (!entry.followUp) {
+    entry.followUp = entry.run.then(() => {}, () => {}).then(() => {
+      const next = mseReconcileInFlight.get(tabId);
+      return (next ? next.run : startMseReconcileRun(tabId).run);
+    });
+  }
+  return Promise.all([entry.run, entry.followUp]).then(([joined, followUp]) => {
+    if (joined.removedAny || followUp.removedAny) {
+      broadcastMediaUpdated(tabId);
     }
-    return outcome.remaining;
+    return followUp.remaining;
   });
+}
+
+/**
+ * Tells the popup that a tab's list changed. Failures (no popup open) are ignored.
+ * @param {number} tabId
+ */
+function broadcastMediaUpdated(tabId) {
+  chrome.runtime.sendMessage({ type: MESSAGE_TYPES.MEDIA_UPDATED, tabId }).catch(() => {
+    // Popup is not open
+  });
+}
+
+/**
+ * Starts one probe-and-prune run for a tab and registers it as the run in flight.
+ * @param {number} tabId
+ * @returns {{ run: Promise<{ remaining: Array<object>, removedAny: boolean }>, followUp: Promise<object>|null }}
+ */
+function startMseReconcileRun(tabId) {
+  const entry = { run: null, followUp: null };
+  entry.run = (async () => {
+    const probeStartedAt = Date.now();
+    const initial = await getTabMseMedia(tabId);
+    const frameIds = [...new Set(initial.map((item) => item.frameId ?? 0))];
+    if (frameIds.length === 0) {
+      return { remaining: initial, removedAny: false };
+    }
+    const probes = await Promise.all(frameIds.map((frameId) => probeFrameMseStreams(tabId, frameId)));
+    const outcomes = new Map(frameIds.map((frameId, index) => [frameId, probes[index]]));
+    let remaining = initial;
+    let removedAny = false;
+    await enqueueTabWrite(tabId, async () => {
+      const current = await getTabMseMedia(tabId);
+      remaining = current.filter((item) => {
+        const outcome = outcomes.get(item.frameId ?? 0);
+        if (!outcome || outcome.result === FRAME_PROBE_RESULT.UNKNOWN) {
+          return true;
+        }
+        if (!(item.capturedAt < probeStartedAt)) {
+          return true;
+        }
+        return outcome.result === FRAME_PROBE_RESULT.LIVE && outcome.mseIds.has(item.mseId);
+      });
+      if (remaining.length === current.length) {
+        return;
+      }
+      removedAny = true;
+      await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: remaining });
+      const networkItems = await getTabNetworkMedia(tabId);
+      await updateTabBadge(tabId, [...networkItems, ...remaining]);
+    });
+    return { remaining, removedAny };
+  })().finally(() => {
+    if (mseReconcileInFlight.get(tabId) === entry) {
+      mseReconcileInFlight.delete(tabId);
+    }
+  });
+  mseReconcileInFlight.set(tabId, entry);
+  return entry;
 }
 
 chrome.webRequest.onHeadersReceived.addListener(
@@ -969,7 +1006,9 @@ async function collectMediaForTab(tabId, tabUrl) {
   const settings = await loadSettings();
   const [networkItems, mseItems, domResult] = await Promise.all([
     getTabNetworkMedia(tabId),
-    settings.enableMseCapture ? reconcileTabMse(tabId, { broadcast: false }) : Promise.resolve([]),
+    settings.enableMseCapture
+      ? reconcileTabMse(tabId, { broadcast: false }).catch(() => getTabMseMedia(tabId))
+      : Promise.resolve([]),
     scanTabDom(tabId, tabUrl, settings)
   ]);
 
