@@ -16,8 +16,10 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../src/config/constants.js';
 import { buildIsoBox } from '../src/shared/fmp4_muxer.js';
+import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
+import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -706,5 +708,120 @@ test('firefox MSE animated export stages the capture through the in-process brid
 
   assert.equal(runtimeOffscreenSends.length, 0);
   assert.equal(fetchCalls.length, 0);
+  assert.equal(getContextsCalls, 0);
+});
+
+test('firefox mixed Sticker & GIF Pack prepares its MSE item through the in-process bridge and builds the ZIP', async () => {
+  const packId = 'ff-pack-mse-1';
+  const originalTabSend = globalThis.chrome.tabs.sendMessage;
+  const originalRuntimeSend = globalThis.chrome.runtime.sendMessage;
+  const originalCreateObjectUrl = URL.createObjectURL;
+  const createdBlobs = new Map();
+  const runtimeOffscreenSends = [];
+  const dom = installMseAnimDom();
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}${MSE_ANIM_TAB_ID}`, [
+    { url: 'mse://ff_pack_mse', type: 'video', isMse: true, mseId: 'ff_pack_mse', frameId: 0, videoMime: MSE_ANIM_VIDEO_MIME }
+  ]);
+  URL.createObjectURL = (blob) => {
+    const url = originalCreateObjectUrl(blob);
+    createdBlobs.set(url, blob);
+    return url;
+  };
+  // The HTTP item of the pack cannot be fetched here: the pack build counts it failed and goes on.
+  globalThis.fetch = async () => {
+    throw new Error('UNEXPECTED_FETCH');
+  };
+  // Stands in for the content bridge: forwards the capture to offscreen exactly as mse_bridge.js does.
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    tabMessages.push({ tabId, msg, opts });
+    if (!msg || msg.type !== MESSAGE_TYPES.EXPORT_MSE_STREAM) {
+      return { ok: true };
+    }
+    for (const chunk of makeMseAnimFmp4Chunks()) {
+      await deliver({
+        target: 'offscreen',
+        type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+        action: 'append',
+        requestId: msg.requestId,
+        track: 'video',
+        chunkBase64: Buffer.from(chunk).toString('base64')
+      }, MSE_ANIM_CONTENT_SENDER);
+    }
+    const { responses } = await deliver({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_MSE_BLOB,
+      action: 'finalize',
+      requestId: msg.requestId,
+      audioOnly: msg.audioOnly,
+      videoOnly: msg.videoOnly,
+      audioFormat: 'm4a',
+      videoMime: MSE_ANIM_VIDEO_MIME,
+      audioMime: ''
+    }, MSE_ANIM_CONTENT_SENDER);
+    return responses[0];
+  };
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.target === 'offscreen') {
+      runtimeOffscreenSends.push(msg);
+    }
+    return originalRuntimeSend(msg);
+  };
+  let responses;
+  let activeAfter;
+  try {
+    ({ responses } = await deliver({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: packId,
+        packName: 'ffpack',
+        items: [
+          { url: 'https://cdn.example.com/unreachable.mp4', filename: 'unreachable' },
+          {
+            url: 'mse://ff_pack_mse',
+            filename: 'capture',
+            ext: 'mp4',
+            mimeType: 'video/mp4',
+            type: 'video',
+            isMse: true,
+            mseId: 'ff_pack_mse',
+            frameId: 0,
+            videoMime: MSE_ANIM_VIDEO_MIME,
+            tabId: MSE_ANIM_TAB_ID
+          }
+        ]
+      }
+    }));
+    ({ responses: [activeAfter] } = await deliver({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_GET_ACTIVE_BUILDS
+    }));
+  } finally {
+    globalThis.chrome.tabs.sendMessage = originalTabSend;
+    globalThis.chrome.runtime.sendMessage = originalRuntimeSend;
+    URL.createObjectURL = originalCreateObjectUrl;
+    dom.restore();
+  }
+
+  assert.equal(responses[0].ok, true, responses[0].error);
+  const exportMessages = tabMessages.filter((m) => m.msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM);
+  assert.equal(exportMessages.length, 1);
+  assert.equal(exportMessages[0].tabId, MSE_ANIM_TAB_ID);
+  assert.deepEqual(exportMessages[0].opts, { frameId: 0 });
+  assert.equal(exportMessages[0].msg.requestId, buildStickerPackMseSubId(packId, 1));
+  assert.equal(exportMessages[0].msg.videoOnly, true);
+
+  const download = downloads[responses[0].downloadId - 1];
+  assert.equal(download.filename, 'ffpack.zip');
+  const zip = new Uint8Array(await createdBlobs.get(download.url).arrayBuffer());
+  const entries = readZipEntries(zip);
+  const info = entries.find((entry) => entry.name === 'pack_info.json');
+  const manifest = JSON.parse(Buffer.from(info.data).toString('utf8'));
+  assert.equal(manifest.stickerCount, 1);
+  const gifEntries = entries.filter((entry) => entry.name.endsWith('.gif'));
+  assert.equal(gifEntries.length, 1);
+  assert.equal(String.fromCharCode(...gifEntries[0].data.slice(0, 4)), 'GIF8');
+  assert.equal(activeAfter.activeCount, 0);
+  assert.equal(runtimeOffscreenSends.length, 0);
   assert.equal(getContextsCalls, 0);
 });

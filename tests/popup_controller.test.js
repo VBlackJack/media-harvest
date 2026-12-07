@@ -1346,6 +1346,175 @@ test('popup controller single download forwards the item media type as mediaType
   assert.equal(mediaTypeByUrl.get('https://cdn.example.com/blob.bin'), '');
 });
 
+function createMseAnimatedHarness({ animatedResponses = [] } = {}) {
+  const doc = createFakePopupDocument();
+  const packNodes = new Map();
+  for (const [tag, id, cls] of [
+    ['select', 'packFitSelect', []],
+    ['label', 'packUseCompanionLabel', ['hidden']],
+    ['input', 'packUseCompanionCheckbox', []]
+  ]) {
+    packNodes.set(id, createFakeNode(tag, id, cls));
+  }
+  const baseGetElementById = doc.getElementById;
+  doc.getElementById = (id) => packNodes.get(id) || baseGetElementById(id);
+
+  const items = [
+    {
+      url: 'mse://mse_video',
+      type: 'video',
+      ext: 'mp4',
+      isStream: false,
+      isMse: true,
+      mseId: 'mse_video',
+      frameId: 4,
+      mimeType: 'video/mp4',
+      videoMime: 'video/mp4; codecs="avc1.42E01E"',
+      source: 'mse',
+      filename: 'capture.mp4',
+      suggestedFilename: 'capture.mp4'
+    },
+    { url: 'https://cdn.example.com/clip.mp4', type: 'video', ext: 'mp4', source: 'network', suggestedFilename: 'clip.mp4' }
+  ];
+  const sent = [];
+  const pendingAnimated = [];
+  const responses = [...animatedResponses];
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 9, url: 'https://example.com/watch', title: 'Watch' }] },
+      runtime: {
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items };
+          }
+          if (msg.type === MESSAGE_TYPES.CHECK_COMPANION) {
+            return { ok: true, available: true, ffmpegAvailable: true };
+          }
+          if (msg.type === MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA) {
+            if (responses.length) {
+              return responses.shift();
+            }
+            return new Promise((resolve) => pendingAnimated.push(resolve));
+          }
+          if (msg.type === MESSAGE_TYPES.ADD_TO_STICKER_PACK) {
+            return { ok: true, added: true, items: [msg.item] };
+          }
+          return { ok: true };
+        }
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        sync: { get: async () => ({}) }
+      }
+    },
+    loadSettingsFn: async () => ({ ...DEFAULT_SETTINGS }),
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  return { controller, packNodes, sent, pendingAnimated };
+}
+
+test('popup GIF export on an MSE capture sends the MSE payload without the companion and cancels the build', async () => {
+  const { controller, packNodes, sent, pendingAnimated } = createMseAnimatedHarness();
+  await controller.init();
+  // The drawer offers the companion and it is checked: a direct item would use it.
+  assert.equal(packNodes.get('packUseCompanionLabel').classList.contains('hidden'), false);
+  assert.equal(packNodes.get('packUseCompanionCheckbox').checked, true);
+
+  const mseEntry = controller.state.cardsByUrl.get('mse://mse_video');
+  assert.ok(mseEntry.gifExportBtn);
+  await mseEntry.gifExportBtn.dispatchEvent({ type: 'click' });
+  const exportMsg = sent.find((m) => m.type === MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA);
+  assert.ok(exportMsg);
+  assert.equal(exportMsg.payload.isMse, true);
+  assert.equal(exportMsg.payload.mseId, 'mse_video');
+  assert.equal(exportMsg.payload.frameId, 4);
+  assert.equal(exportMsg.payload.videoMime, 'video/mp4; codecs="avc1.42E01E"');
+  assert.equal(exportMsg.payload.mediaType, 'video');
+  assert.equal(exportMsg.payload.tabId, 9);
+  assert.equal(exportMsg.payload.useCompanion, false);
+  assert.equal(exportMsg.payload.url, 'mse://mse_video');
+
+  // Second click cancels the background build, never a companion download.
+  await mseEntry.gifExportBtn.dispatchEvent({ type: 'click' });
+  const cancelMsg = sent.find((m) => m.type === MESSAGE_TYPES.CANCEL_DOWNLOAD);
+  assert.ok(cancelMsg);
+  assert.equal(cancelMsg.requestId, exportMsg.payload.requestId);
+  assert.equal(sent.some((m) => m.type === MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD), false);
+  pendingAnimated.shift()({ ok: false, error: 'DOWNLOAD_CANCELLED' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+
+  // Control: the same drawer state keeps the companion for a direct item.
+  const directEntry = controller.state.cardsByUrl.get('https://cdn.example.com/clip.mp4');
+  await directEntry.gifExportBtn.dispatchEvent({ type: 'click' });
+  const directMsg = sent.filter((m) => m.type === MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA).at(-1);
+  assert.equal(directMsg.payload.useCompanion, true);
+  assert.equal('isMse' in directMsg.payload, false);
+  await directEntry.gifExportBtn.dispatchEvent({ type: 'click' });
+  assert.ok(sent.some((m) => m.type === MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD && m.requestId === directMsg.payload.requestId));
+  pendingAnimated.shift()({ ok: false, error: 'DOWNLOAD_CANCELLED' });
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test('popup GIF export on an MSE capture shows the localized MSE error reasons', async () => {
+  const cases = [
+    ['MSE_NOT_FOUND', 'popup_error_mse_failed'],
+    ['MSE_TIMEOUT', 'popup_error_mse_failed'],
+    ['MSE_BUFFER_LIMIT', 'popup_error_mse_buffer_limit'],
+    ['DRM_PROTECTED', 'popup_error_encrypted_stream'],
+    ['ANIMATED_SOURCE_UNAVAILABLE', 'popup_error_animated_source_unavailable'],
+    [
+      'STREAM_TOO_LARGE',
+      `popup_error_stream_too_large:${Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB)}`
+    ]
+  ];
+  const { controller } = createMseAnimatedHarness({
+    animatedResponses: cases.map(([error]) => ({ ok: false, error }))
+  });
+  await controller.init();
+  const mseEntry = controller.state.cardsByUrl.get('mse://mse_video');
+  for (const [error, expected] of cases) {
+    await mseEntry.gifExportBtn.dispatchEvent({ type: 'click' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(controller.els.statusBanner.textContent, expected, `${error} maps to ${expected}`);
+    assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true);
+    assert.equal(mseEntry.activeAnimatedRequestId, '');
+  }
+});
+
+test('popup Add to pack on an MSE capture sends the MSE fields and the active tab id', async () => {
+  const { controller, sent } = createMseAnimatedHarness();
+  await controller.init();
+  const mseEntry = controller.state.cardsByUrl.get('mse://mse_video');
+  assert.ok(mseEntry.packAddBtn);
+  await mseEntry.packAddBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const addMsg = sent.find((m) => m.type === MESSAGE_TYPES.ADD_TO_STICKER_PACK);
+  assert.ok(addMsg);
+  assert.deepEqual(addMsg.item, {
+    url: 'mse://mse_video',
+    filename: 'capture.mp4',
+    ext: 'mp4',
+    mimeType: 'video/mp4',
+    type: 'video',
+    isStream: false,
+    poster: '',
+    referer: 'https://example.com/watch',
+    pageTitle: 'Watch',
+    isMse: true,
+    mseId: 'mse_video',
+    frameId: 4,
+    videoMime: 'video/mp4; codecs="avc1.42E01E"',
+    tabId: 9
+  });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_pack_status_added');
+});
+
 test('popup controller handles subtitle downloads, companion actions, batchCancelBtn, sidePanel, options, and storage updates', async () => {
   const doc = createFakePopupDocument();
   const sentMessages = [];

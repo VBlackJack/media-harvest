@@ -100,9 +100,11 @@ import {
   addToStickerPack,
   clearStickerPack,
   loadStickerPack,
+  normalizeStickerPackItem,
   removeFromStickerPack,
   updateStickerPackItem
 } from './sticker_pack_store.js';
+import { buildStickerPackMseSubId, resolveStickerPackItemCap } from '../shared/sticker_pack_rules.js';
 import { createBackgroundBatchQueue } from './batch_queue.js';
 import { createOffscreenTransport } from './offscreen_transport.js';
 import {
@@ -1078,20 +1080,25 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
  * @returns {Promise<void>}
  */
 async function cancelDownloadBuild(requestId) {
+  // Sub-builds (a pack MSE item being staged or converted) run in offscreen under their own id.
+  const activeSubIds = [];
+  const cancelBuildState = async (buildState) => {
+    buildState.cancelled = true;
+    if (buildState.activeSubId) {
+      activeSubIds.push(buildState.activeSubId);
+    }
+    if (buildState.downloadId !== null) {
+      await chrome.downloads.cancel(buildState.downloadId).catch(() => {});
+    }
+  };
   if (requestId) {
     const buildState = activeBuilds.get(requestId);
     if (buildState) {
-      buildState.cancelled = true;
-      if (buildState.downloadId !== null) {
-        await chrome.downloads.cancel(buildState.downloadId).catch(() => {});
-      }
+      await cancelBuildState(buildState);
     }
   } else {
     for (const buildState of activeBuilds.values()) {
-      buildState.cancelled = true;
-      if (buildState.downloadId !== null) {
-        await chrome.downloads.cancel(buildState.downloadId).catch(() => {});
-      }
+      await cancelBuildState(buildState);
     }
   }
 
@@ -1102,6 +1109,15 @@ async function cancelDownloadBuild(requestId) {
   }).catch(() => {
     // Offscreen document may not exist or already be closing
   });
+  for (const subId of activeSubIds) {
+    await offscreenTransport.sendIfAlive({
+      target: OFFSCREEN_MESSAGE_TARGET,
+      type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+      requestId: subId
+    }).catch(() => {
+      // Offscreen document may not exist or already be closing
+    });
+  }
 }
 
 /**
@@ -1829,6 +1845,45 @@ function isAudioOnlyMseItem(payload) {
 }
 
 /**
+ * Asks the tab's MSE bridge to stage a video-only capture in offscreen under `stageId`.
+ * @param {{ tabId: number, frameId?: number, mseId: string, stageId: string }} params
+ *   frameId targets one frame; when it is not a number the message goes to the whole tab
+ * @returns {Promise<object>} the bridge answer, or `{ ok: false, error: 'MSE_NOT_FOUND' }` when nothing answered
+ */
+async function stageMseCaptureInTab({ tabId, frameId, mseId, stageId }) {
+  const exportMessage = {
+    type: MESSAGE_TYPES.EXPORT_MSE_STREAM,
+    requestId: stageId,
+    mseId,
+    audioOnly: false,
+    videoOnly: true
+  };
+  try {
+    const response = typeof frameId === 'number'
+      ? await chrome.tabs.sendMessage(tabId, exportMessage, { frameId })
+      : await chrome.tabs.sendMessage(tabId, exportMessage);
+    // No listener answered: the bridge no longer knows this stream (page reloaded or frame gone).
+    return response && typeof response === 'object' ? response : { ok: false, error: 'MSE_NOT_FOUND' };
+  } catch {
+    return { ok: false, error: 'MSE_NOT_FOUND' };
+  }
+}
+
+/**
+ * Drops what offscreen holds under an id (a staged or partially staged MSE source, prepared pack
+ * results) now instead of waiting for its offscreen TTL. Failures are ignored.
+ * @param {string} id
+ * @returns {Promise<void>}
+ */
+async function dropStagedMseCapture(id) {
+  await offscreenTransport.send({
+    target: OFFSCREEN_MESSAGE_TARGET,
+    type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+    requestId: id
+  }).catch(() => {});
+}
+
+/**
  * Converts a captured MSE stream into an animated export in two steps driven from here:
  * the tab's bridge stages the video-only capture in offscreen (bounded by its own export timeout),
  * then offscreen converts the staged source, so the long encode never runs under that timeout.
@@ -1854,25 +1909,6 @@ async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
   const codecMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
 
-  const stageCapture = async () => {
-    const exportMessage = {
-      type: MESSAGE_TYPES.EXPORT_MSE_STREAM,
-      requestId,
-      mseId,
-      audioOnly: false,
-      videoOnly: true
-    };
-    try {
-      const response = typeof frameId === 'number'
-        ? await chrome.tabs.sendMessage(tabId, exportMessage, { frameId })
-        : await chrome.tabs.sendMessage(tabId, exportMessage);
-      // No listener answered: the bridge no longer knows this stream (page reloaded or frame gone).
-      return response && typeof response === 'object' ? response : { ok: false, error: 'MSE_NOT_FOUND' };
-    } catch {
-      return { ok: false, error: 'MSE_NOT_FOUND' };
-    }
-  };
-
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl: payload.url,
@@ -1884,21 +1920,15 @@ async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
     referer: '',
     downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
     runOffscreenBuild: async () => {
-      // Drops a staged (or partially staged) source now instead of waiting for its offscreen TTL.
-      const dropStagedCapture = () => offscreenTransport.send({
-        target: OFFSCREEN_MESSAGE_TARGET,
-        type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
-        requestId
-      }).catch(() => {});
-      const staged = await stageCapture();
+      const staged = await stageMseCaptureInTab({ tabId, frameId, mseId, stageId: requestId });
       if (!staged.ok) {
         // A bridge timeout or failure can leave the capture staged in offscreen.
-        await dropStagedCapture();
+        await dropStagedMseCapture(requestId);
         return staged;
       }
       const buildState = activeBuilds.get(requestId);
       if (buildState && buildState.cancelled) {
-        await dropStagedCapture();
+        await dropStagedMseCapture(requestId);
         return { ok: false, error: 'DOWNLOAD_CANCELLED' };
       }
       return offscreenTransport.send({
@@ -1990,19 +2020,142 @@ async function handleExportAnimatedMedia(payload) {
 }
 
 /**
+ * Converts one MSE item of a pack in offscreen ahead of the pack build: stages the capture from its
+ * tab under the item's sub id, then converts it with `packPrepare` so offscreen keeps the result for
+ * the pack build. An item that cannot be prepared is skipped; the pack build counts it failed.
+ * @param {object} item normalized MSE pack item
+ * @param {{ packId: string, index: number, presetId: string, fitMode: string, buildState: object | undefined }} context
+ *   index is the position of the item in the capped pack items
+ * @returns {Promise<boolean>} false when the pack was cancelled, true otherwise
+ */
+async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMode, buildState }) {
+  const isCancelled = () => Boolean(buildState && buildState.cancelled);
+  // The mseId must be one this tab really captured; the stored pack item alone is not trusted.
+  const tabRecords = await getTabMseMedia(item.tabId).catch(() => []);
+  const record = tabRecords.find((entry) => entry && entry.mseId === item.mseId);
+  if (!record) {
+    return true;
+  }
+  // The capture record is the authority; the stored item only fills what the record lacks.
+  const pickString = (recordValue, itemValue) => {
+    if (typeof recordValue === 'string') {
+      return recordValue;
+    }
+    return typeof itemValue === 'string' ? itemValue : '';
+  };
+  const source = {
+    mediaType: typeof record.type === 'string' && record.type ? record.type : item.type,
+    videoMime: pickString(record.videoMime, item.videoMime),
+    audioMime: pickString(record.audioMime, item.audioMime),
+    mimeType: pickString(record.mimeType, item.mimeType),
+    frameId: Number.isInteger(record.frameId) && record.frameId >= 0 ? record.frameId : item.frameId
+  };
+  if (isAudioOnlyMseItem(source)) {
+    return true;
+  }
+  if (isCancelled()) {
+    return false;
+  }
+  const subId = buildStickerPackMseSubId(packId, index);
+  if (buildState) {
+    buildState.activeSubId = subId;
+  }
+  try {
+    const staged = await stageMseCaptureInTab({
+      tabId: item.tabId,
+      frameId: source.frameId,
+      mseId: item.mseId,
+      stageId: subId
+    });
+    if (isCancelled()) {
+      await dropStagedMseCapture(subId);
+      return false;
+    }
+    if (!staged.ok) {
+      // A bridge timeout or failure can leave the capture staged in offscreen.
+      await dropStagedMseCapture(subId);
+      return true;
+    }
+    await offscreenTransport.send({
+      target: OFFSCREEN_MESSAGE_TARGET,
+      type: MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+      requestId: subId,
+      targetUrl: item.url,
+      mseSourceRequestId: subId,
+      mseSourceTabId: item.tabId,
+      codecMime: source.videoMime,
+      presetId,
+      fitMode,
+      startSec: Number.isFinite(Number(item.startSec)) ? Number(item.startSec) : undefined,
+      durationSec: Number.isFinite(Number(item.durationSec)) ? Number(item.durationSec) : undefined,
+      packPrepare: { packRequestId: packId, index }
+    }).catch(() => null);
+    // A failed convert only skips this item; offscreen keeps nothing for it.
+    return !isCancelled();
+  } finally {
+    if (buildState) {
+      buildState.activeSubId = '';
+    }
+  }
+}
+
+/**
+ * Prepares every MSE item of a pack one after the other (at most one raw capture in memory), then
+ * builds the pack archive. On cancel or failure before the build, the prepared results are dropped.
+ * @param {{ packId: string, items: Array<object>, presetId: string, fitMode: string, buildPackMessage: () => object }} params
+ * @returns {Promise<object>} the pack build response
+ */
+async function runStickerPackWithMseItems({ packId, items, presetId, fitMode, buildPackMessage }) {
+  const buildState = activeBuilds.get(packId);
+  const isCancelled = () => Boolean(buildState && buildState.cancelled);
+  let prepared = false;
+  try {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      if (!item.isMse) {
+        continue;
+      }
+      if (isCancelled()) {
+        break;
+      }
+      const keepGoing = await prepareStickerPackMseItem(item, { packId, index, presetId, fitMode, buildState });
+      if (!keepGoing) {
+        break;
+      }
+    }
+    prepared = !isCancelled();
+  } finally {
+    if (!prepared) {
+      // Cancelled or failed before the build: offscreen must not keep this pack's prepared results.
+      await dropStagedMseCapture(packId);
+    }
+  }
+  if (!prepared) {
+    return { ok: false, error: 'DOWNLOAD_CANCELLED' };
+  }
+  return offscreenTransport.send(buildPackMessage());
+}
+
+/**
  * Converts collected sticker pack items into a unified preset ZIP or .wastickers archive.
+ * Items are normalized again (payload or storage) and capped like the offscreen build does, so an
+ * MSE item index means the same on both sides.
  * @param {object} payload
  * @returns {Promise<object>}
  */
 async function handleExportStickerPack(payload) {
   const providedItems = payload && Array.isArray(payload.items) ? payload.items : null;
-  const items = providedItems && providedItems.length > 0 ? providedItems : await loadStickerPack();
-  if (items.length === 0) {
-    throw new Error('EMPTY_PLAYLIST');
-  }
+  const rawItems = providedItems && providedItems.length > 0 ? providedItems : await loadStickerPack();
   const presetId = payload && typeof payload.presetId === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.presetId)
     ? payload.presetId
     : ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER;
+  const items = rawItems
+    .map((raw) => normalizeStickerPackItem(raw))
+    .filter(Boolean)
+    .slice(0, resolveStickerPackItemCap(presetId));
+  if (items.length === 0) {
+    throw new Error('EMPTY_PLAYLIST');
+  }
   const fitMode = payload && payload.fitMode === ANIMATED_FIT_MODES.COVER
     ? ANIMATED_FIT_MODES.COVER
     : ANIMATED_FIT_MODES.CONTAIN;
@@ -2020,6 +2173,18 @@ async function handleExportStickerPack(payload) {
   const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
   const targetUrl = (firstHttpItem && firstHttpItem.url) || 'pack://stickers';
   const rawStem = resolveDownloadStem(packName, targetUrl);
+  const buildPackMessage = () => ({
+    target: OFFSCREEN_MESSAGE_TARGET,
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
+    requestId,
+    items,
+    presetId,
+    fitMode,
+    exportWastickers,
+    packName,
+    packAuthor
+  });
+  const hasMseItems = items.some((item) => item.isMse === true);
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl,
@@ -2032,17 +2197,10 @@ async function handleExportStickerPack(payload) {
       || (firstHttpItem && firstHttpItem.referer)
       || '',
     downloadCategory: DOWNLOAD_CATEGORIES.ANIMATED,
-    buildOffscreenMessage: () => ({
-      target: OFFSCREEN_MESSAGE_TARGET,
-      type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
-      requestId,
-      items,
-      presetId,
-      fitMode,
-      exportWastickers,
-      packName,
-      packAuthor
-    })
+    buildOffscreenMessage: buildPackMessage,
+    runOffscreenBuild: hasMseItems
+      ? () => runStickerPackWithMseItems({ packId: requestId, items, presetId, fitMode, buildPackMessage })
+      : undefined
   });
 }
 

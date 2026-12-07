@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import { LIMITS, STORAGE_KEYS } from '../config/constants.js';
-import { isHttpUrl, isRasterImageDataUrl, isSvgDataUrl } from '../shared/media_classifier.js';
+import { LIMITS, MSE_CONSTANTS, STORAGE_KEYS } from '../config/constants.js';
+import { isHttpUrl, isMseUrl, isRasterImageDataUrl, isSvgDataUrl } from '../shared/media_classifier.js';
 
 let packWriteChain = Promise.resolve();
 
@@ -32,7 +32,36 @@ function enqueuePackWrite(task) {
 }
 
 /**
+ * Returns the MSE-specific fields of a pack item, or null when the item is not a well-formed MSE
+ * capture: its URL must be exactly the MSE prefix followed by its own mseId, and it must name the
+ * tab that holds the capture.
+ * @param {object} raw
+ * @param {string} url trimmed item URL
+ * @returns {{ isMse: true, mseId: string, tabId: number, frameId: number, videoMime: string } | null}
+ */
+function normalizeMseFields(raw, url) {
+  if (!isMseUrl(url) || raw.isMse !== true) {
+    return null;
+  }
+  const mseId = typeof raw.mseId === 'string' ? raw.mseId : '';
+  if (!mseId || url !== `${MSE_CONSTANTS.URL_PREFIX}${mseId}`) {
+    return null;
+  }
+  if (!Number.isInteger(raw.tabId) || raw.tabId < 0) {
+    return null;
+  }
+  return {
+    isMse: true,
+    mseId,
+    tabId: raw.tabId,
+    frameId: Number.isInteger(raw.frameId) && raw.frameId >= 0 ? raw.frameId : 0,
+    videoMime: typeof raw.videoMime === 'string' ? raw.videoMime : ''
+  };
+}
+
+/**
  * Normalizes a single sticker pack item before persisting to chrome.storage.local.
+ * HTTP and image data URLs are accepted as is; an mse:// item only with valid MSE fields, which it keeps.
  * @param {object} raw
  * @returns {object | null}
  */
@@ -41,10 +70,11 @@ export function normalizeStickerPackItem(raw) {
     return null;
   }
   const url = raw.url.trim();
-  if (!isHttpUrl(url) && !isRasterImageDataUrl(url) && !isSvgDataUrl(url)) {
+  const mseFields = normalizeMseFields(raw, url);
+  if (!mseFields && !isHttpUrl(url) && !isRasterImageDataUrl(url) && !isSvgDataUrl(url)) {
     return null;
   }
-  return {
+  const normalized = {
     url,
     filename: typeof raw.filename === 'string' ? raw.filename : '',
     ext: typeof raw.ext === 'string' ? raw.ext.toLowerCase() : '',
@@ -58,6 +88,7 @@ export function normalizeStickerPackItem(raw) {
     durationSec: Number.isFinite(Number(raw.durationSec)) && Number(raw.durationSec) > 0 ? Number(raw.durationSec) : 0,
     addedAt: Number.isFinite(raw.addedAt) ? raw.addedAt : Date.now()
   };
+  return mseFields ? { ...normalized, ...mseFields } : normalized;
 }
 
 /**

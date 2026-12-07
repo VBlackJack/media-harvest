@@ -983,12 +983,15 @@ export function createMediaCard(item, context = {}) {
     }
   }
 
-  const isAnimatedPackEligible = !item.isMse && (
+  // A captured MSE stream converts in the browser from its staged video track, so only a
+  // capture classified as video qualifies; an audio-only capture has no picture to animate.
+  const isMseVideo = Boolean(item.isMse) && item.type === MEDIA_TYPES.VIDEO;
+  const isAnimatedPackEligible = item.isMse ? isMseVideo : (
     item.type === MEDIA_TYPES.VIDEO ||
     item.type === MEDIA_TYPES.STREAM ||
     item.type === MEDIA_TYPES.IMAGE
   );
-  const isGifButtonEligible = !item.isMse && (
+  const isGifButtonEligible = item.isMse ? isMseVideo : (
     item.type === MEDIA_TYPES.VIDEO ||
     item.type === MEDIA_TYPES.STREAM ||
     (item.type === MEDIA_TYPES.IMAGE && (itemExt === DEFAULT_FILENAMES.WEBP_EXT || itemExt === DEFAULT_FILENAMES.GIF_EXT))
