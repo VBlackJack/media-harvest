@@ -6,7 +6,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 
 ## Automated run
 
-`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cases in `scripts/e2e/firefox_flows.mjs`, shared flows in `scripts/e2e/flows.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it. It starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and drives the background with runtime messages from an extension page. Every download case asserts the file Firefox wrote to the temporary download folder, not only the response; the tab capture and site access cases assert the API result. The run has `21` cases and took `89` s locally on Windows with Firefox `161.0.1`.
+`npm run test:e2e:firefox` (`scripts/e2e_firefox.mjs`, cases in `scripts/e2e/firefox_flows.mjs`, shared flows in `scripts/e2e/flows.mjs`) packages the Firefox archive from the committed files (`HEAD`, like every package build) into a temporary folder, so commit before running it. It starts a headless Firefox with a throwaway profile, installs the archive as a temporary add-on through WebDriver BiDi (`webExtension.install`, Firefox `138` or later), and drives the background with runtime messages from an extension page. Every download case asserts the file Firefox wrote to the temporary download folder, not only the response; the tab capture and site access cases assert the API result. The run has `22` cases and took `84` s locally on Windows with Firefox `161.0.1`.
 
 | Case | Path exercised | Output asserted |
 |---|---|---|
@@ -25,6 +25,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 | Separate video and audio tracks | progressive mux | merged file with a video and an audio track, each carrying media blocks |
 | Video -> GIF and WhatsApp sticker | `<video>` decoding in the background page, GIF and WebP encoders | GIF89a with several frames; RIFF/WEBP with `ANIM` and `ANMF` chunks |
 | Sticker & GIF Pack (`.zip` and `.wastickers`) | `OFFSCREEN_BUILD_STICKER_PACK` | entries, tray icon, metadata files, CRCs |
+| Sticker & GIF Pack with an MSE capture (GIF) | a PNG then the listed WebM MSE item (added with the popup builder `buildStickerPackItem`) in the stored pack, exported with `EXPORT_STICKER_PACK`: per-item staging and `packPrepare` conversion in the background page | two GIF entries and `pack_info.json` with `stickerCount` `2` (so no failed item), CRCs, the MSE sticker an animated GIF with at least `3` distinct frames |
 
 The video and audio clips are recorded inside headless Firefox (canvas and oscillator through `MediaRecorder`), uploaded to the local fixture server, then served back to the extension; Firefox's `MediaRecorder` cannot produce MP4, so the MP4 variants of the separate-track merge are covered by the unit tests only. The H.264 clip of the fMP4 MSE to GIF case is not recorded: `scripts/e2e/h264_fmp4.mjs` writes it byte by byte (a moving bar on a gradient, `64x64`, `30` frames), so it needs neither an encoder nor an npm package.
 

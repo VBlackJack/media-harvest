@@ -27,7 +27,8 @@
  *   - media recorded inside the browser itself (canvas + MediaRecorder for video, an
  *     oscillator + MediaRecorder for audio) and served back by the fixture server;
  *   - MSE capture download, MSE capture to GIF, progressive video + audio merge, GIF and
- *     WhatsApp sticker export, and Sticker & GIF Pack export (.zip and .wastickers).
+ *     WhatsApp sticker export, Sticker & GIF Pack export (.zip and .wastickers), and a
+ *     Sticker & GIF Pack that holds an MSE capture next to a PNG (GIF preset, stored pack).
  *
  * EXTENDED_CASE_NAMES lists every case name in run order, so that the runner can tell a
  * case that was never run from one that passed. A case body may resolve to
@@ -51,11 +52,12 @@ import {
   WEBM_TRACK_TYPE_AUDIO,
   WEBM_TRACK_TYPE_VIDEO
 } from './containers.mjs';
+import { ANIMATED_EXPORT_PRESETS, ANIMATED_FIT_MODES, DEFAULT_FILENAMES } from '../../src/config/constants.js';
+import { buildAnimatedExportPayload, buildStickerPackItem } from '../../src/popup/popup_helpers.js';
 import { PATH_IMAGE_A } from './fixtures.mjs';
 import { runDownloadFlows } from './flows.mjs';
 import { buildH264Fmp4Clip } from './h264_fmp4.mjs';
 import {
-  buildMseAnimatedPayload,
   findMseItem,
   MIN_MSE_NOTIFY_BYTES,
   MSE_PAGE_PATH,
@@ -112,7 +114,7 @@ const MSG_CLEAR_STICKER_PACK = 'CLEAR_STICKER_PACK';
 const MSG_EXPORT_STICKER_PACK = 'EXPORT_STICKER_PACK';
 
 const MIME_WEBM_VIDEO = 'video/webm';
-const PRESET_GIF = 'gif';
+const PRESET_GIF = ANIMATED_EXPORT_PRESETS.GIF;
 const PRESET_WHATSAPP = 'whatsapp_sticker';
 const GIF_MIN_FRAMES = 2;
 const WEBP_ANIMATION_CHUNKS = ['VP8X', 'ANIM', 'ANMF'];
@@ -125,6 +127,15 @@ const ZIP_TRAY_ICON = 'tray_icon.png';
 const PACK_NAME_ZIP = 'e2e-pack-zip';
 const PACK_NAME_WASTICKERS = 'e2e-pack-wa';
 const PACK_AUTHOR = 'E2E Author';
+const PACK_NAME_MSE = 'e2e-pack-mse';
+const MSE_GIF_REQUEST_ID = 'e2e-firefox-mse-gif';
+const MSE_H264_GIF_REQUEST_ID = 'e2e-firefox-mse-h264-gif';
+const PACK_MSE_REQUEST_ID = 'e2e-firefox-pack-mse';
+const PACK_MSE_EXPECTED_STICKERS = 2;
+// The MSE item is added second, after the PNG, so that its stored index is 1.
+const PACK_MSE_ITEM_INDEX = 1;
+const EXT_GIF = DEFAULT_FILENAMES.GIF_EXT;
+const FIT_MODE_CONTAIN = ANIMATED_FIT_MODES.CONTAIN;
 const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47];
 const TRAY_ICON_SIZE_PX = 96;
 const PNG_IHDR_WIDTH_OFFSET = 16;
@@ -137,6 +148,7 @@ const MSE_EXPORT_FILENAME = 'e2e-mse';
 const MSE_GIF_EXPORT_FILENAME = 'e2e-mse-gif';
 const MSE_PAGE_QUERY_DOWNLOAD = '?case=download';
 const MSE_PAGE_QUERY_GIF = '?case=gif';
+const MSE_PAGE_QUERY_PACK = '?case=pack';
 const STICKER_EXPORT_FILENAME = 'e2e-video-sticker';
 const EXT_WEBM = 'webm';
 const EXT_PNG = 'png';
@@ -163,6 +175,7 @@ const CASE_PROGRESSIVE_MERGE = 'progressive video + audio merge';
 const CASE_VIDEO_GIF = 'video to GIF';
 const CASE_WHATSAPP_STICKER = 'video to WhatsApp sticker';
 const CASE_STICKER_PACKS = 'Sticker & GIF Pack (.zip and .wastickers)';
+const CASE_STICKER_PACK_MSE = 'Sticker & GIF Pack with an MSE capture (GIF)';
 
 /**
  * Every extended case name, in run order, including one "flow <name>" entry per shared flow.
@@ -178,7 +191,8 @@ export const EXTENDED_CASE_NAMES = Object.freeze([
   CASE_PROGRESSIVE_MERGE,
   CASE_VIDEO_GIF,
   CASE_WHATSAPP_STICKER,
-  CASE_STICKER_PACKS
+  CASE_STICKER_PACKS,
+  CASE_STICKER_PACK_MSE
 ]);
 
 /**
@@ -649,13 +663,21 @@ async function caseMseCapture(env) {
  * @returns {Promise<string>}
  */
 async function caseMseGif(env) {
-  const { context, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_GIF, recordedUrl(env, RECORDED_VIDEO_NAME));
+  const { context, pageUrl, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_GIF, recordedUrl(env, RECORDED_VIDEO_NAME));
   try {
     let result;
     try {
       result = await downloadAndRead(env, {
         type: MSG_EXPORT_ANIMATED_MEDIA,
-        payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: MSE_GIF_EXPORT_FILENAME })
+        payload: buildAnimatedExportPayload({ ...item, filename: MSE_GIF_EXPORT_FILENAME }, {
+          presetId: PRESET_GIF,
+          fitMode: FIT_MODE_CONTAIN,
+          useCompanion: false,
+          referer: pageUrl,
+          saveAs: false,
+          tabId,
+          requestId: MSE_GIF_REQUEST_ID
+        })
       }, PRESET_GIF);
     } catch (err) {
       throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}: ${err.message}`);
@@ -690,7 +712,7 @@ async function caseMseH264Gif(env) {
       skipped: `Firefox cannot decode H.264 here: ${describeProbe(opened.probe)}; MediaSource accepted none of ${JSON.stringify(opened.fed.candidates)}`
     };
   }
-  const { context, tabId, item, fed, probe } = opened;
+  const { context, pageUrl, tabId, item, fed, probe } = opened;
   try {
     assert.equal(fed.mime, clip.mime, `the page fed the clip as ${JSON.stringify(fed.mime)} instead of its own type (${describeProbe(probe)})`);
     const itemMime = String(item.videoMime || item.mimeType || '');
@@ -702,7 +724,15 @@ async function caseMseH264Gif(env) {
     try {
       result = await downloadAndRead(env, {
         type: MSG_EXPORT_ANIMATED_MEDIA,
-        payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: MSE_H264_GIF_EXPORT_FILENAME })
+        payload: buildAnimatedExportPayload({ ...item, filename: MSE_H264_GIF_EXPORT_FILENAME }, {
+          presetId: PRESET_GIF,
+          fitMode: FIT_MODE_CONTAIN,
+          useCompanion: false,
+          referer: pageUrl,
+          saveAs: false,
+          tabId,
+          requestId: MSE_H264_GIF_REQUEST_ID
+        })
       }, PRESET_GIF);
     } catch (err) {
       throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))} (${describeProbe(probe)}): ${err.message}`);
@@ -882,6 +912,79 @@ async function caseStickerPacks(env) {
 }
 
 /**
+ * Sticker & GIF Pack that holds an MSE capture: the listed MSE item is added to the stored
+ * pack after a PNG, as the popup does, and the pack is exported with the GIF preset and no
+ * items, so that the service worker reads its own store (the MSE item maps to the capture
+ * of its tab by index). Every ZIP entry must pass its CRC check, the pack must count both
+ * stickers, and the entry of the MSE item must be an animated GIF of several distinct frames.
+ * The tab stays open until the export has finished and the pack is cleared before and after.
+ * @param {object} env
+ * @returns {Promise<string>}
+ */
+async function caseStickerPackMse(env) {
+  const imageUrl = `${env.baseUrl}${PATH_IMAGE_A}`;
+  const { context, pageUrl, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_PACK, recordedUrl(env, RECORDED_VIDEO_NAME));
+  let succeeded = false;
+  try {
+    await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
+    const packItems = [
+      { url: imageUrl, filename: STICKER_ENTRY_PNG, ext: EXT_PNG, mimeType: MIME_PNG, type: MEDIA_TYPE_IMAGE },
+      buildStickerPackItem(item, { referer: pageUrl, pageTitle: MSE_PAGE_TITLE, tabId })
+    ];
+    for (const packItem of packItems) {
+      const added = await sendWithTimeout(env, { type: MSG_ADD_TO_STICKER_PACK, item: packItem });
+      assert.ok(added && added.ok === true && added.added === true, `ADD_TO_STICKER_PACK answered ${JSON.stringify(added)} for ${JSON.stringify(summarizeMseItem(packItem))}`);
+    }
+    const { bytes, name } = await downloadAndRead(env, {
+      type: MSG_EXPORT_STICKER_PACK,
+      payload: {
+        presetId: PRESET_GIF,
+        fitMode: FIT_MODE_CONTAIN,
+        packName: PACK_NAME_MSE,
+        exportWastickers: false,
+        requestId: PACK_MSE_REQUEST_ID
+      }
+    }, DEFAULT_FILENAMES.ZIP_EXT);
+    const entries = readZipEntries(bytes);
+    const names = entries.map((entry) => entry.name);
+    const badCrc = entries.filter((entry) => !entry.crcOk).map((entry) => entry.name);
+    assert.deepEqual(badCrc, [], `CRC mismatch in "${name}"`);
+    const gifEntries = entries.filter((entry) => path.extname(entry.name).slice(1).toLowerCase() === EXT_GIF);
+    assert.equal(gifEntries.length, PACK_MSE_EXPECTED_STICKERS, `"${name}" must hold ${PACK_MSE_EXPECTED_STICKERS} .${EXT_GIF} entries, found ${JSON.stringify(names)}`);
+    const infoEntry = entries.find((entry) => entry.name === ZIP_PACK_INFO);
+    assert.ok(infoEntry, `"${name}" has no ${ZIP_PACK_INFO}: ${JSON.stringify(names)}`);
+    const info = JSON.parse(Buffer.from(infoEntry.data).toString('utf8'));
+    assert.equal(info.name, PACK_NAME_MSE, 'pack_info name');
+    assert.equal(info.preset, PRESET_GIF, 'pack_info preset');
+    assert.equal(info.stickerCount, PACK_MSE_EXPECTED_STICKERS, 'pack_info stickerCount (a failed item is left out of the pack)');
+    const mseSticker = info.stickers[PACK_MSE_ITEM_INDEX];
+    assert.ok(mseSticker && typeof mseSticker.file === 'string', `pack_info has no sticker at index ${PACK_MSE_ITEM_INDEX}: ${JSON.stringify(info.stickers)}`);
+    const mseEntry = entries.find((entry) => entry.name === mseSticker.file);
+    assert.ok(mseEntry, `no ZIP entry "${mseSticker.file}" for the MSE sticker in ${JSON.stringify(names)}`);
+    const mseBytes = Buffer.from(mseEntry.data);
+    const gif = checkAnimatedGif(mseBytes, GIF_MIN_FRAMES, `MSE pack sticker "${mseEntry.name}"`);
+    const distinct = countDistinctGifFrames(mseBytes);
+    assert.ok(
+      distinct >= MIN_DISTINCT_GIF_FRAMES,
+      `MSE pack sticker "${mseEntry.name}" has ${distinct} distinct frame(s) out of ${gif.frameCount}, expected at least ${MIN_DISTINCT_GIF_FRAMES}`
+    );
+    succeeded = true;
+    return `pack ${name}: entries ${JSON.stringify(names)}, ${mseEntry.name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${distinct} distinct, stickerCount ${info.stickerCount}`;
+  } finally {
+    try {
+      await sendWithTimeout(env, { type: MSG_CLEAR_STICKER_PACK });
+    } catch (err) {
+      if (succeeded) {
+        throw err;
+      }
+      env.log(`  pack cleanup after a failure: ${err.message}`);
+    } finally {
+      await env.bidi.send('browsingContext.close', { context }).catch(() => {});
+    }
+  }
+}
+
+/**
  * Runs the extended Firefox cases.
  * @param {{
  *   bidi: object,
@@ -929,7 +1032,8 @@ export async function runExtendedCases(env) {
     [CASE_PROGRESSIVE_MERGE, caseProgressiveMerge],
     [CASE_VIDEO_GIF, caseGifExport],
     [CASE_WHATSAPP_STICKER, caseWhatsappSticker],
-    [CASE_STICKER_PACKS, caseStickerPacks]
+    [CASE_STICKER_PACKS, caseStickerPacks],
+    [CASE_STICKER_PACK_MSE, caseStickerPackMse]
   ];
   for (const [name, body] of recordedCases) {
     if (env.isAborted()) {
