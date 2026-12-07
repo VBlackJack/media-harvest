@@ -30,9 +30,13 @@
  * still holds the capture at that point; the ZIP must carry one animated GIF and a pack info
  * entry counting one sticker. The pack is cleared before and after.
  *
+ * A third flow (scripts/e2e/popup_ui_flows.mjs) feeds the WebM clip again and drives the real
+ * action popup with trusted mouse clicks: the card GIF button, "+ Pack", then the pack drawer
+ * export. The GIF and the pack ZIP it downloads get the same checks as the message flows.
+ *
  * The fMP4 flow is reported as SKIPPED (never failed, also in strict mode) when MediaRecorder
  * cannot record MP4 or MediaSource rejects the recorded type on this build. Every other
- * problem fails the flow. Both flows always run; the failures are thrown together at the end.
+ * problem fails the flow. All flows always run; the failures are thrown together at the end.
  */
 
 import path from 'node:path';
@@ -62,6 +66,7 @@ import {
   RECORDER_PAGE_TITLE,
   summarizeMseItem
 } from './recorded_media.mjs';
+import { runMsePopupUiFlow } from './popup_ui_flows.mjs';
 import { readZipEntries } from './zip_reader.mjs';
 
 const MSG_GET_MEDIA_FOR_TAB = 'GET_MEDIA_FOR_TAB';
@@ -81,13 +86,15 @@ const MP4_REQUIRED_HEAD_BOXES = ['ftyp', 'moov'];
 
 const FLOW_WEBM = 'mse-gif-webm';
 const FLOW_FMP4 = 'mse-gif-fmp4';
+const FLOW_POPUP_UI = 'mse-popup-ui';
 const FLOW_LABELS = Object.freeze({
   [FLOW_WEBM]: 'MSE capture to GIF (WebM)',
-  [FLOW_FMP4]: 'MSE capture to GIF (fMP4)'
+  [FLOW_FMP4]: 'MSE capture to GIF (fMP4)',
+  [FLOW_POPUP_UI]: 'MSE capture through the real popup (GIF button, pack)'
 });
 const RESPONSE_KEYS = Object.freeze({ [FLOW_WEBM]: 'msegifwebm', [FLOW_FMP4]: 'msegiffmp4' });
 const FILENAMES = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_webm', [FLOW_FMP4]: 'e2e_mse_fmp4' });
-const PAGE_QUERIES = Object.freeze({ [FLOW_WEBM]: '?case=webm', [FLOW_FMP4]: '?case=fmp4' });
+const PAGE_QUERIES = Object.freeze({ [FLOW_WEBM]: '?case=webm', [FLOW_FMP4]: '?case=fmp4', [FLOW_POPUP_UI]: '?case=popup-ui' });
 const REQUEST_IDS = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_gif_webm', [FLOW_FMP4]: 'e2e_mse_gif_fmp4' });
 
 /** Flows that also export their capture through the Sticker & GIF Pack. */
@@ -467,6 +474,32 @@ async function runMseGifFlow(ctx, flow, clipName, recordedType) {
   }
 }
 
+/**
+ * Feeds a recorded clip to a fresh MSE page, then drives the real action popup for the
+ * capture: the card GIF button, "+ Pack" and the pack drawer export.
+ * @param {object} ctx
+ * @param {string} clipName Recorded file served under RECORDED_PATH_PREFIX.
+ * @param {string} recordedType MediaRecorder type of the clip.
+ * @returns {Promise<{ detail: string }>}
+ */
+async function runMsePopupFlow(ctx, clipName, recordedType) {
+  const pageUrl = `${ctx.baseUrl}${MSE_PAGE_PATH}${PAGE_QUERIES[FLOW_POPUP_UI]}`;
+  const { targetId, pageCtx } = await openFixturePage(ctx, pageUrl, MSE_PAGE_TITLE);
+  try {
+    const capture = await feedAndListMse(ctx, pageCtx, pageUrl, clipName, recordedType);
+    if (capture.unsupported) {
+      throw new Error(capture.unsupported);
+    }
+    return await runMsePopupUiFlow(
+      ctx,
+      { pageTargetId: targetId, tabId: capture.tabId, item: capture.item },
+      { readDownloadById, checkMsePackZip, clearStickerPack }
+    );
+  } finally {
+    await ctx.closePage(targetId);
+  }
+}
+
 const STATUS_OK = 'ok';
 const STATUS_SKIPPED = 'skipped';
 const STATUS_FAILED = 'failed';
@@ -496,7 +529,7 @@ async function runLoggedFlow(ctx, flow, body) {
 }
 
 /**
- * Runs the MSE animated export flows (WebM, then fMP4).
+ * Runs the MSE animated export flows (WebM, fMP4, then the real popup).
  * @param {{
  *   cdp: object,
  *   sessionId: string,
@@ -523,7 +556,8 @@ export async function runMseFlows(ctx) {
         throw new Error(clips.mp4Error);
       }
       return runMseGifFlow(ctx, FLOW_FMP4, RECORDED_VIDEO_MP4_NAME, clips.mp4Type);
-    })
+    }),
+    await runLoggedFlow(ctx, FLOW_POPUP_UI, () => runMsePopupFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType))
   ];
   const failures = results.filter((result) => result.status === STATUS_FAILED).map((result) => result.message);
   if (failures.length > 0) {

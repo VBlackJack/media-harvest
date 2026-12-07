@@ -34,7 +34,9 @@
  * MSE animated export flows (scripts/e2e/mse_flows.mjs): a clip recorded in Chromium itself
  * is fed to an MSE page, captured by the extension and exported as a GIF, once as WebM and
  * once as fragmented MP4. The fMP4 flow is reported as SKIPPED (not a failure, also in
- * strict mode) when this build cannot record or play MP4 through MediaRecorder or MSE.
+ * strict mode) when this build cannot record or play MP4 through MediaRecorder or MSE. A last
+ * flow (scripts/e2e/popup_ui_flows.mjs) opens the real action popup and drives it with trusted
+ * mouse clicks for an MSE capture: the card GIF button, "+ Pack", then the pack drawer export.
  *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
@@ -721,7 +723,7 @@ async function executeE2E(state, chromePath, strictMode) {
       log: (line) => console.log(line)
     });
 
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF and popup UI flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }
