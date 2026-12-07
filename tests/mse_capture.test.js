@@ -1159,3 +1159,65 @@ test('mse_hook follows a stream registered while capture was disabled and resume
   assert.equal(stream.totalBytes, INIT_BYTES + FRAGMENT_BYTES);
   assert.equal(stream.videoMime, VIDEO_MIME);
 });
+
+/* ------------------------------------------------------------ changeType */
+
+const CHANGED_MIME = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+
+/**
+ * Captures one video stream (init plus fragment) and returns the harness, source and stream.
+ * @param {object} [options] Harness options.
+ * @returns {Promise<{ harness: object, videoSb: object, stream: object }>}
+ */
+async function captureInitAndFragment(options = {}) {
+  const harness = createMseHarness(options);
+  const { videoSb } = openSource(harness);
+  videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x01));
+  await sleep(CAPTURE_SETTLE_MS);
+  return { harness, videoSb, stream: latestStream(harness) };
+}
+
+test('mse_hook restarts the track capture when changeType selects a different codec', async () => {
+  const { harness, videoSb, stream } = await captureInitAndFragment();
+  videoSb.changeType(CHANGED_MIME);
+  assert.equal((await exportBytes(harness, stream.mseId)).result.ok, false);
+
+  videoSb.appendBuffer(initSegment(INIT_BYTES, VIDEO_INIT_FILL));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x02));
+  await sleep(CAPTURE_SETTLE_MS);
+  const updated = latestStream(harness);
+  assert.equal(updated.mseId, stream.mseId);
+  assert.equal(updated.videoMime, CHANGED_MIME);
+  const { video } = await exportBytes(harness, stream.mseId);
+  assert.equal(video.length, INIT_BYTES + FRAGMENT_BYTES);
+  assert.equal(video[video.length - 1], 0x02);
+});
+
+test('mse_hook keeps the captured data when changeType repeats the recorded type', async () => {
+  const { harness, videoSb, stream } = await captureInitAndFragment();
+  videoSb.changeType(VIDEO_MIME);
+  const { result, video } = await exportBytes(harness, stream.mseId);
+  assert.equal(result.ok, true);
+  assert.equal(video.length, INIT_BYTES + FRAGMENT_BYTES);
+});
+
+test('mse_hook leaves its state alone and rethrows when the native changeType throws', async () => {
+  const { harness, videoSb, stream } = await captureInitAndFragment();
+  const failure = new Error('NotSupportedError');
+  videoSb.failNextChangeType = failure;
+  assert.throws(() => videoSb.changeType(CHANGED_MIME), (err) => err === failure);
+  const { result, video } = await exportBytes(harness, stream.mseId);
+  assert.equal(result.ok, true);
+  assert.equal(video.length, INIT_BYTES + FRAGMENT_BYTES);
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x03));
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(latestStream(harness).videoMime, VIDEO_MIME);
+});
+
+test('mse_hook adds no changeType wrapper when the browser has none', async () => {
+  const harness = createMseHarness({ supportsChangeType: false });
+  const { videoSb } = openSource(harness);
+  assert.equal(videoSb.changeType, undefined);
+  assert.equal('changeType' in harness.fakeWindow.SourceBuffer.prototype, false);
+});

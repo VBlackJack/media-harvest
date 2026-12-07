@@ -712,6 +712,45 @@
     return result;
   };
 
+  /**
+   * Follows SourceBuffer.changeType: a different codec string starts a new capture of the track.
+   * @param {object} meta SourceBuffer metadata.
+   * @param {unknown} type The type passed to changeType.
+   */
+  function applyTypeChange(meta, type) {
+    const normalizedMime = typeof type === 'string' ? type.trim() : '';
+    const { ctx, trackKind } = meta;
+    const track = ctx.tracks[trackKind];
+    if (!normalizedMime || normalizedMime === track.mime) {
+      return;
+    }
+    track.mime = normalizedMime;
+    // Bytes of the previous codec cannot be stitched to the new one: drop them and wait for the new init.
+    clearTrackInit(track);
+    const entry = ctx.entry;
+    if (entry && streamsById.get(entry.mseId) === entry) {
+      if (trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO) {
+        entry.audioMime = normalizedMime;
+      } else {
+        entry.videoMime = normalizedMime;
+      }
+      resetTrackBuffer(entry, trackKind);
+    }
+  }
+
+  if (typeof NativeSourceBuffer.prototype.changeType === 'function') {
+    const origChangeType = NativeSourceBuffer.prototype.changeType;
+    NativeSourceBuffer.prototype.changeType = function wrappedChangeType(type) {
+      // A throwing native call leaves the capture untouched.
+      const result = origChangeType.apply(this, arguments);
+      const meta = sourceBufferMeta.get(this);
+      if (meta) {
+        applyTypeChange(meta, type);
+      }
+      return result;
+    };
+  }
+
   if (typeof NativeMediaSource.prototype.endOfStream === 'function') {
     const origEndOfStream = NativeMediaSource.prototype.endOfStream;
     NativeMediaSource.prototype.endOfStream = function wrappedEndOfStream() {
