@@ -57,7 +57,7 @@ A failed case always fails the run. Robustness of the runner:
 
 ## Continuous integration
 
-The `e2e-firefox` job of `.github/workflows/ci.yml` runs in parallel with the main `test` job on every push to `main` and every pull request, on an `ubuntu-24.04` runner pinned together with the `libavcodec60` package, which exists only on Ubuntu 24.04. It downloads Firefox `161.0.1` from the official Mozilla archive (`archive.mozilla.org`), checks the archive against its pinned SHA-256, installs `libavcodec60` from Ubuntu (the Mozilla build decodes H.264 only through the system FFmpeg libraries), then runs `npm run test:e2e:firefox -- --strict`.
+The `e2e-firefox` job of `.github/workflows/ci.yml` runs in parallel with the main `test` job on every push to `main` and every pull request, on an `ubuntu-24.04` runner pinned together with the `libavcodec60` package, which exists only on Ubuntu 24.04. It downloads Firefox `161.0.1` from the official Mozilla archive (`archive.mozilla.org`), checks the archive against its pinned SHA-256, installs `libavcodec60` from Ubuntu (the Mozilla build decodes H.264 only through the system FFmpeg libraries), then runs `npm run test:e2e:firefox -- --strict`. Because the runner has no sound device, the job also starts a PulseAudio daemon with a null sink before the run: the in-browser audio recording needs a running `AudioContext`.
 
 ## Manual checklist
 

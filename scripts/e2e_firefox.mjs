@@ -415,7 +415,8 @@ function resolveWatchdogMs() {
 /**
  * Keeps the last lines written by Firefox on stdout and stderr, bounded in line count and line
  * length. Chunks may end in the middle of a line: each stream keeps its own partial line until
- * the line ends or the output is flushed.
+ * the line ends or the output is flushed. Empty and whitespace-only lines are skipped, so that
+ * they do not push the useful ones out of the ring.
  */
 class OutputRing {
   /**
@@ -497,6 +498,10 @@ class OutputRing {
    */
   endLine(stream) {
     const partial = this.partials.get(stream) || { text: '', overflow: 0 };
+    this.partials.set(stream, { text: '', overflow: 0 });
+    if (!partial.overflow && !partial.text.trim()) {
+      return;
+    }
     const suffix = partial.overflow ? ` [${partial.overflow} more chars]` : '';
     // A CRLF split across two chunks leaves the CR at the end of the first one.
     this.lines.push(`[${stream}] ${partial.text.replace(FIREFOX_OUTPUT_TRAILING_CR_PATTERN, '')}${suffix}`);
@@ -504,7 +509,6 @@ class OutputRing {
       this.lines.shift();
       this.dropped += 1;
     }
-    this.partials.set(stream, { text: '', overflow: 0 });
   }
 }
 

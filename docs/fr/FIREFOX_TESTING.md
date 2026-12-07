@@ -57,7 +57,7 @@ Un cas en échec fait toujours échouer l'exécution. Robustesse du script :
 
 ## Intégration continue
 
-Le job `e2e-firefox` de `.github/workflows/ci.yml` s'exécute en parallèle du job principal `test` à chaque push sur `main` et à chaque pull request, sur un runner `ubuntu-24.04` épinglé en même temps que le paquet `libavcodec60`, qui n'existe que sous Ubuntu 24.04. Il télécharge Firefox `161.0.1` depuis l'archive officielle de Mozilla (`archive.mozilla.org`), vérifie l'archive par son SHA-256 épinglé, installe `libavcodec60` depuis Ubuntu (la version de Mozilla ne décode le H.264 qu'au travers des bibliothèques FFmpeg du système), puis lance `npm run test:e2e:firefox -- --strict`.
+Le job `e2e-firefox` de `.github/workflows/ci.yml` s'exécute en parallèle du job principal `test` à chaque push sur `main` et à chaque pull request, sur un runner `ubuntu-24.04` épinglé en même temps que le paquet `libavcodec60`, qui n'existe que sous Ubuntu 24.04. Il télécharge Firefox `161.0.1` depuis l'archive officielle de Mozilla (`archive.mozilla.org`), vérifie l'archive par son SHA-256 épinglé, installe `libavcodec60` depuis Ubuntu (la version de Mozilla ne décode le H.264 qu'au travers des bibliothèques FFmpeg du système), puis lance `npm run test:e2e:firefox -- --strict`. Comme le runner n'a aucun périphérique audio, le job démarre aussi avant l'exécution un démon PulseAudio avec une sortie nulle (null sink) : l'enregistrement audio dans le navigateur a besoin d'un `AudioContext` en cours d'exécution.
 
 ## Liste de contrôle manuelle
 

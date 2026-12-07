@@ -96,6 +96,8 @@ const READ_RETRY_COUNT = 3;
 const READ_RETRY_DELAY_MS = 200;
 const TAB_SETTLE_MS = 300;
 const MIN_RECORDED_BYTES = 1000;
+const RECORD_STEP_VIDEO = 'video recording';
+const RECORD_STEP_AUDIO = 'audio recording';
 
 const SHARED_FLOW_NAMES = ['direct-mp4', 'hls-vod', 'zip-batch', 'live-refused', 'live-stop', 'live-ends-by-itself'];
 const SHARED_FLOW_CASE_PREFIX = 'flow ';
@@ -455,6 +457,24 @@ async function runSharedFlows(env) {
 }
 
 /**
+ * Runs one recorder page function and names the step in its error, so that a failure says
+ * whether the video or the audio recording broke.
+ * @param {object} env
+ * @param {string} context
+ * @param {string} step RECORD_STEP_VIDEO or RECORD_STEP_AUDIO.
+ * @param {string} fnSource
+ * @returns {Promise<*>}
+ */
+async function runRecorderStep(env, context, step, fnSource) {
+  try {
+    return await env.callInContext(env.bidi, context, fnSource);
+  } catch (err) {
+    const reason = err && err.message ? err.message : String(err);
+    throw new Error(`${step} failed: ${reason}`, { cause: err });
+  }
+}
+
+/**
  * Records the video and the audio inside Firefox and checks what the server received.
  * @param {object} env
  * @returns {Promise<string>}
@@ -464,8 +484,8 @@ async function recordFixtureMedia(env) {
   await env.waitForPage(env.bidi, context, `() => document.title === ${JSON.stringify(RECORDER_PAGE_TITLE)}`);
   await env.bidi.send('browsingContext.activate', { context });
   await sleep(TAB_SETTLE_MS);
-  const video = await env.callInContext(env.bidi, context, '() => window.recordVideo()');
-  const audio = await env.callInContext(env.bidi, context, '() => window.recordAudio()');
+  const video = await runRecorderStep(env, context, RECORD_STEP_VIDEO, '() => window.recordVideo()');
+  const audio = await runRecorderStep(env, context, RECORD_STEP_AUDIO, '() => window.recordAudio()');
   await env.bidi.send('browsingContext.close', { context }).catch(() => {});
   const videoFile = env.recorded.get(RECORDED_VIDEO_NAME);
   const audioFile = env.recorded.get(RECORDED_AUDIO_NAME);

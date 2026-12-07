@@ -42,6 +42,8 @@ jobs:
       FIREFOX_VERSION: '161.0.1'
       FIREFOX_SHA256: '9ea2b36e5d7e5d2b73893d632dee3a74a6d3f35216a2f609b938cb1a8f5f91e9'
       FIREFOX_ARCHIVE_BASE_URL: 'https://archive.mozilla.org/pub/firefox/releases'
+      PULSE_SOCKET_NAME: 'pulse-native'
+      E2E_NULL_SINK: 'e2e_null_sink'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -72,5 +74,19 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libavcodec60
           ldconfig -p | grep -E 'libav(codec|util)'
+      # The runner has no sound device, and Firefox needs a sound server for a running AudioContext.
+      - name: Start a PulseAudio null sink
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          PULSE_SOCKET="$RUNNER_TEMP/$PULSE_SOCKET_NAME"
+          pulseaudio -D --exit-idle-time=-1 -n \
+            --load="module-native-protocol-unix socket=$PULSE_SOCKET auth-anonymous=1" \
+            --load="module-null-sink sink_name=$E2E_NULL_SINK" \
+            --load="module-always-sink"
+          echo "PULSE_SERVER=unix:$PULSE_SOCKET" >> "$GITHUB_ENV"
+          PULSE_SERVER="unix:$PULSE_SOCKET" pactl set-default-sink "$E2E_NULL_SINK"
+          PULSE_SERVER="unix:$PULSE_SOCKET" pactl info
       - run: npm run test:e2e:firefox -- --strict
         timeout-minutes: 8
