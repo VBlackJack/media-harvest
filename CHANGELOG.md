@@ -2,7 +2,7 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
-## [Unreleased]
+## [1.9.2] - 2026-12-07
 
 ### Fixed
 - **MSE capture after a failed append:** `mse_hook.js` keeps the bytes of an `appendBuffer` call only once the native method accepted them, so a `QuotaExceededError` followed by the player's retry no longer stores the fragment twice.
