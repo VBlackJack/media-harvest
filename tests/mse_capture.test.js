@@ -95,6 +95,9 @@ function createFakeMessageChannel({
   };
 }
 
+const TEST_NOTIFY_THROTTLE_MS = 20;
+const TEST_MIN_NOTIFY_DELAY_MS = 5;
+const TEST_REMOVAL_FLUSH_MS = 20;
 const STREAM_UPDATED_KIND = 'MSE_STREAM_UPDATED';
 const CONFIG_KIND = 'MSE_CONFIG';
 const EXPORT_REQUEST_KIND = 'MSE_EXPORT_REQUEST';
@@ -111,6 +114,7 @@ function createMseHarness({
   supportsChangeType = true,
   ackGate = null,
   uniqueBlobUrls = false,
+  realThrottle = false,
   timerLog = null
 } = {}) {
   const messageListeners = [];
@@ -273,8 +277,20 @@ function createMseHarness({
   };
   fakeWindow.window = fakeWindow;
 
-  const hookCode = hookCodeTransform ? hookCodeTransform(HOOK_CODE) : HOOK_CODE;
-  const bridgeCode = bridgeCodeTransform ? bridgeCodeTransform(BRIDGE_CODE) : BRIDGE_CODE;
+  // Shorten the notify throttle and the removal flush so tests do not wait for production timings;
+  // realThrottle keeps the production values for tests that assert them.
+  const fastHookCode = realThrottle ? HOOK_CODE : replaceExactlyOnce(
+    replaceExactlyOnce(HOOK_CODE, 'NOTIFY_THROTTLE_MS: 600', `NOTIFY_THROTTLE_MS: ${TEST_NOTIFY_THROTTLE_MS}`),
+    'MIN_NOTIFY_DELAY_MS: 50',
+    `MIN_NOTIFY_DELAY_MS: ${TEST_MIN_NOTIFY_DELAY_MS}`
+  );
+  const fastBridgeCode = realThrottle ? BRIDGE_CODE : replaceExactlyOnce(
+    BRIDGE_CODE,
+    'REMOVAL_FLUSH_MS: 200',
+    `REMOVAL_FLUSH_MS: ${TEST_REMOVAL_FLUSH_MS}`
+  );
+  const hookCode = hookCodeTransform ? hookCodeTransform(fastHookCode) : fastHookCode;
+  const bridgeCode = bridgeCodeTransform ? bridgeCodeTransform(fastBridgeCode) : fastBridgeCode;
   if (loadOrder === 'hook-first') {
     vm.runInNewContext(hookCode, sandbox, { filename: HOOK_FILENAME });
     vm.runInNewContext(bridgeCode, sandbox, { filename: BRIDGE_FILENAME });
@@ -328,7 +344,7 @@ test('mse_hook captures video and audio SourceBuffer chunks and mse_bridge expor
   videoSb.appendBuffer(bigVideo);
   audioSb.appendBuffer(bigAudio);
 
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
 
   const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   const streamUpdate = streamUpdates[streamUpdates.length - 1];
@@ -425,7 +441,7 @@ test('mse_bridge swallows synchronous invalidated-context throws and surfaces ap
 
   const bigVideo = new Uint8Array(40 * 1024);
   videoSb.appendBuffer(bigVideo);
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
 
   const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   const latestStream = streamUpdates[streamUpdates.length - 1].stream;
@@ -487,7 +503,7 @@ test('mse_hook and mse_bridge establish MessageChannel in hook-first order and r
   harness.fakeWindow.URL.createObjectURL(ms);
   const videoSb = ms.addSourceBuffer('video/mp4');
   videoSb.appendBuffer(new Uint8Array(40 * 1024));
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
 
   const realUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   assert.ok(realUpdates.length >= 1);
@@ -505,7 +521,7 @@ async function exportWithChunkTransform(chunkTransform) {
   harness.fakeWindow.URL.createObjectURL(ms);
   const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
   videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
   const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   await harness.dispatchExport({
     type: 'EXPORT_MSE_STREAM',
@@ -578,7 +594,7 @@ test('mse_bridge rejects an oversized export chunk from its declared length with
   harness.fakeWindow.URL.createObjectURL(ms);
   const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
   videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
   capBytes = readBridgeBufferCapBytes(harness);
   const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   const result = await harness.dispatchExport({
@@ -608,7 +624,7 @@ async function exportWithHostileBuffer(requestId, hostile) {
   harness.fakeWindow.URL.createObjectURL(ms);
   const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
   videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
   const streamUpdates = harness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
   const result = await harness.dispatchExport({
     type: 'EXPORT_MSE_STREAM',
@@ -657,7 +673,7 @@ async function captureWithStreamTransform(streamTransform) {
   harness.fakeWindow.URL.createObjectURL(ms);
   const videoSb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
   videoSb.appendBuffer(new Uint8Array(40 * 1024).fill(0x41));
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
   return harness.runtimeMessages
     .filter((m) => m.type === 'MSE_STREAM_UPDATED')
     .map((m) => m.stream);
@@ -704,7 +720,8 @@ test('mse_bridge drops unknown and mistyped stream fields', async () => {
 const BLOB_MESSAGE_TYPE = 'OFFSCREEN_BUILD_MSE_BLOB';
 const VIDEO_MIME = 'video/mp4; codecs="avc1.42E01E"';
 const AUDIO_MIME = 'audio/mp4; codecs="mp4a.40.2"';
-const CAPTURE_SETTLE_MS = 650;
+// Enough for the shortened test throttle below to flush every pending stream summary.
+const CAPTURE_SETTLE_MS = 120;
 
 /**
  * Captures a stream with the requested tracks and returns its latest summary.
@@ -1256,7 +1273,8 @@ test('mse_hook adds no changeType wrapper when the browser has none', async () =
 
 /* ------------------------------------------------------------ stream removal */
 
-const REMOVAL_FLUSH_WAIT_MS = 350;
+const REMOVAL_FLUSH_WAIT_MS = 150;
+const REAL_REMOVAL_FLUSH_WAIT_MS = 350;
 const STREAM_REMOVED_KIND = 'MSE_STREAM_REMOVED';
 const STREAMS_REMOVED_TYPE = 'MSE_STREAMS_REMOVED';
 const SMALL_CHUNK_BYTES = 1024;
@@ -1323,7 +1341,7 @@ test('mse_bridge forwards only removals of streams it announced, once each', asy
 });
 
 test('mse_bridge batches removals of several streams into one message', async () => {
-  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const harness = createMseHarness({ realThrottle: true, hookCodeTransform: singleStreamTransform });
   const ids = [];
   for (let i = 0; i < 3; i += 1) {
     const source = openSource(harness);
@@ -1332,7 +1350,7 @@ test('mse_bridge batches removals of several streams into one message', async ()
     await sleep(NOTIFY_SETTLE_MS);
     ids.push(latestStream(harness).mseId);
   }
-  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  await sleep(REAL_REMOVAL_FLUSH_WAIT_MS);
   const removals = removalMessages(harness);
   assert.equal(removals.length, 1);
   assert.deepEqual([...removals[0].mseIds], ids.slice(0, 2));
