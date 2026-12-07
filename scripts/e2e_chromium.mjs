@@ -71,6 +71,10 @@ const EXTENSION_TARGET_TIMEOUT_MS = 8000;
 const EXTENSION_STARTUP_TIMEOUT_MS = 30000;
 const EXTENSION_PROBE_TIMEOUT_MS = 8000;
 const E2E_TOTAL_TIMEOUT_MS = 360000;
+const WEBSOCKET_OPEN = 1;
+const EXIT_FLUSH_MS = 200;
+const EXIT_CODE_OK = 0;
+const EXIT_CODE_FAILED = 1;
 const DEFAULT_PREDICATE_TIMEOUT_MS = 20000;
 const CDP_CONNECT_TIMEOUT_MS = 15000;
 const CDP_REQUEST_TIMEOUT_MS = 15000;
@@ -196,6 +200,7 @@ class CdpClient {
     this.nextId = 1;
     this.pending = new Map();
     this.ws = null;
+    this.closed = false;
   }
 
   async connect(timeoutMs = CDP_CONNECT_TIMEOUT_MS) {
@@ -210,6 +215,7 @@ class CdpClient {
     } finally {
       clearTimeout(timer);
     }
+    this.ws.addEventListener('close', () => this.rejectPending('CDP socket closed'));
     this.ws.addEventListener('message', (event) => {
       let msg;
       try {
@@ -229,7 +235,21 @@ class CdpClient {
     });
   }
 
+  /**
+   * Rejects every request still waiting for an answer.
+   * @param {string} reason
+   */
+  rejectPending(reason) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      entry.reject(new Error(reason));
+    }
+  }
+
   send(method, params = {}, sessionId = undefined, timeoutMs = CDP_REQUEST_TIMEOUT_MS) {
+    if (this.closed || !this.ws || this.ws.readyState !== WEBSOCKET_OPEN) {
+      return Promise.reject(new Error(`CDP request ${method} refused: the connection is closed`));
+    }
     const id = this.nextId;
     this.nextId += 1;
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
@@ -255,10 +275,8 @@ class CdpClient {
   }
 
   close() {
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      entry.reject(new Error('CDP connection closed'));
-    }
+    this.closed = true;
+    this.rejectPending('CDP connection closed');
     if (this.ws) {
       this.ws.close();
     }
@@ -718,6 +736,7 @@ async function executeE2E(state, chromePath, strictMode) {
       baseUrl,
       downloadDir,
       recorded,
+      isAborted: () => Boolean(state.aborted),
       openPage: (url) => createTargetSession(cdp, url),
       closePage: (targetId) => cdp.send('Target.closeTarget', { targetId }).then(() => {}, () => {}),
       log: (line) => console.log(line)
@@ -747,10 +766,11 @@ async function runE2E() {
     return;
   }
 
-  const state = { userDataDir: null, downloadDir: null, server: null, proc: null, cdp: null };
+  const state = { userDataDir: null, downloadDir: null, server: null, proc: null, cdp: null, aborted: false };
   let deadlineTimer = null;
   const deadline = new Promise((_, reject) => {
     deadlineTimer = setTimeout(() => {
+      state.aborted = true;
       reject(new Error(`E2E_TIMEOUT: the run exceeded ${E2E_TOTAL_TIMEOUT_MS}ms and was aborted.`));
     }, E2E_TOTAL_TIMEOUT_MS);
   });
@@ -763,7 +783,17 @@ async function runE2E() {
   }
 }
 
-runE2E().catch((err) => {
+/**
+ * Exits explicitly once the resources are released, so that a run that is still executing in
+ * the background after an abort cannot keep the process alive.
+ * @param {number} code
+ */
+function exitSoon(code) {
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), EXIT_FLUSH_MS);
+}
+
+runE2E().then(() => exitSoon(EXIT_CODE_OK), (err) => {
   console.error(err);
-  process.exitCode = 1;
+  exitSoon(EXIT_CODE_FAILED);
 });

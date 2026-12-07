@@ -518,6 +518,9 @@ const STATUS_FAILED = 'failed';
 async function runLoggedFlow(ctx, flow, body) {
   const started = Date.now();
   try {
+    if (typeof ctx.isAborted === 'function' && ctx.isAborted()) {
+      throw new Error('the run was aborted, flow not started');
+    }
     const outcome = await body();
     if (outcome.skipped) {
       ctx.log(`  flow ${flow}: SKIPPED (${FLOW_LABELS[flow]}: ${outcome.skipped}) (${Date.now() - started} ms)`);
@@ -539,6 +542,7 @@ async function runLoggedFlow(ctx, flow, body) {
  *   sessionId: string,
  *   baseUrl: string,
  *   downloadDir: string,
+ *   isAborted?: () => boolean,
  *   recorded: { get: (name: string) => ({ type: string, bytes: Buffer }|undefined) },
  *   openPage: (url: string) => Promise<{ targetId: string, sessionId: string }>,
  *   closePage: (targetId: string) => Promise<void>,
@@ -549,6 +553,9 @@ async function runLoggedFlow(ctx, flow, body) {
  */
 export async function runMseFlows(ctx) {
   ctx.log('MSE animated export flows:');
+  if (typeof ctx.isAborted === 'function' && ctx.isAborted()) {
+    throw new Error('E2E MSE flows not started: the run was aborted');
+  }
   const clips = await recordClips(ctx);
   const results = [
     await runLoggedFlow(ctx, FLOW_WEBM, () => runMseGifFlow(ctx, FLOW_WEBM, RECORDED_VIDEO_NAME, clips.webmType)),
