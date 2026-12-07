@@ -262,6 +262,19 @@ async function readCompletedDownload(ctx, response, expectedExt, label) {
   } catch (err) {
     throw new Error(`${label}: ${err.message}`);
   }
+  return readDownloadById(ctx, downloadId, expectedExt, label);
+}
+
+/**
+ * Waits for a download to complete, checks its extension, location and size, and returns its
+ * base name and bytes.
+ * @param {object} ctx
+ * @param {number} downloadId
+ * @param {string} expectedExt Expected file extension, without the dot.
+ * @param {string} label Prefix of the error messages.
+ * @returns {Promise<{ name: string, bytes: Buffer }>}
+ */
+async function readDownloadById(ctx, downloadId, expectedExt, label) {
   const done = await waitDownloadComplete(ctx, downloadId, DOWNLOAD_COMPLETE_TIMEOUT_MS);
   const name = path.basename(done.filename);
   if (path.extname(name).slice(1).toLowerCase() !== expectedExt) {
@@ -287,6 +300,42 @@ async function clearStickerPack(ctx) {
   if (!cleared || cleared.ok !== true) {
     throw new Error(`CLEAR_STICKER_PACK answered ${JSON.stringify(cleared)}`);
   }
+}
+
+/**
+ * Checks the ZIP of a one-sticker GIF pack: every CRC is correct, one animated GIF entry, and
+ * a pack info entry counting one sticker.
+ * @param {string} name Base name of the ZIP, for the messages.
+ * @param {Buffer} bytes ZIP bytes.
+ * @param {string} label Prefix of the error messages.
+ * @returns {string} Detail for the flow log.
+ */
+function checkMsePackZip(name, bytes, label) {
+  const entries = readZipEntries(bytes);
+  const names = entries.map((entry) => entry.name);
+  const badCrc = entries.filter((entry) => !entry.crcOk).map((entry) => entry.name);
+  if (badCrc.length > 0) {
+    throw new Error(`${label} "${name}": CRC mismatch for ${JSON.stringify(badCrc)}`);
+  }
+  const gifEntries = entries.filter((entry) => path.extname(entry.name).slice(1).toLowerCase() === EXT_GIF);
+  if (gifEntries.length !== PACK_EXPECTED_STICKERS) {
+    throw new Error(`${label} "${name}": expected ${PACK_EXPECTED_STICKERS} .${EXT_GIF} entry, found ${JSON.stringify(names)}`);
+  }
+  const gif = checkAnimatedGif(Buffer.from(gifEntries[0].data), GIF_MIN_FRAMES, `${label} "${name}" entry "${gifEntries[0].name}"`);
+  const infoEntry = entries.find((entry) => entry.name === PACK_INFO_ENTRY);
+  if (!infoEntry) {
+    throw new Error(`${label} "${name}": no ${PACK_INFO_ENTRY} entry in ${JSON.stringify(names)}`);
+  }
+  let info;
+  try {
+    info = JSON.parse(Buffer.from(infoEntry.data).toString('utf8'));
+  } catch (err) {
+    throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} is not JSON: ${err.message}`);
+  }
+  if (!info || info.stickerCount !== PACK_EXPECTED_STICKERS) {
+    throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} stickerCount ${info && info.stickerCount}, expected ${PACK_EXPECTED_STICKERS}`);
+  }
+  return `pack ${name}: entries ${JSON.stringify(names)}, ${gifEntries[0].name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, stickerCount ${info.stickerCount}`;
 }
 
 /**
@@ -319,32 +368,9 @@ async function runMsePackStep(ctx, flow, item, tabId) {
     }, PACK_RESPONSE_TIMEOUT_MS);
     const label = `${FLOW_LABELS[flow]} pack`;
     const { name, bytes } = await readCompletedDownload(ctx, response, EXT_ZIP, `EXPORT_STICKER_PACK (${label})`);
-    const entries = readZipEntries(bytes);
-    const names = entries.map((entry) => entry.name);
-    const badCrc = entries.filter((entry) => !entry.crcOk).map((entry) => entry.name);
-    if (badCrc.length > 0) {
-      throw new Error(`${label} "${name}": CRC mismatch for ${JSON.stringify(badCrc)}`);
-    }
-    const gifEntries = entries.filter((entry) => path.extname(entry.name).slice(1).toLowerCase() === EXT_GIF);
-    if (gifEntries.length !== PACK_EXPECTED_STICKERS) {
-      throw new Error(`${label} "${name}": expected ${PACK_EXPECTED_STICKERS} .${EXT_GIF} entry, found ${JSON.stringify(names)}`);
-    }
-    const gif = checkAnimatedGif(Buffer.from(gifEntries[0].data), GIF_MIN_FRAMES, `${label} "${name}" entry "${gifEntries[0].name}"`);
-    const infoEntry = entries.find((entry) => entry.name === PACK_INFO_ENTRY);
-    if (!infoEntry) {
-      throw new Error(`${label} "${name}": no ${PACK_INFO_ENTRY} entry in ${JSON.stringify(names)}`);
-    }
-    let info;
-    try {
-      info = JSON.parse(Buffer.from(infoEntry.data).toString('utf8'));
-    } catch (err) {
-      throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} is not JSON: ${err.message}`);
-    }
-    if (!info || info.stickerCount !== PACK_EXPECTED_STICKERS) {
-      throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} stickerCount ${info && info.stickerCount}, expected ${PACK_EXPECTED_STICKERS}`);
-    }
+    const detail = checkMsePackZip(name, bytes, label);
     succeeded = true;
-    return `pack ${name}: entries ${JSON.stringify(names)}, ${gifEntries[0].name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, stickerCount ${info.stickerCount}`;
+    return detail;
   } finally {
     try {
       await clearStickerPack(ctx);
@@ -355,6 +381,38 @@ async function runMsePackStep(ctx, flow, item, tabId) {
       ctx.log(`  pack cleanup after a failure: ${err.message}`);
     }
   }
+}
+
+/**
+ * Feeds a recorded clip to the open MSE page and polls GET_MEDIA_FOR_TAB until the listing
+ * holds the MSE item.
+ * @param {object} ctx
+ * @param {{ cdp: object, sessionId: string }} pageCtx Session of the MSE page.
+ * @param {string} pageUrl URL the MSE page was opened with.
+ * @param {string} clipName Recorded file served under RECORDED_PATH_PREFIX.
+ * @param {string} recordedType MediaRecorder type of the clip.
+ * @returns {Promise<{ unsupported: string }|{ fed: object, item: object, tabId: number }>}
+ */
+async function feedAndListMse(ctx, pageCtx, pageUrl, clipName, recordedType) {
+  const clipUrl = `${ctx.baseUrl}${RECORDED_PATH_PREFIX}${clipName}`;
+  const fed = await evalLong(
+    pageCtx,
+    `window.startMse(${JSON.stringify(clipUrl)}, ${JSON.stringify(recordedType)})`,
+    MSE_FEED_TIMEOUT_MS
+  );
+  if (fed && fed.unsupported) {
+    return { unsupported: `MediaSource.isTypeSupported is false for ${JSON.stringify(fed.candidates)} (recorded as "${recordedType}")` };
+  }
+  const tabId = await findTabId(ctx, pageUrl);
+  let lastListing = null;
+  const item = await pollUntil(async () => {
+    lastListing = await sendShort(ctx, { type: MSG_GET_MEDIA_FOR_TAB, tabId, tabUrl: pageUrl });
+    return findMseItem(lastListing);
+  }, MEDIA_LOOKUP_TIMEOUT_MS, MEDIA_LOOKUP_POLL_MS);
+  if (!item) {
+    throw new Error(`no MSE stream listed for tab ${tabId} (page fed ${JSON.stringify(fed)}; last listing ${describeListing(lastListing)})`);
+  }
+  return { fed, item, tabId };
 }
 
 /**
@@ -371,28 +429,14 @@ async function runMseGifFlow(ctx, flow, clipName, recordedType) {
   const pageUrl = `${ctx.baseUrl}${MSE_PAGE_PATH}${PAGE_QUERIES[flow]}`;
   const { targetId, pageCtx } = await openFixturePage(ctx, pageUrl, MSE_PAGE_TITLE);
   try {
-    const clipUrl = `${ctx.baseUrl}${RECORDED_PATH_PREFIX}${clipName}`;
-    const fed = await evalLong(
-      pageCtx,
-      `window.startMse(${JSON.stringify(clipUrl)}, ${JSON.stringify(recordedType)})`,
-      MSE_FEED_TIMEOUT_MS
-    );
-    if (fed && fed.unsupported) {
-      const reason = `MediaSource.isTypeSupported is false for ${JSON.stringify(fed.candidates)} (recorded as "${recordedType}")`;
+    const capture = await feedAndListMse(ctx, pageCtx, pageUrl, clipName, recordedType);
+    if (capture.unsupported) {
       if (flow === FLOW_FMP4) {
-        return { skipped: reason };
+        return { skipped: capture.unsupported };
       }
-      throw new Error(reason);
+      throw new Error(capture.unsupported);
     }
-    const tabId = await findTabId(ctx, pageUrl);
-    let lastListing = null;
-    const item = await pollUntil(async () => {
-      lastListing = await sendShort(ctx, { type: MSG_GET_MEDIA_FOR_TAB, tabId, tabUrl: pageUrl });
-      return findMseItem(lastListing);
-    }, MEDIA_LOOKUP_TIMEOUT_MS, MEDIA_LOOKUP_POLL_MS);
-    if (!item) {
-      throw new Error(`no MSE stream listed for tab ${tabId} (page fed ${JSON.stringify(fed)}; last listing ${describeListing(lastListing)})`);
-    }
+    const { fed, item, tabId } = capture;
     const response = await sendAndWait(ctx, RESPONSE_KEYS[flow], {
       type: MSG_EXPORT_ANIMATED_MEDIA,
       payload: buildAnimatedExportPayload({ ...item, filename: FILENAMES[flow] }, {
