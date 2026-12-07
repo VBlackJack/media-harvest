@@ -53,12 +53,11 @@ import {
   WEBM_TRACK_TYPE_VIDEO
 } from './containers.mjs';
 import { ANIMATED_EXPORT_PRESETS, ANIMATED_FIT_MODES, DEFAULT_FILENAMES } from '../../src/config/constants.js';
-import { buildStickerPackItem } from '../../src/popup/popup_helpers.js';
+import { buildAnimatedExportPayload, buildStickerPackItem } from '../../src/popup/popup_helpers.js';
 import { PATH_IMAGE_A } from './fixtures.mjs';
 import { runDownloadFlows } from './flows.mjs';
 import { buildH264Fmp4Clip } from './h264_fmp4.mjs';
 import {
-  buildMseAnimatedPayload,
   findMseItem,
   MIN_MSE_NOTIFY_BYTES,
   MSE_PAGE_PATH,
@@ -129,6 +128,8 @@ const PACK_NAME_ZIP = 'e2e-pack-zip';
 const PACK_NAME_WASTICKERS = 'e2e-pack-wa';
 const PACK_AUTHOR = 'E2E Author';
 const PACK_NAME_MSE = 'e2e-pack-mse';
+const MSE_GIF_REQUEST_ID = 'e2e-firefox-mse-gif';
+const MSE_H264_GIF_REQUEST_ID = 'e2e-firefox-mse-h264-gif';
 const PACK_MSE_REQUEST_ID = 'e2e-firefox-pack-mse';
 const PACK_MSE_EXPECTED_STICKERS = 2;
 // The MSE item is added second, after the PNG, so that its stored index is 1.
@@ -662,13 +663,21 @@ async function caseMseCapture(env) {
  * @returns {Promise<string>}
  */
 async function caseMseGif(env) {
-  const { context, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_GIF, recordedUrl(env, RECORDED_VIDEO_NAME));
+  const { context, pageUrl, tabId, item } = await openMseStream(env, MSE_PAGE_QUERY_GIF, recordedUrl(env, RECORDED_VIDEO_NAME));
   try {
     let result;
     try {
       result = await downloadAndRead(env, {
         type: MSG_EXPORT_ANIMATED_MEDIA,
-        payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: MSE_GIF_EXPORT_FILENAME })
+        payload: buildAnimatedExportPayload({ ...item, filename: MSE_GIF_EXPORT_FILENAME }, {
+          presetId: PRESET_GIF,
+          fitMode: FIT_MODE_CONTAIN,
+          useCompanion: false,
+          referer: pageUrl,
+          saveAs: false,
+          tabId,
+          requestId: MSE_GIF_REQUEST_ID
+        })
       }, PRESET_GIF);
     } catch (err) {
       throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}: ${err.message}`);
@@ -703,7 +712,7 @@ async function caseMseH264Gif(env) {
       skipped: `Firefox cannot decode H.264 here: ${describeProbe(opened.probe)}; MediaSource accepted none of ${JSON.stringify(opened.fed.candidates)}`
     };
   }
-  const { context, tabId, item, fed, probe } = opened;
+  const { context, pageUrl, tabId, item, fed, probe } = opened;
   try {
     assert.equal(fed.mime, clip.mime, `the page fed the clip as ${JSON.stringify(fed.mime)} instead of its own type (${describeProbe(probe)})`);
     const itemMime = String(item.videoMime || item.mimeType || '');
@@ -715,7 +724,15 @@ async function caseMseH264Gif(env) {
     try {
       result = await downloadAndRead(env, {
         type: MSG_EXPORT_ANIMATED_MEDIA,
-        payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: MSE_H264_GIF_EXPORT_FILENAME })
+        payload: buildAnimatedExportPayload({ ...item, filename: MSE_H264_GIF_EXPORT_FILENAME }, {
+          presetId: PRESET_GIF,
+          fitMode: FIT_MODE_CONTAIN,
+          useCompanion: false,
+          referer: pageUrl,
+          saveAs: false,
+          tabId,
+          requestId: MSE_H264_GIF_REQUEST_ID
+        })
       }, PRESET_GIF);
     } catch (err) {
       throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))} (${describeProbe(probe)}): ${err.message}`);
