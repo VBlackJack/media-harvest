@@ -16,7 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
@@ -2777,4 +2777,158 @@ test('service_worker pack takes frameId and codecs from the capture record, and 
   assert.equal(converts.length, 1);
   assert.equal(converts[0].codecMime, recordVideoMime);
   assert.equal(packBuildMessages().length, 1);
+});
+
+/* ------------------------------------------------------------ MSE stream removal */
+
+const MSE_REMOVAL_SETTLE_MS = 30;
+const MSE_REMOVAL_TAB = 301;
+const MSE_REMOVAL_OTHER_TAB = 302;
+
+/**
+ * Delivers a message the way a content script does: no response is expected.
+ * @param {object} message
+ * @param {object} sender
+ * @returns {Promise<void>}
+ */
+async function postFromContentScript(message, sender) {
+  for (const handler of messageHandlers) {
+    handler(message, sender, () => {});
+  }
+  await new Promise((resolve) => setTimeout(resolve, MSE_REMOVAL_SETTLE_MS));
+}
+
+/**
+ * Reports a captured MSE stream from a frame of a tab.
+ * @param {number} tabId
+ * @param {number} frameId
+ * @param {string} mseId
+ * @returns {Promise<void>}
+ */
+function reportMseStream(tabId, frameId, mseId) {
+  return postFromContentScript({
+    type: MESSAGE_TYPES.MSE_STREAM_UPDATED,
+    stream: {
+      mseId,
+      url: `mse://${mseId}`,
+      mimeType: 'video/mp4',
+      videoMime: 'video/mp4',
+      totalBytes: 120000,
+      title: 'Clip',
+      pageUrl: 'https://example.com/watch'
+    }
+  }, { tab: { id: tabId }, frameId });
+}
+
+const reportMseRemoval = (tabId, frameId, mseIds) => postFromContentScript({
+  type: MESSAGE_TYPES.MSE_STREAMS_REMOVED,
+  mseIds
+}, { tab: { id: tabId }, frameId });
+
+const storedMseIds = (tabId) => (sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`) || [])
+  .map((item) => `${item.frameId}:${item.mseId}`)
+  .sort();
+const mediaUpdatedBroadcasts = (tabId) => runtimeBroadcasts.filter(
+  (msg) => msg && msg.type === MESSAGE_TYPES.MEDIA_UPDATED && msg.tabId === tabId
+);
+
+test('service_worker keys MSE captures by frame and mseId and removes only the reporting frame\'s id', async () => {
+  await reportMseStream(MSE_REMOVAL_TAB, 0, 'mse_dup');
+  await reportMseStream(MSE_REMOVAL_TAB, 2, 'mse_dup');
+  await reportMseStream(MSE_REMOVAL_TAB, 2, 'mse_keep');
+  await reportMseStream(MSE_REMOVAL_OTHER_TAB, 2, 'mse_dup');
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:mse_dup', '2:mse_dup', '2:mse_keep']);
+
+  await reportMseRemoval(MSE_REMOVAL_TAB, 2, ['mse_dup']);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:mse_dup', '2:mse_keep']);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_OTHER_TAB), ['2:mse_dup']);
+});
+
+test('service_worker updates the badge and broadcasts MEDIA_UPDATED when an MSE capture is removed', async () => {
+  await reportMseStream(MSE_REMOVAL_TAB, 0, 'mse_badge');
+  assert.equal(badgeText, '1');
+  const broadcastsBefore = mediaUpdatedBroadcasts(MSE_REMOVAL_TAB).length;
+  await reportMseRemoval(MSE_REMOVAL_TAB, 0, ['mse_badge']);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), []);
+  assert.equal(badgeText, '');
+  assert.equal(mediaUpdatedBroadcasts(MSE_REMOVAL_TAB).length, broadcastsBefore + 1);
+});
+
+test('service_worker ignores malformed, oversized and over-long MSE removal messages', async () => {
+  const longId = 'x'.repeat(MSE_CONSTANTS.MAX_MSE_ID_LENGTH + 1);
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}${MSE_REMOVAL_TAB}`, [
+    { url: 'mse://mse_a', type: 'video', isMse: true, mseId: 'mse_a', frameId: 0 },
+    { url: `mse://${longId}`, type: 'video', isMse: true, mseId: longId, frameId: 0 }
+  ]);
+  const tooMany = ['mse_a', ...Array.from({ length: MSE_CONSTANTS.MAX_REMOVAL_IDS }, (_, i) => `filler_${i}`)];
+  for (const mseIds of ['mse_a', { 0: 'mse_a' }, null, [], [42, null, {}], tooMany, [longId]]) {
+    await reportMseRemoval(MSE_REMOVAL_TAB, 0, mseIds);
+  }
+  await postFromContentScript({ type: MESSAGE_TYPES.MSE_STREAMS_REMOVED }, { tab: { id: MSE_REMOVAL_TAB }, frameId: 0 });
+  await postFromContentScript({ type: MESSAGE_TYPES.MSE_STREAMS_REMOVED, mseIds: ['mse_a'] }, { frameId: 0 });
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:mse_a', `0:${longId}`].sort());
+});
+
+test('service_worker writes nothing and broadcasts nothing when no MSE removal id matches', async () => {
+  await reportMseStream(MSE_REMOVAL_TAB, 0, 'mse_present');
+  const originalSet = globalThis.chrome.storage.session.set;
+  let writes = 0;
+  globalThis.chrome.storage.session.set = async (entries) => {
+    writes += 1;
+    return originalSet(entries);
+  };
+  const broadcastsBefore = mediaUpdatedBroadcasts(MSE_REMOVAL_TAB).length;
+  try {
+    await reportMseRemoval(MSE_REMOVAL_TAB, 0, ['mse_unknown']);
+    await reportMseRemoval(MSE_REMOVAL_TAB, 5, ['mse_present']);
+  } finally {
+    globalThis.chrome.storage.session.set = originalSet;
+  }
+  assert.equal(writes, 0);
+  assert.equal(mediaUpdatedBroadcasts(MSE_REMOVAL_TAB).length, broadcastsBefore);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:mse_present']);
+});
+
+test('service_worker removes MSE captures even when MSE capture is disabled', async () => {
+  await reportMseStream(MSE_REMOVAL_TAB, 0, 'mse_disabled');
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { enableMseCapture: false });
+  await reportMseRemoval(MSE_REMOVAL_TAB, 0, ['mse_disabled']);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), []);
+});
+
+test('service_worker pack matches the capture record by frame as well as mseId', async () => {
+  const frameZeroMime = 'video/webm; codecs="vp8"';
+  const frameTwoMime = 'video/webm; codecs="vp9"';
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}41`, [
+    { url: 'mse://mse_twin', type: 'video', isMse: true, mseId: 'mse_twin', frameId: 0, videoMime: frameZeroMime, audioMime: '', mimeType: 'video/webm' },
+    { url: 'mse://mse_twin', type: 'video', isMse: true, mseId: 'mse_twin', frameId: 2, videoMime: frameTwoMime, audioMime: '', mimeType: 'video/webm' }
+  ]);
+  let matched;
+  await runMsePackScenario({}, async () => {
+    matched = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_twin_frame_match',
+        items: [packMseItem('mse_twin', 41, { frameId: 2 })]
+      }
+    });
+  });
+  assert.equal(matched.ok, true, matched.error);
+  assert.equal(tabMessages.length, 1);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 2 });
+  assert.equal(convertMessages()[0].codecMime, frameTwoMime);
+
+  // A frame that matches neither record is not guessed: the item is skipped.
+  await runMsePackScenario({}, async () => {
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_twin_frame_miss',
+        items: [packMseItem('mse_twin', 41, { frameId: 5 })]
+      }
+    });
+  });
+  assert.equal(tabMessages.length, 0);
 });

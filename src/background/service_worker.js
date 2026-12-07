@@ -446,12 +446,59 @@ function recordMseMedia(tabId, frameId, stream) {
       capturedAt: Date.now()
     };
     const existing = await getTabMseMedia(tabId);
-    const filtered = existing.filter((item) => item.mseId !== entry.mseId);
+    // The same mseId from two frames of one tab is two captures: key the de-duplication by frame as well.
+    const filtered = existing.filter(
+      (item) => !(item.mseId === entry.mseId && (item.frameId ?? 0) === entry.frameId)
+    );
     filtered.unshift(entry);
     const cappedList = filtered.slice(0, LIMITS.MAX_CAPTURED_PER_TAB);
     await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: cappedList });
     const networkItems = await getTabNetworkMedia(tabId);
     await updateTabBadge(tabId, [...networkItems, ...cappedList]);
+    chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.MEDIA_UPDATED,
+      tabId
+    }).catch(() => {
+      // Popup is not open
+    });
+  }).catch(() => {
+    // Ignore write failure on closed tab
+  });
+}
+
+/**
+ * Drops MSE captures the page reported as evicted. A frame can only remove its own captures, and
+ * the removal works whatever the capture setting is (a disabled capture must still clear the list).
+ * @param {number} tabId
+ * @param {number} frameId
+ * @param {unknown} mseIds
+ */
+function removeMseMedia(tabId, frameId, mseIds) {
+  if (
+    typeof tabId !== 'number' || tabId < 0
+    || !Array.isArray(mseIds)
+    || mseIds.length === 0
+    || mseIds.length > MSE_CONSTANTS.MAX_REMOVAL_IDS
+  ) {
+    return;
+  }
+  const idsToRemove = new Set(
+    mseIds.filter((id) => typeof id === 'string' && id && id.length <= MSE_CONSTANTS.MAX_MSE_ID_LENGTH)
+  );
+  if (idsToRemove.size === 0) {
+    return;
+  }
+  enqueueTabWrite(tabId, async () => {
+    const existing = await getTabMseMedia(tabId);
+    const remaining = existing.filter(
+      (item) => !(idsToRemove.has(item.mseId) && (item.frameId ?? 0) === frameId)
+    );
+    if (remaining.length === existing.length) {
+      return;
+    }
+    await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: remaining });
+    const networkItems = await getTabNetworkMedia(tabId);
+    await updateTabBadge(tabId, [...networkItems, ...remaining]);
     chrome.runtime.sendMessage({
       type: MESSAGE_TYPES.MEDIA_UPDATED,
       tabId
@@ -2032,7 +2079,11 @@ async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMod
   const isCancelled = () => Boolean(buildState && buildState.cancelled);
   // The mseId must be one this tab really captured; the stored pack item alone is not trusted.
   const tabRecords = await getTabMseMedia(item.tabId).catch(() => []);
-  const record = tabRecords.find((entry) => entry && entry.mseId === item.mseId);
+  // The same mseId can exist in two frames: prefer the record of the item's frame, and accept another
+  // frame's record only when it is the only one with that id.
+  const sameIdRecords = tabRecords.filter((entry) => entry && entry.mseId === item.mseId);
+  const record = sameIdRecords.find((entry) => (entry.frameId ?? 0) === item.frameId)
+    || (sameIdRecords.length === 1 ? sameIdRecords[0] : undefined);
   if (!record) {
     return true;
   }
@@ -2446,6 +2497,7 @@ function handleDownloadProgressMessage(message) {
 
 const CONTENT_SCRIPT_ALLOWED_MESSAGES = new Set([
   MESSAGE_TYPES.MSE_STREAM_UPDATED,
+  MESSAGE_TYPES.MSE_STREAMS_REMOVED,
   MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
   MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
   MESSAGE_TYPES.CANCEL_DOWNLOAD
@@ -2526,6 +2578,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender && sender.tab ? sender.tab.id : -1;
     const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
     recordMseMedia(tabId, frameId, message.stream);
+    return false;
+  }
+
+  if (message.type === MESSAGE_TYPES.MSE_STREAMS_REMOVED) {
+    const tabId = sender && sender.tab ? sender.tab.id : -1;
+    const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+    removeMseMedia(tabId, frameId, message.mseIds);
     return false;
   }
 

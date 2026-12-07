@@ -347,6 +347,7 @@ export const MESSAGE_TYPES = Object.freeze({
   STOP_LIVE_RECORD: 'STOP_LIVE_RECORD',
   INSPECT_HLS: 'INSPECT_HLS',
   MSE_STREAM_UPDATED: 'MSE_STREAM_UPDATED',
+  MSE_STREAMS_REMOVED: 'MSE_STREAMS_REMOVED',
   EXPORT_MSE_STREAM: 'EXPORT_MSE_STREAM',
   OFFSCREEN_BUILD_HLS_BLOB: 'OFFSCREEN_BUILD_HLS_BLOB',
   OFFSCREEN_RECORD_HLS_LIVE: 'OFFSCREEN_RECORD_HLS_LIVE',
@@ -556,7 +557,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 export const MSE_CONSTANTS = Object.freeze({
   URL_PREFIX: 'mse://',
-  WINDOW_SOURCE: 'media-harvest-mse'
+  WINDOW_SOURCE: 'media-harvest-mse',
+  MAX_MSE_ID_LENGTH: 128,
+  // Ids a single MSE_STREAMS_REMOVED message may carry (the bridge tracks at most this many streams).
+  MAX_REMOVAL_IDS: 32
 });
 
 /** Sticker & GIF Pack MSE items: each is staged and converted under `<pack request id><SUB_ID_SEPARATOR><index>`. */

@@ -2,6 +2,25 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **MSE capture after a failed append:** `mse_hook.js` keeps the bytes of an `appendBuffer` call only once the native method accepted them, so a `QuotaExceededError` followed by the player's retry no longer stores the fragment twice.
+- **MSE eviction:** a chunk refused because its own capture reached the per-stream cap no longer evicts other captures. Empty captures (a `MediaSource` with no stored append yet) are no longer created and no longer count toward the 16-stream limit.
+- **Evicted MSE captures:** a capture evicted by the stream or byte limits, or released when capture is disabled, is removed from the popup list: the hook posts `STREAM_REMOVED`, the bridge forwards only ids its frame announced as one `MSE_STREAMS_REMOVED` message (at most `MAX_REMOVAL_IDS`), and the service worker removes the matching items of that tab and frame, updates the badge and sends `MEDIA_UPDATED`. MSE items are de-duplicated by frame and `mseId`, and pack items match the capture of their own frame.
+- **Re-attach after eviction:** each `MediaSource` keeps its init segments (`MAX_INIT_SEGMENT_BYTES` per track); a stream evicted while still playing is re-attached under a new id seeded with them, at most `MAX_REATTACH_PER_SOURCE` times, only from an init or a fragment start, and without evicting a capture whose `MediaSource` is still open. Turning capture back on resumes existing players at their next init segment.
+- **Codec switches:** `SourceBuffer.changeType()` is wrapped; a new type resets that track and waits for its next init segment, so a capture no longer mixes codecs under a stale MIME type.
+- **CMAF segments:** segments starting with `styp`, `sidx`, `ssix`, `emsg` or `prft` (not only `moof`) are recognized as fragments, so the init run closes and the quality-switch reset works for such streams.
+- **MSE export integrity:** the bridge checks the bytes received per track against the totals reported by the hook and fails with `MSE_EXPORT_FAILED` instead of saving a truncated capture.
+
+### Changed
+- **MSE export memory:** exports are pulled with credits (`EXPORT_CREDIT_SLICES` slices in flight, `EXPORT_ACK` after each slice, `EXPORT_CANCEL` on failure or timeout, at most `MAX_ACTIVE_EXPORTS` at once), so the page no longer queues a full extra copy of the capture.
+- **Hook memory:** blob URL tracking is bounded (`MAX_TRACKED_BLOB_URLS`) and init segments of a closed `MediaSource` are dropped.
+- **Constants:** the hook and bridge literals are named in their local frozen configs; `tests/mse_constants_sync.test.js` checks them against `src/config/constants.js`.
+
+### Tests
+- 675 tests (was 621): appends refused by the native method, cap ordering, lazy entries, re-attach and its limits, `changeType`, CMAF segment starts, removal forwarding and scoping, export credits, cancel and totals, memory bounds. The MSE capture tests run with a shortened notify throttle (opt-out for throttle tests), 15 s instead of 57 s.
+
 ## [1.9.1] - 2026-12-07
 
 ### Tests

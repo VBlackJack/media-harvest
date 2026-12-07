@@ -825,3 +825,39 @@ test('firefox mixed Sticker & GIF Pack prepares its MSE item through the in-proc
   assert.equal(runtimeOffscreenSends.length, 0);
   assert.equal(getContextsCalls, 0);
 });
+
+/* ------------------------------------------------------------ MSE stream removal */
+
+const MSE_REMOVAL_TAB = 77;
+const MSE_REMOVAL_FRAME = 3;
+
+const storedMseIds = (tabId) => (sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`) || [])
+  .map((item) => `${item.frameId}:${item.mseId}`)
+  .sort();
+
+/**
+ * Reports a captured MSE stream from a frame, the way the bridge content script does.
+ * @param {number} frameId
+ * @param {string} mseId
+ * @returns {Promise<void>}
+ */
+async function reportFirefoxMseStream(frameId, mseId) {
+  await deliver({
+    type: MESSAGE_TYPES.MSE_STREAM_UPDATED,
+    stream: { mseId, url: `mse://${mseId}`, mimeType: 'video/mp4', videoMime: 'video/mp4', totalBytes: 90000 }
+  }, { tab: { id: MSE_REMOVAL_TAB }, frameId });
+}
+
+test('firefox MSE_STREAMS_REMOVED drops only the reporting frame\'s evicted captures', async () => {
+  await reportFirefoxMseStream(0, 'ff_mse_a');
+  await reportFirefoxMseStream(MSE_REMOVAL_FRAME, 'ff_mse_a');
+  await reportFirefoxMseStream(MSE_REMOVAL_FRAME, 'ff_mse_b');
+  await waitFor(() => storedMseIds(MSE_REMOVAL_TAB).length === 3);
+
+  await deliver({
+    type: MESSAGE_TYPES.MSE_STREAMS_REMOVED,
+    mseIds: ['ff_mse_a', 42]
+  }, { tab: { id: MSE_REMOVAL_TAB }, frameId: MSE_REMOVAL_FRAME });
+  await waitFor(() => storedMseIds(MSE_REMOVAL_TAB).length === 2);
+  assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:ff_mse_a', `${MSE_REMOVAL_FRAME}:ff_mse_b`]);
+});
