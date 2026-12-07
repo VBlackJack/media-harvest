@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Extension Chrome Manifest V3 (`v1.9.2`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
+Extension Chrome Manifest V3 (`v1.9.3`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
 
 ## Fonctionnalités
 

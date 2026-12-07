@@ -1,6 +1,6 @@
 [Version française](fr/CHROME_WEB_STORE.md)
 
-# Chrome Web Store Submission Guide (`v1.9.2`)
+# Chrome Web Store Submission Guide (`v1.9.3`)
 
 ## Build & Package
 
@@ -12,7 +12,7 @@
    npm run package
    ```
    The archive is built from the files committed in `HEAD` (read through git, so untracked files, uncommitted edits and local line endings do not change it); commit first, then package.
-2. Upload `dist/media-harvest-v1.9.2.zip` in the Chrome Web Store Developer Dashboard (**Package** -> **Upload new package**).
+2. Upload `dist/media-harvest-v1.9.3.zip` in the Chrome Web Store Developer Dashboard (**Package** -> **Upload new package**).
 
 ## Store Listing Copy
 

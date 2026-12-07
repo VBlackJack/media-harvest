@@ -1,6 +1,6 @@
 [English version](../CHROME_WEB_STORE.md)
 
-# Guide de publication Chrome Web Store (`v1.9.2`)
+# Guide de publication Chrome Web Store (`v1.9.3`)
 
 ## Construction du paquet
 
@@ -12,7 +12,7 @@
    npm run package
    ```
    L'archive est construite à partir des fichiers commités dans `HEAD` (lus par git : fichiers non suivis, modifications non commitées et fins de ligne locales ne changent rien) ; commiter avant d'empaqueter.
-2. Importer `dist/media-harvest-v1.9.2.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
+2. Importer `dist/media-harvest-v1.9.3.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
 
 ## Fiche du magasin
 
