@@ -16,9 +16,11 @@
 
 /*
  * Minimal container readers used by the end-to-end checks to prove that an output file is
- * structurally plausible: WebM (EBML) track and cluster counts, GIF block walk and the RIFF
- * chunk list of a WebP file. Only Node built-ins are used; nothing here decodes media.
+ * structurally plausible: WebM (EBML) track and cluster counts, GIF block walk and frame hashes,
+ * the RIFF chunk list of a WebP file. Only Node built-ins are used; nothing here decodes media.
  */
+
+import { createHash } from 'node:crypto';
 
 const EBML_HEADER_ID = 0x1a45dfa3;
 const EBML_SEGMENT_ID = 0x18538067;
@@ -55,6 +57,12 @@ const GIF_IMAGE_DESCRIPTOR_BYTES = 9;
 const GIF_IMAGE_FLAGS_OFFSET = 8;
 const GIF_WIDTH_OFFSET = 6;
 const GIF_HEIGHT_OFFSET = 8;
+/** Image descriptor field offsets, counted from the byte after the 0x2C separator. */
+const GIF_IMAGE_LEFT_OFFSET = 0;
+const GIF_IMAGE_TOP_OFFSET = 2;
+const GIF_IMAGE_WIDTH_OFFSET = 4;
+const GIF_IMAGE_HEIGHT_OFFSET = 6;
+const GIF_FRAME_HASH_ALGORITHM = 'sha1';
 
 const RIFF_HEADER_BYTES = 12;
 const RIFF_CHUNK_HEADER_BYTES = 8;
@@ -243,6 +251,58 @@ function readTrackEntry(bytes, start, end) {
  * @throws {Error} When the block structure is invalid.
  */
 export function describeGif(bytes) {
+  return walkGif(bytes, () => {});
+}
+
+/**
+ * Lists the image frames of a GIF file. The hash covers the bytes of the image itself: its
+ * descriptor (position and size included), its local color table when present and its LZW data
+ * sub-blocks; the Graphic Control Extension (delay, disposal) is left out.
+ *
+ * The extension GIF encoder (encodeGif in src/shared/animated_encoders.js) writes every frame as
+ * a full-canvas image at (0, 0) with the logical screen size and the global palette, never a
+ * sub-rectangle or a frame delta: two frames whose palette indices differ therefore always have
+ * different hashes, and equal hashes mean equal pictures. Source pixels that quantize to the same
+ * palette entries do produce equal frames.
+ * @param {Uint8Array} bytes
+ * @returns {Array<{ left: number, top: number, width: number, height: number, hash: string }>}
+ * @throws {Error} When the block structure is invalid.
+ */
+export function describeGifFrames(bytes) {
+  const frames = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  walkGif(bytes, (descriptorStart, end) => {
+    frames.push({
+      left: view.getUint16(descriptorStart + GIF_IMAGE_LEFT_OFFSET, true),
+      top: view.getUint16(descriptorStart + GIF_IMAGE_TOP_OFFSET, true),
+      width: view.getUint16(descriptorStart + GIF_IMAGE_WIDTH_OFFSET, true),
+      height: view.getUint16(descriptorStart + GIF_IMAGE_HEIGHT_OFFSET, true),
+      hash: createHash(GIF_FRAME_HASH_ALGORITHM).update(bytes.subarray(descriptorStart, end)).digest('hex')
+    });
+  });
+  return frames;
+}
+
+/**
+ * Counts the GIF image frames whose bytes differ from every other frame (see describeGifFrames).
+ * @param {Uint8Array} bytes
+ * @returns {number}
+ * @throws {Error} When the block structure is invalid.
+ */
+export function countDistinctGifFrames(bytes) {
+  return new Set(describeGifFrames(bytes).map((frame) => frame.hash)).size;
+}
+
+/**
+ * Walks every block of a GIF file.
+ * @param {Uint8Array} bytes
+ * @param {(descriptorStart: number, end: number) => void} onImage Called for each image with the
+ *   offset of its descriptor (just after the 0x2C separator) and the offset just past its data
+ *   sub-block terminator (clamped to the buffer length).
+ * @returns {{ signature: string, width: number, height: number, frameCount: number, terminated: boolean }}
+ * @throws {Error} When the block structure is invalid.
+ */
+function walkGif(bytes, onImage) {
   const signature = String.fromCharCode(...bytes.subarray(0, GIF_HEADER_BYTES));
   if (signature !== GIF_SIGNATURE) {
     throw new Error(`bad GIF signature "${signature}"`);
@@ -275,6 +335,7 @@ export function describeGif(bytes) {
       skipSubBlocks();
     } else if (block === GIF_BLOCK_IMAGE) {
       frameCount += 1;
+      const descriptorStart = offset;
       const imageFlags = bytes[offset + GIF_IMAGE_FLAGS_OFFSET];
       offset += GIF_IMAGE_DESCRIPTOR_BYTES;
       if (imageFlags & GIF_COLOR_TABLE_FLAG) {
@@ -282,6 +343,7 @@ export function describeGif(bytes) {
       }
       offset += 1;
       skipSubBlocks();
+      onImage(descriptorStart, Math.min(offset, bytes.length));
     } else {
       throw new Error(`unknown GIF block 0x${block.toString(16)} at offset ${offset - 1}`);
     }
