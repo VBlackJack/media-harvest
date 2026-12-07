@@ -2,6 +2,19 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Popup GIF and packs for MSE captures:** the popup GIF button and **Add to pack** now appear on MSE (`MediaSource`) video cards (not on audio-only captures). The GIF button sends `EXPORT_ANIMATED_MEDIA` with `isMse`, `mseId`, `frameId` and `videoMime`, so it takes the staged MSE path of 1.8.0 with its errors (`ANIMATED_SOURCE_UNAVAILABLE`, `DRM_PROTECTED`, `MSE_TIMEOUT`, `MSE_BUFFER_LIMIT`, `MSE_NOT_FOUND`), card progress and Cancel. The payloads come from two pure builders in `src/popup/popup_helpers.js` (`buildAnimatedExportPayload`, `buildStickerPackItem`), also used by the Chromium E2E.
+- **MSE items in Sticker & GIF Packs:** the pack store accepts an MSE item only with its `mseId`, an `mse://<mseId>` URL and the id of the tab that holds it. At export, the service worker re-normalizes the items, applies the pack cap (`resolveStickerPackItemCap`, shared with offscreen in `src/shared/sticker_pack_rules.js`), then for each MSE item in order checks that its tab still lists the capture, stages the video track under a per-item sub id (`<packId>_mse_<index>`) and converts it with `packPrepare`: offscreen keeps the converted result (and a WhatsApp tray icon, best effort) without progress or blob URL until the pack build takes it by index. Only one raw capture is held at a time. An MSE item whose tab is closed, reloaded or no longer lists the capture, or whose capture or conversion fails, counts as a failed item like any other. Cancel stops the current item (its sub id is cancelled too) and drops the prepared results; the pack build now also honours a cancel that arrived just before it started. Prepared results of a pack whose service worker step died are pruned at the next MSE operation once idle for `STICKER_PACK_PREPARED_IDLE_TTL_MS` (10 min); a running pack build takes its results out of that map first, so a prune cannot drop them, and the tray icon is rendered once per pack. The pack drawer marks MSE rows and explains in a tooltip that the tab must stay open with the video loaded: the pack uses what the tab holds at export time, so trims apply from the start of that buffer.
+
+### Changed
+- **Companion and MSE:** packs have no companion route, and MSE items are always converted in the browser (the companion cannot read a page buffer). The popup GIF export of an MSE card ignores the drawer **use companion** option, so its Cancel targets the in-browser build.
+- **Pack export input:** the service worker re-normalizes the pack items it receives; a payload whose items are all invalid now fails with `EMPTY_PLAYLIST` instead of `ANIMATED_CONVERT_FAILED`.
+
+### Tests
+- Popup builders, MSE card buttons (video only), GIF payload with `useCompanion` forced off, Cancel and error mapping, MSE pack rows; pack store MSE validation; service worker pack ordering (stage, prepare, build), unknown capture, stage failure on one item, cancel during staging and between items, re-normalization and cap, plus an in-process Firefox pack; offscreen prepare mode (no progress, no blob URL), consumption by index, missing results, cancel before the build, group drop and idle prune, prune during a running build, one tray icon per pack (601 tests). Chromium E2E: the MSE GIF flow builds its payload with the popup builder, and the WebM flow adds an MSE item to a pack and exports a `.zip` holding one animated GIF and `pack_info.json`.
+
 ## [1.8.0] - 2026-12-07
 
 ### Added

@@ -21,8 +21,14 @@
  * VP9; Chromium writes unknown-size Clusters, which is intended coverage) and as fragmented
  * MP4 when the build can encode it. Each recording is fed to a SourceBuffer of the MSE page
  * in its own tab, the extension MSE hook captures it, the stream is listed for the tab
- * (GET_MEDIA_FOR_TAB) and exported with the GIF preset (EXPORT_ANIMATED_MEDIA with the MSE
- * item), then the GIF written to the download directory is parsed.
+ * (GET_MEDIA_FOR_TAB) and exported with the GIF preset (EXPORT_ANIMATED_MEDIA with the payload
+ * the popup itself builds), then the GIF written to the download directory is parsed.
+ *
+ * The WebM flow then adds the same listed item to the Sticker & GIF Pack (ADD_TO_STICKER_PACK
+ * with the item the popup builds) and exports the stored pack with the GIF preset
+ * (EXPORT_STICKER_PACK without items, so the service worker reads its own store). The tab
+ * still holds the capture at that point; the ZIP must carry one animated GIF and a pack info
+ * entry counting one sticker. The pack is cleared before and after.
  *
  * The fMP4 flow is reported as SKIPPED (never failed, also in strict mode) when MediaRecorder
  * cannot record MP4 or MediaSource rejects the recorded type on this build. Every other
@@ -30,6 +36,8 @@
  */
 
 import path from 'node:path';
+import { ANIMATED_EXPORT_PRESETS, ANIMATED_FIT_MODES, DEFAULT_FILENAMES } from '../../src/config/constants.js';
+import { buildAnimatedExportPayload, buildStickerPackItem } from '../../src/popup/popup_helpers.js';
 import { checkAnimatedGif, describeWebm, hasEbmlHeader, WEBM_TRACK_TYPE_VIDEO } from './containers.mjs';
 import {
   evalInPage,
@@ -43,7 +51,6 @@ import {
 } from './flows.mjs';
 import { describeBoxTypes } from './fixtures.mjs';
 import {
-  buildMseAnimatedPayload,
   findMseItem,
   MIN_MSE_NOTIFY_BYTES,
   MSE_PAGE_PATH,
@@ -55,11 +62,19 @@ import {
   RECORDER_PAGE_TITLE,
   summarizeMseItem
 } from './recorded_media.mjs';
+import { readZipEntries } from './zip_reader.mjs';
 
 const MSG_GET_MEDIA_FOR_TAB = 'GET_MEDIA_FOR_TAB';
 const MSG_EXPORT_ANIMATED_MEDIA = 'EXPORT_ANIMATED_MEDIA';
-const PRESET_GIF = 'gif';
-const EXT_GIF = 'gif';
+const MSG_ADD_TO_STICKER_PACK = 'ADD_TO_STICKER_PACK';
+const MSG_CLEAR_STICKER_PACK = 'CLEAR_STICKER_PACK';
+const MSG_EXPORT_STICKER_PACK = 'EXPORT_STICKER_PACK';
+const PRESET_GIF = ANIMATED_EXPORT_PRESETS.GIF;
+const FIT_MODE_CONTAIN = ANIMATED_FIT_MODES.CONTAIN;
+const EXT_GIF = DEFAULT_FILENAMES.GIF_EXT;
+const EXT_ZIP = DEFAULT_FILENAMES.ZIP_EXT;
+const PACK_INFO_ENTRY = DEFAULT_FILENAMES.STICKER_PACK_INFO;
+const PACK_EXPECTED_STICKERS = 1;
 const GIF_MIN_FRAMES = 2;
 const MP4_FRAGMENT_BOX = 'moof';
 const MP4_REQUIRED_HEAD_BOXES = ['ftyp', 'moov'];
@@ -73,12 +88,23 @@ const FLOW_LABELS = Object.freeze({
 const RESPONSE_KEYS = Object.freeze({ [FLOW_WEBM]: 'msegifwebm', [FLOW_FMP4]: 'msegiffmp4' });
 const FILENAMES = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_webm', [FLOW_FMP4]: 'e2e_mse_fmp4' });
 const PAGE_QUERIES = Object.freeze({ [FLOW_WEBM]: '?case=webm', [FLOW_FMP4]: '?case=fmp4' });
+const REQUEST_IDS = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_gif_webm', [FLOW_FMP4]: 'e2e_mse_gif_fmp4' });
+
+/** Flows that also export their capture through the Sticker & GIF Pack. */
+const PACK_FLOWS = Object.freeze([FLOW_WEBM]);
+const PACK_NAME = 'e2e_mse_pack';
+const PACK_REQUEST_ID = 'e2e_mse_pack_gif';
+const PACK_RESPONSE_KEY = 'msepackgif';
+/** The popup reads the referer and the pack page title from the active tab; the E2E sends neither. */
+const EXPORT_REFERER = '';
+const PACK_PAGE_TITLE = '';
 
 const PAGE_READY_TIMEOUT_MS = 20000;
 const RECORD_EVAL_TIMEOUT_MS = 60000;
 const MSE_FEED_TIMEOUT_MS = 30000;
 const MEDIA_LOOKUP_TIMEOUT_MS = 20000;
 const GIF_RESPONSE_TIMEOUT_MS = 120000;
+const PACK_RESPONSE_TIMEOUT_MS = 120000;
 const DOWNLOAD_COMPLETE_TIMEOUT_MS = 30000;
 const SHORT_POLL_MS = 150;
 const MEDIA_LOOKUP_POLL_MS = 300;
@@ -221,8 +247,120 @@ async function findTabId(ctx, url) {
 }
 
 /**
+ * Waits for the download a message started, checks its extension, location and size, and
+ * returns its base name and bytes.
+ * @param {object} ctx
+ * @param {*} response Response of the message that started the download.
+ * @param {string} expectedExt Expected file extension, without the dot.
+ * @param {string} label Prefix of the error messages.
+ * @returns {Promise<{ name: string, bytes: Buffer }>}
+ */
+async function readCompletedDownload(ctx, response, expectedExt, label) {
+  let downloadId;
+  try {
+    downloadId = requireDownloadId(response);
+  } catch (err) {
+    throw new Error(`${label}: ${err.message}`);
+  }
+  const done = await waitDownloadComplete(ctx, downloadId, DOWNLOAD_COMPLETE_TIMEOUT_MS);
+  const name = path.basename(done.filename);
+  if (path.extname(name).slice(1).toLowerCase() !== expectedExt) {
+    throw new Error(`${label}: unexpected output file name "${name}"`);
+  }
+  if (normalizePath(path.dirname(done.filename)) !== normalizePath(ctx.downloadDir)) {
+    throw new Error(`${label}: download written outside the download directory: ${done.filename}`);
+  }
+  const bytes = await readFileWithRetry(done.filename);
+  if (bytes.length !== done.fileSize) {
+    throw new Error(`${label}: on-disk size ${bytes.length} differs from the reported size ${done.fileSize} for "${name}"`);
+  }
+  return { name, bytes };
+}
+
+/**
+ * Sends CLEAR_STICKER_PACK and checks the answer.
+ * @param {object} ctx
+ * @returns {Promise<void>}
+ */
+async function clearStickerPack(ctx) {
+  const cleared = await sendShort(ctx, { type: MSG_CLEAR_STICKER_PACK });
+  if (!cleared || cleared.ok !== true) {
+    throw new Error(`CLEAR_STICKER_PACK answered ${JSON.stringify(cleared)}`);
+  }
+}
+
+/**
+ * Adds a listed MSE item to the Sticker & GIF Pack as the popup does, exports the stored pack
+ * with the GIF preset and checks the ZIP. The pack is cleared before and always after.
+ * @param {object} ctx
+ * @param {string} flow
+ * @param {object} item Listed MSE item.
+ * @param {number} tabId Tab that holds the capture.
+ * @returns {Promise<string>} Detail for the flow log.
+ */
+async function runMsePackStep(ctx, flow, item, tabId) {
+  await clearStickerPack(ctx);
+  let succeeded = false;
+  try {
+    const packItem = buildStickerPackItem(item, { referer: EXPORT_REFERER, pageTitle: PACK_PAGE_TITLE, tabId });
+    const added = await sendShort(ctx, { type: MSG_ADD_TO_STICKER_PACK, item: packItem });
+    if (!added || added.ok !== true || added.added !== true) {
+      throw new Error(`ADD_TO_STICKER_PACK for MSE item ${JSON.stringify(summarizeMseItem(item))} answered ${JSON.stringify(added && { ok: added.ok, added: added.added, error: added.error })}`);
+    }
+    const response = await sendAndWait(ctx, PACK_RESPONSE_KEY, {
+      type: MSG_EXPORT_STICKER_PACK,
+      payload: {
+        presetId: PRESET_GIF,
+        fitMode: FIT_MODE_CONTAIN,
+        packName: PACK_NAME,
+        exportWastickers: false,
+        requestId: PACK_REQUEST_ID
+      }
+    }, PACK_RESPONSE_TIMEOUT_MS);
+    const label = `${FLOW_LABELS[flow]} pack`;
+    const { name, bytes } = await readCompletedDownload(ctx, response, EXT_ZIP, `EXPORT_STICKER_PACK (${label})`);
+    const entries = readZipEntries(bytes);
+    const names = entries.map((entry) => entry.name);
+    const badCrc = entries.filter((entry) => !entry.crcOk).map((entry) => entry.name);
+    if (badCrc.length > 0) {
+      throw new Error(`${label} "${name}": CRC mismatch for ${JSON.stringify(badCrc)}`);
+    }
+    const gifEntries = entries.filter((entry) => path.extname(entry.name).slice(1).toLowerCase() === EXT_GIF);
+    if (gifEntries.length !== PACK_EXPECTED_STICKERS) {
+      throw new Error(`${label} "${name}": expected ${PACK_EXPECTED_STICKERS} .${EXT_GIF} entry, found ${JSON.stringify(names)}`);
+    }
+    const gif = checkAnimatedGif(Buffer.from(gifEntries[0].data), GIF_MIN_FRAMES, `${label} "${name}" entry "${gifEntries[0].name}"`);
+    const infoEntry = entries.find((entry) => entry.name === PACK_INFO_ENTRY);
+    if (!infoEntry) {
+      throw new Error(`${label} "${name}": no ${PACK_INFO_ENTRY} entry in ${JSON.stringify(names)}`);
+    }
+    let info;
+    try {
+      info = JSON.parse(Buffer.from(infoEntry.data).toString('utf8'));
+    } catch (err) {
+      throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} is not JSON: ${err.message}`);
+    }
+    if (!info || info.stickerCount !== PACK_EXPECTED_STICKERS) {
+      throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} stickerCount ${info && info.stickerCount}, expected ${PACK_EXPECTED_STICKERS}`);
+    }
+    succeeded = true;
+    return `pack ${name}: entries ${JSON.stringify(names)}, ${gifEntries[0].name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, stickerCount ${info.stickerCount}`;
+  } finally {
+    try {
+      await clearStickerPack(ctx);
+    } catch (err) {
+      if (succeeded) {
+        throw err;
+      }
+      ctx.log(`  pack cleanup after a failure: ${err.message}`);
+    }
+  }
+}
+
+/**
  * Feeds a recorded clip to the MSE page, exports the captured stream with the GIF preset and
- * checks the GIF on disk.
+ * checks the GIF on disk. A flow listed in PACK_FLOWS then exports the same capture through
+ * the Sticker & GIF Pack before the page closes.
  * @param {object} ctx
  * @param {string} flow FLOW_WEBM or FLOW_FMP4.
  * @param {string} clipName Recorded file served under RECORDED_PATH_PREFIX.
@@ -257,30 +395,29 @@ async function runMseGifFlow(ctx, flow, clipName, recordedType) {
     }
     const response = await sendAndWait(ctx, RESPONSE_KEYS[flow], {
       type: MSG_EXPORT_ANIMATED_MEDIA,
-      payload: buildMseAnimatedPayload(item, { tabId, presetId: PRESET_GIF, filename: FILENAMES[flow] })
+      payload: buildAnimatedExportPayload({ ...item, filename: FILENAMES[flow] }, {
+        presetId: PRESET_GIF,
+        fitMode: FIT_MODE_CONTAIN,
+        useCompanion: false,
+        referer: EXPORT_REFERER,
+        saveAs: false,
+        tabId,
+        requestId: REQUEST_IDS[flow]
+      })
     }, GIF_RESPONSE_TIMEOUT_MS);
-    let downloadId;
-    try {
-      downloadId = requireDownloadId(response);
-    } catch (err) {
-      throw new Error(`EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}: ${err.message}`);
-    }
-    const done = await waitDownloadComplete(ctx, downloadId, DOWNLOAD_COMPLETE_TIMEOUT_MS);
-    const name = path.basename(done.filename);
-    if (path.extname(name).slice(1).toLowerCase() !== EXT_GIF) {
-      throw new Error(`unexpected output file name "${name}"`);
-    }
-    if (normalizePath(path.dirname(done.filename)) !== normalizePath(ctx.downloadDir)) {
-      throw new Error(`download written outside the download directory: ${done.filename}`);
-    }
-    const bytes = await readFileWithRetry(done.filename);
-    if (bytes.length !== done.fileSize) {
-      throw new Error(`on-disk size ${bytes.length} differs from the reported size ${done.fileSize} for "${name}"`);
-    }
+    const { name, bytes } = await readCompletedDownload(
+      ctx,
+      response,
+      EXT_GIF,
+      `EXPORT_ANIMATED_MEDIA for MSE item ${JSON.stringify(summarizeMseItem(item))}`
+    );
     const gif = checkAnimatedGif(bytes, GIF_MIN_FRAMES, `${FLOW_LABELS[flow]} "${name}"`);
-    return {
-      detail: `fed ${fed.bytes} B as ${fed.mime}, listed ${item.sizeBytes} B (${item.videoMime || item.mimeType}), ${name}: ${gif.signature} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`
-    };
+    const gifDetail = `fed ${fed.bytes} B as ${fed.mime}, listed ${item.sizeBytes} B (${item.videoMime || item.mimeType}), ${name}: ${gif.signature} ${gif.width}x${gif.height}, ${gif.frameCount} frames, ${bytes.length} B`;
+    if (!PACK_FLOWS.includes(flow)) {
+      return { detail: gifDetail };
+    }
+    const packDetail = await runMsePackStep(ctx, flow, item, tabId);
+    return { detail: `${gifDetail}; ${packDetail}` };
   } finally {
     await ctx.closePage(targetId);
   }

@@ -210,3 +210,49 @@ test('createPackController labels the toggle with the count and expires an armed
     mock.timers.reset();
   }
 });
+
+test('createPackController labels a captured MSE row with the MSE badge and the tab hint', () => {
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select')
+  };
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k) => k,
+    sendMessage: async () => ({ ok: true, items: [] }),
+    setStatusBanner: () => {}
+  });
+
+  ctrl.renderPackItems([
+    {
+      url: 'mse://mse_1',
+      filename: 'capture.mp4',
+      type: 'video',
+      ext: 'mp4',
+      isMse: true,
+      mseId: 'mse_1',
+      tabId: 7,
+      frameId: 0,
+      videoMime: 'video/mp4; codecs="avc1.42E01E"',
+      startSec: 0,
+      durationSec: 0
+    },
+    { url: 'https://cdn.example.com/clip.mp4', filename: 'clip.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+  ]);
+
+  const [mseRow, directRow] = els.packList.children;
+  assert.equal(mseRow.title, 'popup_pack_item_mse_hint');
+  assert.equal(mseRow.children[0].children[1].textContent, 'popup_badge_mse');
+  // MSE captures are video, so the trim inputs stay available.
+  assert.equal(mseRow.children[0].children[2].className, 'pack-trim-inputs');
+
+  assert.equal(directRow.title, '');
+  assert.equal(directRow.children[0].children[1].textContent, 'MP4');
+});

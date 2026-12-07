@@ -17,6 +17,7 @@
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -2350,4 +2351,430 @@ test('service_worker cancel during the pre-check also works with connectNative, 
   const next = await dispatchRuntimeMessage(companionDownloadMessage());
   assert.equal(next.ok, true);
   assert.equal(connected, 1);
+});
+
+/* ------------------------------------------------------------ Sticker & GIF Pack with MSE items */
+
+const PACK_MSE_VIDEO_MIME = 'video/mp4; codecs="avc1.64001f"';
+const PACK_BUILD_RESPONSE = Object.freeze({ ok: true, blobUrl: 'blob:chrome-extension://id/pack-mse', outputExtension: 'zip' });
+
+/**
+ * Builds an MSE pack item as the popup sends it.
+ * @param {string} mseId
+ * @param {number} tabId
+ * @param {object} [overrides]
+ * @returns {object}
+ */
+function packMseItem(mseId, tabId, overrides = {}) {
+  return {
+    url: `mse://${mseId}`,
+    filename: mseId,
+    ext: 'mp4',
+    mimeType: 'video/mp4',
+    type: 'video',
+    isMse: true,
+    mseId,
+    frameId: 0,
+    videoMime: PACK_MSE_VIDEO_MIME,
+    tabId,
+    ...overrides
+  };
+}
+
+/**
+ * Records captured MSE streams for a tab the way recordMseMedia stores them.
+ * @param {number} tabId
+ * @param {string[]} mseIds
+ * @param {Record<string, object>} [overridesById] record fields to override, by mseId
+ */
+function seedTabMseRecords(tabId, mseIds, overridesById = {}) {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`, mseIds.map((mseId) => ({
+    url: `mse://${mseId}`,
+    type: 'video',
+    isMse: true,
+    mseId,
+    frameId: 0,
+    videoMime: PACK_MSE_VIDEO_MIME,
+    ...(overridesById[mseId] || {})
+  })));
+}
+
+/**
+ * Runs a pack export scenario with a tab responder standing in for the content bridge and an
+ * offscreen stub; records tab and offscreen messages in one ordered log.
+ * @param {{ tabResponder?: Function, onConvert?: Function }} handlers
+ * @param {() => Promise<void>} run
+ * @returns {Promise<{ log: string[] }>}
+ */
+async function runMsePackScenario({ tabResponder = () => MSE_STAGED_RESPONSE, onConvert = () => ({ ok: true, prepared: true, byteLength: 64 }) }, run) {
+  const originalSendMessage = globalThis.chrome.tabs.sendMessage;
+  const log = [];
+  tabMessages.length = 0;
+  offscreenResponder = async (msg) => {
+    log.push(`offscreen:${msg.type}:${msg.requestId}`);
+    if (msg.type === MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED) {
+      return onConvert(msg);
+    }
+    if (msg.type === MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK) {
+      return PACK_BUILD_RESPONSE;
+    }
+    return { ok: true };
+  };
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    tabMessages.push({ tabId, msg, opts });
+    log.push(`tab:${msg.type}:${msg.requestId}`);
+    return tabResponder(tabId, msg, opts);
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.chrome.tabs.sendMessage = originalSendMessage;
+  }
+  return { log };
+}
+
+const packBuildMessages = () => offscreenMessages.filter((msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK);
+const offscreenCancelIds = () => offscreenMessages
+  .filter((msg) => msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD)
+  .map((msg) => msg.requestId);
+
+test('service_worker pack without MSE items sends the single pack build message as before', async () => {
+  let resp;
+  await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_plain_req',
+        items: [
+          { url: 'https://cdn.example.com/a.mp4', filename: 'a' },
+          { url: 'https://cdn.example.com/b.gif', filename: 'b' }
+        ]
+      }
+    });
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(tabMessages.length, 0);
+  assert.equal(convertMessages().length, 0);
+  assert.deepEqual(offscreenCancelIds(), []);
+  const builds = packBuildMessages();
+  assert.equal(builds.length, 1);
+  assert.equal(builds[0].requestId, 'pack_plain_req');
+  assert.deepEqual(builds[0].items.map((item) => item.url), ['https://cdn.example.com/a.mp4', 'https://cdn.example.com/b.gif']);
+  assert.ok(builds[0].items.every((item) => !Object.hasOwn(item, 'isMse')));
+});
+
+test('service_worker mixed pack stages and prepares each MSE item in order, then builds the pack', async () => {
+  const packId = 'pack_mixed_req';
+  seedTabMseRecords(30, ['mse_pack_a'], { mse_pack_a: { frameId: 2 } });
+  seedTabMseRecords(31, ['mse_pack_b']);
+  let resp;
+  const { log } = await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        fitMode: 'cover',
+        requestId: packId,
+        packName: 'mixed',
+        items: [
+          { url: 'https://cdn.example.com/a.mp4', filename: 'a' },
+          packMseItem('mse_pack_a', 30, { frameId: 2, startSec: 1.5, durationSec: 2 }),
+          { url: 'https://cdn.example.com/b.gif', filename: 'b' },
+          packMseItem('mse_pack_b', 31)
+        ]
+      }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  const subA = buildStickerPackMseSubId(packId, 1);
+  const subB = buildStickerPackMseSubId(packId, 3);
+  const orderedTypes = [
+    MESSAGE_TYPES.EXPORT_MSE_STREAM,
+    MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED,
+    MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK
+  ];
+  const relevant = log.filter((line) => orderedTypes.some((type) => line.includes(`:${type}:`)));
+  assert.deepEqual(relevant, [
+    `tab:${MESSAGE_TYPES.EXPORT_MSE_STREAM}:${subA}`,
+    `offscreen:${MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED}:${subA}`,
+    `tab:${MESSAGE_TYPES.EXPORT_MSE_STREAM}:${subB}`,
+    `offscreen:${MESSAGE_TYPES.OFFSCREEN_CONVERT_ANIMATED}:${subB}`,
+    `offscreen:${MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK}:${packId}`
+  ]);
+  assert.equal(tabMessages[0].tabId, 30);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 2 });
+  assert.equal(tabMessages[0].msg.mseId, 'mse_pack_a');
+  assert.equal(tabMessages[0].msg.videoOnly, true);
+  assert.equal(tabMessages[0].msg.audioOnly, false);
+  assert.equal(tabMessages[1].tabId, 31);
+  assert.deepEqual(tabMessages[1].opts, { frameId: 0 });
+
+  const [convertA, convertB] = convertMessages();
+  assert.equal(convertA.requestId, subA);
+  assert.equal(convertA.mseSourceRequestId, subA);
+  assert.equal(convertA.mseSourceTabId, 30);
+  assert.equal(convertA.targetUrl, 'mse://mse_pack_a');
+  assert.equal(convertA.codecMime, PACK_MSE_VIDEO_MIME);
+  assert.equal(convertA.presetId, 'gif');
+  assert.equal(convertA.fitMode, 'cover');
+  assert.equal(convertA.startSec, 1.5);
+  assert.equal(convertA.durationSec, 2);
+  assert.deepEqual(convertA.packPrepare, { packRequestId: packId, index: 1 });
+  assert.deepEqual(convertB.packPrepare, { packRequestId: packId, index: 3 });
+
+  const [build] = packBuildMessages();
+  assert.equal(build.items.length, 4);
+  assert.equal(build.items[1].isMse, true);
+  assert.equal(build.items[1].mseId, 'mse_pack_a');
+  assert.equal(build.items[3].isMse, true);
+  assert.deepEqual(offscreenCancelIds(), []);
+  assert.equal(downloads.length, 1);
+  assert.notEqual(downloads[0].url.startsWith('mse://'), true);
+});
+
+test('service_worker pack skips an MSE item its tab never captured, or an audio-only one, without messaging the tab', async () => {
+  seedTabMseRecords(32, ['mse_known_audio'], {
+    mse_known_audio: { type: 'audio', videoMime: '', audioMime: 'audio/mp4', mimeType: 'audio/mp4' }
+  });
+  localStore.set(STORAGE_KEYS.STICKER_PACK, [
+    packMseItem('mse_unknown', 32),
+    packMseItem('mse_known_audio', 32, { type: 'audio', videoMime: '', mimeType: 'audio/mp4' })
+  ]);
+  let resp;
+  try {
+    await runMsePackScenario({}, async () => {
+      resp = await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+        payload: { presetId: 'gif', requestId: 'pack_unknown_req' }
+      });
+    });
+  } finally {
+    localStore.delete(STORAGE_KEYS.STICKER_PACK);
+  }
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(tabMessages.length, 0);
+  assert.equal(convertMessages().length, 0);
+  const [build] = packBuildMessages();
+  assert.equal(build.items.length, 2);
+  assert.ok(build.items.every((item) => item.isMse === true));
+});
+
+test('service_worker pack drops a failed staging under the item sub id and still converts the next item', async () => {
+  const packId = 'pack_stage_fail_req';
+  seedTabMseRecords(33, ['mse_fail', 'mse_ok']);
+  let resp;
+  await runMsePackScenario({
+    tabResponder: (_tabId, msg) => (msg.mseId === 'mse_fail' ? { ok: false, error: 'MSE_EXPORT_TIMEOUT' } : MSE_STAGED_RESPONSE)
+  }, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_fail', 33), packMseItem('mse_ok', 33)] }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.deepEqual(offscreenCancelIds(), [buildStickerPackMseSubId(packId, 0)]);
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].requestId, buildStickerPackMseSubId(packId, 1));
+  assert.equal(packBuildMessages().length, 1);
+  assert.equal(packBuildMessages()[0].items.length, 2);
+});
+
+test('service_worker pack keeps going when a convert fails', async () => {
+  const packId = 'pack_convert_fail_req';
+  seedTabMseRecords(34, ['mse_c1', 'mse_c2']);
+  let resp;
+  await runMsePackScenario({
+    onConvert: (msg) => (msg.requestId.endsWith('0') ? { ok: false, error: 'ANIMATED_CONVERT_FAILED' } : { ok: true, prepared: true })
+  }, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_c1', 34), packMseItem('mse_c2', 34)] }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(convertMessages().length, 2);
+  assert.equal(packBuildMessages().length, 1);
+  assert.deepEqual(offscreenCancelIds(), []);
+});
+
+test('service_worker pack cancel during staging drops the sub id and the pack, and skips the convert', async () => {
+  const packId = 'pack_cancel_stage_req';
+  seedTabMseRecords(35, ['mse_s1', 'mse_s2']);
+  let resp;
+  let cancelsWhileStaging = [];
+  await runMsePackScenario({
+    tabResponder: async () => {
+      const cancelResp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: packId });
+      assert.equal(cancelResp.ok, true);
+      // Still inside the staging call: only the build state's active sub id can have produced this.
+      cancelsWhileStaging = offscreenCancelIds();
+      return MSE_STAGED_RESPONSE;
+    }
+  }, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_s1', 35), packMseItem('mse_s2', 35)] }
+    });
+  });
+  const subId = buildStickerPackMseSubId(packId, 0);
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.equal(tabMessages.length, 1);
+  assert.equal(convertMessages().length, 0);
+  assert.equal(packBuildMessages().length, 0);
+  const cancels = offscreenCancelIds();
+  assert.ok(cancels.includes(packId));
+  assert.ok(cancels.includes(subId));
+  assert.ok(cancels.every((id) => id === packId || id === subId));
+  assert.ok(cancelsWhileStaging.includes(subId), 'the sub id is cancelled before staging returns');
+  assert.ok(cancels.filter((id) => id === subId).length >= 2);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker pack cancel between items stops before the next item and drops the prepared results', async () => {
+  const packId = 'pack_cancel_between_req';
+  seedTabMseRecords(36, ['mse_b1', 'mse_b2']);
+  let resp;
+  await runMsePackScenario({
+    onConvert: async () => {
+      await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: packId });
+      return { ok: false, error: 'DOWNLOAD_CANCELLED' };
+    }
+  }, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_b1', 36), packMseItem('mse_b2', 36)] }
+    });
+  });
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.equal(tabMessages.length, 1);
+  assert.equal(convertMessages().length, 1);
+  assert.equal(packBuildMessages().length, 0);
+  const cancels = offscreenCancelIds();
+  // The cancel reached the converting sub-build, and the pack group was dropped on the way out.
+  assert.ok(cancels.includes(buildStickerPackMseSubId(packId, 0)));
+  assert.ok(cancels.filter((id) => id === packId).length >= 2);
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker pack normalizes payload items again and drops a forged MSE item', async () => {
+  seedTabMseRecords(37, ['mse_forged']);
+  let resp;
+  let emptyResp;
+  await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: 'pack_forged_req',
+        items: [
+          packMseItem('mse_forged', 37, { tabId: undefined }),
+          packMseItem('mse_forged', 37, { url: 'mse://other_id' }),
+          { url: 'javascript:alert(1)' },
+          { url: 'https://cdn.example.com/kept.mp4' }
+        ]
+      }
+    });
+    emptyResp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'gif', requestId: 'pack_forged_only_req', items: [packMseItem('mse_forged', 37, { tabId: -1 })] }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(tabMessages.length, 0);
+  const builds = packBuildMessages();
+  assert.equal(builds.length, 1);
+  assert.deepEqual(builds[0].items.map((item) => item.url), ['https://cdn.example.com/kept.mp4']);
+  assert.equal(emptyResp.ok, false);
+  assert.equal(emptyResp.error, 'EMPTY_PLAYLIST');
+});
+
+test('service_worker pack applies the WhatsApp item cap before preparing MSE items', async () => {
+  const packId = 'pack_cap_req';
+  seedTabMseRecords(38, ['mse_in_cap', 'mse_over_cap']);
+  const httpItems = Array.from({ length: LIMITS.WHATSAPP_PACK_MAX_ITEMS + 5 }, (_, index) => ({
+    url: `https://cdn.example.com/s${index}.mp4`
+  }));
+  httpItems.splice(2, 0, packMseItem('mse_in_cap', 38));
+  httpItems.splice(LIMITS.WHATSAPP_PACK_MAX_ITEMS + 1, 0, packMseItem('mse_over_cap', 38));
+  let resp;
+  await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: { presetId: 'whatsapp_sticker', requestId: packId, items: httpItems }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_in_cap');
+  const [convert] = convertMessages();
+  assert.deepEqual(convert.packPrepare, { packRequestId: packId, index: 2 });
+  const [build] = packBuildMessages();
+  assert.equal(build.items.length, LIMITS.WHATSAPP_PACK_MAX_ITEMS);
+  assert.ok(build.items.every((item) => item.mseId !== 'mse_over_cap'));
+});
+
+test('service_worker pack cancel during the capture record lookup never starts a stage', async () => {
+  const packId = 'pack_cancel_lookup_req';
+  seedTabMseRecords(39, ['mse_lookup']);
+  const recordKey = `${STORAGE_KEYS.TAB_MSE_PREFIX}39`;
+  const originalGet = globalThis.chrome.storage.session.get;
+  globalThis.chrome.storage.session.get = async (key) => {
+    if (key === recordKey) {
+      await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: packId });
+    }
+    return originalGet(key);
+  };
+  let resp;
+  try {
+    await runMsePackScenario({}, async () => {
+      resp = await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+        payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_lookup', 39)] }
+      });
+    });
+  } finally {
+    globalThis.chrome.storage.session.get = originalGet;
+  }
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.equal(tabMessages.length, 0);
+  assert.equal(convertMessages().length, 0);
+  assert.equal(packBuildMessages().length, 0);
+  const cancels = offscreenCancelIds();
+  assert.ok(cancels.includes(packId));
+  assert.ok(cancels.every((id) => id === packId));
+});
+
+test('service_worker pack takes frameId and codecs from the capture record, and skips an audio-only record', async () => {
+  const packId = 'pack_record_authority_req';
+  const recordVideoMime = 'video/webm; codecs="vp9"';
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}40`, [
+    { url: 'mse://mse_rec_video', type: 'video', isMse: true, mseId: 'mse_rec_video', frameId: 3, videoMime: recordVideoMime, audioMime: '', mimeType: 'video/webm' },
+    { url: 'mse://mse_rec_audio', type: 'audio', isMse: true, mseId: 'mse_rec_audio', frameId: 0, videoMime: '', audioMime: 'audio/mp4', mimeType: 'audio/mp4' }
+  ]);
+  let resp;
+  await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: packId,
+        items: [
+          packMseItem('mse_rec_video', 40, { frameId: 0, videoMime: PACK_MSE_VIDEO_MIME }),
+          packMseItem('mse_rec_audio', 40, { frameId: 0, videoMime: PACK_MSE_VIDEO_MIME })
+        ]
+      }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_rec_video');
+  assert.deepEqual(tabMessages[0].opts, { frameId: 3 });
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].codecMime, recordVideoMime);
+  assert.equal(packBuildMessages().length, 1);
 });

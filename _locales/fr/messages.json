@@ -1561,6 +1561,10 @@
     "message": "Durée de l'extrait en secondes (plafonnée par le preset)",
     "description": "Infobulle du champ de durée d'extrait."
   },
+  "popup_pack_item_mse_hint": {
+    "message": "Flux capturé : gardez son onglet ouvert avec la vidéo chargée jusqu'à l'export. Le pack utilise ce que contient l'onglet au moment de l'export.",
+    "description": "Infobulle d'une ligne du pack contenant un flux MediaSource capturé."
+  },
   "popup_lightbox_bg_group": {
     "message": "Arrière-plan de l'aperçu",
     "description": "Libellé de groupe accessible pour les boutons de fond de la visionneuse."
