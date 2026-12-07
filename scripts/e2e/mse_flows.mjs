@@ -34,6 +34,11 @@
  * action popup with trusted mouse clicks: the card GIF button, "+ Pack", then the pack drawer
  * export. The GIF and the pack ZIP it downloads get the same checks as the message flows.
  *
+ * A fourth flow (mse-iframe-prune) feeds the clip inside a same-origin iframe, reloads the
+ * iframe and expects the capture to leave the tab listing, then feeds again and removes the
+ * iframe element with the same expectation: GET_MEDIA_FOR_TAB drops captures of frames that
+ * no longer hold them.
+ *
  * The fMP4 flow is reported as SKIPPED (never failed, also in strict mode) when MediaRecorder
  * cannot record MP4 or MediaSource rejects the recorded type on this build. Every other
  * problem fails the flow. All flows always run; the failures are thrown together at the end.
@@ -57,6 +62,9 @@ import { describeBoxTypes } from './fixtures.mjs';
 import {
   findMseItem,
   MIN_MSE_NOTIFY_BYTES,
+  MSE_FRAME_HOST_IFRAME_ID,
+  MSE_FRAME_HOST_PAGE_PATH,
+  MSE_FRAME_HOST_PAGE_TITLE,
   MSE_PAGE_PATH,
   MSE_PAGE_TITLE,
   RECORDED_PATH_PREFIX,
@@ -87,10 +95,12 @@ const MP4_REQUIRED_HEAD_BOXES = ['ftyp', 'moov'];
 const FLOW_WEBM = 'mse-gif-webm';
 const FLOW_FMP4 = 'mse-gif-fmp4';
 const FLOW_POPUP_UI = 'mse-popup-ui';
+const FLOW_IFRAME_PRUNE = 'mse-iframe-prune';
 const FLOW_LABELS = Object.freeze({
   [FLOW_WEBM]: 'MSE capture to GIF (WebM)',
   [FLOW_FMP4]: 'MSE capture to GIF (fMP4)',
-  [FLOW_POPUP_UI]: 'MSE capture through the real popup (GIF button, pack)'
+  [FLOW_POPUP_UI]: 'MSE capture through the real popup (GIF button, pack)',
+  [FLOW_IFRAME_PRUNE]: 'MSE captures of a reloaded or removed iframe leave the list'
 });
 const RESPONSE_KEYS = Object.freeze({ [FLOW_WEBM]: 'msegifwebm', [FLOW_FMP4]: 'msegiffmp4' });
 const FILENAMES = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_webm', [FLOW_FMP4]: 'e2e_mse_fmp4' });
@@ -115,6 +125,9 @@ const PACK_RESPONSE_TIMEOUT_MS = 120000;
 const DOWNLOAD_COMPLETE_TIMEOUT_MS = 30000;
 const SHORT_POLL_MS = 150;
 const MEDIA_LOOKUP_POLL_MS = 300;
+const FRAME_PRUNE_TIMEOUT_MS = 20000;
+/** The main frame has id 0: a capture announced by the iframe carries a larger one. */
+const MAIN_FRAME_ID = 0;
 
 /**
  * Evaluates an expression in a page session with its own CDP deadline (for operations longer
@@ -504,6 +517,141 @@ async function runMsePopupFlow(ctx, clipName, recordedType) {
   }
 }
 
+/**
+ * Lists the MSE items of a tab through GET_MEDIA_FOR_TAB (which also drops the captures of
+ * frames that no longer exist).
+ * @param {object} ctx
+ * @param {number} tabId
+ * @param {string} pageUrl
+ * @returns {Promise<{ listing: *, items: Array<object> }>}
+ */
+async function listMseItems(ctx, tabId, pageUrl) {
+  const listing = await sendShort(ctx, { type: MSG_GET_MEDIA_FOR_TAB, tabId, tabUrl: pageUrl });
+  const items = listing && Array.isArray(listing.items)
+    ? listing.items.filter((entry) => entry && entry.isMse === true)
+    : [];
+  return { listing, items };
+}
+
+/**
+ * Feeds the recorded clip to the MSE page inside the iframe of the host page.
+ * @param {object} ctx
+ * @param {{ cdp: object, sessionId: string }} pageCtx Session of the host page.
+ * @param {string} clipName
+ * @param {string} recordedType
+ * @returns {Promise<{ unsupported?: string }>}
+ */
+async function feedIframe(ctx, pageCtx, clipName, recordedType) {
+  const clipUrl = `${ctx.baseUrl}${RECORDED_PATH_PREFIX}${clipName}`;
+  const frame = `document.getElementById(${JSON.stringify(MSE_FRAME_HOST_IFRAME_ID)}).contentWindow`;
+  const fed = await evalLong(
+    pageCtx,
+    `(async () => await ${frame}.startMse(${JSON.stringify(clipUrl)}, ${JSON.stringify(recordedType)}))()`,
+    MSE_FEED_TIMEOUT_MS
+  );
+  if (fed && fed.unsupported) {
+    return { unsupported: `MediaSource.isTypeSupported is false for ${JSON.stringify(fed.candidates)} (recorded as "${recordedType}")` };
+  }
+  return {};
+}
+
+/**
+ * Polls until the listing holds an MSE item announced by a child frame.
+ * @param {object} ctx
+ * @param {number} tabId
+ * @param {string} pageUrl
+ * @returns {Promise<object>} The listed item.
+ */
+async function waitForIframeItem(ctx, tabId, pageUrl) {
+  let last = null;
+  const item = await pollUntil(async () => {
+    const result = await listMseItems(ctx, tabId, pageUrl);
+    last = result.listing;
+    return result.items.find((entry) => entry.frameId > MAIN_FRAME_ID);
+  }, MEDIA_LOOKUP_TIMEOUT_MS, MEDIA_LOOKUP_POLL_MS);
+  if (!item) {
+    throw new Error(`no MSE stream of a child frame listed for tab ${tabId} (last listing ${describeListing(last)})`);
+  }
+  return item;
+}
+
+/**
+ * Polls until no listed MSE item carries the given id any more.
+ * @param {object} ctx
+ * @param {number} tabId
+ * @param {string} pageUrl
+ * @param {object} item The item expected to disappear.
+ * @param {string} cause What happened to the frame, for the failure message.
+ * @returns {Promise<void>}
+ */
+async function waitForItemGone(ctx, tabId, pageUrl, item, cause) {
+  let lastItems = [];
+  const gone = await pollUntil(async () => {
+    const result = await listMseItems(ctx, tabId, pageUrl);
+    lastItems = result.items;
+    return !result.items.some((entry) => entry.mseId === item.mseId);
+  }, FRAME_PRUNE_TIMEOUT_MS, MEDIA_LOOKUP_POLL_MS);
+  if (!gone) {
+    throw new Error(`MSE item ${JSON.stringify(summarizeMseItem(item))} still listed ${FRAME_PRUNE_TIMEOUT_MS} ms after ${cause} (items ${JSON.stringify(lastItems.map(summarizeMseItem))})`);
+  }
+}
+
+/**
+ * Captures a stream in an iframe, reloads the iframe and expects the capture to leave the
+ * list, then captures again, removes the iframe element and expects the same.
+ * @param {object} ctx
+ * @param {string} clipName Recorded file served under RECORDED_PATH_PREFIX.
+ * @param {string} recordedType MediaRecorder type of the clip.
+ * @returns {Promise<{ detail: string }>}
+ */
+async function runMseIframePruneFlow(ctx, clipName, recordedType) {
+  const pageUrl = `${ctx.baseUrl}${MSE_FRAME_HOST_PAGE_PATH}`;
+  const { targetId, pageCtx } = await openFixturePage(ctx, pageUrl, MSE_FRAME_HOST_PAGE_TITLE);
+  const frame = `document.getElementById(${JSON.stringify(MSE_FRAME_HOST_IFRAME_ID)})`;
+  try {
+    const frameReady = await pollUntil(
+      () => evalInPage(pageCtx, `(() => { const w = ${frame}.contentWindow; return w.document.readyState === "complete" && typeof w.startMse === "function"; })()`).catch(() => false),
+      PAGE_READY_TIMEOUT_MS,
+      SHORT_POLL_MS
+    );
+    if (!frameReady) {
+      throw new Error(`the iframe of ${pageUrl} did not load within ${PAGE_READY_TIMEOUT_MS}ms`);
+    }
+    const tabId = await findTabId(ctx, pageUrl);
+
+    const firstFeed = await feedIframe(ctx, pageCtx, clipName, recordedType);
+    if (firstFeed.unsupported) {
+      throw new Error(firstFeed.unsupported);
+    }
+    const first = await waitForIframeItem(ctx, tabId, pageUrl);
+
+    const reloadStarted = Date.now();
+    await evalInPage(
+      pageCtx,
+      `new Promise((resolve) => { ${frame}.addEventListener("load", resolve, { once: true }); ${frame}.contentWindow.location.reload(); })`,
+      true
+    );
+    await waitForItemGone(ctx, tabId, pageUrl, first, 'the iframe reloaded');
+    const reloadMs = Date.now() - reloadStarted;
+
+    const secondFeed = await feedIframe(ctx, pageCtx, clipName, recordedType);
+    if (secondFeed.unsupported) {
+      throw new Error(secondFeed.unsupported);
+    }
+    const second = await waitForIframeItem(ctx, tabId, pageUrl);
+    if (second.mseId === first.mseId) {
+      throw new Error(`the reloaded iframe announced the same MSE id as before: ${second.mseId}`);
+    }
+
+    const removeStarted = Date.now();
+    await evalInPage(pageCtx, `${frame}.remove()`);
+    await waitForItemGone(ctx, tabId, pageUrl, second, 'the iframe was removed');
+    return { detail: `capture ${first.mseId} dropped ${reloadMs} ms after a reload, ${second.mseId} dropped ${Date.now() - removeStarted} ms after the iframe was removed` };
+  } finally {
+    await ctx.closePage(targetId);
+  }
+}
+
 const STATUS_OK = 'ok';
 const STATUS_SKIPPED = 'skipped';
 const STATUS_FAILED = 'failed';
@@ -536,7 +684,7 @@ async function runLoggedFlow(ctx, flow, body) {
 }
 
 /**
- * Runs the MSE animated export flows (WebM, fMP4, then the real popup).
+ * Runs the MSE animated export flows (WebM, fMP4, the real popup, then the iframe prune flow).
  * @param {{
  *   cdp: object,
  *   sessionId: string,
@@ -568,7 +716,8 @@ export async function runMseFlows(ctx) {
       }
       return runMseGifFlow(ctx, FLOW_FMP4, RECORDED_VIDEO_MP4_NAME, clips.mp4Type);
     }),
-    await runLoggedFlow(ctx, FLOW_POPUP_UI, () => runMsePopupFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType))
+    await runLoggedFlow(ctx, FLOW_POPUP_UI, () => runMsePopupFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType)),
+    await runLoggedFlow(ctx, FLOW_IFRAME_PRUNE, () => runMseIframePruneFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType))
   ];
   const failures = results.filter((result) => result.status === STATUS_FAILED).map((result) => result.message);
   if (failures.length > 0) {

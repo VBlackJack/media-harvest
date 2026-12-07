@@ -61,6 +61,7 @@
       MSE_STREAM_UPDATED: 'MSE_STREAM_UPDATED',
       MSE_STREAMS_REMOVED: 'MSE_STREAMS_REMOVED',
       EXPORT_MSE_STREAM: 'EXPORT_MSE_STREAM',
+      MSE_LIST_STREAMS: 'MSE_LIST_STREAMS',
       OFFSCREEN_BUILD_MSE_BLOB: 'OFFSCREEN_BUILD_MSE_BLOB'
     })
   });
@@ -654,6 +655,11 @@
 
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message && message.type === BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_LIST_STREAMS) {
+        // Answers even when capture is off (the list is then empty): what an export can still serve.
+        sendResponse({ ok: true, mseIds: Array.from(knownStreams.keys()) });
+        return false;
+      }
       if (!message || message.type !== BRIDGE_CONFIG.RUNTIME_MESSAGES.EXPORT_MSE_STREAM) {
         return false;
       }
