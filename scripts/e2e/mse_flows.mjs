@@ -315,9 +315,10 @@ async function clearStickerPack(ctx) {
  * @param {string} name Base name of the ZIP, for the messages.
  * @param {Buffer} bytes ZIP bytes.
  * @param {string} label Prefix of the error messages.
+ * @param {string} [expectedPackName] When given, the pack info name must equal it.
  * @returns {string} Detail for the flow log.
  */
-function checkMsePackZip(name, bytes, label) {
+function checkMsePackZip(name, bytes, label, expectedPackName) {
   const entries = readZipEntries(bytes);
   const names = entries.map((entry) => entry.name);
   const badCrc = entries.filter((entry) => !entry.crcOk).map((entry) => entry.name);
@@ -341,6 +342,9 @@ function checkMsePackZip(name, bytes, label) {
   }
   if (!info || info.stickerCount !== PACK_EXPECTED_STICKERS) {
     throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} stickerCount ${info && info.stickerCount}, expected ${PACK_EXPECTED_STICKERS}`);
+  }
+  if (expectedPackName !== undefined && info.name !== expectedPackName) {
+    throw new Error(`${label} "${name}": ${PACK_INFO_ENTRY} name ${JSON.stringify(info.name)}, expected ${JSON.stringify(expectedPackName)}`);
   }
   return `pack ${name}: entries ${JSON.stringify(names)}, ${gifEntries[0].name} ${gif.width}x${gif.height}, ${gif.frameCount} frames, stickerCount ${info.stickerCount}`;
 }

@@ -67,6 +67,7 @@ const MOUSE_EVENTS = Object.freeze({ move: 'mouseMoved', press: 'mousePressed', 
 const DOWNLOAD_STATES = Object.freeze({ complete: 'complete', interrupted: 'interrupted' });
 const MOUSE_BUTTON_LEFT = 'left';
 const MOUSE_BUTTONS_LEFT_MASK = 1;
+const MOUSE_BUTTONS_NONE = 0;
 const MOUSE_CLICK_COUNT = 1;
 
 const POPUP_OPEN_TIMEOUT_MS = 15000;
@@ -211,11 +212,12 @@ async function waitNewDownload(ctx, popup, knownIds, ext, what) {
       'chrome.downloads.search({}).then((items) => items.map((item) => ({ id: item.id, state: item.state, filename: item.filename, error: item.error || "" })))',
       true
     );
-    const fresh = items.filter((item) => !knownIds.has(item.id) && String(item.filename).toLowerCase().endsWith(suffix));
-    const interrupted = fresh.find((item) => item.state === DOWNLOAD_STATES.interrupted);
+    const newItems = items.filter((item) => !knownIds.has(item.id));
+    const interrupted = newItems.find((item) => item.state === DOWNLOAD_STATES.interrupted);
     if (interrupted) {
-      throw new Error(`download ${interrupted.id} (${interrupted.filename}) interrupted: ${interrupted.error}`);
+      throw new Error(`download ${interrupted.id} (${JSON.stringify(interrupted.filename)}) interrupted: ${interrupted.error}`);
     }
+    const fresh = newItems.filter((item) => String(item.filename).toLowerCase().endsWith(suffix));
     const complete = fresh.find((item) => item.state === DOWNLOAD_STATES.complete);
     return complete ? complete.id : 0;
   }, what, POPUP_EXPORT_TIMEOUT_MS, true);
@@ -299,7 +301,7 @@ async function clickElement(popup, elementExpr, what) {
       type: MOUSE_EVENTS.press, ...base, button: MOUSE_BUTTON_LEFT, buttons: MOUSE_BUTTONS_LEFT_MASK, clickCount: MOUSE_CLICK_COUNT
     }, popup.sessionId);
     await popup.cdp.send('Input.dispatchMouseEvent', {
-      type: MOUSE_EVENTS.release, ...base, button: MOUSE_BUTTON_LEFT, buttons: 0, clickCount: MOUSE_CLICK_COUNT
+      type: MOUSE_EVENTS.release, ...base, button: MOUSE_BUTTON_LEFT, buttons: MOUSE_BUTTONS_NONE, clickCount: MOUSE_CLICK_COUNT
     }, popup.sessionId);
   } catch (err) {
     await assertPopupOpen(popup, `clicking ${what}`);
@@ -335,10 +337,10 @@ async function setControlValue(popup, selector, value) {
  * @param {object} ctx Extension page session.
  * @param {string} fixtureTargetId Target of the fixture page.
  * @param {number} tabId Tab of the fixture page.
+ * @param {Set<string>} before Target ids that existed before the popup was requested.
  * @returns {Promise<{ cdp: object, sessionId: string, targetId: string }>}
  */
-async function openActionPopup(ctx, fixtureTargetId, tabId) {
-  const before = new Set((await ctx.cdp.send('Target.getTargets')).targetInfos.map((info) => info.targetId));
+async function openActionPopup(ctx, fixtureTargetId, tabId, before) {
   await ctx.cdp.send('Target.activateTarget', { targetId: fixtureTargetId });
   const active = await pollUntil(
     () => evalInPage(ctx, `chrome.tabs.get(${Number(tabId)}).then((tab) => tab.active)`, true),
@@ -366,6 +368,30 @@ async function openActionPopup(ctx, fixtureTargetId, tabId) {
   const popup = { cdp: ctx.cdp, sessionId, targetId: popupTarget.targetId };
   await ctx.cdp.send('Runtime.enable', {}, sessionId);
   return popup;
+}
+
+/**
+ * Returns the ids of every current target.
+ * @param {object} cdp
+ * @returns {Promise<Set<string>>}
+ */
+async function listTargetIds(cdp) {
+  const { targetInfos } = await cdp.send('Target.getTargets');
+  return new Set(targetInfos.map((info) => info.targetId));
+}
+
+/**
+ * Closes every popup target that was not there before the flow, attached or not.
+ * @param {object} cdp
+ * @param {Set<string>} before
+ * @returns {Promise<void>}
+ */
+async function closeNewPopupTargets(cdp, before) {
+  const { targetInfos } = await cdp.send('Target.getTargets');
+  const stray = targetInfos.filter((info) => !before.has(info.targetId) && info.url.endsWith(POPUP_PAGE_SUFFIX));
+  for (const info of stray) {
+    await cdp.send('Target.closeTarget', { targetId: info.targetId }).catch(() => {});
+  }
 }
 
 /**
@@ -413,7 +439,7 @@ async function expectIdleControl(popup, elementExpr, expectedText, what) {
  *   its listed MSE item.
  * @param {{
  *   readDownloadById: (ctx: object, id: number, ext: string, label: string) => Promise<{ name: string, bytes: Buffer }>,
- *   checkMsePackZip: (name: string, bytes: Buffer, label: string) => string,
+ *   checkMsePackZip: (name: string, bytes: Buffer, label: string, expectedPackName?: string) => string,
  *   clearStickerPack: (ctx: object) => Promise<void>
  * }} deps Checks shared with the message flows.
  * @returns {Promise<{ detail: string }>}
@@ -423,10 +449,11 @@ export async function runMsePopupUiFlow(ctx, capture, deps) {
   const itemLabel = JSON.stringify(summarizeMseItem(capture.item));
   let popup = null;
   let succeeded = false;
+  const targetsBefore = await listTargetIds(ctx.cdp);
   await deps.clearStickerPack(ctx);
   try {
     let known = await listDownloadIds(ctx);
-    popup = await openActionPopup(ctx, capture.pageTargetId, capture.tabId);
+    popup = await openActionPopup(ctx, capture.pageTargetId, capture.tabId, targetsBefore);
     const gifLabel = await readLocaleMessage(popup, LOCALE_KEYS.gif);
     const packExportLabel = await readLocaleMessage(popup, LOCALE_KEYS.packExport);
 
@@ -476,16 +503,14 @@ export async function runMsePopupUiFlow(ctx, capture, deps) {
     const zipId = await waitNewDownload(ctx, popup, known, EXT_ZIP, 'a new .zip download after the pack export click');
     await expectIdleControl(popup, documentElementExpression(POPUP_SELECTORS.packExport), packExportLabel, 'the pack export button');
     const zipFile = await deps.readDownloadById(ctx, zipId, EXT_ZIP, `pack export of the popup for MSE item ${itemLabel}`);
-    const zipDetail = deps.checkMsePackZip(zipFile.name, zipFile.bytes, LABELS.pack);
+    const zipDetail = deps.checkMsePackZip(zipFile.name, zipFile.bytes, LABELS.pack, POPUP_PACK_NAME);
     const packMs = Date.now() - packStart;
     succeeded = true;
     return {
       detail: `popup GIF button: ${gifFile.name} ${gif.width}x${gif.height}, ${gif.frameCount} frames (${gifMs} ms); popup pack export: ${zipDetail} (${packMs} ms)`
     };
   } finally {
-    if (popup) {
-      await ctx.cdp.send('Target.closeTarget', { targetId: popup.targetId }).catch(() => {});
-    }
+    await closeNewPopupTargets(ctx.cdp, targetsBefore).catch(() => {});
     try {
       await deps.clearStickerPack(ctx);
     } catch (err) {
