@@ -2,7 +2,7 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
-## [Unreleased]
+## [1.9.0] - 2026-12-07
 
 ### Added
 - **Popup GIF and packs for MSE captures:** the popup GIF button and **Add to pack** now appear on MSE (`MediaSource`) video cards (not on audio-only captures). The GIF button sends `EXPORT_ANIMATED_MEDIA` with `isMse`, `mseId`, `frameId` and `videoMime`, so it takes the staged MSE path of 1.8.0 with its errors (`ANIMATED_SOURCE_UNAVAILABLE`, `DRM_PROTECTED`, `MSE_TIMEOUT`, `MSE_BUFFER_LIMIT`, `MSE_NOT_FOUND`), card progress and Cancel. The payloads come from two pure builders in `src/popup/popup_helpers.js` (`buildAnimatedExportPayload`, `buildStickerPackItem`), also used by the Chromium E2E.
@@ -18,7 +18,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Firefox E2E runner robustness:** Firefox stdout and stderr are kept in a bounded ring buffer and printed only when the run fails, with `MOZ_LOG` set to the media decoder modules unless the caller sets it; the run fails at once when Firefox exits mid-run; a global watchdog (300 s by default, `E2E_FIREFOX_TIMEOUT_MS` to override, positive integer) fails the run, closes BiDi and kills Firefox; BiDi commands reject at once after the connection closes instead of waiting for their timeout. No case is retried.
 
 ### Tests
-- Popup builders, MSE card buttons (video only), GIF payload with `useCompanion` forced off, Cancel and error mapping, MSE pack rows; pack store MSE validation; service worker pack ordering (stage, prepare, build), unknown capture, stage failure on one item, cancel during staging and between items, re-normalization and cap, plus an in-process Firefox pack; offscreen prepare mode (no progress, no blob URL), consumption by index, missing results, cancel before the build, group drop and idle prune, prune during a running build, one tray icon per pack (601 tests). Chromium E2E: the MSE GIF flow builds its payload with the popup builder, and the WebM flow adds an MSE item to a pack and exports a `.zip` holding one animated GIF and `pack_info.json`.
+- Popup builders, MSE card buttons (video only), GIF payload with `useCompanion` forced off, Cancel and error mapping, MSE pack rows; pack store MSE validation; service worker pack ordering (stage, prepare, build), unknown capture, stage failure on one item, cancel during staging and between items, re-normalization and cap, plus an in-process Firefox pack; offscreen prepare mode (no progress, no blob URL), consumption by index, missing results, cancel before the build, group drop and idle prune, prune during a running build, one tray icon per pack (621 tests in total at release). Chromium E2E: the MSE GIF flow builds its payload with the popup builder, and the WebM flow adds an MSE item to a pack and exports a `.zip` holding one animated GIF and `pack_info.json`.
 
 ## [1.8.0] - 2026-12-07
 
