@@ -1373,6 +1373,43 @@ test('mse_bridge reports every known stream as removed when capture is disabled'
   assert.equal((await exportBytes(harness, first.mseId)).result.error, 'NOT_HANDLED');
 });
 
+const LIST_STREAMS_TYPE = 'MSE_LIST_STREAMS';
+
+test('mse_bridge answers a list probe with exactly the ids it announced, as strings', async () => {
+  const harness = createMseHarness();
+  const empty = await harness.dispatchExport({ type: LIST_STREAMS_TYPE });
+  assert.deepEqual({ ...empty, mseIds: [...empty.mseIds] }, { ok: true, mseIds: [] });
+
+  const first = await captureTracks(harness, { video: true, audio: false });
+  const second = await captureTracks(harness, { video: true, audio: false });
+  const listed = await harness.dispatchExport({ type: LIST_STREAMS_TYPE });
+  assert.equal(listed.ok, true);
+  assert.deepEqual([...listed.mseIds].sort(), [first.mseId, second.mseId].sort());
+  assert.equal(listed.mseIds.every((id) => typeof id === 'string'), true);
+});
+
+test('mse_bridge drops an id from the list probe once the stream was removed', async () => {
+  const harness = createMseHarness();
+  const first = await captureTracks(harness, { video: true, audio: false });
+  const second = await captureTracks(harness, { video: true, audio: false });
+  harness.forgeFromHook(STREAM_REMOVED_KIND, { mseId: first.mseId });
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  const listed = await harness.dispatchExport({ type: LIST_STREAMS_TYPE });
+  assert.deepEqual([...listed.mseIds], [second.mseId]);
+});
+
+test('mse_bridge answers an empty list probe after capture was disabled', async () => {
+  const harness = createMseHarness();
+  await captureTracks(harness, { video: true, audio: false });
+  for (const listener of harness.storageListeners) {
+    listener({ user_settings: { newValue: { enableMseCapture: false } } }, 'sync');
+  }
+  await sleep(CONFIG_SETTLE_MS);
+  const listed = await harness.dispatchExport({ type: LIST_STREAMS_TYPE });
+  assert.equal(listed.ok, true);
+  assert.deepEqual([...listed.mseIds], []);
+});
+
 /* ------------------------------------------------------------ export totals */
 
 test('mse_bridge fails an export whose received bytes do not match the hook totals', async () => {

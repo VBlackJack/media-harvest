@@ -510,6 +510,118 @@ function removeMseMedia(tabId, frameId, mseIds) {
   });
 }
 
+/** Outcome of one frame probe: the frame listed its streams, no longer exists, or gave no usable answer. */
+const FRAME_PROBE_RESULT = Object.freeze({ LIVE: 'live', GONE: 'gone', UNKNOWN: 'unknown' });
+
+/** In-flight reconcileTabMse calls, so concurrent listings of one tab share one set of probes. */
+const mseReconcileInFlight = new Map();
+
+/**
+ * Asks one frame's MSE bridge which streams an export could still serve.
+ * @param {number} tabId
+ * @param {number} frameId
+ * @returns {Promise<{ result: string, mseIds?: Set<string> }>}
+ *   GONE when the message has no receiver (the promise rejects), UNKNOWN on timeout, no answer
+ *   (Firefox resolves undefined) or a malformed answer, LIVE with the listed ids otherwise
+ */
+async function probeFrameMseStreams(tabId, frameId) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), MSE_CONSTANTS.FRAME_PROBE_TIMEOUT_MS);
+  });
+  try {
+    const answer = await Promise.race([
+      Promise.resolve(
+        chrome.tabs.sendMessage(tabId, { type: MESSAGE_TYPES.MSE_LIST_STREAMS }, { frameId })
+      ).then((value) => ({ value }), () => ({ rejected: true })),
+      timeout
+    ]);
+    if (answer.timedOut) {
+      return { result: FRAME_PROBE_RESULT.UNKNOWN };
+    }
+    if (answer.rejected) {
+      return { result: FRAME_PROBE_RESULT.GONE };
+    }
+    const value = answer.value;
+    if (
+      !value || typeof value !== 'object' || value.ok !== true
+      || !Array.isArray(value.mseIds)
+      || value.mseIds.length > MSE_CONSTANTS.MAX_REMOVAL_IDS
+      || !value.mseIds.every(
+        (id) => typeof id === 'string' && id.length > 0 && id.length <= MSE_CONSTANTS.MAX_MSE_ID_LENGTH
+      )
+    ) {
+      return { result: FRAME_PROBE_RESULT.UNKNOWN };
+    }
+    return { result: FRAME_PROBE_RESULT.LIVE, mseIds: new Set(value.mseIds) };
+  } catch {
+    return { result: FRAME_PROBE_RESULT.UNKNOWN };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Lists a tab's MSE captures after dropping those a reloaded, navigated or removed frame can no
+ * longer export. Every frame holding captures is probed once, in parallel and outside the write
+ * queue. A capture is dropped only when its frame answered conclusively (listed streams, or is gone),
+ * it is not listed, and it was not recorded after the probes started. Probes only go to frames that
+ * already hold items, an answer can only remove items of its own frame, and nothing is ever added.
+ * Concurrent calls for one tab share one run.
+ * @param {number} tabId
+ * @param {{ broadcast?: boolean }} [options] broadcast sends MEDIA_UPDATED when something was dropped
+ * @returns {Promise<Array<object>>} the remaining MSE items
+ */
+function reconcileTabMse(tabId, { broadcast = false } = {}) {
+  let run = mseReconcileInFlight.get(tabId);
+  if (!run) {
+    run = (async () => {
+      const probeStartedAt = Date.now();
+      const initial = await getTabMseMedia(tabId);
+      const frameIds = [...new Set(initial.map((item) => item.frameId ?? 0))];
+      if (frameIds.length === 0) {
+        return { remaining: initial, removedAny: false };
+      }
+      const probes = await Promise.all(frameIds.map((frameId) => probeFrameMseStreams(tabId, frameId)));
+      const outcomes = new Map(frameIds.map((frameId, index) => [frameId, probes[index]]));
+      let remaining = initial;
+      let removedAny = false;
+      await enqueueTabWrite(tabId, async () => {
+        const current = await getTabMseMedia(tabId);
+        remaining = current.filter((item) => {
+          const outcome = outcomes.get(item.frameId ?? 0);
+          if (!outcome || outcome.result === FRAME_PROBE_RESULT.UNKNOWN) {
+            return true;
+          }
+          if (!(item.capturedAt < probeStartedAt)) {
+            return true;
+          }
+          return outcome.result === FRAME_PROBE_RESULT.LIVE && outcome.mseIds.has(item.mseId);
+        });
+        if (remaining.length === current.length) {
+          return;
+        }
+        removedAny = true;
+        await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: remaining });
+        const networkItems = await getTabNetworkMedia(tabId);
+        await updateTabBadge(tabId, [...networkItems, ...remaining]);
+      });
+      return { remaining, removedAny };
+    })().finally(() => {
+      mseReconcileInFlight.delete(tabId);
+    });
+    mseReconcileInFlight.set(tabId, run);
+  }
+  return run.then((outcome) => {
+    if (broadcast && outcome.removedAny) {
+      chrome.runtime.sendMessage({ type: MESSAGE_TYPES.MEDIA_UPDATED, tabId }).catch(() => {
+        // Popup is not open
+      });
+    }
+    return outcome.remaining;
+  });
+}
+
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     const isSuccessOrCached = (details.statusCode >= 200 && details.statusCode < 300)
@@ -857,7 +969,7 @@ async function collectMediaForTab(tabId, tabUrl) {
   const settings = await loadSettings();
   const [networkItems, mseItems, domResult] = await Promise.all([
     getTabNetworkMedia(tabId),
-    settings.enableMseCapture ? getTabMseMedia(tabId) : Promise.resolve([]),
+    settings.enableMseCapture ? reconcileTabMse(tabId, { broadcast: false }) : Promise.resolve([]),
     scanTabDom(tabId, tabUrl, settings)
   ]);
 
@@ -1523,6 +1635,12 @@ async function startMseDownload(payload, rawStem, requestId) {
       }
       return chrome.tabs.sendMessage(tabId, msg);
     }
+  }).catch((err) => {
+    // A failed export usually means the frame lost the capture: drop what can no longer be served.
+    if (!err || err.message !== 'DOWNLOAD_CANCELLED') {
+      pruneStaleMseCaptures(tabId);
+    }
+    throw err;
   });
 }
 
@@ -1892,6 +2010,19 @@ function isAudioOnlyMseItem(payload) {
 }
 
 /**
+ * After a failed MSE export, drops the tab's stale captures in the background and tells the popup.
+ * @param {number} tabId
+ */
+function pruneStaleMseCaptures(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) {
+    return;
+  }
+  reconcileTabMse(tabId, { broadcast: true }).catch(() => {
+    // The next listing reconciles again
+  });
+}
+
+/**
  * Asks the tab's MSE bridge to stage a video-only capture in offscreen under `stageId`.
  * @param {{ tabId: number, frameId?: number, mseId: string, stageId: string }} params
  *   frameId targets one frame; when it is not a number the message goes to the whole tab
@@ -1910,8 +2041,16 @@ async function stageMseCaptureInTab({ tabId, frameId, mseId, stageId }) {
       ? await chrome.tabs.sendMessage(tabId, exportMessage, { frameId })
       : await chrome.tabs.sendMessage(tabId, exportMessage);
     // No listener answered: the bridge no longer knows this stream (page reloaded or frame gone).
-    return response && typeof response === 'object' ? response : { ok: false, error: 'MSE_NOT_FOUND' };
+    if (response && typeof response === 'object') {
+      if (response.error === 'MSE_NOT_FOUND') {
+        pruneStaleMseCaptures(tabId);
+      }
+      return response;
+    }
+    pruneStaleMseCaptures(tabId);
+    return { ok: false, error: 'MSE_NOT_FOUND' };
   } catch {
+    pruneStaleMseCaptures(tabId);
     return { ok: false, error: 'MSE_NOT_FOUND' };
   }
 }

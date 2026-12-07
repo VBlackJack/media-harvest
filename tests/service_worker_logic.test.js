@@ -488,6 +488,11 @@ test('service_worker handles MSE capture/export, DOWNLOAD_SITE_VIDEO, DNR Refere
   });
   assert.equal(tabMediaResp.ok, true);
   assert.ok(tabMediaResp.items.some((item) => item.isMse && item.mseId === 'mse_55'));
+  // The listing probes the frame that announced the stream; the mock answers without ids (unknown).
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.type, MESSAGE_TYPES.MSE_LIST_STREAMS);
+  assert.deepEqual(tabMessages[0].opts, { frameId: 2 });
+  tabMessages.length = 0;
 
   const siteResp = await dispatchRuntimeMessage(
     {
@@ -2931,4 +2936,229 @@ test('service_worker pack matches the capture record by frame as well as mseId',
     });
   });
   assert.equal(tabMessages.length, 0);
+});
+
+/* ------------------------------------------------------------ MSE frame reconciliation on listing */
+
+const FRAME_PROBE_TAB = 311;
+const FRAME_PROBE_OTHER_TAB = 312;
+const FRAME_PROBE_LIST_URL = 'https://example.com/watch';
+const FRAME_PROBE_OLD_CAPTURED_AT = 1;
+const FRAME_PROBE_RACE_DELAY_MS = 10;
+
+/**
+ * Seeds MSE records ("frameId:mseId" keys) captured long before any probe starts.
+ * @param {number} tabId
+ * @param {string[]} keys
+ */
+function seedFrameRecords(tabId, keys) {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`, keys.map((key) => {
+    const [frameId, mseId] = key.split(':');
+    return {
+      url: `mse://${mseId}`,
+      type: 'video',
+      isMse: true,
+      mseId,
+      frameId: Number(frameId),
+      videoMime: 'video/mp4',
+      capturedAt: FRAME_PROBE_OLD_CAPTURED_AT
+    };
+  }));
+}
+
+/**
+ * Replaces the tab messaging mock for one scenario; MSE_LIST_STREAMS probes go to `onProbe`
+ * (a rejection or a value), anything else keeps the default answer.
+ * @param {(tabId: number, frameId: number) => Promise<unknown>|unknown} onProbe
+ * @param {() => Promise<void>} run
+ */
+async function withProbeResponder(onProbe, run) {
+  const original = globalThis.chrome.tabs.sendMessage;
+  tabMessages.length = 0;
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    tabMessages.push({ tabId, msg, opts });
+    if (msg && msg.type === MESSAGE_TYPES.MSE_LIST_STREAMS) {
+      return onProbe(tabId, opts && opts.frameId);
+    }
+    if (msg && msg.type === MESSAGE_TYPES.EXPORT_MSE_STREAM) {
+      return { ok: false, error: 'MSE_NOT_FOUND' };
+    }
+    return { ok: true, blobUrl: 'blob:chrome-extension://id/mse1', outputExtension: 'mp4' };
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.chrome.tabs.sendMessage = original;
+  }
+}
+
+const probeMessages = () => tabMessages.filter((m) => m.msg.type === MESSAGE_TYPES.MSE_LIST_STREAMS);
+const listFrameProbeTab = (tabId = FRAME_PROBE_TAB) => dispatchRuntimeMessage({
+  type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+  tabId,
+  tabUrl: FRAME_PROBE_LIST_URL
+});
+const listedMseKeys = (resp) => resp.items.filter((item) => item.isMse)
+  .map((item) => `${item.frameId}:${item.mseId}`).sort();
+
+test('service_worker listing probes each frame once and drops captures a frame no longer lists', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '0:gone_a', '2:keep_b', '2:gone_b', '2:gone_c']);
+  const broadcastsBefore = mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length;
+  let resp;
+  await withProbeResponder((_tabId, frameId) => ({
+    ok: true,
+    mseIds: frameId === 0 ? ['keep_a'] : ['keep_b']
+  }), async () => {
+    resp = await listFrameProbeTab();
+    assert.equal(probeMessages().length, 2);
+    assert.deepEqual(probeMessages().map((m) => m.opts).sort((a, b) => a.frameId - b.frameId), [{ frameId: 0 }, { frameId: 2 }]);
+    assert.ok(probeMessages().every((m) => m.tabId === FRAME_PROBE_TAB));
+  });
+  assert.deepEqual(listedMseKeys(resp), ['0:keep_a', '2:keep_b']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a', '2:keep_b']);
+  assert.equal(badgeText, '3');
+  assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length, broadcastsBefore);
+});
+
+test('service_worker listing removes only the items of a frame that no longer exists', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:main_a', '3:child_a', '3:child_b']);
+  seedFrameRecords(FRAME_PROBE_OTHER_TAB, ['3:other_a']);
+  let resp;
+  await withProbeResponder((_tabId, frameId) => (
+    frameId === 3 ? Promise.reject(new Error('Could not establish connection')) : { ok: true, mseIds: ['main_a'] }
+  ), async () => {
+    resp = await listFrameProbeTab();
+  });
+  assert.deepEqual(listedMseKeys(resp), ['0:main_a']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:main_a']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_OTHER_TAB), ['3:other_a']);
+});
+
+test('service_worker listing keeps captures when a frame answer is missing or malformed', async () => {
+  const tooMany = Array.from({ length: MSE_CONSTANTS.MAX_REMOVAL_IDS + 1 }, (_, i) => `id_${i}`);
+  const tooLong = 'x'.repeat(MSE_CONSTANTS.MAX_MSE_ID_LENGTH + 1);
+  const unknownAnswers = [
+    undefined,
+    null,
+    'ok',
+    { ok: true },
+    { ok: true, mseIds: 'keep_a' },
+    { ok: false, mseIds: [] },
+    { ok: true, mseIds: tooMany },
+    { ok: true, mseIds: [42] },
+    { ok: true, mseIds: [''] },
+    { ok: true, mseIds: [tooLong] }
+  ];
+  for (const answer of unknownAnswers) {
+    seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '2:keep_b']);
+    let resp;
+    await withProbeResponder(() => answer, async () => {
+      resp = await listFrameProbeTab();
+    });
+    assert.deepEqual(listedMseKeys(resp), ['0:keep_a', '2:keep_b'], JSON.stringify(answer));
+    assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a', '2:keep_b']);
+  }
+});
+
+test('service_worker listing keeps captures of a frame that does not answer within the probe timeout', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:gone_a', '2:keep_b']);
+  let resp;
+  const startedAt = Date.now();
+  await withProbeResponder((_tabId, frameId) => (
+    frameId === 2 ? new Promise(() => {}) : { ok: true, mseIds: [] }
+  ), async () => {
+    resp = await listFrameProbeTab();
+  });
+  assert.equal(Date.now() - startedAt >= MSE_CONSTANTS.FRAME_PROBE_TIMEOUT_MS - 50, true);
+  assert.deepEqual(listedMseKeys(resp), ['2:keep_b']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['2:keep_b']);
+});
+
+test('service_worker listing keeps a stream recorded again while its frame was being probed', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:busy', '0:stale']);
+  let resp;
+  await withProbeResponder(async () => {
+    await new Promise((resolve) => setTimeout(resolve, FRAME_PROBE_RACE_DELAY_MS));
+    await reportMseStream(FRAME_PROBE_TAB, 0, 'busy');
+    return { ok: true, mseIds: [] };
+  }, async () => {
+    resp = await listFrameProbeTab();
+  });
+  assert.deepEqual(listedMseKeys(resp), ['0:busy']);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:busy']);
+});
+
+test('service_worker listing sends no probe when MSE capture is disabled', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { enableMseCapture: false });
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a']);
+  await withProbeResponder(() => ({ ok: true, mseIds: [] }), async () => {
+    await listFrameProbeTab();
+    assert.equal(probeMessages().length, 0);
+  });
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
+});
+
+test('service_worker concurrent listings of one tab share one probe per frame', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '2:gone_b']);
+  let resps;
+  await withProbeResponder(async (_tabId, frameId) => {
+    await new Promise((resolve) => setTimeout(resolve, FRAME_PROBE_RACE_DELAY_MS));
+    return { ok: true, mseIds: frameId === 0 ? ['keep_a'] : [] };
+  }, async () => {
+    resps = await Promise.all([listFrameProbeTab(), listFrameProbeTab()]);
+    assert.equal(probeMessages().length, 2);
+  });
+  for (const resp of resps) {
+    assert.deepEqual(listedMseKeys(resp), ['0:keep_a']);
+  }
+});
+
+test('service_worker listing writes nothing when every frame still lists its captures', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['0:keep_a', '2:keep_b']);
+  const originalSet = globalThis.chrome.storage.session.set;
+  const writtenKeys = [];
+  globalThis.chrome.storage.session.set = async (entries) => {
+    writtenKeys.push(...Object.keys(entries));
+    return originalSet(entries);
+  };
+  const broadcastsBefore = mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length;
+  try {
+    await withProbeResponder((_tabId, frameId) => ({
+      ok: true,
+      mseIds: frameId === 0 ? ['keep_a'] : ['keep_b']
+    }), async () => {
+      await listFrameProbeTab();
+    });
+  } finally {
+    globalThis.chrome.storage.session.set = originalSet;
+  }
+  assert.equal(writtenKeys.includes(`${STORAGE_KEYS.TAB_MSE_PREFIX}${FRAME_PROBE_TAB}`), false);
+  assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length, broadcastsBefore);
+});
+
+test('service_worker prunes stale captures and broadcasts when an MSE export finds no capture', async () => {
+  seedFrameRecords(FRAME_PROBE_TAB, ['2:gone_a', '0:keep_a']);
+  const broadcastsBefore = mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length;
+  let resp;
+  await withProbeResponder((_tabId, frameId) => (
+    frameId === 2 ? Promise.reject(new Error('no receiver')) : { ok: true, mseIds: ['keep_a'] }
+  ), async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: {
+        url: 'mse://gone_a',
+        mseId: 'gone_a',
+        frameId: 2,
+        isMse: true,
+        tabId: FRAME_PROBE_TAB,
+        filename: 'clip.mp4',
+        requestId: 'req-mse-gone'
+      }
+    });
+    await new Promise((resolve) => setTimeout(resolve, MSE_REMOVAL_SETTLE_MS));
+    assert.equal(probeMessages().length >= 1, true);
+  });
+  assert.equal(resp.ok, false);
+  assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
+  assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length, broadcastsBefore + 1);
 });

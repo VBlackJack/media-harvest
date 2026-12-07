@@ -349,6 +349,7 @@ export const MESSAGE_TYPES = Object.freeze({
   MSE_STREAM_UPDATED: 'MSE_STREAM_UPDATED',
   MSE_STREAMS_REMOVED: 'MSE_STREAMS_REMOVED',
   EXPORT_MSE_STREAM: 'EXPORT_MSE_STREAM',
+  MSE_LIST_STREAMS: 'MSE_LIST_STREAMS',
   OFFSCREEN_BUILD_HLS_BLOB: 'OFFSCREEN_BUILD_HLS_BLOB',
   OFFSCREEN_RECORD_HLS_LIVE: 'OFFSCREEN_RECORD_HLS_LIVE',
   OFFSCREEN_STOP_LIVE_RECORD: 'OFFSCREEN_STOP_LIVE_RECORD',
@@ -560,7 +561,10 @@ export const MSE_CONSTANTS = Object.freeze({
   WINDOW_SOURCE: 'media-harvest-mse',
   MAX_MSE_ID_LENGTH: 128,
   // Ids a single MSE_STREAMS_REMOVED message may carry (the bridge tracks at most this many streams).
-  MAX_REMOVAL_IDS: 32
+  // Doubles as the cap on the ids one MSE_LIST_STREAMS answer may carry (bridge and service worker validation).
+  MAX_REMOVAL_IDS: 32,
+  // How long the service worker waits for one frame to answer an MSE_LIST_STREAMS probe.
+  FRAME_PROBE_TIMEOUT_MS: 1000
 });
 
 /** Sticker & GIF Pack MSE items: each is staged and converted under `<pack request id><SUB_ID_SEPARATOR><index>`. */

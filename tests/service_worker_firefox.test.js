@@ -861,3 +861,36 @@ test('firefox MSE_STREAMS_REMOVED drops only the reporting frame\'s evicted capt
   await waitFor(() => storedMseIds(MSE_REMOVAL_TAB).length === 2);
   assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), ['0:ff_mse_a', `${MSE_REMOVAL_FRAME}:ff_mse_b`]);
 });
+
+test('firefox listing probes the frame, keeps captures on a no-answer and drops them once the frame is gone', async () => {
+  const originalTabSend = globalThis.chrome.tabs.sendMessage;
+  const probes = [];
+  let probeAnswer;
+  globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    probes.push({ tabId, type: msg.type, opts });
+    return probeAnswer(tabId, opts);
+  };
+  const list = () => deliver({
+    type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+    tabId: MSE_REMOVAL_TAB,
+    tabUrl: 'https://example.com/watch'
+  });
+  try {
+    await reportFirefoxMseStream(MSE_REMOVAL_FRAME, 'ff_probe_a');
+    await waitFor(() => storedMseIds(MSE_REMOVAL_TAB).length === 1);
+    const stored = sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${MSE_REMOVAL_TAB}`);
+    stored[0].capturedAt = 1;
+
+    // Firefox resolves undefined when no listener answers: unknown, nothing is dropped.
+    probeAnswer = () => undefined;
+    await list();
+    assert.deepEqual(probes, [{ tabId: MSE_REMOVAL_TAB, type: MESSAGE_TYPES.MSE_LIST_STREAMS, opts: { frameId: MSE_REMOVAL_FRAME } }]);
+    assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), [`${MSE_REMOVAL_FRAME}:ff_probe_a`]);
+
+    probeAnswer = () => Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+    await list();
+    assert.deepEqual(storedMseIds(MSE_REMOVAL_TAB), []);
+  } finally {
+    globalThis.chrome.tabs.sendMessage = originalTabSend;
+  }
+});
