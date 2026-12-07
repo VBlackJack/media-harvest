@@ -85,6 +85,7 @@ import { clampInteger } from '../shared/settings.js';
 import { convertWebVttToSrt } from '../shared/subtitle_utils.js';
 import { splitSvgSpriteUrl } from '../shared/svg_utils.js';
 import { buildMseAnimatedSource, extractVideoCodecMime } from '../shared/mse_animated_source.js';
+import { resolveStickerPackItemCap } from '../shared/sticker_pack_rules.js';
 import { decodeMediaPartsToAudioBlob } from './audio_transcoder.js';
 import {
   imageDataUrlToBlob,
@@ -139,6 +140,24 @@ let mseConvertReservedBytes = 0;
  * @type {Map<string, number>}
  */
 const cancelledBuildIds = new Map();
+/**
+ * Converted MSE items of a Sticker & GIF Pack waiting for the pack build, keyed by pack request id,
+ * then by item index in the capped pack items. Not counted as active builds; dropped by the pack
+ * build, by a cancel of the pack, or after LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS without a new entry.
+ * @type {Map<string, { entries: Map<number, PreparedPackEntry>, updatedAt: number }>}
+ */
+const preparedPackEntries = new Map();
+
+/**
+ * @typedef {object} PreparedPackEntry
+ * @property {Uint8Array} bytes encoded sticker or GIF
+ * @property {string} ext
+ * @property {number} width
+ * @property {number} height
+ * @property {number} frameCount
+ * @property {boolean} underLimit
+ * @property {Uint8Array | null} trayIconBytes WhatsApp tray icon rendered from the source, or null
+ */
 
 let localMessageSink = null;
 let runtimeInitPromise = null;
@@ -1711,6 +1730,59 @@ function pruneStaleMseAssemblies() {
       mseAnimatedSources.delete(id);
     }
   }
+  const preparedCutoff = now - LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS;
+  for (const [id, group] of preparedPackEntries.entries()) {
+    if (!group || typeof group.updatedAt !== 'number' || group.updatedAt < preparedCutoff) {
+      preparedPackEntries.delete(id);
+    }
+  }
+}
+
+/**
+ * Validates the optional `packPrepare` field of an MSE animated conversion.
+ * @param {unknown} value
+ * @returns {{ packRequestId: string, index: number } | null} null when absent or invalid
+ */
+function normalizePackPrepare(value) {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  const { packRequestId, index } = value;
+  if (typeof packRequestId !== 'string' || !packRequestId || !Number.isInteger(index) || index < 0) {
+    return null;
+  }
+  return { packRequestId, index };
+}
+
+/**
+ * Keeps the converted result of one MSE pack item for the pack build and refreshes its group.
+ * @param {{ packRequestId: string, index: number }} packPrepare
+ * @param {PreparedPackEntry} result
+ */
+function storePreparedPackEntry(packPrepare, result) {
+  let group = preparedPackEntries.get(packPrepare.packRequestId);
+  if (!group) {
+    group = { entries: new Map(), updatedAt: 0 };
+    preparedPackEntries.set(packPrepare.packRequestId, group);
+  }
+  group.entries.set(packPrepare.index, result);
+  group.updatedAt = Date.now();
+}
+
+/**
+ * Takes (and removes) the prepared result of one MSE pack item.
+ * @param {string} packRequestId
+ * @param {number} index
+ * @returns {PreparedPackEntry | null}
+ */
+function takePreparedPackEntry(packRequestId, index) {
+  const group = preparedPackEntries.get(packRequestId);
+  if (!group) {
+    return null;
+  }
+  const result = group.entries.get(index) || null;
+  group.entries.delete(index);
+  return result;
 }
 
 /**
@@ -2302,14 +2374,17 @@ function canProbablyDecodeVideo(codecMime) {
 /**
  * Converts a staged video-only MSE capture into an animated GIF, WhatsApp WebP sticker, or Signal
  * APNG sticker. The staged entry is consumed in every path.
- * @param {{ mseSourceRequestId: string, mseSourceTabId: number | null, codecMime?: string, targetUrl: string, presetId: string, fitMode?: string, startSec?: number, durationSec?: number, requestId: string }} payload
+ * With a valid `packPrepare`, the result is kept in preparedPackEntries for the pack build instead
+ * of a Blob URL, and no progress is reported.
+ * @param {{ mseSourceRequestId: string, mseSourceTabId: number | null, codecMime?: string, targetUrl: string, presetId: string, fitMode?: string, startSec?: number, durationSec?: number, requestId: string, packPrepare?: { packRequestId: string, index: number } | null }} payload
  *   targetUrl is the mse:// URL of the capture, used only to label progress messages
- * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, underLimit: boolean, presetId: string }>}
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, underLimit: boolean, presetId: string } | { prepared: true, byteLength: number }>}
  */
 async function convertMseCaptureToAnimated(payload) {
   const sourceId = payload.mseSourceRequestId;
   const requestId = payload.requestId || sourceId;
   const targetUrl = typeof payload.targetUrl === 'string' ? payload.targetUrl : '';
+  const packPrepare = normalizePackPrepare(payload.packPrepare);
   pruneStaleMseAssemblies();
   const entry = mseAnimatedSources.get(sourceId);
   mseAnimatedSources.delete(sourceId);
@@ -2359,8 +2434,33 @@ async function convertMseCaptureToAnimated(payload) {
       startSec: source.startOffsetSec,
       durationSec: Math.min(windowSec, spanSec),
       cancelSignal: buildController.signal,
-      onProgress: (done, total) => notifyProgress(requestId, targetUrl, done, total)
+      onProgress: packPrepare ? null : (done, total) => notifyProgress(requestId, targetUrl, done, total)
     });
+
+    if (packPrepare) {
+      let trayIconBytes = null;
+      if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER) {
+        try {
+          trayIconBytes = await renderWhatsAppTrayIcon(source.sourceBlob, source.sourceBlob.type || '');
+        } catch {
+          // Tray icon is best-effort
+        }
+      }
+      // A pack cancelled while this item converted must not get its group back.
+      if (buildController.signal.aborted || isBuildCancelled(packPrepare.packRequestId)) {
+        throw new Error(CANCEL_REASON);
+      }
+      storePreparedPackEntry(packPrepare, {
+        bytes: result.bytes,
+        ext: result.ext,
+        width: result.width,
+        height: result.height,
+        frameCount: result.frameCount,
+        underLimit: result.underLimit,
+        trayIconBytes: trayIconBytes || null
+      });
+      return { prepared: true, byteLength: result.bytes.length };
+    }
 
     const blobUrl = URL.createObjectURL(result.blob);
     activeBlobUrls.add(blobUrl);
@@ -2404,20 +2504,25 @@ function buildMseSourceBlob(entry, timeWindow) {
 /**
  * Converts a collection of pack items to a unified animated preset and packages them into a ZIP or .wastickers archive.
  * Adds a 96x96 PNG tray icon when targeting WhatsApp animated sticker packs.
+ * An MSE item (`isMse: true`) is not converted here: it takes the result prepared for its index by
+ * an earlier OFFSCREEN_CONVERT_ANIMATED with `packPrepare`, and counts as failed when there is none.
  * @param {{ items: Array<object>, presetId: string, fitMode?: string, exportWastickers?: boolean, packName?: string, packAuthor?: string, requestId: string }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, entryCount: number, failedCount: number, overLimitCount: number }>}
  */
 async function buildStickerPackArchive(payload) {
+  const requestId = payload.requestId || `pack_${Date.now()}`;
+  if (consumeCancelledBuild(requestId)) {
+    preparedPackEntries.delete(requestId);
+    throw new Error(CANCEL_REASON);
+  }
   const spec = resolvePresetSpec(payload.presetId);
-  const cap = spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER
-    ? LIMITS.WHATSAPP_PACK_MAX_ITEMS
-    : LIMITS.MAX_STICKER_PACK_ITEMS;
+  const cap = resolveStickerPackItemCap(spec.id);
   const items = Array.isArray(payload.items) ? payload.items.slice(0, cap) : [];
   if (items.length === 0) {
+    preparedPackEntries.delete(requestId);
     throw new Error('EMPTY_PLAYLIST');
   }
 
-  const requestId = payload.requestId || `pack_${Date.now()}`;
   const buildController = new AbortController();
   activeBuildControllers.set(requestId, buildController);
   const fitMode = payload.fitMode === ANIMATED_FIT_MODES.COVER
@@ -2440,11 +2545,54 @@ async function buildStickerPackArchive(payload) {
     let overLimitCount = 0;
     let trayIconBytes = null;
 
+    /**
+     * Adds one converted item to the archive entries and the pack manifest.
+     * @param {object} item pack item
+     * @param {{ bytes: Uint8Array, ext: string, width: number, height: number, frameCount: number, underLimit: boolean }} converted
+     */
+    const addConvertedEntry = (item, converted) => {
+      if (!converted.underLimit) {
+        overLimitCount += 1;
+      }
+
+      const entryName = useWastickers
+        ? `${entries.length + 1}.${converted.ext}`
+        : resolveZipEntryFilename(
+            item && item.filename,
+            converted.ext,
+            entries.length,
+            items.length,
+            ZIP_RENAME_MODES.SEQUENTIAL
+          );
+      entries.push({ name: entryName, data: converted.bytes });
+      manifestItems.push({
+        file: entryName,
+        bytes: converted.bytes.length,
+        width: converted.width,
+        height: converted.height,
+        frames: converted.frameCount,
+        underLimit: converted.underLimit
+      });
+    };
+
     for (let index = 0; index < items.length; index += 1) {
       if (buildController.signal.aborted) {
         throw new Error(buildController.signal.reason === CANCEL_REASON ? CANCEL_REASON : 'BUILD_ABORTED');
       }
       const item = items[index];
+      if (item && item.isMse === true) {
+        const prepared = takePreparedPackEntry(requestId, index);
+        if (prepared) {
+          addConvertedEntry(item, prepared);
+          if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && !trayIconBytes && prepared.trayIconBytes) {
+            trayIconBytes = prepared.trayIconBytes;
+          }
+        } else {
+          failedCount += 1;
+        }
+        notifyProgress(requestId, 'pack', index + 1, items.length);
+        continue;
+      }
       const targetUrl = item && typeof item.url === 'string' ? item.url : '';
       const isDataImg = isRasterImageDataUrl(targetUrl) || isSvgDataUrl(targetUrl);
       if (!isHttpUrl(targetUrl) && !isDataImg) {
@@ -2503,28 +2651,7 @@ async function buildStickerPackArchive(payload) {
           sourceBlob = converted.sourceBlob;
         }
 
-        if (!converted.underLimit) {
-          overLimitCount += 1;
-        }
-
-        const entryName = useWastickers
-          ? `${entries.length + 1}.${converted.ext}`
-          : resolveZipEntryFilename(
-              item && item.filename,
-              converted.ext,
-              entries.length,
-              items.length,
-              ZIP_RENAME_MODES.SEQUENTIAL
-            );
-        entries.push({ name: entryName, data: converted.bytes });
-        manifestItems.push({
-          file: entryName,
-          bytes: converted.bytes.length,
-          width: converted.width,
-          height: converted.height,
-          frames: converted.frameCount,
-          underLimit: converted.underLimit
-        });
+        addConvertedEntry(item, converted);
 
         if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && !trayIconBytes && sourceBlob) {
           try {
@@ -2592,6 +2719,7 @@ async function buildStickerPackArchive(payload) {
   } finally {
     buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
+    preparedPackEntries.delete(requestId);
   }
 }
 
@@ -3001,6 +3129,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
         fitMode: message.fitMode || ANIMATED_FIT_MODES.CONTAIN,
         startSec: message.startSec,
         durationSec: message.durationSec,
+        packPrepare: message.packPrepare,
         requestId
       })
         .then((result) => sendResponse({ ok: true, ...result }))
@@ -3061,6 +3190,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     if (message.requestId) {
       activeMseAssemblies.delete(message.requestId);
       mseAnimatedSources.delete(message.requestId);
+      preparedPackEntries.delete(message.requestId);
       recordCancelledBuild(message.requestId);
       const controller = activeBuildControllers.get(message.requestId);
       if (controller) {
@@ -3069,6 +3199,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     } else {
       activeMseAssemblies.clear();
       mseAnimatedSources.clear();
+      preparedPackEntries.clear();
       for (const controller of activeBuildControllers.values()) {
         controller.abort(CANCEL_REASON);
       }

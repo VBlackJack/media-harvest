@@ -262,6 +262,8 @@ export const LIMITS = Object.freeze({
   MSE_ANIMATED_STAGE_TTL_MS: 2 * 60 * 1000,
   /** How long a cancelled build request id is remembered so a late second step is refused. */
   CANCELLED_BUILD_TOMBSTONE_TTL_MS: 60 * 1000,
+  /** Idle time after which offscreen drops the prepared MSE results of a pack whose service worker step died. */
+  STICKER_PACK_PREPARED_IDLE_TTL_MS: 10 * 60 * 1000,
   /** Frame duration estimate (seconds) when a WebM block duration cannot be derived from the stream. */
   MSE_ANIMATED_FALLBACK_FRAME_SEC: 1 / 30
 });
@@ -555,6 +557,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
 export const MSE_CONSTANTS = Object.freeze({
   URL_PREFIX: 'mse://',
   WINDOW_SOURCE: 'media-harvest-mse'
+});
+
+/** Sticker & GIF Pack MSE items: each is staged and converted under `<pack request id><SUB_ID_SEPARATOR><index>`. */
+export const STICKER_PACK_MSE = Object.freeze({
+  SUB_ID_SEPARATOR: '_mse_'
 });
 
 export const NATIVE_HOST = Object.freeze({

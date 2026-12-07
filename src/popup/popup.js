@@ -46,6 +46,8 @@ import {
   updateStreamLimitWarning
 } from './media_card.js';
 import {
+  buildAnimatedExportPayload,
+  buildStickerPackItem,
   formatBytes,
   formatDuration,
   localizeError,
@@ -1267,8 +1269,19 @@ export function createPopupController(deps = {}) {
     }
     const requestId = `anim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const { fitMode, useCompanion } = packCtrl.getExportOptions();
+    const payload = buildAnimatedExportPayload(entry.item, {
+      presetId,
+      fitMode,
+      useCompanion,
+      referer: entry.item.referer || state.activeTabUrl || '',
+      saveAs: Boolean(state.settings.promptSaveAs),
+      tabId: state.activeTabId,
+      requestId
+    });
     entry.activeAnimatedRequestId = requestId;
-    entry.activeAnimatedUseCompanion = Boolean(useCompanion);
+    // The built payload decides the route: an MSE capture never goes through the companion,
+    // so its cancel must target the background build, not a companion download.
+    entry.activeAnimatedUseCompanion = Boolean(payload.useCompanion);
     const prevLabel = triggerBtn ? triggerBtn.textContent : '';
     if (triggerBtn) {
       triggerBtn.textContent = translateFn('popup_action_cancel');
@@ -1277,19 +1290,7 @@ export function createPopupController(deps = {}) {
     try {
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
-        payload: {
-          url: entry.item.url,
-          mimeType: entry.item.mimeType || '',
-          isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
-          filename: entry.item.filename || '',
-          presetId,
-          fitMode,
-          useCompanion,
-          referer: entry.item.referer || state.activeTabUrl || '',
-          saveAs: Boolean(state.settings.promptSaveAs),
-          tabId: state.activeTabId,
-          requestId
-        }
+        payload
       });
       if (!response || !response.ok) {
         setStatusBanner(localizeError(response && response.error, translateFn), true);
@@ -1319,17 +1320,11 @@ export function createPopupController(deps = {}) {
     onSaveLargeStream: triggerOpenStreamSaver,
     onConvertImage: triggerImageConversion,
     onExportAnimated: triggerAnimatedExport,
-    onAddToPack: (entry) => packCtrl.addItem({
-      url: entry.item.url,
-      filename: entry.item.filename || '',
-      ext: entry.item.ext || '',
-      mimeType: entry.item.mimeType || '',
-      type: entry.item.type || '',
-      isStream: Boolean(entry.item.isStream || entry.item.type === MEDIA_TYPES.STREAM),
-      poster: entry.item.poster || '',
+    onAddToPack: (entry) => packCtrl.addItem(buildStickerPackItem(entry.item, {
       referer: entry.item.referer || state.activeTabUrl || '',
-      pageTitle: state.activeTabTitle || ''
-    }),
+      pageTitle: state.activeTabTitle || '',
+      tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1
+    })),
     isInPack: (url) => packCtrl.hasUrl(url),
     onOpenLightbox: (entry) => openLightbox(entry),
     isSelected: (url) => state.selectedUrls.has(url),

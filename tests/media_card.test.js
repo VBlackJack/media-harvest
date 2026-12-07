@@ -881,6 +881,50 @@ test('createMediaCard shows the GIF export button on GIF and WebP image cards on
   assert.equal(buildImageCard('gif', false).gifExportBtn, undefined);
 });
 
+test('createMediaCard offers GIF export and Add to pack on an MSE video capture, not on an MSE audio capture', async () => {
+  const doc = createFakeDoc();
+  const exportCalls = [];
+  const packCalls = [];
+  const context = {
+    documentRef: doc,
+    translateFn: (k) => k,
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS,
+    isCompanionAvailable: () => true,
+    onExportAnimated: (entry, preset) => exportCalls.push({ entry, preset }),
+    onAddToPack: (entry) => packCalls.push(entry),
+    isInPack: () => false
+  };
+  const buildMseCard = (type, ext) => createMediaCard(
+    {
+      url: `mse://mse_${type}`,
+      type,
+      ext,
+      isStream: false,
+      isMse: true,
+      mseId: `mse_${type}`,
+      frameId: 0,
+      source: 'mse',
+      suggestedFilename: `capture.${ext}`
+    },
+    context
+  );
+
+  const videoCard = buildMseCard('video', 'mp4');
+  assert.ok(videoCard.gifExportBtn, 'an MSE video capture exposes the GIF export button');
+  assert.ok(videoCard.packAddBtn, 'an MSE video capture exposes the Add to pack button');
+  await videoCard.gifExportBtn.dispatchEvent({ type: 'click' });
+  assert.equal(exportCalls.length, 1);
+  assert.equal(exportCalls[0].entry, videoCard);
+  assert.equal(exportCalls[0].preset, ANIMATED_EXPORT_PRESETS.GIF);
+  await videoCard.packAddBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(packCalls, [videoCard]);
+
+  const audioCard = buildMseCard('audio', 'm4a');
+  assert.equal(audioCard.gifExportBtn, undefined);
+  assert.equal(audioCard.packAddBtn, undefined);
+});
+
 test('createMediaCard and updateCardEntry display only the leaf file name while keeping the full value', () => {
   const doc = createFakeDoc();
   const fullName = 'example.com/2026-12-06/clip.mp4';

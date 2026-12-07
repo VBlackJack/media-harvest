@@ -1561,6 +1561,10 @@
     "message": "Clip duration in seconds (clamped to preset max)",
     "description": "Tooltip for the clip duration input."
   },
+  "popup_pack_item_mse_hint": {
+    "message": "Captured stream: keep its tab open with the video loaded until you export. The pack uses what the tab holds at export time.",
+    "description": "Tooltip on a sticker pack row holding a captured MediaSource stream."
+  },
   "popup_lightbox_bg_group": {
     "message": "Preview background",
     "description": "Accessible group label for Lightbox background toggle buttons."

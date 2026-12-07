@@ -19,6 +19,9 @@ import assert from 'node:assert/strict';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { CANCEL_REASON } from '../src/shared/fetch_utils.js';
+import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
+import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
 import { buildIsoBox, countTracksInInit, hasAudioTrackInInit, parseIsoBoxes } from '../src/shared/fmp4_muxer.js';
 import {
   buildEbmlElement,
@@ -3976,5 +3979,333 @@ test('a refused conversion of a staged capture releases its reservation', async 
     bigChunk.restore();
     dom.restore();
     await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+});
+
+const PACK_MSE_URL = 'mse://capture/pack';
+const PACK_HTTP_IMAGE_URL = 'https://cdn.example.com/pack-still.png';
+const PACK_IMAGE_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PACK_DATA_IMAGE_URL = `data:image/png;base64,${Buffer.from(PACK_IMAGE_BYTES).toString('base64')}`;
+const PACK_FAKE_PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+const PACK_FAKE_WEBP_PAYLOAD_BYTES = 4;
+
+/** Builds the smallest WebP still (one VP8L chunk) that the animated WebP assembler accepts. */
+function makeFakeWebpStill() {
+  const out = new Uint8Array(20 + PACK_FAKE_WEBP_PAYLOAD_BYTES);
+  const view = new DataView(out.buffer);
+  out.set(Buffer.from('RIFF'), 0);
+  view.setUint32(4, out.byteLength - 8, true);
+  out.set(Buffer.from('WEBPVP8L'), 8);
+  view.setUint32(16, PACK_FAKE_WEBP_PAYLOAD_BYTES, true);
+  return out;
+}
+
+/**
+ * Extends installMseAnimDom with canvas.toBlob (fake PNG and WebP stills), an Image that loads
+ * any source as an 8x8 picture, and a fetch that serves a small PNG for HTTP pack items.
+ */
+function installPackTestEnv(options = {}) {
+  const dom = installMseAnimDom({ durationSec: 1, ...options });
+  const createBase = globalThis.document.createElement;
+  globalThis.document.createElement = (tag) => {
+    const element = createBase(tag);
+    if (tag !== 'video') {
+      element.toBlob = (cb, mime) => {
+        const bytes = mime === 'image/webp' ? makeFakeWebpStill() : PACK_FAKE_PNG_BYTES;
+        cb(new Blob([bytes], { type: mime || 'image/png' }));
+      };
+    }
+    return element;
+  };
+  const prevImage = globalThis.Image;
+  globalThis.Image = class FakePackImage {
+    constructor() {
+      this.naturalWidth = 8;
+      this.naturalHeight = 8;
+      this.width = 8;
+      this.height = 8;
+      this.onload = null;
+      this.onerror = null;
+    }
+    set src(_value) {
+      queueMicrotask(() => { if (this.onload) { this.onload(); } });
+    }
+  };
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key.startsWith('blob:')) {
+      return { blob: async () => createdBlobs.get(key) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => PACK_IMAGE_BYTES.slice().buffer
+    };
+  };
+  const restoreDom = dom.restore;
+  dom.restore = () => {
+    globalThis.Image = prevImage;
+    globalThis.fetch = prevFetch;
+    restoreDom();
+  };
+  return dom;
+}
+
+function makePackMseItem() {
+  return { url: PACK_MSE_URL, isMse: true, mseId: 'pack', tabId: MSE_ANIM_TAB_ID, filename: 'clip.mp4' };
+}
+
+/** Stages a capture under the pack item sub id, then converts it in packPrepare mode. */
+async function preparePackMseItem(packRequestId, index, extra = {}) {
+  const subId = buildStickerPackMseSubId(packRequestId, index);
+  await stageMseCapture(subId);
+  return convertStagedCapture(subId, { targetUrl: PACK_MSE_URL, packPrepare: { packRequestId, index }, ...extra });
+}
+
+function buildPack(requestId, items, extra = {}) {
+  return sendToOffscreen({
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_STICKER_PACK,
+    requestId,
+    presetId: 'gif',
+    items,
+    ...extra
+  });
+}
+
+async function readPackManifest(resp) {
+  const zip = new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+  const entries = readZipEntries(zip);
+  const info = entries.find((entry) => entry.name === 'pack_info.json');
+  return { entries, manifest: JSON.parse(Buffer.from(info.data).toString('utf8')) };
+}
+
+test('packPrepare keeps the converted MSE item in offscreen without progress, Blob URL or active build', async () => {
+  const env = installPackTestEnv();
+  const progress = [];
+  const prevSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS) {
+      progress.push(msg);
+    }
+    return { ok: true };
+  };
+  try {
+    const baseline = getActiveBuildCount();
+    const blobsBefore = new Set(createdBlobs.keys());
+    const resp = await preparePackMseItem('pack-prep-1', 0);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.prepared, true);
+    assert.ok(resp.byteLength > 0);
+    assert.deepEqual(Object.keys(resp).sort(), ['byteLength', 'ok', 'prepared']);
+    const created = [...createdBlobs.entries()].filter(([url]) => !blobsBefore.has(url));
+    assert.ok(created.every(([, blob]) => blob.type !== 'image/gif'), 'no output Blob URL');
+    assert.equal(env.sourceBlobs.length, 1, 'the capture was decoded');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(progress, [], 'no DOWNLOAD_PROGRESS in prepare mode');
+    assert.equal(getActiveBuildCount(), baseline, 'prepared groups are not active builds');
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSend;
+    env.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+});
+
+test('the pack build takes prepared MSE results by index, in item order, between HTTP and data items', async () => {
+  const env = installPackTestEnv();
+  try {
+    const packId = 'pack-mixed';
+    assert.equal((await preparePackMseItem(packId, 1)).prepared, true);
+    assert.equal((await preparePackMseItem(packId, 3)).prepared, true);
+    const items = [
+      { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' },
+      makePackMseItem(),
+      { url: PACK_DATA_IMAGE_URL, mimeType: 'image/png' },
+      makePackMseItem()
+    ];
+    const resp = await buildPack(packId, items);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.entryCount, 4);
+    assert.equal(resp.failedCount, 0);
+    const { manifest } = await readPackManifest(resp);
+    const frames = manifest.stickers.map((sticker) => sticker.frames);
+    assert.equal(frames[0], 1);
+    assert.ok(frames[1] > 1, 'MSE item at index 1 is animated');
+    assert.equal(frames[2], 1);
+    assert.ok(frames[3] > 1, 'MSE item at index 3 is animated');
+    assert.ok(manifest.stickers.every((sticker) => sticker.file.endsWith('.gif')));
+
+    // The results were consumed and the group dropped: a rebuild finds no prepared item.
+    const again = await buildPack(packId, items);
+    assert.equal(again.ok, true, again.error);
+    assert.equal(again.entryCount, 2);
+    assert.equal(again.failedCount, 2);
+  } finally {
+    env.restore();
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+  }
+});
+
+test('an MSE pack item without a prepared result counts as failed and the other items are kept', async () => {
+  const env = installPackTestEnv();
+  try {
+    const packId = 'pack-missing';
+    assert.equal((await preparePackMseItem(packId, 2)).prepared, true);
+    const resp = await buildPack(packId, [
+      makePackMseItem(),
+      { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' },
+      makePackMseItem()
+    ]);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.entryCount, 2);
+    assert.equal(resp.failedCount, 1);
+    const { manifest } = await readPackManifest(resp);
+    assert.equal(manifest.stickers[0].frames, 1);
+    assert.ok(manifest.stickers[1].frames > 1);
+  } finally {
+    env.restore();
+  }
+});
+
+test('a pack whose items all fail, MSE items included, still answers ANIMATED_CONVERT_FAILED', async () => {
+  const env = installPackTestEnv();
+  try {
+    const resp = await buildPack('pack-all-failed', [makePackMseItem(), { url: 'ftp://example.com/a.png' }, makePackMseItem()]);
+    assert.deepEqual(resp, { ok: false, error: 'ANIMATED_CONVERT_FAILED' });
+  } finally {
+    env.restore();
+  }
+});
+
+test('a WhatsApp pack uses the tray icon prepared with an MSE item when none is set yet', async () => {
+  const env = installPackTestEnv();
+  try {
+    const packId = 'pack-tray';
+    const prepared = await preparePackMseItem(packId, 0, { presetId: 'whatsapp_sticker' });
+    assert.equal(prepared.ok, true, prepared.error);
+    const resp = await buildPack(packId, [makePackMseItem()], { presetId: 'whatsapp_sticker' });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.entryCount, 1);
+    const { entries, manifest } = await readPackManifest(resp);
+    assert.equal(manifest.hasTrayIcon, true);
+    assert.ok(manifest.stickers[0].file.endsWith('.webp'));
+    const tray = entries.find((entry) => entry.name === 'tray_icon.png');
+    assert.deepEqual([...tray.data], [...PACK_FAKE_PNG_BYTES]);
+  } finally {
+    env.restore();
+  }
+});
+
+test('a pack cancel drops its prepared group, refuses the pack build once and refuses a late prepare', async () => {
+  const env = installPackTestEnv();
+  try {
+    const packId = 'pack-cancel';
+    assert.equal((await preparePackMseItem(packId, 0)).prepared, true);
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: packId });
+
+    // An item still converting when the pack is cancelled does not bring the group back.
+    const late = await preparePackMseItem(packId, 1);
+    assert.deepEqual(late, { ok: false, error: CANCEL_REASON });
+
+    const items = [makePackMseItem(), makePackMseItem(), { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }];
+    const cancelled = await buildPack(packId, items);
+    assert.deepEqual(cancelled, { ok: false, error: CANCEL_REASON });
+
+    const rebuilt = await buildPack(packId, items);
+    assert.equal(rebuilt.ok, true, rebuilt.error);
+    assert.equal(rebuilt.entryCount, 1, 'tombstone consumed, prepared group gone');
+    assert.equal(rebuilt.failedCount, 2);
+  } finally {
+    env.restore();
+  }
+});
+
+test('a pack cancel frees its prepared group at once, not only when the pack build runs', async () => {
+  const env = installPackTestEnv();
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    const packId = 'pack-cancel-free';
+    assert.equal((await preparePackMseItem(packId, 0)).prepared, true);
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId: packId });
+    // The tombstone expires long before the idle prune would drop the group.
+    offsetMs += LIMITS.CANCELLED_BUILD_TOMBSTONE_TTL_MS + 1;
+    assert.ok(offsetMs < LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS);
+    const resp = await buildPack(packId, [makePackMseItem(), { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }]);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.failedCount, 1, 'group dropped by the cancel itself');
+  } finally {
+    Date.now = realNow;
+    env.restore();
+  }
+});
+
+test('OFFSCREEN_CANCEL_BUILD without a request id clears every prepared group', async () => {
+  const env = installPackTestEnv();
+  try {
+    assert.equal((await preparePackMseItem('pack-clear-a', 0)).prepared, true);
+    assert.equal((await preparePackMseItem('pack-clear-b', 0)).prepared, true);
+    await sendToOffscreen({ type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD });
+    const items = [makePackMseItem(), { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }];
+    for (const packId of ['pack-clear-a', 'pack-clear-b']) {
+      const resp = await buildPack(packId, items);
+      assert.equal(resp.ok, true, resp.error);
+      assert.equal(resp.failedCount, 1, `${packId} group cleared`);
+    }
+  } finally {
+    env.restore();
+  }
+});
+
+test('prepared groups are pruned after STICKER_PACK_PREPARED_IDLE_TTL_MS without a new entry', async () => {
+  const env = installPackTestEnv();
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  const step = Math.ceil(LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS * 0.6);
+  const items = [makePackMseItem(), makePackMseItem(), { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }];
+  try {
+    assert.equal((await preparePackMseItem('pack-idle-kept', 0)).prepared, true);
+    offsetMs += step;
+    assert.equal((await preparePackMseItem('pack-idle-kept', 1)).prepared, true);
+    offsetMs += step;
+    getActiveBuildCount();
+    const kept = await buildPack('pack-idle-kept', items);
+    assert.equal(kept.ok, true, kept.error);
+    assert.equal(kept.failedCount, 0, 'a new entry refreshes the whole group');
+
+    assert.equal((await preparePackMseItem('pack-idle-pruned', 0)).prepared, true);
+    offsetMs += LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS + 1;
+    getActiveBuildCount();
+    const pruned = await buildPack('pack-idle-pruned', items);
+    assert.equal(pruned.ok, true, pruned.error);
+    assert.equal(pruned.failedCount, 2, 'idle group pruned');
+  } finally {
+    Date.now = realNow;
+    env.restore();
+  }
+});
+
+test('an invalid packPrepare is ignored and the conversion answers a GIF Blob URL as before', async () => {
+  const env = installPackTestEnv();
+  try {
+    const invalid = [
+      { packRequestId: '', index: 0 },
+      { packRequestId: 'pack-invalid', index: -1 },
+      { packRequestId: 'pack-invalid', index: 1.5 },
+      'pack-invalid'
+    ];
+    for (const [position, packPrepare] of invalid.entries()) {
+      const requestId = `mse-anim-invalid-prepare-${position}`;
+      await stageMseCapture(requestId);
+      const resp = await convertStagedCapture(requestId, { packPrepare });
+      await assertGifResponse(resp);
+      assert.equal(resp.prepared, undefined);
+    }
+    const pack = await buildPack('pack-invalid', [makePackMseItem(), { url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }]);
+    assert.equal(pack.failedCount, 1, 'nothing was prepared');
+  } finally {
+    env.restore();
   }
 });

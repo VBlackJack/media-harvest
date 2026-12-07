@@ -383,3 +383,97 @@ export function sortMediaItems(items, sortBy, metaByUrl) {
     .sort((a, b) => (b.metric - a.metric) || (a.idx - b.idx))
     .map((entry) => entry.item);
 }
+
+/**
+ * Returns the MSE capture fields shared by the animated export and pack builders.
+ * @param {object} item
+ * @returns {{ mseId: string, frameId: (number|undefined), videoMime: string }}
+ */
+function readMseCaptureFields(item) {
+  return {
+    mseId: typeof item.mseId === 'string' ? item.mseId : '',
+    frameId: typeof item.frameId === 'number' ? item.frameId : undefined,
+    videoMime: typeof item.videoMime === 'string' ? item.videoMime : ''
+  };
+}
+
+/**
+ * Builds the EXPORT_ANIMATED_MEDIA payload for a popup media item. A captured MSE item also
+ * carries the fields the background needs to stage it from its tab, and never uses the
+ * companion: the companion cannot read a buffer that only exists inside the page.
+ * Pure: no DOM and no extension API access.
+ * @param {object} item Popup media item.
+ * @param {{ presetId: string, fitMode: string, useCompanion: boolean, referer: string,
+ *   saveAs: boolean, tabId: (number|null|undefined), requestId: string }} options
+ * @returns {object}
+ */
+export function buildAnimatedExportPayload(item, {
+  presetId,
+  fitMode,
+  useCompanion,
+  referer,
+  saveAs,
+  tabId,
+  requestId
+}) {
+  const payload = {
+    url: item.url,
+    mimeType: item.mimeType || '',
+    isStream: Boolean(item.isStream || item.type === MEDIA_TYPES.STREAM),
+    filename: item.filename || '',
+    presetId,
+    fitMode,
+    useCompanion,
+    referer,
+    saveAs,
+    tabId,
+    requestId
+  };
+  if (!item.isMse) {
+    return payload;
+  }
+  const { mseId, frameId, videoMime } = readMseCaptureFields(item);
+  return {
+    ...payload,
+    useCompanion: false,
+    isMse: true,
+    mseId,
+    frameId,
+    videoMime,
+    mediaType: item.type || ''
+  };
+}
+
+/**
+ * Builds the ADD_TO_STICKER_PACK item for a popup media item. A captured MSE item also
+ * records the tab and frame that hold its buffer, since the pack converts it at export time.
+ * Pure: no DOM and no extension API access.
+ * @param {object} item Popup media item.
+ * @param {{ referer: string, pageTitle: string, tabId: (number|null|undefined) }} options
+ * @returns {object}
+ */
+export function buildStickerPackItem(item, { referer, pageTitle, tabId }) {
+  const packItem = {
+    url: item.url,
+    filename: item.filename || '',
+    ext: item.ext || '',
+    mimeType: item.mimeType || '',
+    type: item.type || '',
+    isStream: Boolean(item.isStream || item.type === MEDIA_TYPES.STREAM),
+    poster: item.poster || '',
+    referer,
+    pageTitle
+  };
+  if (!item.isMse) {
+    return packItem;
+  }
+  const { mseId, frameId, videoMime } = readMseCaptureFields(item);
+  return {
+    ...packItem,
+    isMse: true,
+    mseId,
+    frameId: typeof frameId === 'number' ? frameId : 0,
+    videoMime,
+    tabId: typeof tabId === 'number' ? tabId : -1
+  };
+}

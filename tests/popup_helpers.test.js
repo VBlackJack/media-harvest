@@ -16,8 +16,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LIMITS, SORT_MODES, UNIT_CONVERSIONS } from '../src/config/constants.js';
+import { ANIMATED_EXPORT_PRESETS, LIMITS, SORT_MODES, UNIT_CONVERSIONS } from '../src/config/constants.js';
 import {
+  buildAnimatedExportPayload,
+  buildStickerPackItem,
   formatBytes,
   describeErrorReason,
   formatDuration,
@@ -255,4 +257,131 @@ test('getLeafFileName strips folder segments but leaves plain names untouched', 
   assert.equal(getLeafFileName(''), '');
   assert.equal(getLeafFileName(undefined), '');
   assert.equal(getLeafFileName('folder/'), 'folder/');
+});
+
+const ANIMATED_EXPORT_OPTIONS = Object.freeze({
+  presetId: ANIMATED_EXPORT_PRESETS.GIF,
+  fitMode: 'contain',
+  useCompanion: true,
+  referer: 'https://page.example.com/watch',
+  saveAs: false,
+  tabId: 12,
+  requestId: 'anim_1_abc'
+});
+
+test('buildAnimatedExportPayload keeps the direct payload shape and adds the MSE capture fields', () => {
+  const direct = buildAnimatedExportPayload(
+    { url: 'https://cdn.example.com/clip.mp4', type: 'video', mimeType: 'video/mp4', filename: 'clip.mp4' },
+    ANIMATED_EXPORT_OPTIONS
+  );
+  assert.deepEqual(direct, {
+    url: 'https://cdn.example.com/clip.mp4',
+    mimeType: 'video/mp4',
+    isStream: false,
+    filename: 'clip.mp4',
+    presetId: ANIMATED_EXPORT_PRESETS.GIF,
+    fitMode: 'contain',
+    useCompanion: true,
+    referer: 'https://page.example.com/watch',
+    saveAs: false,
+    tabId: 12,
+    requestId: 'anim_1_abc'
+  });
+
+  const stream = buildAnimatedExportPayload({ url: 'https://cdn.example.com/master.m3u8', type: 'stream' }, ANIMATED_EXPORT_OPTIONS);
+  assert.equal(stream.isStream, true);
+  assert.equal(stream.mimeType, '');
+  assert.equal(stream.filename, '');
+  assert.equal('isMse' in stream, false);
+
+  const mse = buildAnimatedExportPayload(
+    {
+      url: 'mse://mse_1',
+      type: 'video',
+      isMse: true,
+      mseId: 'mse_1',
+      frameId: 3,
+      mimeType: 'video/mp4',
+      videoMime: 'video/mp4; codecs="avc1.42E01E"',
+      filename: 'capture.mp4'
+    },
+    ANIMATED_EXPORT_OPTIONS
+  );
+  assert.deepEqual(mse, {
+    url: 'mse://mse_1',
+    mimeType: 'video/mp4',
+    isStream: false,
+    filename: 'capture.mp4',
+    presetId: ANIMATED_EXPORT_PRESETS.GIF,
+    fitMode: 'contain',
+    useCompanion: false,
+    referer: 'https://page.example.com/watch',
+    saveAs: false,
+    tabId: 12,
+    requestId: 'anim_1_abc',
+    isMse: true,
+    mseId: 'mse_1',
+    frameId: 3,
+    videoMime: 'video/mp4; codecs="avc1.42E01E"',
+    mediaType: 'video'
+  });
+
+  const topFrame = buildAnimatedExportPayload({ url: 'mse://mse_2', type: 'video', isMse: true, mseId: 'mse_2' }, ANIMATED_EXPORT_OPTIONS);
+  assert.equal(topFrame.frameId, undefined);
+  assert.equal(topFrame.videoMime, '');
+  assert.equal(topFrame.useCompanion, false);
+});
+
+test('buildStickerPackItem keeps the direct pack item shape and records the MSE tab and frame', () => {
+  const options = { referer: 'https://page.example.com/watch', pageTitle: 'Watch page', tabId: 12 };
+  const direct = buildStickerPackItem(
+    { url: 'https://cdn.example.com/clip.mp4', type: 'video', ext: 'mp4', mimeType: 'video/mp4', filename: 'clip.mp4', poster: 'https://cdn.example.com/p.jpg' },
+    options
+  );
+  assert.deepEqual(direct, {
+    url: 'https://cdn.example.com/clip.mp4',
+    filename: 'clip.mp4',
+    ext: 'mp4',
+    mimeType: 'video/mp4',
+    type: 'video',
+    isStream: false,
+    poster: 'https://cdn.example.com/p.jpg',
+    referer: 'https://page.example.com/watch',
+    pageTitle: 'Watch page'
+  });
+
+  const mse = buildStickerPackItem(
+    {
+      url: 'mse://mse_1',
+      type: 'video',
+      ext: 'mp4',
+      isMse: true,
+      mseId: 'mse_1',
+      frameId: 2,
+      videoMime: 'video/webm; codecs="vp9"',
+      filename: 'capture.webm'
+    },
+    options
+  );
+  assert.deepEqual(mse, {
+    url: 'mse://mse_1',
+    filename: 'capture.webm',
+    ext: 'mp4',
+    mimeType: '',
+    type: 'video',
+    isStream: false,
+    poster: '',
+    referer: 'https://page.example.com/watch',
+    pageTitle: 'Watch page',
+    isMse: true,
+    mseId: 'mse_1',
+    frameId: 2,
+    videoMime: 'video/webm; codecs="vp9"',
+    tabId: 12
+  });
+
+  const noTab = buildStickerPackItem({ url: 'mse://mse_2', type: 'video', isMse: true, mseId: 'mse_2' }, { ...options, tabId: null });
+  assert.equal(noTab.frameId, 0);
+  assert.equal(noTab.tabId, -1);
+  assert.equal(noTab.videoMime, '');
 });

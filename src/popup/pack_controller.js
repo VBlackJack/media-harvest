@@ -137,6 +137,10 @@ export function createPackController({
     for (const item of packItems) {
       const li = doc.createElement('li');
       li.className = 'history-item pack-item';
+      if (item.isMse) {
+        // A captured stream is read from its tab at export time, so the row explains that dependency.
+        li.title = translateFn('popup_pack_item_mse_hint');
+      }
 
       const info = doc.createElement('div');
       info.className = 'history-item-info';
@@ -148,7 +152,9 @@ export function createPackController({
 
       const metaEl = doc.createElement('span');
       metaEl.className = 'history-item-status';
-      metaEl.textContent = (item.ext || item.type || '').toUpperCase();
+      metaEl.textContent = item.isMse
+        ? translateFn('popup_badge_mse')
+        : (item.ext || item.type || '').toUpperCase();
 
       info.appendChild(nameEl);
       info.appendChild(metaEl);
