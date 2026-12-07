@@ -2,7 +2,7 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
-## [Unreleased]
+## [1.9.1] - 2026-12-07
 
 ### Tests
 - **Real popup clicks for an MSE capture (Chromium):** a new Chromium E2E flow, `mse-popup-ui` (`scripts/e2e/popup_ui_flows.mjs`), opens the real action popup with `chrome.action.openPopup()` on the fixture tab, attaches to it over CDP and clicks with `Input.dispatchMouseEvent`: the GIF button of the MSE card, then **+ Pack**, the pack drawer and its export button (only the preset and the pack name are set by script). Each click first checks that the button is the element under the pointer. It requires the GIF and the `.zip` downloads to complete (an interrupted download fails at once), the buttons back to idle, no error banner, an animated GIF, and a pack with one GIF, correct CRCs and the pack name entered in the drawer. The popup is closed in every case, even when it appeared but could not be attached. The MSE feed, download read and pack ZIP checks are shared with the existing MSE flows (`feedAndListMse`, `readDownloadById`, `checkMsePackZip`), without changing their assertions.
