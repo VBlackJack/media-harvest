@@ -2032,11 +2032,29 @@ async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMod
   const isCancelled = () => Boolean(buildState && buildState.cancelled);
   // The mseId must be one this tab really captured; the stored pack item alone is not trusted.
   const tabRecords = await getTabMseMedia(item.tabId).catch(() => []);
-  if (!tabRecords.some((record) => record && record.mseId === item.mseId)) {
+  const record = tabRecords.find((entry) => entry && entry.mseId === item.mseId);
+  if (!record) {
     return true;
   }
-  if (isAudioOnlyMseItem({ mediaType: item.type, videoMime: item.videoMime, mimeType: item.mimeType })) {
+  // The capture record is the authority; the stored item only fills what the record lacks.
+  const pickString = (recordValue, itemValue) => {
+    if (typeof recordValue === 'string') {
+      return recordValue;
+    }
+    return typeof itemValue === 'string' ? itemValue : '';
+  };
+  const source = {
+    mediaType: typeof record.type === 'string' && record.type ? record.type : item.type,
+    videoMime: pickString(record.videoMime, item.videoMime),
+    audioMime: pickString(record.audioMime, item.audioMime),
+    mimeType: pickString(record.mimeType, item.mimeType),
+    frameId: Number.isInteger(record.frameId) && record.frameId >= 0 ? record.frameId : item.frameId
+  };
+  if (isAudioOnlyMseItem(source)) {
     return true;
+  }
+  if (isCancelled()) {
+    return false;
   }
   const subId = buildStickerPackMseSubId(packId, index);
   if (buildState) {
@@ -2045,7 +2063,7 @@ async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMod
   try {
     const staged = await stageMseCaptureInTab({
       tabId: item.tabId,
-      frameId: item.frameId,
+      frameId: source.frameId,
       mseId: item.mseId,
       stageId: subId
     });
@@ -2065,7 +2083,7 @@ async function prepareStickerPackMseItem(item, { packId, index, presetId, fitMod
       targetUrl: item.url,
       mseSourceRequestId: subId,
       mseSourceTabId: item.tabId,
-      codecMime: item.videoMime,
+      codecMime: source.videoMime,
       presetId,
       fitMode,
       startSec: Number.isFinite(Number(item.startSec)) ? Number(item.startSec) : undefined,

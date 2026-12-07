@@ -4287,6 +4287,67 @@ test('prepared groups are pruned after STICKER_PACK_PREPARED_IDLE_TTL_MS without
   }
 });
 
+test('a pack build keeps its prepared results when an idle prune runs while it is building', async () => {
+  const env = installPackTestEnv();
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  const packFetch = globalThis.fetch;
+  let releaseFetch;
+  const fetchGate = new Promise((resolve) => { releaseFetch = resolve; });
+  let fetchStarted;
+  const fetchStartedPromise = new Promise((resolve) => { fetchStarted = resolve; });
+  globalThis.fetch = async (url) => {
+    if (String(url) === PACK_HTTP_IMAGE_URL) {
+      fetchStarted();
+      await fetchGate;
+    }
+    return packFetch(url);
+  };
+  try {
+    const packId = 'pack-prune-mid-build';
+    assert.equal((await preparePackMseItem(packId, 1)).prepared, true);
+    const pending = buildPack(packId, [{ url: PACK_HTTP_IMAGE_URL, mimeType: 'image/png' }, makePackMseItem()]);
+    await fetchStartedPromise;
+    // The group is now idle past its TTL and a prune runs before the build reaches the MSE item.
+    offsetMs += LIMITS.STICKER_PACK_PREPARED_IDLE_TTL_MS + 1;
+    getActiveBuildCount();
+    releaseFetch();
+    const resp = await pending;
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.entryCount, 2);
+    assert.equal(resp.failedCount, 0, 'prepared result owned by the running build');
+  } finally {
+    releaseFetch();
+    Date.now = realNow;
+    env.restore();
+  }
+});
+
+test('only the first prepared WhatsApp item of a pack renders the tray icon', async () => {
+  const env = installPackTestEnv();
+  try {
+    const packId = 'pack-tray-once';
+    const loadsBefore = env.sourceBlobs.length;
+    const first = await preparePackMseItem(packId, 0, { presetId: 'whatsapp_sticker' });
+    assert.equal(first.prepared, true, first.error);
+    const firstLoads = env.sourceBlobs.length - loadsBefore;
+    const second = await preparePackMseItem(packId, 1, { presetId: 'whatsapp_sticker' });
+    assert.equal(second.prepared, true, second.error);
+    const secondLoads = env.sourceBlobs.length - loadsBefore - firstLoads;
+    assert.equal(firstLoads, secondLoads + 1, 'the tray icon video load happens for the first item only');
+
+    const resp = await buildPack(packId, [makePackMseItem(), makePackMseItem()], { presetId: 'whatsapp_sticker' });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.entryCount, 2);
+    const { entries, manifest } = await readPackManifest(resp);
+    assert.equal(manifest.hasTrayIcon, true);
+    assert.deepEqual([...entries.find((entry) => entry.name === 'tray_icon.png').data], [...PACK_FAKE_PNG_BYTES]);
+  } finally {
+    env.restore();
+  }
+});
+
 test('an invalid packPrepare is ignored and the conversion answers a GIF Blob URL as before', async () => {
   const env = installPackTestEnv();
   try {

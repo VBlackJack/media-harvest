@@ -1770,19 +1770,36 @@ function storePreparedPackEntry(packPrepare, result) {
 }
 
 /**
- * Takes (and removes) the prepared result of one MSE pack item.
- * @param {string} packRequestId
+ * Takes (and removes) the prepared result of one MSE pack item from a group the pack build owns.
+ * @param {{ entries: Map<number, PreparedPackEntry> } | null} group
  * @param {number} index
  * @returns {PreparedPackEntry | null}
  */
-function takePreparedPackEntry(packRequestId, index) {
-  const group = preparedPackEntries.get(packRequestId);
+function takePreparedPackEntry(group, index) {
   if (!group) {
     return null;
   }
   const result = group.entries.get(index) || null;
   group.entries.delete(index);
   return result;
+}
+
+/**
+ * Tells whether a pack already holds a prepared result carrying a WhatsApp tray icon.
+ * @param {string} packRequestId
+ * @returns {boolean}
+ */
+function hasPreparedTrayIcon(packRequestId) {
+  const group = preparedPackEntries.get(packRequestId);
+  if (!group) {
+    return false;
+  }
+  for (const entry of group.entries.values()) {
+    if (entry && entry.trayIconBytes) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -2439,7 +2456,8 @@ async function convertMseCaptureToAnimated(payload) {
 
     if (packPrepare) {
       let trayIconBytes = null;
-      if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER) {
+      // The pack uses one tray icon: only the first prepared item that gets one renders it.
+      if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && !hasPreparedTrayIcon(packPrepare.packRequestId)) {
         try {
           trayIconBytes = await renderWhatsAppTrayIcon(source.sourceBlob, source.sourceBlob.type || '');
         } catch {
@@ -2518,8 +2536,10 @@ async function buildStickerPackArchive(payload) {
   const spec = resolvePresetSpec(payload.presetId);
   const cap = resolveStickerPackItemCap(spec.id);
   const items = Array.isArray(payload.items) ? payload.items.slice(0, cap) : [];
+  // The build owns its prepared results from here on, so an idle prune during the build cannot drop them.
+  const preparedGroup = preparedPackEntries.get(requestId) || null;
+  preparedPackEntries.delete(requestId);
   if (items.length === 0) {
-    preparedPackEntries.delete(requestId);
     throw new Error('EMPTY_PLAYLIST');
   }
 
@@ -2581,7 +2601,7 @@ async function buildStickerPackArchive(payload) {
       }
       const item = items[index];
       if (item && item.isMse === true) {
-        const prepared = takePreparedPackEntry(requestId, index);
+        const prepared = takePreparedPackEntry(preparedGroup, index);
         if (prepared) {
           addConvertedEntry(item, prepared);
           if (spec.id === ANIMATED_EXPORT_PRESETS.WHATSAPP_STICKER && !trayIconBytes && prepared.trayIconBytes) {

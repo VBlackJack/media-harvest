@@ -2385,15 +2385,17 @@ function packMseItem(mseId, tabId, overrides = {}) {
  * Records captured MSE streams for a tab the way recordMseMedia stores them.
  * @param {number} tabId
  * @param {string[]} mseIds
+ * @param {Record<string, object>} [overridesById] record fields to override, by mseId
  */
-function seedTabMseRecords(tabId, mseIds) {
+function seedTabMseRecords(tabId, mseIds, overridesById = {}) {
   sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`, mseIds.map((mseId) => ({
     url: `mse://${mseId}`,
     type: 'video',
     isMse: true,
     mseId,
     frameId: 0,
-    videoMime: PACK_MSE_VIDEO_MIME
+    videoMime: PACK_MSE_VIDEO_MIME,
+    ...(overridesById[mseId] || {})
   })));
 }
 
@@ -2464,7 +2466,7 @@ test('service_worker pack without MSE items sends the single pack build message 
 
 test('service_worker mixed pack stages and prepares each MSE item in order, then builds the pack', async () => {
   const packId = 'pack_mixed_req';
-  seedTabMseRecords(30, ['mse_pack_a']);
+  seedTabMseRecords(30, ['mse_pack_a'], { mse_pack_a: { frameId: 2 } });
   seedTabMseRecords(31, ['mse_pack_b']);
   let resp;
   const { log } = await runMsePackScenario({}, async () => {
@@ -2532,7 +2534,9 @@ test('service_worker mixed pack stages and prepares each MSE item in order, then
 });
 
 test('service_worker pack skips an MSE item its tab never captured, or an audio-only one, without messaging the tab', async () => {
-  seedTabMseRecords(32, ['mse_known_audio']);
+  seedTabMseRecords(32, ['mse_known_audio'], {
+    mse_known_audio: { type: 'audio', videoMime: '', audioMime: 'audio/mp4', mimeType: 'audio/mp4' }
+  });
   localStore.set(STORAGE_KEYS.STICKER_PACK, [
     packMseItem('mse_unknown', 32),
     packMseItem('mse_known_audio', 32, { type: 'audio', videoMime: '', mimeType: 'audio/mp4' })
@@ -2599,10 +2603,13 @@ test('service_worker pack cancel during staging drops the sub id and the pack, a
   const packId = 'pack_cancel_stage_req';
   seedTabMseRecords(35, ['mse_s1', 'mse_s2']);
   let resp;
+  let cancelsWhileStaging = [];
   await runMsePackScenario({
     tabResponder: async () => {
       const cancelResp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: packId });
       assert.equal(cancelResp.ok, true);
+      // Still inside the staging call: only the build state's active sub id can have produced this.
+      cancelsWhileStaging = offscreenCancelIds();
       return MSE_STAGED_RESPONSE;
     }
   }, async () => {
@@ -2621,6 +2628,8 @@ test('service_worker pack cancel during staging drops the sub id and the pack, a
   assert.ok(cancels.includes(packId));
   assert.ok(cancels.includes(subId));
   assert.ok(cancels.every((id) => id === packId || id === subId));
+  assert.ok(cancelsWhileStaging.includes(subId), 'the sub id is cancelled before staging returns');
+  assert.ok(cancels.filter((id) => id === subId).length >= 2);
   assert.equal(downloads.length, 0);
 });
 
@@ -2705,4 +2714,67 @@ test('service_worker pack applies the WhatsApp item cap before preparing MSE ite
   const [build] = packBuildMessages();
   assert.equal(build.items.length, LIMITS.WHATSAPP_PACK_MAX_ITEMS);
   assert.ok(build.items.every((item) => item.mseId !== 'mse_over_cap'));
+});
+
+test('service_worker pack cancel during the capture record lookup never starts a stage', async () => {
+  const packId = 'pack_cancel_lookup_req';
+  seedTabMseRecords(39, ['mse_lookup']);
+  const recordKey = `${STORAGE_KEYS.TAB_MSE_PREFIX}39`;
+  const originalGet = globalThis.chrome.storage.session.get;
+  globalThis.chrome.storage.session.get = async (key) => {
+    if (key === recordKey) {
+      await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: packId });
+    }
+    return originalGet(key);
+  };
+  let resp;
+  try {
+    await runMsePackScenario({}, async () => {
+      resp = await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+        payload: { presetId: 'gif', requestId: packId, items: [packMseItem('mse_lookup', 39)] }
+      });
+    });
+  } finally {
+    globalThis.chrome.storage.session.get = originalGet;
+  }
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+  assert.equal(tabMessages.length, 0);
+  assert.equal(convertMessages().length, 0);
+  assert.equal(packBuildMessages().length, 0);
+  const cancels = offscreenCancelIds();
+  assert.ok(cancels.includes(packId));
+  assert.ok(cancels.every((id) => id === packId));
+});
+
+test('service_worker pack takes frameId and codecs from the capture record, and skips an audio-only record', async () => {
+  const packId = 'pack_record_authority_req';
+  const recordVideoMime = 'video/webm; codecs="vp9"';
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}40`, [
+    { url: 'mse://mse_rec_video', type: 'video', isMse: true, mseId: 'mse_rec_video', frameId: 3, videoMime: recordVideoMime, audioMime: '', mimeType: 'video/webm' },
+    { url: 'mse://mse_rec_audio', type: 'audio', isMse: true, mseId: 'mse_rec_audio', frameId: 0, videoMime: '', audioMime: 'audio/mp4', mimeType: 'audio/mp4' }
+  ]);
+  let resp;
+  await runMsePackScenario({}, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+      payload: {
+        presetId: 'gif',
+        requestId: packId,
+        items: [
+          packMseItem('mse_rec_video', 40, { frameId: 0, videoMime: PACK_MSE_VIDEO_MIME }),
+          packMseItem('mse_rec_audio', 40, { frameId: 0, videoMime: PACK_MSE_VIDEO_MIME })
+        ]
+      }
+    });
+  });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(tabMessages.length, 1);
+  assert.equal(tabMessages[0].msg.mseId, 'mse_rec_video');
+  assert.deepEqual(tabMessages[0].opts, { frameId: 3 });
+  const converts = convertMessages();
+  assert.equal(converts.length, 1);
+  assert.equal(converts[0].codecMime, recordVideoMime);
+  assert.equal(packBuildMessages().length, 1);
 });
