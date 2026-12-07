@@ -28,7 +28,7 @@ La version Firefox exécute le travail hors écran dans sa page d'arrière-plan 
 
 Les extraits vidéo et audio sont enregistrés dans Firefox sans interface (canvas et oscillateur via `MediaRecorder`), envoyés au serveur de test local, puis servis à l'extension ; le `MediaRecorder` de Firefox ne produit pas de MP4, les variantes MP4 de la fusion de pistes séparées ne sont donc couvertes que par les tests unitaires. L'extrait H.264 du cas capture MSE fMP4 vers GIF n'est pas enregistré : `scripts/e2e/h264_fmp4.mjs` l'écrit octet par octet (une barre qui se déplace sur un dégradé, `64x64`, `30` images), sans encodeur ni paquet npm.
 
-Si Firefox ne sait pas décoder le H.264 (`MediaSource` refuse le type `avc1`), le cas fMP4 H.264 est signalé `SKIPPED` avec les résultats de `isTypeSupported` et `canPlayType`. En local, le script sort alors avec le code `0` ; en mode strict, comme en CI, le cas échoue, et la CI installe `libavcodec` pour que Firefox le décode. C'est un choix délibérément différent du parcours fMP4 de Chromium, qui reste `SKIPPED` même en mode strict.
+Le cas fMP4 H.264 n'est signalé `SKIPPED` que si `MediaSource` n'accepte aucun des types `avc1` candidats, avec les résultats de `isTypeSupported` et `canPlayType`. Si `MediaSource` accepte un autre profil `avc1` mais pas exactement `video/mp4; codecs="avc1.42E01E"`, le cas échoue : le type fourni au `SourceBuffer` doit être celui de l'extrait. En local, un cas `SKIPPED` laisse le script sortir avec le code `0` ; en mode strict, comme en CI, le cas échoue, et la CI installe `libavcodec` pour que Firefox le décode. C'est un choix délibérément différent du parcours fMP4 de Chromium, qui reste `SKIPPED` même en mode strict.
 
 Le profil fixe `extensions.background.idle.timeout` à la période d'appel de maintien en vie plus `5` s (`25000` ms), et le serveur de test retarde chaque segment de sous-titres de la moitié du délai de téléchargement de l'extension, sur assez de segments pour que la construction dure environ `60` s : la page d'arrière-plan ne survit que si chaque appel remet à zéro le délai d'inactivité. Le contrôle peut échouer : avec un délai d'inactivité inférieur à la période d'appel (`5000` ms), le même cas a échoué avec `Could not establish connection. Receiving end does not exist.`, ce qui montre aussi qu'une réponse `runtime.sendMessage` en attente ne garde pas la page en vie. Firefox ne décharge jamais une page d'arrière-plan inspectée par les outils de développement : une vérification manuelle avec **Examiner** ouvert ne peut pas détecter cet échec.
 
@@ -52,11 +52,12 @@ Un cas en échec fait toujours échouer l'exécution. Robustesse du script :
 
 - la sortie standard et la sortie d'erreur de Firefox sont gardées dans un tampon borné (les `200` dernières lignes) et affichées seulement en cas d'échec ;
 - si Firefox s'arrête en cours d'exécution, l'exécution échoue aussitôt au lieu d'attendre un délai ; les commandes BiDi envoyées après la fermeture de la connexion échouent immédiatement ;
+- une fois l'exécution interrompue (expiration du délai de garde ou arrêt de Firefox en cours d'exécution), aucun autre cas ne démarre et les attentes de page s'arrêtent aussitôt ; les cas restants sont signalés comme non exécutés ;
 - aucun cas n'est relancé.
 
 ## Intégration continue
 
-Le job `e2e-firefox` de `.github/workflows/ci.yml` s'exécute en parallèle du job principal `test` à chaque push sur `main` et à chaque pull request. Il télécharge Firefox `161.0.1` depuis l'archive officielle de Mozilla (`archive.mozilla.org`), vérifie l'archive par son SHA-256 épinglé, installe `libavcodec60` depuis Ubuntu (la version de Mozilla ne décode le H.264 qu'au travers des bibliothèques FFmpeg du système), puis lance `npm run test:e2e:firefox -- --strict`.
+Le job `e2e-firefox` de `.github/workflows/ci.yml` s'exécute en parallèle du job principal `test` à chaque push sur `main` et à chaque pull request, sur un runner `ubuntu-24.04` épinglé en même temps que le paquet `libavcodec60`, qui n'existe que sous Ubuntu 24.04. Il télécharge Firefox `161.0.1` depuis l'archive officielle de Mozilla (`archive.mozilla.org`), vérifie l'archive par son SHA-256 épinglé, installe `libavcodec60` depuis Ubuntu (la version de Mozilla ne décode le H.264 qu'au travers des bibliothèques FFmpeg du système), puis lance `npm run test:e2e:firefox -- --strict`.
 
 ## Liste de contrôle manuelle
 

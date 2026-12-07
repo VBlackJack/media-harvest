@@ -35,7 +35,7 @@
  * that recorded media MSE capture download, MSE capture to GIF, progressive video + audio
  * merge, GIF and WhatsApp sticker export and Sticker & GIF Pack export.
  *
- * Each case ends as PASS, FAIL or SKIP (a case that cannot run in this browser, for example
+ * Each case ends as PASS, FAIL or SKIPPED (a case that cannot run in this browser, for example
  * H.264 without a decoder). The flows never know about strict mode; the runner decides.
  *
  * Strict mode (--strict flag or CI_E2E_STRICT=1) must not shrink coverage. The run fails
@@ -51,6 +51,9 @@
  *                             minute) while iterating on the extended cases. Refused in strict mode.
  *   E2E_FIREFOX_TIMEOUT_MS    Global watchdog in ms (positive integer, default 300000). On
  *                             expiry the run is marked failed, BiDi is closed and Firefox killed.
+ *
+ * Once the run is aborted (watchdog expiry or Firefox exit mid-run), no further case starts and
+ * page waits stop at once; the remaining cases are reported as not run.
  *   MOZ_LOG                   Passed to Firefox as is when set; otherwise the media decoder
  *                             modules are logged so that decoding failures reach the output.
  *
@@ -128,7 +131,7 @@ const ENV_FLAG_ON = '1';
 const STATUS_PASS = 'pass';
 const STATUS_FAIL = 'fail';
 const STATUS_SKIP = 'skip';
-const STATUS_LABELS = Object.freeze({ [STATUS_PASS]: 'PASS', [STATUS_FAIL]: 'FAIL', [STATUS_SKIP]: 'SKIP' });
+const STATUS_LABELS = Object.freeze({ [STATUS_PASS]: 'PASS', [STATUS_FAIL]: 'FAIL', [STATUS_SKIP]: 'SKIPPED' });
 const NOT_RUN_LABEL = 'NOT RUN';
 const CLEANUP_RETRIES = 10;
 const CLEANUP_RETRY_DELAY_MS = 300;
@@ -671,10 +674,21 @@ async function callInContext(bidi, context, fnSource, arg) {
   return typeof value === 'string' ? JSON.parse(value) : undefined;
 }
 
-async function waitForPage(bidi, context, predicateSource) {
+/**
+ * Polls a predicate in a browsing context until it returns true.
+ * @param {BidiClient} bidi
+ * @param {string} context
+ * @param {string} predicateSource
+ * @param {{ aborted: string }} state Run state; once the run is aborted the wait stops at once.
+ * @returns {Promise<true>}
+ */
+async function waitForPage(bidi, context, predicateSource, state) {
   const deadline = Date.now() + PAGE_READY_TIMEOUT_MS;
   let lastError = '';
   while (Date.now() < deadline) {
+    if (state.aborted) {
+      throw new Error(`Page wait abandoned, the run was aborted: ${state.aborted}`);
+    }
     try {
       if (await callInContext(bidi, context, predicateSource)) {
         return true;
@@ -760,7 +774,10 @@ async function runE2E() {
   const results = [];
   const runFailures = [];
   const firefoxState = { spawnError: null, aborted: '' };
-  const output = new OutputRing(FIREFOX_OUTPUT_MAX_LINES, FIREFOX_OUTPUT_MAX_LINE_LENGTH);
+  // Once the run is aborted (watchdog expiry, Firefox exit mid-run), no further case starts.
+  const isAborted = () => Boolean(firefoxState.aborted);
+  const waitForPageInRun = (client, context, predicateSource) => waitForPage(client, context, predicateSource, firefoxState);
+  const output =new OutputRing(FIREFOX_OUTPUT_MAX_LINES, FIREFOX_OUTPUT_MAX_LINE_LENGTH);
   const runStarted = Date.now();
 
   /**
@@ -868,10 +885,10 @@ async function runE2E() {
     console.log(`Installed temporary add-on ${installed.extension || '(unknown id)'}`);
 
     const fixtureContext = await openTab(bidi, fixtureUrl);
-    await waitForPage(bidi, fixtureContext, `() => document.readyState === 'complete' && document.title === ${JSON.stringify(FIXTURE_TITLE)}`);
+    await waitForPageInRun(bidi, fixtureContext, `() => document.readyState === 'complete' && document.title === ${JSON.stringify(FIXTURE_TITLE)}`);
 
     const extContext = await openTab(bidi, `${extensionBaseUrl}${OPTIONS_PAGE_PATH}`);
-    await waitForPage(bidi, extContext, `() => document.readyState === 'complete' && location.protocol === 'moz-extension:' && typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage)`);
+    await waitForPageInRun(bidi, extContext, `() => document.readyState === 'complete' && location.protocol === 'moz-extension:' && typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage)`);
 
     const sendMessage = (message) => callInContext(
       bidi,
@@ -954,6 +971,9 @@ async function runE2E() {
 
     if (!skipSmoke) {
       for (const testCase of downloadCases) {
+        if (isAborted()) {
+          break;
+        }
         const known = new Set(listDownloads(downloadsDir));
         let response;
         try {
@@ -978,15 +998,17 @@ async function runE2E() {
         record(testCase.name, STATUS_PASS, `${file.name} (${file.size} bytes, downloadId ${response.downloadId})`);
       }
 
-      try {
-        const response = await sendMessage({
-          type: 'START_TAB_CAPTURE',
-          payload: { tabId: tabInfo.tabId, tabUrl: tabInfo.tabUrl }
-        });
-        const ok = Boolean(response) && response.ok === false && response.error === TAB_CAPTURE_ERROR_CODE;
-        record(SMOKE_CASE_TAB_CAPTURE, ok ? STATUS_PASS : STATUS_FAIL, `response: ${describeResponse(response)}`);
-      } catch (err) {
-        record(SMOKE_CASE_TAB_CAPTURE, STATUS_FAIL, `harness error: ${err.message}`);
+      if (!isAborted()) {
+        try {
+          const response = await sendMessage({
+            type: 'START_TAB_CAPTURE',
+            payload: { tabId: tabInfo.tabId, tabUrl: tabInfo.tabUrl }
+          });
+          const ok = Boolean(response) && response.ok === false && response.error === TAB_CAPTURE_ERROR_CODE;
+          record(SMOKE_CASE_TAB_CAPTURE, ok ? STATUS_PASS : STATUS_FAIL, `response: ${describeResponse(response)}`);
+        } catch (err) {
+          record(SMOKE_CASE_TAB_CAPTURE, STATUS_FAIL, `harness error: ${err.message}`);
+        }
       }
     }
 
@@ -1030,7 +1052,8 @@ ${expression}
         recorded,
         callInContext,
         openTab,
-        waitForPage,
+        waitForPage: waitForPageInRun,
+        isAborted,
         sendMessage,
         evaluateInExtension,
         report: (name, ok, detail) => record(name, ok ? STATUS_PASS : STATUS_FAIL, detail),
@@ -1113,8 +1136,8 @@ ${expression}
     throw runError;
   }
   if (failed) {
-    const runDetail = runFailures.length ? `; ${runFailures.join('; ')}` : '';
-    throw new Error(`Firefox E2E failed: ${counts} (${elapsedSec} s)${runDetail}.`);
+    // Run failures were already printed by abortRun and in the summary above.
+    throw new Error(`Firefox E2E failed: ${counts} (${elapsedSec} s).`);
   }
   console.log(`Firefox E2E passed: ${counts} (${elapsedSec} s).`);
 }

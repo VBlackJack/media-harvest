@@ -277,9 +277,14 @@ async function downloadAndRead(env, message, expectedExt) {
  * @param {() => Promise<string|{ skipped: string }>} body Resolves to the evidence string of a
  *   passing case, or to { skipped: reason } when the case cannot run in this browser; a skip
  *   is reported through env.reportSkip and the runner decides whether it fails the run.
+ * Once the run is aborted the case does not start and reports nothing, so that the runner lists
+ * it as not run.
  * @returns {Promise<boolean>} True only when the case passed.
  */
 async function runCase(env, name, body) {
+  if (env.isAborted()) {
+    return false;
+  }
   const started = Date.now();
   try {
     const outcome = await body();
@@ -873,12 +878,15 @@ async function caseStickerPacks(env) {
  *   callInContext: Function,
  *   openTab: Function,
  *   waitForPage: Function,
+ *   isAborted: () => boolean,
  *   sendMessage: (message: object) => Promise<object>,
  *   evaluateInExtension: (expression: string, awaitPromise: boolean) => Promise<*>,
  *   report: (name: string, ok: boolean, detail: string) => void,
  *   reportSkip: (name: string, reason: string) => void,
  *   log: (line: string) => void
  * }} env
+ *   isAborted turns true once the run is aborted (watchdog expiry, Firefox exit mid-run): from
+ *   then on no further case starts.
  * @returns {Promise<void>}
  */
 export async function runExtendedCases(env) {
@@ -887,15 +895,26 @@ export async function runExtendedCases(env) {
     return;
   }
   await runCase(env, CASE_MSE_H264_GIF, () => caseMseH264Gif(env));
+  if (env.isAborted()) {
+    return;
+  }
   await runSharedFlows(env);
   const recordedOk = await runCase(env, CASE_RECORD, () => recordFixtureMedia(env));
   if (!recordedOk) {
     return;
   }
-  await runCase(env, CASE_MSE_CAPTURE, () => caseMseCapture(env));
-  await runCase(env, CASE_MSE_GIF, () => caseMseGif(env));
-  await runCase(env, CASE_PROGRESSIVE_MERGE, () => caseProgressiveMerge(env));
-  await runCase(env, CASE_VIDEO_GIF, () => caseGifExport(env));
-  await runCase(env, CASE_WHATSAPP_STICKER, () => caseWhatsappSticker(env));
-  await runCase(env, CASE_STICKER_PACKS, () => caseStickerPacks(env));
+  const recordedCases = [
+    [CASE_MSE_CAPTURE, caseMseCapture],
+    [CASE_MSE_GIF, caseMseGif],
+    [CASE_PROGRESSIVE_MERGE, caseProgressiveMerge],
+    [CASE_VIDEO_GIF, caseGifExport],
+    [CASE_WHATSAPP_STICKER, caseWhatsappSticker],
+    [CASE_STICKER_PACKS, caseStickerPacks]
+  ];
+  for (const [name, body] of recordedCases) {
+    if (env.isAborted()) {
+      return;
+    }
+    await runCase(env, name, () => body(env));
+  }
 }

@@ -28,7 +28,7 @@ The Firefox build runs the offscreen work inside its background page (see the RE
 
 The video and audio clips are recorded inside headless Firefox (canvas and oscillator through `MediaRecorder`), uploaded to the local fixture server, then served back to the extension; Firefox's `MediaRecorder` cannot produce MP4, so the MP4 variants of the separate-track merge are covered by the unit tests only. The H.264 clip of the fMP4 MSE to GIF case is not recorded: `scripts/e2e/h264_fmp4.mjs` writes it byte by byte (a moving bar on a gradient, `64x64`, `30` frames), so it needs neither an encoder nor an npm package.
 
-If Firefox cannot decode H.264 (`MediaSource` rejects the `avc1` type), the fMP4 H.264 case reports `SKIPPED` with the `isTypeSupported` and `canPlayType` results. Locally that exits `0`; in strict mode, as in CI, it fails, and CI installs `libavcodec` so that Firefox decodes it. This deliberately differs from the Chromium fMP4 flow, which stays `SKIPPED` even in strict mode.
+The fMP4 H.264 case reports `SKIPPED` only when `MediaSource` accepts none of the `avc1` candidate types, with the `isTypeSupported` and `canPlayType` results. If `MediaSource` accepts another `avc1` profile but not exactly `video/mp4; codecs="avc1.42E01E"`, the case fails: the type fed to the `SourceBuffer` must be the clip's own type. Locally a `SKIPPED` case still exits `0`; in strict mode, as in CI, it fails, and CI installs `libavcodec` so that Firefox decodes it. This deliberately differs from the Chromium fMP4 flow, which stays `SKIPPED` even in strict mode.
 
 The profile sets `extensions.background.idle.timeout` to the keep-alive ping period plus `5` s (`25000` ms), and the fixture server delays each subtitle segment by half the extension fetch timeout over enough segments that the build lasts about `60` s, so the background page survives only if each ping resets the idle timer. The check can fail: with an idle timeout below the ping period (`5000` ms), the same case failed with `Could not establish connection. Receiving end does not exist.`, which also shows that a pending `runtime.sendMessage` reply does not keep the page alive. Firefox never unloads a background page while DevTools inspects it, so a manual check with **Inspect** open cannot catch that failure.
 
@@ -52,11 +52,12 @@ A failed case always fails the run. Robustness of the runner:
 
 - Firefox stdout and stderr are kept in a bounded buffer (the last `200` lines) and printed only when the run fails.
 - If Firefox exits mid-run, the run fails at once instead of waiting for a timeout; BiDi commands sent after the connection closed fail immediately.
+- Once the run is aborted (watchdog expiry or Firefox exit mid-run), no further case starts and page waits stop at once; the remaining cases are reported as not run.
 - No case is retried.
 
 ## Continuous integration
 
-The `e2e-firefox` job of `.github/workflows/ci.yml` runs in parallel with the main `test` job on every push to `main` and every pull request. It downloads Firefox `161.0.1` from the official Mozilla archive (`archive.mozilla.org`), checks the archive against its pinned SHA-256, installs `libavcodec60` from Ubuntu (the Mozilla build decodes H.264 only through the system FFmpeg libraries), then runs `npm run test:e2e:firefox -- --strict`.
+The `e2e-firefox` job of `.github/workflows/ci.yml` runs in parallel with the main `test` job on every push to `main` and every pull request, on an `ubuntu-24.04` runner pinned together with the `libavcodec60` package, which exists only on Ubuntu 24.04. It downloads Firefox `161.0.1` from the official Mozilla archive (`archive.mozilla.org`), checks the archive against its pinned SHA-256, installs `libavcodec60` from Ubuntu (the Mozilla build decodes H.264 only through the system FFmpeg libraries), then runs `npm run test:e2e:firefox -- --strict`.
 
 ## Manual checklist
 

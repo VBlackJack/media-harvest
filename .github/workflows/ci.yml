@@ -34,7 +34,9 @@ jobs:
         timeout-minutes: 6
 
   e2e-firefox:
-    runs-on: ubuntu-latest
+    # Pinned together with the libavcodec60 package below: that package name exists only on
+    # Ubuntu 24.04, so moving to another image means changing both at once.
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
       FIREFOX_VERSION: '161.0.1'
