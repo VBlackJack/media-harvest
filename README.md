@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome Manifest V3 extension (`v1.9.0`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome Manifest V3 extension (`v1.9.1`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 
@@ -119,7 +119,7 @@ The Firefox archive (`media-harvest-v<version>-firefox.zip`, Firefox `128` or la
 
 ## Tests, CI & Distribution
 
-Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging of the committed files (`HEAD`, Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`621` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`) and a headless Firefox E2E runner (`npm run test:e2e:firefox`). CI runs both in strict mode, the Firefox one in its own `e2e-firefox` job on a pinned Firefox `161.0.1` (official Mozilla archive, SHA-256 checked) with `libavcodec` for H.264:
+Zero external runtime or dev npm packages are required; syntax checking, deterministic packaging of the committed files (`HEAD`, Chromium and Firefox MV3), and tests use Node.js built-in `node --check`, `node:test`, and `node:assert/strict` (`621` tests in `tests/`, executed in CI on Node 22 via `.github/workflows/ci.yml` with tag-triggered releases via `.github/workflows/release.yml`), plus a headless Chromium/Edge MV3 E2E runner (`npm run test:e2e`) and a headless Firefox E2E runner (`npm run test:e2e:firefox`). CI runs both in strict mode, the Firefox one in its own `e2e-firefox` job on a pinned Firefox `161.0.1` (official Mozilla archive, SHA-256 checked) with `libavcodec` for H.264. The Chromium run also opens the real action popup (`chrome.action.openPopup()`) and clicks, on an MSE capture card, the GIF button, then **+ Pack** and the pack export; the Firefox run cannot open the toolbar popup, so it builds the GIF and **+ Pack** messages with the popup's own code, then exports the stored pack by message:
 
 ```powershell
 npm run check
