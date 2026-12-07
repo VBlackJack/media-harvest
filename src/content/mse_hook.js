@@ -372,48 +372,59 @@
     entry.lastNotifiedBytes = 0;
   }
 
-  const origAppendBuffer = NativeSourceBuffer.prototype.appendBuffer;
-  NativeSourceBuffer.prototype.appendBuffer = function wrappedAppendBuffer(data) {
-    if (captureEnabled) {
-      const meta = sourceBufferMeta.get(this);
-      if (meta && streamsById.has(meta.entry.mseId)) {
-        const copy = copyBufferSlice(data);
-        if (copy && copy.byteLength > 0) {
-          const entry = meta.entry;
-          entry.lastActivityAt = Date.now();
-          const isAudio = meta.trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
-          const hadFragment = isAudio ? entry.hasAudioFragment : entry.hasVideoFragment;
-          if (hadFragment && looksLikeInitHeader(copy)) {
-            resetTrackBuffer(entry, meta.trackKind);
-          }
-          if (!entry.capped) {
-            enforceGlobalStreamCaps(copy.byteLength, entry.mseId);
-            if (entry.totalBytes + copy.byteLength <= bufferCapBytes) {
-              if (isAudio) {
-                entry.audioChunks.push(copy);
-                entry.audioBytes += copy.byteLength;
-                if (looksLikeMediaFragment(copy)) {
-                  entry.hasAudioFragment = true;
-                }
-              } else {
-                entry.videoChunks.push(copy);
-                entry.videoBytes += copy.byteLength;
-                if (looksLikeMediaFragment(copy)) {
-                  entry.hasVideoFragment = true;
-                }
-              }
-              entry.totalBytes += copy.byteLength;
-              globalCapturedBytes += copy.byteLength;
-              scheduleStreamNotify(entry);
-            } else {
-              entry.capped = true;
-              emitStreamSummary(entry, true);
-            }
-          }
-        }
+  /**
+   * Commits a copy of bytes the native append accepted into the stream entry.
+   * @param {object} meta SourceBuffer metadata.
+   * @param {Uint8Array} copy
+   */
+  function storeAppendedChunk(meta, copy) {
+    const entry = meta.entry;
+    if (!streamsById.has(entry.mseId)) {
+      return;
+    }
+    entry.lastActivityAt = Date.now();
+    const isAudio = meta.trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
+    const hadFragment = isAudio ? entry.hasAudioFragment : entry.hasVideoFragment;
+    if (hadFragment && looksLikeInitHeader(copy)) {
+      resetTrackBuffer(entry, meta.trackKind);
+    }
+    if (entry.capped) {
+      return;
+    }
+    enforceGlobalStreamCaps(copy.byteLength, entry.mseId);
+    if (entry.totalBytes + copy.byteLength > bufferCapBytes) {
+      entry.capped = true;
+      emitStreamSummary(entry, true);
+      return;
+    }
+    if (isAudio) {
+      entry.audioChunks.push(copy);
+      entry.audioBytes += copy.byteLength;
+      if (looksLikeMediaFragment(copy)) {
+        entry.hasAudioFragment = true;
+      }
+    } else {
+      entry.videoChunks.push(copy);
+      entry.videoBytes += copy.byteLength;
+      if (looksLikeMediaFragment(copy)) {
+        entry.hasVideoFragment = true;
       }
     }
-    return origAppendBuffer.apply(this, arguments);
+    entry.totalBytes += copy.byteLength;
+    globalCapturedBytes += copy.byteLength;
+    scheduleStreamNotify(entry);
+  }
+
+  const origAppendBuffer = NativeSourceBuffer.prototype.appendBuffer;
+  NativeSourceBuffer.prototype.appendBuffer = function wrappedAppendBuffer(data) {
+    // Copy before the native call (the page may reuse its buffer), commit only if the native append accepted the bytes.
+    const meta = captureEnabled ? sourceBufferMeta.get(this) : null;
+    const copy = meta && streamsById.has(meta.entry.mseId) ? copyBufferSlice(data) : null;
+    const result = origAppendBuffer.apply(this, arguments);
+    if (copy && copy.byteLength > 0 && captureEnabled) {
+      storeAppendedChunk(meta, copy);
+    }
+    return result;
   };
 
   if (typeof NativeMediaSource.prototype.endOfStream === 'function') {

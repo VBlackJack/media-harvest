@@ -29,7 +29,13 @@ const BRIDGE_FILENAME = pathToFileURL(path.join(ROOT, 'src/content/mse_bridge.js
 const EXPORT_CHUNK_KIND = 'MSE_EXPORT_CHUNK';
 const FOREIGN_ARRAY_BUFFER = vm.runInNewContext('ArrayBuffer');
 
-function createFakeMessageChannel(chunkTransform = null, streamTransform = null, sentLog = null, requestTransform = null) {
+function createFakeMessageChannel({
+  chunkTransform = null,
+  streamTransform = null,
+  sentLog = null,
+  requestTransform = null,
+  configTransform = null
+} = {}) {
   class FakeMessagePort {
     constructor() {
       this.onmessage = null;
@@ -53,6 +59,8 @@ function createFakeMessageChannel(chunkTransform = null, streamTransform = null,
         delivered = { ...data, payload: { ...data.payload, buffer: chunkTransform(data.payload.buffer) } };
       } else if (streamTransform && data && data.kind === STREAM_UPDATED_KIND) {
         delivered = { ...data, payload: streamTransform(data.payload) };
+      } else if (configTransform && data && data.kind === CONFIG_KIND) {
+        delivered = { ...data, payload: configTransform(data.payload) };
       } else if (requestTransform && data && data.kind === EXPORT_REQUEST_KIND) {
         const payload = requestTransform(data.payload);
         if (!payload) {
@@ -78,6 +86,7 @@ function createFakeMessageChannel(chunkTransform = null, streamTransform = null,
 }
 
 const STREAM_UPDATED_KIND = 'MSE_STREAM_UPDATED';
+const CONFIG_KIND = 'MSE_CONFIG';
 const EXPORT_REQUEST_KIND = 'MSE_EXPORT_REQUEST';
 
 function createMseHarness({
@@ -86,6 +95,10 @@ function createMseHarness({
   chunkTransform = null,
   streamTransform = null,
   requestTransform = null,
+  configTransform = null,
+  hookCodeTransform = null,
+  bridgeCodeTransform = null,
+  supportsChangeType = true,
   timerLog = null
 } = {}) {
   const messageListeners = [];
@@ -96,7 +109,35 @@ function createMseHarness({
   const portMessages = [];
 
   class FakeSourceBuffer {
-    appendBuffer() {}
+    constructor() {
+      this.failNextAppend = null;
+      this.failNextChangeType = null;
+      this.appendedBytes = 0;
+      this.type = '';
+    }
+    appendBuffer(data) {
+      if (this.failNextAppend) {
+        const error = this.failNextAppend;
+        this.failNextAppend = null;
+        throw error;
+      }
+      // Native appendBuffer rejects views backed by a SharedArrayBuffer.
+      if (data && data.buffer && typeof SharedArrayBuffer === 'function' && data.buffer instanceof SharedArrayBuffer) {
+        throw new TypeError('The provided ArrayBufferView value must not be shared.');
+      }
+      this.appendedBytes += data ? data.byteLength : 0;
+    }
+    changeType(type) {
+      if (this.failNextChangeType) {
+        const error = this.failNextChangeType;
+        this.failNextChangeType = null;
+        throw error;
+      }
+      this.type = type;
+    }
+  }
+  if (!supportsChangeType) {
+    delete FakeSourceBuffer.prototype.changeType;
   }
 
   class FakeMediaSource {
@@ -157,7 +198,13 @@ function createMseHarness({
     }
   };
 
-  const FakeMessageChannel = createFakeMessageChannel(chunkTransform, streamTransform, portMessages, requestTransform);
+  const FakeMessageChannel = createFakeMessageChannel({
+    chunkTransform,
+    streamTransform,
+    sentLog: portMessages,
+    requestTransform,
+    configTransform
+  });
   const sandbox = {
     window: fakeWindow,
     document: { title: 'Test Player Stream' },
@@ -205,12 +252,14 @@ function createMseHarness({
   };
   fakeWindow.window = fakeWindow;
 
+  const hookCode = hookCodeTransform ? hookCodeTransform(HOOK_CODE) : HOOK_CODE;
+  const bridgeCode = bridgeCodeTransform ? bridgeCodeTransform(BRIDGE_CODE) : BRIDGE_CODE;
   if (loadOrder === 'hook-first') {
-    vm.runInNewContext(HOOK_CODE, sandbox, { filename: HOOK_FILENAME });
-    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: BRIDGE_FILENAME });
+    vm.runInNewContext(hookCode, sandbox, { filename: HOOK_FILENAME });
+    vm.runInNewContext(bridgeCode, sandbox, { filename: BRIDGE_FILENAME });
   } else {
-    vm.runInNewContext(BRIDGE_CODE, sandbox, { filename: BRIDGE_FILENAME });
-    vm.runInNewContext(HOOK_CODE, sandbox, { filename: HOOK_FILENAME });
+    vm.runInNewContext(bridgeCode, sandbox, { filename: BRIDGE_FILENAME });
+    vm.runInNewContext(hookCode, sandbox, { filename: HOOK_FILENAME });
   }
 
   const dispatchExport = (msg) => new Promise((resolve) => {
@@ -474,8 +523,6 @@ test('mse_bridge still rejects export chunks whose buffer is not an ArrayBuffer'
   const strings = await exportWithChunkTransform(() => 'not-a-buffer');
   assert.equal(strings.length, 0);
 });
-
-const CONFIG_KIND = 'MSE_CONFIG';
 
 /**
  * Reads the buffer cap the bridge advertises to the hook, so tests never duplicate the number.
@@ -751,4 +798,97 @@ test('mse_bridge sends an offscreen abort when the export times out', async () =
   assert.equal(aborts.length, 1);
   assert.equal(aborts[0].requestId, 'req_timeout');
   assert.equal(aborts[0].target, 'offscreen');
+});
+
+/* ------------------------------------------------------------ robustness helpers */
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const FRAGMENT_BYTES = 40 * 1024;
+const FTYP_HEADER = [0x66, 0x74, 0x79, 0x70];
+const MOOF_HEADER = [0x6d, 0x6f, 0x6f, 0x66];
+const BOX_TYPE_OFFSET = 4;
+let exportRequestCounter = 0;
+
+/**
+ * Builds a fake ISO BMFF box: a size-filled buffer carrying a box type at byte 4.
+ * @param {number[]} type Four type bytes.
+ * @param {number} size
+ * @param {number} fill
+ * @returns {Uint8Array}
+ */
+function boxOfType(type, size, fill = 0) {
+  const bytes = new Uint8Array(size).fill(fill);
+  bytes.set(type, BOX_TYPE_OFFSET);
+  return bytes;
+}
+const initSegment = (size = 64, fill = 0) => boxOfType(FTYP_HEADER, size, fill);
+const mediaFragment = (size = FRAGMENT_BYTES, fill = 0) => boxOfType(MOOF_HEADER, size, fill);
+
+/**
+ * Returns the latest stream summary forwarded to the background, optionally for one mseId.
+ * @param {object} harness
+ * @param {string} [mseId]
+ * @returns {object|undefined}
+ */
+function latestStream(harness, mseId = '') {
+  const updates = harness.runtimeMessages.filter(
+    (m) => m.type === 'MSE_STREAM_UPDATED' && (!mseId || m.stream.mseId === mseId)
+  );
+  return updates.length > 0 ? updates[updates.length - 1].stream : undefined;
+}
+
+/**
+ * Runs an export and returns the decoded bytes the offscreen document received, per track.
+ * @param {object} harness
+ * @param {string} mseId
+ * @param {object} [extra]
+ * @returns {Promise<{ result: object, video: Buffer, audio: Buffer }>}
+ */
+async function exportBytes(harness, mseId, extra = {}) {
+  const before = harness.runtimeMessages.length;
+  exportRequestCounter += 1;
+  const result = await harness.dispatchExport({
+    type: 'EXPORT_MSE_STREAM',
+    requestId: 'req_helper_' + exportRequestCounter,
+    mseId,
+    ...extra
+  });
+  const appends = harness.runtimeMessages.slice(before).filter(
+    (m) => m.type === BLOB_MESSAGE_TYPE && m.action === 'append'
+  );
+  const collect = (track) => Buffer.concat(
+    appends.filter((m) => m.track === track).map((m) => Buffer.from(m.chunkBase64, 'base64'))
+  );
+  return { result, video: collect('video'), audio: collect('audio') };
+}
+
+/* ------------------------------------------------------------ append acceptance */
+
+test('mse_hook stores nothing when the native append throws and stores the retry once', async () => {
+  const harness = createMseHarness();
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer(VIDEO_MIME);
+  const chunk = new Uint8Array(FRAGMENT_BYTES).fill(0x41);
+  const quota = new Error('QuotaExceededError');
+  sb.failNextAppend = quota;
+  assert.throws(() => sb.appendBuffer(chunk), (err) => err === quota);
+  sb.appendBuffer(chunk);
+  await sleep(CAPTURE_SETTLE_MS);
+  const stream = latestStream(harness);
+  assert.equal(stream.totalBytes, FRAGMENT_BYTES);
+  const { video } = await exportBytes(harness, stream.mseId);
+  assert.equal(video.length, FRAGMENT_BYTES);
+});
+
+test('mse_hook never stores a SharedArrayBuffer view the native append rejects', async () => {
+  const harness = createMseHarness();
+  const ms = new harness.fakeWindow.MediaSource();
+  harness.fakeWindow.URL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer(VIDEO_MIME);
+  const shared = new Uint8Array(new SharedArrayBuffer(FRAGMENT_BYTES));
+  assert.throws(() => sb.appendBuffer(shared), TypeError);
+  sb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x41));
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(latestStream(harness).totalBytes, FRAGMENT_BYTES);
 });
