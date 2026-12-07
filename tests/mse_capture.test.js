@@ -34,7 +34,8 @@ function createFakeMessageChannel({
   streamTransform = null,
   sentLog = null,
   requestTransform = null,
-  configTransform = null
+  configTransform = null,
+  channelLog = null
 } = {}) {
   class FakeMessagePort {
     constructor() {
@@ -77,6 +78,9 @@ function createFakeMessageChannel({
   }
   return class FakeMessageChannel {
     constructor() {
+      if (channelLog) {
+        channelLog.push(this);
+      }
       this.port1 = new FakeMessagePort();
       this.port2 = new FakeMessagePort();
       this.port1.peer = this.port2;
@@ -198,7 +202,9 @@ function createMseHarness({
     }
   };
 
+  const channelLog = [];
   const FakeMessageChannel = createFakeMessageChannel({
+    channelLog,
     chunkTransform,
     streamTransform,
     sentLog: portMessages,
@@ -282,7 +288,13 @@ function createMseHarness({
     postedMessages,
     portMessages,
     storageListeners,
-    dispatchExport
+    dispatchExport,
+    // Posts a message from the hook side of every channel, the way a hostile page could forge it.
+    forgeFromHook: (kind, payload) => {
+      for (const channel of channelLog) {
+        channel.port2.postMessage({ source: 'media-harvest-mse', kind, payload });
+      }
+    }
   };
 }
 
@@ -808,6 +820,7 @@ const FTYP_HEADER = [0x66, 0x74, 0x79, 0x70];
 const MOOF_HEADER = [0x6d, 0x6f, 0x6f, 0x66];
 const BOX_TYPE_OFFSET = 4;
 let exportRequestCounter = 0;
+const EXPORT_DECLINED_WAIT_MS = 500;
 
 /**
  * Builds a fake ISO BMFF box: a size-filled buffer carrying a box type at byte 4.
@@ -847,12 +860,16 @@ function latestStream(harness, mseId = '') {
 async function exportBytes(harness, mseId, extra = {}) {
   const before = harness.runtimeMessages.length;
   exportRequestCounter += 1;
-  const result = await harness.dispatchExport({
-    type: 'EXPORT_MSE_STREAM',
-    requestId: 'req_helper_' + exportRequestCounter,
-    mseId,
-    ...extra
-  });
+  // The bridge declines an id it no longer knows, which leaves the dispatch pending: bound the wait.
+  const result = await Promise.race([
+    harness.dispatchExport({
+      type: 'EXPORT_MSE_STREAM',
+      requestId: 'req_helper_' + exportRequestCounter,
+      mseId,
+      ...extra
+    }),
+    sleep(EXPORT_DECLINED_WAIT_MS).then(() => ({ ok: false, error: 'NOT_HANDLED' }))
+  ]);
   const appends = harness.runtimeMessages.slice(before).filter(
     (m) => m.type === BLOB_MESSAGE_TYPE && m.action === 'append'
   );
@@ -1220,4 +1237,105 @@ test('mse_hook adds no changeType wrapper when the browser has none', async () =
   const { videoSb } = openSource(harness);
   assert.equal(videoSb.changeType, undefined);
   assert.equal('changeType' in harness.fakeWindow.SourceBuffer.prototype, false);
+});
+
+/* ------------------------------------------------------------ stream removal */
+
+const REMOVAL_FLUSH_WAIT_MS = 350;
+const STREAM_REMOVED_KIND = 'MSE_STREAM_REMOVED';
+const STREAMS_REMOVED_TYPE = 'MSE_STREAMS_REMOVED';
+const SMALL_CHUNK_BYTES = 1024;
+const MAX_ID_LENGTH_PROBE = 4096;
+
+const removalMessages = (harness) => harness.runtimeMessages.filter((m) => m.type === STREAMS_REMOVED_TYPE);
+
+test('mse_hook reports an evicted capture and the bridge forwards it once and stops exporting it', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const first = openSource(harness);
+  first.videoSb.appendBuffer(initSegment(INIT_BYTES));
+  first.videoSb.appendBuffer(mediaFragment());
+  await sleep(CAPTURE_SETTLE_MS);
+  const evictedId = latestStream(harness).mseId;
+
+  const second = openSource(harness, { video: WEBM_MIME });
+  second.videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x7a));
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+
+  const removals = removalMessages(harness);
+  assert.equal(removals.length, 1);
+  assert.deepEqual([...removals[0].mseIds], [evictedId]);
+  const { result } = await exportBytes(harness, evictedId);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'NOT_HANDLED');
+  const survivor = await exportBytes(harness, latestStream(harness).mseId);
+  assert.equal(survivor.result.ok, true);
+});
+
+test('mse_hook does not report the eviction of a capture it never announced', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const first = openSource(harness);
+  first.videoSb.appendBuffer(initSegment(SMALL_CHUNK_BYTES));
+  const second = openSource(harness, { video: WEBM_MIME });
+  second.videoSb.appendBuffer(new Uint8Array(FRAGMENT_BYTES).fill(0x7a));
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  assert.equal(harness.portMessages.filter((m) => m && m.kind === STREAM_REMOVED_KIND).length, 0);
+  assert.equal(removalMessages(harness).length, 0);
+});
+
+test('mse_bridge forwards only removals of streams it announced, once each', async () => {
+  const harness = createMseHarness();
+  const stream = await captureTracks(harness, { video: true, audio: false });
+  const hostileIds = [
+    'never_announced',
+    42,
+    null,
+    { toString: () => stream.mseId },
+    'x'.repeat(MAX_ID_LENGTH_PROBE)
+  ];
+  for (const mseId of hostileIds) {
+    harness.forgeFromHook(STREAM_REMOVED_KIND, { mseId });
+  }
+  harness.forgeFromHook(STREAM_REMOVED_KIND, {});
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  assert.equal(removalMessages(harness).length, 0);
+
+  harness.forgeFromHook(STREAM_REMOVED_KIND, { mseId: stream.mseId });
+  harness.forgeFromHook(STREAM_REMOVED_KIND, { mseId: stream.mseId });
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  const removals = removalMessages(harness);
+  assert.equal(removals.length, 1);
+  assert.deepEqual([...removals[0].mseIds], [stream.mseId]);
+});
+
+test('mse_bridge batches removals of several streams into one message', async () => {
+  const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const source = openSource(harness);
+    source.videoSb.appendBuffer(initSegment(INIT_BYTES));
+    source.videoSb.appendBuffer(mediaFragment());
+    await sleep(NOTIFY_SETTLE_MS);
+    ids.push(latestStream(harness).mseId);
+  }
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  const removals = removalMessages(harness);
+  assert.equal(removals.length, 1);
+  assert.deepEqual([...removals[0].mseIds], ids.slice(0, 2));
+});
+
+test('mse_bridge reports every known stream as removed when capture is disabled', async () => {
+  const harness = createMseHarness();
+  const first = await captureTracks(harness, { video: true, audio: false });
+  const second = await captureTracks(harness, { video: true, audio: false });
+  assert.notEqual(first.mseId, second.mseId);
+  for (const listener of harness.storageListeners) {
+    listener({ user_settings: { newValue: { enableMseCapture: false } } }, 'sync');
+  }
+  await sleep(CONFIG_SETTLE_MS);
+  const removals = removalMessages(harness);
+  assert.equal(removals.length, 1);
+  assert.deepEqual([...removals[0].mseIds].sort(), [first.mseId, second.mseId].sort());
+  // The hook releases silently: nothing else is announced and the ids stay forgotten.
+  assert.equal(harness.portMessages.filter((m) => m && m.kind === STREAM_REMOVED_KIND).length, 0);
+  assert.equal((await exportBytes(harness, first.mseId)).result.error, 'NOT_HANDLED');
 });

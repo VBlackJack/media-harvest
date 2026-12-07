@@ -26,6 +26,7 @@
     MAX_MSE_ID_LENGTH: 128,
     MAX_PENDING_TO_HOOK: 32,
     MAX_CANDIDATE_PORTS: 4,
+    REMOVAL_FLUSH_MS: 200,
     EXPORT_TIMEOUT_MS: 30000,
     // A reported stream total may exceed the capture cap by at most this factor (two tracks).
     TOTAL_BYTES_CAP_FACTOR: 2,
@@ -46,12 +47,14 @@
       HANDSHAKE_ACK: 'MSE_HANDSHAKE_ACK',
       CONFIG: 'MSE_CONFIG',
       STREAM_UPDATED: 'MSE_STREAM_UPDATED',
+      STREAM_REMOVED: 'MSE_STREAM_REMOVED',
       EXPORT_REQUEST: 'MSE_EXPORT_REQUEST',
       EXPORT_CHUNK: 'MSE_EXPORT_CHUNK',
       EXPORT_DONE: 'MSE_EXPORT_DONE'
     }),
     RUNTIME_MESSAGES: Object.freeze({
       MSE_STREAM_UPDATED: 'MSE_STREAM_UPDATED',
+      MSE_STREAMS_REMOVED: 'MSE_STREAMS_REMOVED',
       EXPORT_MSE_STREAM: 'EXPORT_MSE_STREAM',
       OFFSCREEN_BUILD_MSE_BLOB: 'OFFSCREEN_BUILD_MSE_BLOB'
     })
@@ -76,6 +79,8 @@
   const pendingToHook = [];
   const knownStreams = new Map();
   const pendingExports = new Map();
+  const pendingRemovals = new Set();
+  let removalFlushTimer = null;
 
   function postToHook(kind, payload) {
     const message = {
@@ -111,11 +116,56 @@
     }
   }
 
+  /**
+   * Sends the accumulated stream removals to the background, in messages of bounded size.
+   */
+  function flushRemovals() {
+    if (removalFlushTimer) {
+      clearTimeout(removalFlushTimer);
+      removalFlushTimer = null;
+    }
+    const mseIds = Array.from(pendingRemovals);
+    pendingRemovals.clear();
+    for (let i = 0; i < mseIds.length; i += BRIDGE_CONFIG.MAX_KNOWN_STREAMS) {
+      sendRuntimeMessageSafe({
+        type: BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_STREAMS_REMOVED,
+        mseIds: mseIds.slice(i, i + BRIDGE_CONFIG.MAX_KNOWN_STREAMS)
+      });
+    }
+  }
+
+  /**
+   * Queues the removal of a stream the hook evicted. Only an id this frame announced is accepted,
+   * so a page cannot make the bridge report more removals than streams it forwarded.
+   * @param {object} payload
+   */
+  function handleStreamRemoved(payload) {
+    const mseId = payload.mseId;
+    if (
+      typeof mseId !== 'string' ||
+      !mseId ||
+      mseId.length > BRIDGE_CONFIG.MAX_MSE_ID_LENGTH ||
+      !knownStreams.has(mseId)
+    ) {
+      return;
+    }
+    knownStreams.delete(mseId);
+    pendingRemovals.add(mseId);
+    if (!removalFlushTimer) {
+      removalFlushTimer = setTimeout(flushRemovals, BRIDGE_CONFIG.REMOVAL_FLUSH_MS);
+    }
+  }
+
   function applySettings(rawSettings) {
     const nextEnabled = !(rawSettings && rawSettings.enableMseCapture === false);
     captureEnabled = nextEnabled;
     if (!captureEnabled) {
+      // The hook drops its captures silently when disabled: report every known stream as removed.
+      for (const mseId of knownStreams.keys()) {
+        pendingRemovals.add(mseId);
+      }
       knownStreams.clear();
+      flushRemovals();
     }
     postToHook(BRIDGE_CONFIG.EVENTS.CONFIG, {
       enabled: captureEnabled,
@@ -288,6 +338,11 @@
         type: BRIDGE_CONFIG.RUNTIME_MESSAGES.MSE_STREAM_UPDATED,
         stream: localStream
       });
+      return;
+    }
+
+    if (kind === BRIDGE_CONFIG.EVENTS.STREAM_REMOVED) {
+      handleStreamRemoved(payload);
       return;
     }
 

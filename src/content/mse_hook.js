@@ -53,6 +53,7 @@
       HANDSHAKE_ACK: 'MSE_HANDSHAKE_ACK',
       CONFIG: 'MSE_CONFIG',
       STREAM_UPDATED: 'MSE_STREAM_UPDATED',
+      STREAM_REMOVED: 'MSE_STREAM_REMOVED',
       EXPORT_REQUEST: 'MSE_EXPORT_REQUEST',
       EXPORT_CHUNK: 'MSE_EXPORT_CHUNK',
       EXPORT_DONE: 'MSE_EXPORT_DONE'
@@ -181,11 +182,15 @@
   /**
    * Frees a stream entry and its byte accounting.
    * @param {object} entry
-   * @param {{ resetContext?: boolean }} [options] With resetContext the owning context forgets its inits (capture disabled).
+   * @param {{ resetContext?: boolean, notify?: boolean }} [options] With resetContext the owning context
+   * forgets its inits (capture disabled); with notify an announced stream is reported as removed.
    */
-  function releaseStreamEntry(entry, { resetContext = false } = {}) {
+  function releaseStreamEntry(entry, { resetContext = false, notify = false } = {}) {
     if (!entry) {
       return;
+    }
+    if (notify && entry.lastNotifiedAt > 0) {
+      postHookMessage(MSE_HOOK_CONFIG.EVENTS.STREAM_REMOVED, { mseId: entry.mseId });
     }
     if (entry.notifyTimer) {
       clearTimeout(entry.notifyTimer);
@@ -236,7 +241,7 @@
     if (!candidate) {
       return false;
     }
-    releaseStreamEntry(candidate.entry);
+    releaseStreamEntry(candidate.entry, { notify: true });
     return true;
   }
 

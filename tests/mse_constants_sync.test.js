@@ -76,6 +76,7 @@ test('bridge runtime message names match MESSAGE_TYPES', () => {
 
 test('bridge id bounds match MSE_CONSTANTS', () => {
   assert.equal(bridgeConfig.MAX_MSE_ID_LENGTH, MSE_CONSTANTS.MAX_MSE_ID_LENGTH);
+  assert.equal(bridgeConfig.MAX_KNOWN_STREAMS, MSE_CONSTANTS.MAX_REMOVAL_IDS);
 });
 
 test('hook and bridge agree on track names', () => {
