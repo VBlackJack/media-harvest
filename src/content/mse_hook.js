@@ -27,6 +27,24 @@
     DEFAULT_SLICE_BYTES: 2 * 1024 * 1024,
     NOTIFY_THROTTLE_MS: 600,
     MIN_NOTIFY_BYTES: 32 * 1024,
+    MIN_NOTIFY_DELAY_MS: 50,
+    MIN_PROBE_BYTES: 8,
+    // Container signatures: ISO BMFF boxes carry their type at BOX_TYPE_OFFSET, EBML elements start at byte 0.
+    SIGNATURES: Object.freeze({
+      BOX_TYPE_OFFSET: 4,
+      FTYP: Object.freeze([0x66, 0x74, 0x79, 0x70]),
+      MOOF: Object.freeze([0x6d, 0x6f, 0x6f, 0x66]),
+      EBML_HEADER: Object.freeze([0x1a, 0x45, 0xdf, 0xa3]),
+      WEBM_CLUSTER: Object.freeze([0x1f, 0x43, 0xb6, 0x75])
+    }),
+    TRACKS: Object.freeze({ VIDEO: 'video', AUDIO: 'audio' }),
+    MIME: Object.freeze({ DEFAULT: 'video/mp4', AUDIO_PREFIX: 'audio/' }),
+    READY_STATE: Object.freeze({ CLOSED: 'closed' }),
+    ERRORS: Object.freeze({
+      MSE_NOT_FOUND: 'MSE_NOT_FOUND',
+      MSE_EXPORT_FAILED: 'MSE_EXPORT_FAILED'
+    }),
+    ID: Object.freeze({ RADIX: 36, RANDOM_START: 2, RANDOM_END: 8 }),
     EVENTS: Object.freeze({
       HANDSHAKE_INIT: 'MSE_HANDSHAKE_INIT',
       HANDSHAKE_READY: 'MSE_HANDSHAKE_READY',
@@ -104,7 +122,7 @@
       if (entry.mseId === excludeMseId) {
         continue;
       }
-      const isStale = Boolean(entry.revokedAt) || (entry.mediaSource && entry.mediaSource.readyState === 'closed');
+      const isStale = Boolean(entry.revokedAt) || (entry.mediaSource && entry.mediaSource.readyState === MSE_HOOK_CONFIG.READY_STATE.CLOSED);
       if (!candidate) {
         candidate = { entry, isStale };
         continue;
@@ -142,7 +160,7 @@
       return entry;
     }
     streamCounter += 1;
-    const randomPart = Math.random().toString(36).slice(2, 8);
+    const randomPart = Math.random().toString(MSE_HOOK_CONFIG.ID.RADIX).slice(MSE_HOOK_CONFIG.ID.RANDOM_START, MSE_HOOK_CONFIG.ID.RANDOM_END);
     const mseId = `mse_${Date.now()}_${streamCounter}_${randomPart}`;
     entry = {
       mseId,
@@ -221,7 +239,7 @@
     const rawDuration = entry.mediaSource && Number.isFinite(entry.mediaSource.duration)
       ? Math.round(entry.mediaSource.duration)
       : 0;
-    const primaryMime = entry.videoMime || entry.audioMime || 'video/mp4';
+    const primaryMime = entry.videoMime || entry.audioMime || MSE_HOOK_CONFIG.MIME.DEFAULT;
     postHookMessage(MSE_HOOK_CONFIG.EVENTS.STREAM_UPDATED, {
       mseId: entry.mseId,
       url: `${MSE_HOOK_CONFIG.URL_PREFIX}${entry.mseId}`,
@@ -248,7 +266,7 @@
       return;
     }
     if (!entry.notifyTimer) {
-      const delay = Math.max(50, MSE_HOOK_CONFIG.NOTIFY_THROTTLE_MS - (now - entry.lastNotifiedAt));
+      const delay = Math.max(MSE_HOOK_CONFIG.MIN_NOTIFY_DELAY_MS, MSE_HOOK_CONFIG.NOTIFY_THROTTLE_MS - (now - entry.lastNotifiedAt));
       entry.notifyTimer = setTimeout(() => {
         entry.notifyTimer = null;
         emitStreamSummary(entry);
@@ -275,7 +293,7 @@
     if (captureEnabled && sb) {
       const entry = getOrCreateStreamEntry(this);
       const normalizedMime = typeof mimeType === 'string' ? mimeType.trim() : '';
-      const isAudio = normalizedMime.toLowerCase().startsWith('audio/');
+      const isAudio = normalizedMime.toLowerCase().startsWith(MSE_HOOK_CONFIG.MIME.AUDIO_PREFIX);
       if (isAudio) {
         if (!entry.audioMime) {
           entry.audioMime = normalizedMime;
@@ -285,39 +303,59 @@
       }
       sourceBufferMeta.set(sb, {
         entry,
-        trackKind: isAudio ? 'audio' : 'video',
+        trackKind: isAudio ? MSE_HOOK_CONFIG.TRACKS.AUDIO : MSE_HOOK_CONFIG.TRACKS.VIDEO,
         mimeType: normalizedMime
       });
     }
     return sb;
   };
 
-  function looksLikeInitHeader(bytes) {
-    if (!bytes || bytes.byteLength < 8) {
-      return false;
+  /**
+   * Checks whether the bytes at the given offset equal a signature.
+   * @param {Uint8Array} bytes
+   * @param {number} offset
+   * @param {ReadonlyArray<number>} signature
+   * @returns {boolean}
+   */
+  function matchesSignature(bytes, offset, signature) {
+    for (let i = 0; i < signature.length; i += 1) {
+      if (bytes[offset + i] !== signature[i]) {
+        return false;
+      }
     }
-    // ISO BMFF 'ftyp' box
-    if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
-      return true;
-    }
-    // WebM / Matroska EBML header
-    return bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+    return true;
   }
 
-  function looksLikeMediaFragment(bytes) {
-    if (!bytes || bytes.byteLength < 8) {
+  /**
+   * Detects an initialization segment (ISO BMFF ftyp box or WebM / Matroska EBML header).
+   * @param {Uint8Array} bytes
+   * @returns {boolean}
+   */
+  function looksLikeInitHeader(bytes) {
+    if (!bytes || bytes.byteLength < MSE_HOOK_CONFIG.MIN_PROBE_BYTES) {
       return false;
     }
-    // ISO BMFF 'moof' box
-    if (bytes[4] === 0x6d && bytes[5] === 0x6f && bytes[6] === 0x6f && bytes[7] === 0x66) {
-      return true;
+    const { SIGNATURES } = MSE_HOOK_CONFIG;
+    return matchesSignature(bytes, SIGNATURES.BOX_TYPE_OFFSET, SIGNATURES.FTYP)
+      || matchesSignature(bytes, 0, SIGNATURES.EBML_HEADER);
+  }
+
+  /**
+   * Detects a media fragment (ISO BMFF moof box or WebM Cluster element).
+   * @param {Uint8Array} bytes
+   * @returns {boolean}
+   */
+  function looksLikeMediaFragment(bytes) {
+    if (!bytes || bytes.byteLength < MSE_HOOK_CONFIG.MIN_PROBE_BYTES) {
+      return false;
     }
-    // WebM Cluster element
-    return bytes[0] === 0x1f && bytes[1] === 0x43 && bytes[2] === 0xb6 && bytes[3] === 0x75;
+    const { SIGNATURES } = MSE_HOOK_CONFIG;
+    return matchesSignature(bytes, SIGNATURES.BOX_TYPE_OFFSET, SIGNATURES.MOOF)
+      || matchesSignature(bytes, 0, SIGNATURES.WEBM_CLUSTER);
   }
 
   function resetTrackBuffer(entry, trackKind) {
-    if (trackKind === 'audio') {
+    if (trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO) {
       globalCapturedBytes = Math.max(0, globalCapturedBytes - entry.audioBytes);
       entry.totalBytes = Math.max(0, entry.totalBytes - entry.audioBytes);
       entry.audioChunks.length = 0;
@@ -343,7 +381,7 @@
         if (copy && copy.byteLength > 0) {
           const entry = meta.entry;
           entry.lastActivityAt = Date.now();
-          const isAudio = meta.trackKind === 'audio';
+          const isAudio = meta.trackKind === MSE_HOOK_CONFIG.TRACKS.AUDIO;
           const hadFragment = isAudio ? entry.hasAudioFragment : entry.hasVideoFragment;
           if (hadFragment && looksLikeInitHeader(copy)) {
             resetTrackBuffer(entry, meta.trackKind);
@@ -476,16 +514,16 @@
         postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
           requestId,
           ok: false,
-          error: 'MSE_NOT_FOUND'
+          error: MSE_HOOK_CONFIG.ERRORS.MSE_NOT_FOUND
         });
         return;
       }
       const chunkLimit = Number.isFinite(sliceBytes) && sliceBytes > 0
         ? Math.min(MSE_HOOK_CONFIG.MAX_BUFFER_CAP_BYTES, Math.floor(sliceBytes))
         : MSE_HOOK_CONFIG.DEFAULT_SLICE_BYTES;
-      exportTrackChunks(requestId, 'video', entry.videoChunks, chunkLimit);
+      exportTrackChunks(requestId, MSE_HOOK_CONFIG.TRACKS.VIDEO, entry.videoChunks, chunkLimit);
       if (!videoOnly) {
-        exportTrackChunks(requestId, 'audio', entry.audioChunks, chunkLimit);
+        exportTrackChunks(requestId, MSE_HOOK_CONFIG.TRACKS.AUDIO, entry.audioChunks, chunkLimit);
       }
       postHookMessage(MSE_HOOK_CONFIG.EVENTS.EXPORT_DONE, {
         requestId,

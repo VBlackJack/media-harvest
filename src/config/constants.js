@@ -556,7 +556,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 export const MSE_CONSTANTS = Object.freeze({
   URL_PREFIX: 'mse://',
-  WINDOW_SOURCE: 'media-harvest-mse'
+  WINDOW_SOURCE: 'media-harvest-mse',
+  MAX_MSE_ID_LENGTH: 128
 });
 
 /** Sticker & GIF Pack MSE items: each is staged and converted under `<pack request id><SUB_ID_SEPARATOR><index>`. */
