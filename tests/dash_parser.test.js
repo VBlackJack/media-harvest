@@ -425,6 +425,7 @@ test('live audio AdaptationSet with a different duration covers the same time sp
   assert.equal(audio.segments.length, 13);
   assert.ok(Math.abs(audio.segments[0].duration - 1.92) < 1e-9);
   // Audio covers [69.12, 94.08); video covers [70, 94).
+  assert.ok(audio.segments[0].url.endsWith('/a-37.m4s'));
   const audioStart = 36 * 1.92;
   const audioEnd = audioStart + (audio.segments.length * 1.92);
   assert.ok(audioStart <= 70);
@@ -519,4 +520,33 @@ test('live manifest with a Period duration clamps to the period end', () => {
   );
   // Period ends at 40 s -> newest k = 19; anchor 10 s -> oldest k = 5.
   assert.deepEqual(liveNumbers(parsed), range(6, 20));
+});
+
+test('live manifest clamps the last period to mediaPresentationDuration', () => {
+  const mpdAttrs = `availabilityStartTime="${LIVE_AST}" mediaPresentationDuration="PT60S"`;
+  const parsed = parseDashManifest(liveMpd({ mpdAttrs }), LIVE_BASE_URL, {
+    nowMs: LIVE_AST_MS + (3600 * 1000),
+    liveStartMs: LIVE_AST_MS + 40000
+  });
+  // Presentation ends at 60 s -> newest k = 29; anchor 10 s -> oldest k = 5.
+  assert.deepEqual(liveNumbers(parsed), range(6, 30));
+});
+
+test('live manifest with an unparsable timeShiftBufferDepth treats the buffer as unbounded', () => {
+  const mpdAttrs = `availabilityStartTime="${LIVE_AST}" timeShiftBufferDepth="garbage"`;
+  const parsed = parseDashManifest(liveMpd({ mpdAttrs }), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  assert.deepEqual(liveNumbers(parsed), range(36, 47));
+});
+
+test('live manifest with an epoch availabilityStartTime and a realistic clock', () => {
+  const template = 'timescale="48000" duration="92160" media="v-$Number$.m4s"';
+  const mpdAttrs = 'availabilityStartTime="1970-01-01T00:00:00Z"';
+  const nowMs = 1.9e12;
+  const parsed = parseDashManifest(liveMpd({ mpdAttrs, template }), LIVE_BASE_URL, { nowMs });
+  const numbers = liveNumbers(parsed);
+  const segSec = 92160 / 48000;
+  const expectedNewestNumber = Math.floor((nowMs / 1000 / segSec) - 3 + 1e-9);
+  assert.equal(numbers.at(-1), expectedNewestNumber);
+  assert.ok(numbers.at(-1) > 9e8);
+  assert.ok(numbers.length >= 11 && numbers.length <= 14);
 });

@@ -228,7 +228,7 @@ function resolveElementBaseUrl(node, parentBase) {
 /**
  * Substitutes DASH SegmentTemplate placeholders ($Number$, $Time$, $RepresentationID$, $Bandwidth$).
  * @param {string} template
- * @param {{ repId: string, bandwidth: number, number: number, time: number }} vars
+ * @param {{ repId: string, bandwidth: number, number: number, time: number | string }} vars
  * @returns {string}
  */
 export function expandDashTemplate(template, vars) {
@@ -411,7 +411,8 @@ function buildLiveContext(mpd, isDynamic, options) {
     astSec,
     nowSec: nowMs / MS_PER_SEC,
     anchorSec: (startMs / MS_PER_SEC) - LIMITS.DASH_LIVE_WINDOW_SEC,
-    tsbdSec: tsbdRaw ? parseIsoDurationSecExact(tsbdRaw) : Number.POSITIVE_INFINITY
+    // A missing or unparsable depth means an unbounded buffer.
+    tsbdSec: (tsbdRaw && parseIsoDurationSecExact(tsbdRaw)) || Number.POSITIVE_INFINITY
   };
 }
 
@@ -419,9 +420,10 @@ function buildLiveContext(mpd, isDynamic, options) {
  * Computes start and end (presentation time, seconds) of every Period.
  * A start that cannot be computed is null; an open end is Infinity.
  * @param {Array<object>} periods
+ * @param {number} mpdDurationSec MPD@mediaPresentationDuration in seconds, 0 when absent
  * @returns {Array<{ startSec: number | null, endSec: number }>}
  */
-function computePeriodBounds(periods) {
+function computePeriodBounds(periods, mpdDurationSec) {
   const hasAttr = (period, name) => period.attrs[name] !== undefined && period.attrs[name] !== '';
   const bounds = [];
   periods.forEach((period, index) => {
@@ -448,6 +450,11 @@ function computePeriodBounds(periods) {
       bound.endSec = bound.startSec + bound.durationSec;
     }
   });
+  // The presentation ends at mediaPresentationDuration, measured from the start of the first period.
+  const lastBound = bounds[bounds.length - 1];
+  if (lastBound && mpdDurationSec > 0) {
+    lastBound.endSec = Math.min(lastBound.endSec, mpdDurationSec);
+  }
   return bounds;
 }
 
@@ -708,7 +715,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
 
 /**
  * Parses a DASH MPD XML manifest into a unified stream descriptor compatible with HLS inspection and muxing.
- * Refuses DRM-protected (ContentProtection) and dynamic live manifests explicitly.
+ * Flags DRM-protected (ContentProtection) and dynamic manifests; callers decide whether to refuse them.
  * @param {string} xmlText
  * @param {string} baseUrl
  * @param {{ nowMs?: number | null, liveStartMs?: number | null }} [options] nowMs enables live expansion of
@@ -743,7 +750,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
 
   const periods = findChildren(mpd, 'Period');
   const liveContext = buildLiveContext(mpd, isDynamic, { nowMs, liveStartMs });
-  const periodBounds = liveContext ? computePeriodBounds(periods) : [];
+  const periodBounds = liveContext ? computePeriodBounds(periods, mpdDurationSec) : [];
   let summedPeriodDurationSec = 0;
 
   if (periods.length <= 1) {
