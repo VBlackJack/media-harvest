@@ -4879,3 +4879,260 @@ test('an invalid packPrepare is ignored and the conversion answers a GIF Blob UR
     env.restore();
   }
 });
+
+// --- Live HLS discontinuity sequence: breaks whose tag slid out of the playlist window ---
+
+const DSN_TEST_VIDEO_MARKER_BASE = 0x40;
+const DSN_TEST_AUDIO_MARKER_BASE = 0x80;
+const DSN_TEST_AUDIO_FILE_MARKER = 'a';
+
+/**
+ * Builds a TS live media playlist. `entries` are segment numbers, or `{ n, tag: true }` to put an
+ * EXT-X-DISCONTINUITY before the segment. `dsn` null leaves EXT-X-DISCONTINUITY-SEQUENCE out.
+ */
+function buildDsnTsPlaylist({ dsn, prefix, entries }) {
+  const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'];
+  if (dsn !== null) {
+    lines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${dsn}`);
+  }
+  for (const entry of entries) {
+    const spec = typeof entry === 'number' ? { n: entry, tag: false } : entry;
+    if (spec.tag) {
+      lines.push('#EXT-X-DISCONTINUITY');
+    }
+    lines.push('#EXTINF:2.0,', `${prefix}${spec.n}.ts`);
+  }
+  return lines.join('\n');
+}
+
+/** First byte of a TS test segment: identifies the track and the segment number in the fake mux. */
+function dsnSegmentMarker(prefix, n) {
+  return (prefix === DSN_TEST_AUDIO_FILE_MARKER ? DSN_TEST_AUDIO_MARKER_BASE : DSN_TEST_VIDEO_MARKER_BASE) + n;
+}
+
+/**
+ * Serves scripted live TS playlists: the k-th fetch of video.m3u8 serves `polls[k]` (the last one
+ * once the script is exhausted); audio.m3u8 follows the video poll counter. Segment names are
+ * `v<n>.ts` and `a<n>.ts`.
+ */
+function installScriptedDsnFetch(polls, { onSegment } = {}) {
+  const fetches = new Map();
+  let pollCount = 0;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    const suffix = target.slice(target.lastIndexOf('/') + 1);
+    const attempt = (fetches.get(suffix) || 0) + 1;
+    fetches.set(suffix, attempt);
+    if (suffix === 'master.m3u8') {
+      return textResponse(LIVE_TEST_MASTER_TEXT);
+    }
+    if (suffix === 'video.m3u8') {
+      pollCount += 1;
+    }
+    if (suffix === 'video.m3u8' || suffix === 'audio.m3u8') {
+      const poll = polls[Math.min(Math.max(pollCount, 1), polls.length) - 1];
+      return textResponse(suffix === 'video.m3u8' ? poll.video : poll.audio);
+    }
+    const match = /^([va])(\d+)\.ts$/.exec(suffix);
+    if (!match) {
+      throw new Error(`Unexpected fetch ${target}`);
+    }
+    if (onSegment) {
+      const early = onSegment({ suffix, attempt });
+      if (early) {
+        return early;
+      }
+    }
+    return binaryResponse(new Uint8Array([dsnSegmentMarker(match[1], Number(match[2])), 0x47, 0x00, 0x01]));
+  };
+  return { fetches };
+}
+
+/**
+ * Installs a fake muxjs.Transmuxer that records every instance and the first byte of each pushed
+ * segment. A flagged push closes the timeline, so the next push builds a new instance: the
+ * instances are the timelines, each identified by the markers it received.
+ * @returns {{ timelines: (side: 'video' | 'audio') => Array<Array<number>>, restore: () => void }}
+ */
+function installTimelineRecordingTransmuxer() {
+  const prevMux = globalThis.muxjs;
+  const fakeInit = makeFmp4Init(1);
+  const instances = [];
+  class TimelineRecordingTransmuxer {
+    constructor() {
+      this.handlers = [];
+      this.pending = [];
+      this.markers = [];
+      instances.push(this);
+    }
+    on(event, fn) {
+      if (event === 'data') {
+        this.handlers.push(fn);
+      }
+    }
+    push(chunk) {
+      this.markers.push(chunk[0]);
+      this.pending.push(chunk[0]);
+    }
+    flush() {
+      for (const marker of this.pending) {
+        for (const fn of this.handlers) {
+          fn({ initSegment: fakeInit, data: makeMediaChunk(1, marker) });
+        }
+      }
+      this.pending = [];
+    }
+    endTimeline() {}
+  }
+  globalThis.muxjs = { Transmuxer: TimelineRecordingTransmuxer };
+  return {
+    timelines: (side) => instances
+      .filter((instance) => instance.markers.length > 0
+        && (side === 'audio') === (instance.markers[0] >= DSN_TEST_AUDIO_MARKER_BASE))
+      .map((instance) => instance.markers),
+    restore: () => {
+      if (prevMux === undefined) {
+        delete globalThis.muxjs;
+      } else {
+        globalThis.muxjs = prevMux;
+      }
+    }
+  };
+}
+
+const DSN_TEST_VIDEO_URL = 'https://cdn.example.com/live/video.m3u8';
+
+/** Records `segmentCount` TS video segments through the scripted polls and returns the timelines. */
+async function recordDsnScenario({ requestId, polls, segmentCount, onSegment }) {
+  const mux = installTimelineRecordingTransmuxer();
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedDsnFetch(polls, { onSegment });
+    const resp = await recordLiveForTest({
+      requestId,
+      url: DSN_TEST_VIDEO_URL,
+      stopAtSegments: segmentCount,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    return { timelines: mux.timelines('video'), served };
+  } finally {
+    globalThis.fetch = prevFetch;
+    mux.restore();
+    opfs.restore();
+  }
+}
+
+function videoPoll(dsn, entries) {
+  return { video: buildDsnTsPlaylist({ dsn, prefix: 'v', entries }) };
+}
+
+function videoMarkers(...numbers) {
+  return numbers.map((n) => dsnSegmentMarker('v', n));
+}
+
+test('live recording flags a break whose tag slid out of the playlist window, using the discontinuity sequence', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-slid-1',
+    polls: [videoPoll(0, [0, 1, 2]), videoPoll(1, [5, 6, 7])],
+    segmentCount: 6
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2), videoMarkers(5, 6, 7)]);
+});
+
+test('live recording does not flag a forward gap of segments that share the same discontinuity sequence', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-gap-1',
+    polls: [videoPoll(0, [0, 1, 2]), videoPoll(0, [5, 6, 7])],
+    segmentCount: 6
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2, 5, 6, 7)]);
+});
+
+test('live recording flags a tag that comes with a discontinuity sequence rise once, not twice', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-once-1',
+    polls: [videoPoll(0, [0, 1, 2]), videoPoll(0, [1, 2, { n: 3, tag: true }, 4])],
+    segmentCount: 5
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2), videoMarkers(3, 4)]);
+});
+
+test('live recording flags a tagged break once while the sequence stays the same across polls', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-same-1',
+    polls: [videoPoll(1, [0, 1, { n: 2, tag: true }, 3]), videoPoll(2, [2, 3, 4, 5])],
+    segmentCount: 6
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1), videoMarkers(2, 3, 4, 5)]);
+});
+
+test('live recording invents no break when the playlist has no discontinuity sequence and the tag slid out', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-none-1',
+    polls: [videoPoll(null, [0, 1, 2]), videoPoll(null, [3, 4, 5])],
+    segmentCount: 6
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2, 3, 4, 5)]);
+});
+
+test('live recording still flags an explicit tag when the playlist has no discontinuity sequence', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-none-2',
+    polls: [videoPoll(null, [0, 1, 2]), videoPoll(null, [2, { n: 3, tag: true }, 4])],
+    segmentCount: 5
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2), videoMarkers(3, 4)]);
+});
+
+test('live recording takes a lower discontinuity sequence as a baseline reset, not a break', async () => {
+  const { timelines } = await recordDsnScenario({
+    requestId: 'live-dsn-lower-1',
+    polls: [videoPoll(5, [0, 1]), videoPoll(3, [2, 3])],
+    segmentCount: 4
+  });
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2, 3)]);
+});
+
+test('live recording keeps the discontinuity state of a failed batch so its retry still flags the break', async () => {
+  // Fewer consecutive failed polls than LIVE_RECORD_MAX_FAILED_POLLS, so the recording goes on
+  const failedAttempts = LIMITS.LIVE_RECORD_MAX_FAILED_POLLS - 1;
+  const { timelines, served } = await recordDsnScenario({
+    requestId: 'live-dsn-retry-1',
+    polls: [videoPoll(0, [0, 1, 2]), videoPoll(1, [5, 6, 7])],
+    segmentCount: 6,
+    onSegment: ({ suffix, attempt }) => (suffix === 'v5.ts' && attempt <= failedAttempts ? notFoundResponse() : undefined)
+  });
+  assert.ok(served.fetches.get('v5.ts') > failedAttempts, 'the failed batch was retried');
+  assert.deepEqual(timelines, [videoMarkers(0, 1, 2), videoMarkers(5, 6, 7)]);
+});
+
+test('live recording flags the slid-out break once on each of the video and the audio tracks', async () => {
+  const mux = installTimelineRecordingTransmuxer();
+  const opfs = installFakeOpfs();
+  try {
+    const firstPoll = {
+      video: buildDsnTsPlaylist({ dsn: 0, prefix: 'v', entries: [0, 1, 2] }),
+      audio: buildDsnTsPlaylist({ dsn: 0, prefix: 'a', entries: [0, 1, 2] })
+    };
+    const secondPoll = {
+      video: buildDsnTsPlaylist({ dsn: 1, prefix: 'v', entries: [5, 6, 7] }),
+      audio: buildDsnTsPlaylist({ dsn: 1, prefix: 'a', entries: [5, 6, 7] })
+    };
+    installScriptedDsnFetch([firstPoll, secondPoll]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-dsn-dual-1',
+      url: 'https://cdn.example.com/live/master.m3u8',
+      stopAtSegments: 6,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.deepEqual(mux.timelines('video'), [videoMarkers(0, 1, 2), videoMarkers(5, 6, 7)]);
+    const audioMarkers = (...numbers) => numbers.map((n) => dsnSegmentMarker('a', n));
+    assert.deepEqual(mux.timelines('audio'), [audioMarkers(0, 1, 2), audioMarkers(5, 6, 7)]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    mux.restore();
+    opfs.restore();
+  }
+});

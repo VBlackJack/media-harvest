@@ -241,9 +241,26 @@ export function parseHlsPlaylist(text, baseUrl) {
   let hasEndList = false;
   let playlistType = '';
   let mediaSequence = 0;
+  let playlistDiscontinuitySequence = 0;
+  let hasDiscontinuitySequence = false;
   let targetDurationSec = 0;
 
+  // Per-segment discontinuity sequence (RFC 8216 4.3.3.3). Only meaningful when the playlist
+  // declares EXT-X-DISCONTINUITY-SEQUENCE: without it the running count shifts as tags slide out.
+  const segmentDiscontinuitySequence = () => (
+    hasDiscontinuitySequence ? playlistDiscontinuitySequence + discontinuityCount : null
+  );
+
   for (const line of lines) {
+    if (line.startsWith(HLS_TAGS.DISCONTINUITY_SEQUENCE)) {
+      const dsnVal = Number.parseInt(line.slice(HLS_TAGS.DISCONTINUITY_SEQUENCE.length).trim(), 10);
+      if (Number.isFinite(dsnVal) && dsnVal >= 0) {
+        playlistDiscontinuitySequence = dsnVal;
+        hasDiscontinuitySequence = true;
+      }
+      continue;
+    }
+
     if (line === HLS_TAGS.DISCONTINUITY || line.startsWith(`${HLS_TAGS.DISCONTINUITY}:`)) {
       pendingDiscontinuity = true;
       discontinuityCount += 1;
@@ -349,6 +366,7 @@ export function parseHlsPlaylist(text, baseUrl) {
           byteRange: partByteRange,
           sequenceNumber: mediaSequence + partSegments.length,
           discontinuity: pendingDiscontinuity,
+          discontinuitySequence: segmentDiscontinuitySequence(),
           initSegmentUrl: currentMapUrl,
           initSegmentByteRange: currentMapByteRange,
           key: currentKey ? { ...currentKey } : null,
@@ -401,6 +419,7 @@ export function parseHlsPlaylist(text, baseUrl) {
       byteRange,
       sequenceNumber: mediaSequence + segments.length,
       discontinuity: pendingDiscontinuity,
+      discontinuitySequence: segmentDiscontinuitySequence(),
       initSegmentUrl: currentMapUrl,
       initSegmentByteRange: currentMapByteRange,
       key: currentKey ? { ...currentKey } : null
@@ -428,6 +447,8 @@ export function parseHlsPlaylist(text, baseUrl) {
     mediaSequence,
     targetDurationSec,
     discontinuityCount,
+    discontinuitySequence: playlistDiscontinuitySequence,
+    hasDiscontinuitySequence,
     encrypted,
     drmEncrypted,
     decryptableAes128: Boolean(hasAes128 && !drmEncrypted),
