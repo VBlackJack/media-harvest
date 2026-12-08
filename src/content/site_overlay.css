@@ -54,8 +54,9 @@
 }
 
 .mh-site-download-btn:focus-visible {
-  outline: 2px solid #38bdf8;
+  outline: 2px solid var(--mh-focus-ring-outer);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--mh-focus-ring-inner), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .mh-site-download-btn:disabled {
@@ -103,7 +104,8 @@
 }
 
 .mh-site-overlay-host:hover .mh-site-quality-wrap,
-.mh-site-quality-wrap.mh-is-open {
+.mh-site-quality-wrap.mh-is-open,
+.mh-site-quality-wrap:focus-within {
   opacity: 1;
 }
 
@@ -173,7 +175,9 @@
 }
 
 :fullscreen .mh-site-overlay-host:hover .mh-site-quality-wrap,
-:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap {
+:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap,
+:fullscreen .mh-site-quality-wrap:focus-within,
+:-webkit-full-screen .mh-site-quality-wrap:focus-within {
   opacity: 1;
   pointer-events: auto;
 }

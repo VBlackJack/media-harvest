@@ -344,3 +344,44 @@ test('pack drawer falls back to a stable drawer control when the list empties, a
   controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
   assert.equal(doc.activeElement, outside, 'focus outside the list is never stolen');
 });
+
+test('createPackController keeps the export button (Cancel) enabled while an export runs, even when the pack changes', async () => {
+  let resolveExport;
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packDrawer: createFakeElement('section'),
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button')
+  };
+  els.packExportBtn.textContent = 'Export';
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k) => k,
+    sendMessage: (msg) => (msg.type === MESSAGE_TYPES.EXPORT_STICKER_PACK
+      ? new Promise((resolve) => { resolveExport = resolve; })
+      : Promise.resolve({ ok: true, items: [] })),
+    setStatusBanner: () => {}
+  });
+  const item = { url: 'https://cdn.example.com/clip.mp4', filename: 'clip.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 };
+  ctrl.renderPackItems([item]);
+  const exportPromise = ctrl.exportPack();
+  assert.equal(els.packExportBtn.disabled, false);
+
+  // A pack update arriving mid-export (here: emptied) must not disable Cancel.
+  ctrl.renderPackItems([]);
+  assert.equal(els.packExportBtn.textContent, 'popup_action_cancel');
+  assert.equal(els.packExportBtn.disabled, false);
+  ctrl.renderPackItems([item]);
+  assert.equal(els.packExportBtn.disabled, false);
+
+  resolveExport({ ok: true });
+  await exportPromise;
+  assert.equal(els.packExportBtn.disabled, false);
+  ctrl.renderPackItems([]);
+  assert.equal(els.packExportBtn.disabled, true);
+});

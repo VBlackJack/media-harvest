@@ -28,7 +28,10 @@
    *   subtitleExtensions?: Array<string>,
    *   maxJsonLdNodes?: number,
    *   maxCssBgElements?: number,
-   *   maxShadowScanRoots?: number
+   *   maxShadowScanRoots?: number,
+   *   maxScanCanvases?: number,
+   *   maxScanCanvasPixels?: number,
+   *   maxScanCanvasAttempts?: number
    * }} config
    * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object> }}
    */
@@ -44,6 +47,11 @@
       maxJsonLdNodes = 50,
       maxCssBgElements = 250,
       maxShadowScanRoots = 250,
+      // Local copies of LIMITS.MAX_SCAN_CANVASES / MAX_SCAN_CANVAS_PIXELS (content scripts cannot import).
+      maxScanCanvases = 8,
+      maxScanCanvasPixels = 4096 * 4096,
+      // Local copy of LIMITS.MAX_SCAN_CANVAS_ATTEMPTS: tainted canvases that throw still count here.
+      maxScanCanvasAttempts = 32,
       maxSvgItems = 80,
       minSvgDimensionPx = 12,
       minRasterDataUriLength = 200
@@ -311,14 +319,24 @@
       });
     }
 
+    let serializedCanvases = 0;
+    let canvasAttempts = 0;
     for (const canvas of queryAllRoots('canvas')) {
+      if (serializedCanvases >= maxScanCanvases || canvasAttempts >= maxScanCanvasAttempts) {
+        break;
+      }
       const cWidth = canvas.width || 0;
       const cHeight = canvas.height || 0;
       if (cWidth < minImageDimensionPx || cHeight < minImageDimensionPx || typeof canvas.toDataURL !== 'function') {
         continue;
       }
+      if (cWidth * cHeight > maxScanCanvasPixels) {
+        continue;
+      }
+      canvasAttempts += 1;
       try {
         const dataUrl = canvas.toDataURL('image/png');
+        serializedCanvases += 1;
         if (isRasterDataUri(dataUrl)) {
           const label = (canvas.getAttribute && (canvas.getAttribute('aria-label') || canvas.getAttribute('id'))) || '';
           addItem(dataUrl, mediaTypes.IMAGE, {

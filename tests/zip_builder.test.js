@@ -17,6 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
+import { LIMITS } from '../src/config/constants.js';
 import {
   buildZipBlob,
   buildZipBlobAsync,
@@ -143,4 +144,12 @@ test('resolveZipEntryFilename supports original and zero-padded sequential namin
   assert.equal(resolveZipEntryFilename('hero-banner.webp', 'jpg', 0, 12, 'sequential'), 'media_001.jpg');
   assert.equal(resolveZipEntryFilename('logo.svg', 'png', 9, 12, 'sequential'), 'media_010.png');
   assert.equal(resolveZipEntryFilename('shot.png', 'png', 999, 1200, 'sequential'), 'media_1000.png');
+});
+
+test('sanitizeZipEntryName never leaves a lone surrogate when the stem cut falls inside an emoji', () => {
+  const maxStemLen = LIMITS.MAX_FILENAME_LENGTH - '.png'.length - 6;
+  const name = `${'a'.repeat(maxStemLen - 1)}\u{1F600}tail.png`;
+  const cleaned = sanitizeZipEntryName(name, 0, new Set());
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(cleaned), false);
+  assert.ok(cleaned.endsWith('.png'));
 });

@@ -2470,6 +2470,49 @@ test('audio decode rejects oversized input before decodeAudioData and oversized 
   }
 });
 
+test('audio decode refuses before decodeAudioData when the duration hint predicts an oversized output (P-31)', async () => {
+  const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return { numberOfChannels: 1, sampleRate: 8000, length: 8000, getChannelData: () => new Float32Array(8000) };
+    }
+    async close() {}
+  };
+  try {
+    const bytesPerSec = LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS * 2;
+    const wavCapSec = Math.ceil(LIMITS.MAX_WAV_OUTPUT_BYTES / bytesPerSec) + 1;
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: wavCapSec }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 0);
+
+    // A small hint, or no hint, still decodes
+    const ok = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: 10 });
+    assert.equal(ok.extension, 'wav');
+    assert.equal(decodeCalls, 1);
+    await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav');
+    assert.equal(decodeCalls, 2);
+
+    // Opus exports are bounded by the decoded PCM cap, not by the WAV container cap
+    const opusCapSec = Math.ceil(LIMITS.MAX_DECODED_PCM_BYTES / bytesPerSec) + 1;
+    assert.ok(opusCapSec < wavCapSec, 'the PCM cap is the tighter bound in this configuration');
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'opus', { durationHintSec: opusCapSec }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 2);
+    // The same duration is accepted for WAV (below the 4 GiB container cap)
+    const wavOk = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: opusCapSec });
+    assert.equal(wavOk.extension, 'wav');
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Live DVR recording: raw segments are spooled per batch and streamed at Stop & Save
 // ---------------------------------------------------------------------------
@@ -5652,5 +5695,151 @@ test('live recording keeps recording after the media sequence restarts once the 
   } finally {
     globalThis.fetch = prevFetch;
     opfs.restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P-27 / P-31 / P-32 (audit pass 3)
+// ---------------------------------------------------------------------------
+
+test('Stop aborts the in-flight video fetches once segments are recorded, without a cancel or a failed poll (P-27)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const initSize = fixture.binaries['v_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    const served = installGrowingLiveFetch(fixture);
+    const routedFetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      if (!String(url).endsWith('v3.m4s')) {
+        return routedFetch(url, init);
+      }
+      served.fetches.set('v3.m4s', (served.fetches.get('v3.m4s') || 0) + 1);
+      // A hanging segment fetch that only an abort can end (the fetch timeout is 20 s)
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+          requestId: 'live-p27-stop'
+        });
+      });
+    };
+    const started = Date.now();
+    const resp = await recordLiveForTest({
+      requestId: 'live-p27-stop',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.ok(Date.now() - started < 5000, 'Stop did not wait for the hanging fetch');
+    assert.equal(resp.byteLength, initSize + 2 * segmentSize);
+    assert.equal(resp.liveEndReason, undefined);
+    assert.equal(served.fetches.get('v3.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('Stop during the spool append of a video batch still spools the matching audio batch', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(3, 'live-stop-append-vod', true);
+    let videoBatchFetched = false;
+    let stopSent = false;
+    // The video segment fetches have resolved; Stop lands while the batch is being appended to the spool.
+    opfs.stats.failWrite = (name) => {
+      if (videoBatchFetched && !stopSent && name.includes('_v_')) {
+        stopSent = true;
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+          requestId: 'live-stop-append'
+        });
+      }
+      return false;
+    };
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => {
+        if (suffix === 'v3.m4s') {
+          videoBatchFetched = true;
+        }
+        return undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-stop-append',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(stopSent, true, 'Stop was sent during the video append');
+    assert.equal(served.fetches.get('a3.m4s'), 1, 'the audio batch of the same index was fetched');
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected, 'both tracks hold the same segment count');
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('offscreen handlers answer a family error code, never a raw error message (P-32)', async () => {
+  globalThis.fetch = async () => {
+    throw new TypeError('Failed to fetch https://cdn.example.com/secret?token=abc');
+  };
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'p32-raw-message',
+      playlistUrl: 'https://cdn.example.com/video.m3u8',
+      originalUrl: 'https://cdn.example.com/video.m3u8'
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'HLS_ERROR');
+    const image = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_CONVERT_IMAGE,
+      requestId: 'p32-raw-image',
+      targetUrl: 'https://cdn.example.com/a.png',
+      targetFormat: 'jpg'
+    });
+    assert.equal(image.ok, false);
+    assert.match(image.error, /^[A-Z0-9_ ]+$/);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('an audio-only stream export is refused before decodeAudioData when the playlist duration is too long (P-31)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 1, live: false, withAudio: true });
+  fixture.texts['audio.m3u8'] = fixture.texts['audio.m3u8'].replace('#EXTINF:2.0,', '#EXTINF:30000.0,');
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return { numberOfChannels: 1, sampleRate: 8000, length: 8, getChannelData: () => new Float32Array(8) };
+    }
+    async close() {}
+  };
+  try {
+    installRoutedFetch(fixture);
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'p31-long-audio',
+      playlistUrl: fixture.entryUrl,
+      originalUrl: fixture.entryUrl,
+      audioOnly: true,
+      audioFormat: 'wav'
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'STREAM_TOO_LARGE');
+    assert.equal(decodeCalls, 0);
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+    globalThis.fetch = prevFetch;
   }
 });

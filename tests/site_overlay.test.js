@@ -25,7 +25,47 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const OVERLAY_COMMON_CODE = fs.readFileSync(path.join(ROOT, 'src/content/overlay_common.js'), 'utf8');
 const SITE_OVERLAY_CODE = fs.readFileSync(path.join(ROOT, 'src/content/site_overlay.js'), 'utf8');
 
+/**
+ * Minimal manual clock: setTimeout and clearTimeout that only fire on advance().
+ * @returns {{ setTimeout: Function, clearTimeout: Function, advance: (ms: number) => void }}
+ */
+function createFakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    setTimeout: (fn, delay) => {
+      const id = nextId++;
+      pending.set(id, { fn, at: now + (Number(delay) || 0) });
+      return id;
+    },
+    clearTimeout: (id) => {
+      pending.delete(id);
+    },
+    advance: (ms) => {
+      const target = now + ms;
+      for (;;) {
+        let nextId2 = null;
+        for (const [id, entry] of pending) {
+          if (entry.at <= target && (nextId2 === null || entry.at < pending.get(nextId2).at)) {
+            nextId2 = id;
+          }
+        }
+        if (nextId2 === null) {
+          break;
+        }
+        const entry = pending.get(nextId2);
+        pending.delete(nextId2);
+        now = entry.at;
+        entry.fn();
+      }
+      now = target;
+    }
+  };
+}
+
 function createSiteHarness({
+  timers = null,
   hostname = 'www.youtube.com',
   enableSocialOverlay = true,
   enableGenericVideoOverlay = true,
@@ -188,12 +228,15 @@ function createSiteHarness({
   const sentMessages = [];
   let responder = async () => ({ ok: true, downloadId: 1 });
 
+  let queryCalls = 0;
+  let mutationCallback = null;
   const doc = {
     title: 'YouTube Watch Page',
     body: new FakeElement('body'),
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
     querySelectorAll: (sel) => {
+      queryCalls += 1;
       if (sel === 'video') {
         return imageCount > 0 ? [] : [video];
       }
@@ -215,6 +258,9 @@ function createSiteHarness({
   doc.body.appendChild(imageCount > 0 ? mainEl : playerHost);
 
   class FakeMutationObserver {
+    constructor(callback) {
+      mutationCallback = callback;
+    }
     observe() {}
     disconnect() {}
   }
@@ -251,8 +297,8 @@ function createSiteHarness({
         }
       }
     },
-    setTimeout,
-    clearTimeout,
+    setTimeout: timers ? timers.setTimeout : setTimeout,
+    clearTimeout: timers ? timers.clearTimeout : clearTimeout,
     WeakMap,
     Map,
     Math,
@@ -268,6 +314,8 @@ function createSiteHarness({
     sentMessages,
     storageListeners,
     runtimeListeners,
+    queryCount: () => queryCalls,
+    fireMutation: () => mutationCallback(),
     setResponder: (fn) => {
       responder = fn;
     }
@@ -466,4 +514,16 @@ test('site_overlay uses the shared error labels, the best quality value, and tag
   harness.setResponder(async () => ({ ok: true, downloadId: 1 }));
   await menu.children[0].dispatchEvent({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
   assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'best');
+});
+
+test('site_overlay debounce has a max wait under continuous mutations', () => {
+  const clock = createFakeClock();
+  const harness = createSiteHarness({ timers: clock });
+  const before = harness.queryCount();
+  // A mutation every 100 ms for 5 s: a plain 300 ms debounce would never fire.
+  for (let elapsed = 0; elapsed < 5000; elapsed += 100) {
+    harness.fireMutation();
+    clock.advance(100);
+  }
+  assert.ok(harness.queryCount() > before, 'attachButtons never ran while mutations continued');
 });

@@ -16,6 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { LIMITS } from '../src/config/constants.js';
 
 const prevWindow = globalThis.window;
 const prevDocument = globalThis.document;
@@ -406,6 +407,70 @@ test('dom_scanner captures non-tainted canvas, CSS mask-image, and external <use
     assert.equal(canvasItem.title, 'Chart Snapshot');
   } finally {
     globalThis.window.getComputedStyle = prevGetComputedStyle;
+    mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
+  }
+});
+
+test('dom_scanner local canvas defaults equal LIMITS and cap count and pixel size', () => {
+  const serialized = [];
+  const makeCanvas = (id, width, height) => ({
+    width,
+    height,
+    toDataURL: () => {
+      serialized.push(id);
+      return `data:image/png;base64,${'A'.repeat(220)}${id}`;
+    }
+  });
+  const oversize = makeCanvas('big', 4097, 4096);
+  const atLimit = makeCanvas('edge', 4096, 4096);
+  const many = Array.from({ length: LIMITS.MAX_SCAN_CANVASES + 4 }, (_, i) => makeCanvas(`c${i}`, 320, 200));
+  mockElementsBySelector.canvas = [oversize, atLimit, ...many];
+  try {
+    // No injected canvas limits: the scanner's own defaults apply and must mirror LIMITS.
+    globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, minRasterDataUriLength: 200 });
+    assert.equal(serialized.includes('big'), false);
+    assert.equal(LIMITS.MAX_SCAN_CANVAS_PIXELS, 4096 * 4096);
+    assert.equal(serialized.length, LIMITS.MAX_SCAN_CANVASES);
+    assert.deepEqual(serialized, ['edge', ...many.slice(0, LIMITS.MAX_SCAN_CANVASES - 1).map((_, i) => `c${i}`)]);
+  } finally {
+    mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
+  }
+});
+
+test('dom_scanner counts only serialized canvases, tainted attempts are bounded separately', () => {
+  const attempts = [];
+  const tainted = (id) => ({
+    width: 320,
+    height: 200,
+    toDataURL: () => {
+      attempts.push(id);
+      throw new Error('SecurityError');
+    }
+  });
+  const good = (id) => ({
+    width: 320,
+    height: 200,
+    toDataURL: () => {
+      attempts.push(id);
+      return `data:image/png;base64,${'A'.repeat(220)}${id}`;
+    }
+  });
+  const bad = Array.from({ length: 8 }, (_, i) => tainted(`t${i}`));
+  mockElementsBySelector.canvas = [...bad, good('g0'), good('g1')];
+  try {
+    const result = globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, minRasterDataUriLength: 200 });
+    const urls = result.items.filter((item) => item.url.startsWith('data:image/png')).map((item) => item.url.slice(-2));
+    assert.deepEqual(urls, ['g0', 'g1']);
+
+    // Tainted attempts are capped by LIMITS.MAX_SCAN_CANVAS_ATTEMPTS (local default mirrors it).
+    attempts.length = 0;
+    const flood = Array.from({ length: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS + 10 }, (_, i) => tainted(`f${i}`));
+    mockElementsBySelector.canvas = [...flood, good('late')];
+    globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, minRasterDataUriLength: 200 });
+    assert.equal(LIMITS.MAX_SCAN_CANVAS_ATTEMPTS, 32);
+    assert.equal(attempts.length, LIMITS.MAX_SCAN_CANVAS_ATTEMPTS);
+    assert.equal(attempts.includes('late'), false);
+  } finally {
     mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
   }
 });

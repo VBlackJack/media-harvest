@@ -14,10 +14,26 @@
  * limitations under the License.
  */
 
+/*
+ * Two-tone focus ring tokens, shared by the site and X overlays. The dark inner band and the
+ * white outer band guarantee at least 3:1 against any page colour: white clears 3:1 on every
+ * page with a relative luminance up to 0.30, the dark band on every page from 0.126 up.
+ */
+.mh-site-download-btn,
+.mh-site-quality-toggle,
+.mh-site-quality-option,
+.mh-x-download-btn,
+.mh-x-quality-toggle,
+.mh-x-quality-option {
+  --mh-focus-ring-inner: #0f172a;
+  --mh-focus-ring-outer: #ffffff;
+}
+
 .mh-site-quality-toggle:focus-visible,
 .mh-site-quality-option:focus-visible,
 .mh-x-quality-toggle:focus-visible,
 .mh-x-quality-option:focus-visible {
-  outline: 2px solid #38bdf8;
+  outline: 2px solid var(--mh-focus-ring-outer);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--mh-focus-ring-inner);
 }

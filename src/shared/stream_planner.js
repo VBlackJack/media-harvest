@@ -187,13 +187,13 @@ export async function resolveStreamPlan({
       mediaPlaylist: {
         ...chosenVariant,
         isDynamic: Boolean(dashParsed.isDynamic),
-        initSegmentByteRange: null,
+        initSegmentByteRange: chosenVariant.initSegmentByteRange || null,
         outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.HLS_FMP4_EXT
       },
       audioPlaylist: chosenAudio
         ? {
             ...chosenAudio,
-            initSegmentByteRange: null,
+            initSegmentByteRange: chosenAudio.initSegmentByteRange || null,
             outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT
           }
         : null,

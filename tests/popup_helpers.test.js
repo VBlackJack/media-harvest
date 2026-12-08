@@ -67,7 +67,7 @@ test('localizeError maps all known internal error codes cleanly', () => {
   assert.equal(localizeError('IMAGE_CONVERT_FAILED', translate), 'popup_error_image_convert');
   assert.equal(localizeError('HLS_ERROR', translate), 'popup_error_stream_failed');
   assert.equal(localizeError('DOWNLOAD_FAILED', translate), 'popup_error_generic_download');
-  assert.equal(localizeError('OFFSCREEN_UNAVAILABLE', translate), 'popup_error_generic_download');
+  assert.equal(localizeError('OFFSCREEN_UNAVAILABLE', translate), 'popup_error_offscreen_unavailable');
   assert.equal(localizeError('ANIMATED_SOURCE_UNAVAILABLE', translate), 'popup_error_animated_source_unavailable');
   assert.equal(localizeError('MSE_BUFFER_LIMIT', translate), 'popup_error_mse_buffer_limit');
   assert.equal(describeErrorReason('MSE_BUFFER_LIMIT', translate), 'popup_error_mse_buffer_limit');
@@ -211,9 +211,9 @@ test('describeErrorReason returns bare localized reasons for every branch', () =
   assert.equal(describeErrorReason('PICKER_FAILED', translate), 'saver_error_picker_failed');
   assert.equal(describeErrorReason('', translate), 'popup_error_unknown');
   assert.equal(describeErrorReason(undefined, translate), 'popup_error_unknown');
-  assert.equal(describeErrorReason('SOMETHING_ODD', translate), 'SOMETHING_ODD');
-  assert.equal(describeErrorReason('HTTP 4040', translate), 'HTTP 4040');
-  assert.equal(describeErrorReason('toString', translate), 'toString');
+  assert.equal(describeErrorReason('SOMETHING_ODD', translate), 'popup_error_unexpected');
+  assert.equal(describeErrorReason('HTTP 4040', translate), 'popup_error_unexpected');
+  assert.equal(describeErrorReason('toString', translate), 'popup_error_unexpected');
 });
 
 test('localizeError maps the extended error codes and keeps the generic wrapper for unknown codes', () => {
@@ -229,8 +229,29 @@ test('localizeError maps the extended error codes and keeps the generic wrapper 
   assert.equal(localizeError('EMPTY_WEBM_CLUSTERS', translate), 'popup_error_invalid_fmp4');
   assert.equal(localizeError('HTTP 404', translate), 'popup_error_http_status:404');
   assert.match(localizeError('PROGRESSIVE_AUDIO_UNSUPPORTED', translate), /^saver_error_progressive_audio:/);
-  assert.equal(localizeError('SOMETHING_ODD', translate), 'popup_error_download_failed:SOMETHING_ODD');
+  assert.equal(localizeError('SOMETHING_ODD', translate), 'popup_error_unexpected');
   assert.equal(localizeError('', translate), 'popup_error_download_failed:popup_error_unknown');
+});
+
+test('error codes added by the pipeline lots map to their localized keys', () => {
+  const translate = (key, args = []) => (args.length ? `${key}:${args.join(',')}` : key);
+  const expected = {
+    NO_FRAMES: 'popup_error_no_frames',
+    INVALID_WEBP_FRAME: 'popup_error_invalid_frame',
+    INVALID_PNG_FRAME: 'popup_error_invalid_frame',
+    INVALID_FRAME_BUFFER: 'popup_error_invalid_frame',
+    OPUS_ENCODER_UNAVAILABLE: 'popup_error_opus_unavailable',
+    OPUS_ENCODE_FAILED: 'popup_error_opus_failed',
+    OPUS_EMPTY_FRAMES: 'popup_error_opus_failed',
+    UNSUPPORTED_WEBM_AUDIO_CODEC: 'popup_error_webm_audio_codec',
+    EMPTY_FMP4_FRAGMENTS: 'popup_error_empty_fmp4',
+    INVALID_AUDIO_BUFFER: 'popup_error_invalid_audio',
+    BATCH_ALREADY_RUNNING: 'popup_error_batch_running'
+  };
+  for (const [code, key] of Object.entries(expected)) {
+    assert.equal(localizeError(code, translate), key, code);
+    assert.equal(describeErrorReason(code, translate), key, code);
+  }
 });
 
 test('formatBytes uses the UI language decimal separator and the localized unit keys', () => {

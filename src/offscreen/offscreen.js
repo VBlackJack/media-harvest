@@ -27,6 +27,7 @@ import {
   MESSAGE_TYPES,
   OFFSCREEN_MESSAGE_TARGET,
   QUALITY_PREFERENCES,
+  UNIT_CONVERSIONS,
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { parseDashManifest } from '../shared/dash_parser.js';
@@ -82,6 +83,7 @@ import {
   isRasterImageDataUrl,
   isSvgDataUrl
 } from '../shared/media_classifier.js';
+import { toErrorCode } from '../shared/error_codes.js';
 import { clampInteger } from '../shared/settings.js';
 import { convertWebVttToSrt } from '../shared/subtitle_utils.js';
 import { splitSvgSpriteUrl } from '../shared/svg_utils.js';
@@ -1209,7 +1211,9 @@ async function buildStreamBlob(payload) {
       audioOnly
       && (payload.audioFormat === AUDIO_EXPORT_FORMATS.WAV || payload.audioFormat === AUDIO_EXPORT_FORMATS.OPUS)
     ) {
-      const decodedResult = await decodeMediaPartsToAudioBlob(outputParts, payload.audioFormat);
+      const decodedResult = await decodeMediaPartsToAudioBlob(outputParts, payload.audioFormat, {
+        durationHintSec: sumPlaylistDurationSec(hasSeparateAudio ? audioPlaylist : mediaPlaylist)
+      });
       finalBlob = decodedResult.blob;
       finalExtension = decodedResult.extension;
     } else {
@@ -1228,7 +1232,10 @@ async function buildStreamBlob(payload) {
       blobUrl,
       outputExtension: finalExtension,
       byteLength: finalBlob.size,
-      ...(payload.segmentWindow ? { startOffsetSec } : {})
+      ...(payload.segmentWindow ? { startOffsetSec } : {}),
+      ...(resolvedPlan.mediaPlaylist && resolvedPlan.mediaPlaylist.segmentsTruncated === true
+        ? { segmentsTruncated: true }
+        : {})
     };
   } finally {
     fullBodyCache.clear();
@@ -1236,6 +1243,49 @@ async function buildStreamBlob(payload) {
     buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }
+}
+
+/**
+ * Creates an AbortController that follows a parent signal (same reason) and can also be aborted on its own.
+ * @param {AbortSignal} parentSignal
+ * @returns {{ controller: AbortController, dispose: () => void }}
+ */
+function createLinkedAbortController(parentSignal) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal.aborted) {
+    onParentAbort();
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  return { controller, dispose: () => parentSignal.removeEventListener('abort', onParentAbort) };
+}
+
+/**
+ * Asks a live recorder to stop: wakes its poll wait and cuts the in-flight video segment fetches
+ * when the recorder armed that (only once segments are recorded).
+ * @param {{ stopped: boolean, wakeUp: Function | null, abortInFlight?: Function | null }} recorder
+ */
+function requestLiveRecorderStop(recorder) {
+  recorder.stopped = true;
+  if (typeof recorder.wakeUp === 'function') {
+    recorder.wakeUp();
+  }
+  if (typeof recorder.abortInFlight === 'function') {
+    recorder.abortInFlight();
+  }
+}
+
+/**
+ * Sums the segment durations of a playlist, in seconds (0 when unknown).
+ * @param {{ segments?: Array<{ duration?: number }> } | null} playlist
+ * @returns {number}
+ */
+function sumPlaylistDurationSec(playlist) {
+  if (!playlist || !Array.isArray(playlist.segments)) {
+    return 0;
+  }
+  return playlist.segments.reduce((sum, seg) => sum + Math.max(0, Number(seg && seg.duration) || 0), 0);
 }
 
 /**
@@ -1276,10 +1326,8 @@ function waitForLivePollDelay(delayMs, recorderState, cancelSignal) {
 const SPOOL_FAILURE_TAG = Symbol('liveSpoolFailure');
 /** Tags a raw network failure (a bare TypeError rejected by fetch, which fetch_utils lets through unwrapped). */
 const NETWORK_FAILURE_TAG = Symbol('liveNetworkFailure');
-/** The most a fetch race between the video and the audio playlist can skew the two windows, in segments. */
-const LIVE_TRACK_SKEW_SEGMENTS = 1;
-/** Two first segments whose durations differ by less than this (seconds) count as equal. */
-const LIVE_TRACK_DURATION_TOLERANCE_SEC = 0.05;
+/** Abort reason of the per-batch controller that Stop uses to cut in-flight video segment fetches (P-27). */
+const LIVE_STOP_ABORT_REASON = 'LIVE_STOP_IN_FLIGHT';
 const LIVE_POLL_ACTIONS = Object.freeze({ RETRY: 'retry', STOP_AND_SAVE: 'stop', FAIL: 'fail' });
 const LIVE_POLL_RETRYABLE_MESSAGES = new Set(['EMPTY_PLAYLIST', 'INVALID_DASH_MANIFEST', 'FETCH_TIMEOUT']);
 const LIVE_POLL_STOP_MESSAGES = new Set(['STREAM_TOO_LARGE', 'ENCRYPTED_STREAM']);
@@ -1427,13 +1475,13 @@ function alignTrackStartSequences(videoPlaylist, audioPlaylist, seenVideoKeys, s
   if (!Number.isFinite(videoFirst.sequenceNumber) || !Number.isFinite(audioFirst.sequenceNumber)) {
     return;
   }
-  if (Math.abs(videoFirst.sequenceNumber - audioFirst.sequenceNumber) !== LIVE_TRACK_SKEW_SEGMENTS) {
+  if (Math.abs(videoFirst.sequenceNumber - audioFirst.sequenceNumber) !== LIMITS.LIVE_TRACK_SKEW_SEGMENTS) {
     return;
   }
   if (!Number.isFinite(videoPlaylist.targetDurationSec) || videoPlaylist.targetDurationSec !== audioPlaylist.targetDurationSec) {
     return;
   }
-  if (Math.abs((videoFirst.duration || 0) - (audioFirst.duration || 0)) > LIVE_TRACK_DURATION_TOLERANCE_SEC) {
+  if (Math.abs((videoFirst.duration || 0) - (audioFirst.duration || 0)) > LIMITS.LIVE_TRACK_DURATION_TOLERANCE_SEC) {
     return;
   }
   if (videoFirst.sequenceNumber < audioFirst.sequenceNumber) {
@@ -1524,7 +1572,7 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
  * the muxers into the output file, so memory stays bounded to a few segments at any time.
  * `maxBufferBytes` is an internal field that can only lower `LIMITS.MAX_HLS_BUFFER_BYTES`, never raise it.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number, maxBufferBytes?: number }} payload
- * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string }>}
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string, segmentsTruncated?: true }>}
  *   `liveEndReason` is set only when the recorder itself ended the recording (size cap or failed polls).
  */
 async function recordLiveHlsBlob(payload) {
@@ -1548,7 +1596,7 @@ async function recordLiveHlsBlob(payload) {
   const qualityPreference = payload.qualityPreference || QUALITY_PREFERENCES.BEST;
   const preferredAudioUrl = typeof payload.audioUrl === 'string' ? payload.audioUrl : '';
   const buildController = new AbortController();
-  const recorderState = { stopped: false, wakeUp: null };
+  const recorderState = { stopped: false, wakeUp: null, abortInFlight: null };
   activeBuildControllers.set(requestId, buildController);
   activeLiveRecorders.set(requestId, recorderState);
 
@@ -1618,6 +1666,7 @@ async function recordLiveHlsBlob(payload) {
       }
 
       let pollFailed = false;
+      let stopCutPoll = false;
       try {
         if (pollIndex > 0) {
           if (isDashStream) {
@@ -1647,7 +1696,6 @@ async function recordLiveHlsBlob(payload) {
             latestMediaPlaylist = {
               ...matchedVariant,
               isDynamic: Boolean(dashParsed.isDynamic),
-              initSegmentByteRange: null,
               outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.HLS_FMP4_EXT
             };
             const matchedAudio = resolveDashAudioTrack(
@@ -1657,7 +1705,7 @@ async function recordLiveHlsBlob(payload) {
               initialPlan.selectedAudioId
             );
             latestAudioPlaylist = matchedAudio
-              ? { ...matchedAudio, initSegmentByteRange: null, outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
+              ? { ...matchedAudio, outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
               : null;
           } else {
             const videoText = await runNetworkStep(() => fetchWithManagedTimeout(videoPlaylistUrl, {
@@ -1724,7 +1772,32 @@ async function recordLiveHlsBlob(payload) {
           }
           const from = batchIndex * concurrency;
           const to = from + concurrency;
-          await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoTrackState, videoSpool, fetchContext);
+          // Stop cuts the video segment fetches of this batch, which is not spooled yet, but only once
+          // something is recorded (the first batch is always saved). Audio batches are never cut: the
+          // two tracks of a batch index are spooled together or not at all.
+          const batchAbort = createLinkedAbortController(buildController.signal);
+          if (videoSpool.getSegmentCount() > 0) {
+            recorderState.abortInFlight = () => {
+              stopCutPoll = true;
+              batchAbort.controller.abort(LIVE_STOP_ABORT_REASON);
+            };
+          }
+          try {
+            await spoolPendingBatch(
+              pendingVideo.slice(from, to),
+              seenVideoKeys,
+              videoTrackState,
+              videoSpool,
+              { ...fetchContext, cancelSignal: batchAbort.controller.signal }
+            );
+          } finally {
+            recorderState.abortInFlight = null;
+            batchAbort.dispose();
+          }
+          // The video batch returned normally: Stop arrived after its fetches resolved, so it was fully
+          // spooled. Its audio batch must follow, or the tracks would end with different lengths. Only a
+          // batch that threw on the abort takes the stop-cut path in the catch below.
+          stopCutPoll = false;
           recordedSegments = videoSpool.getSegmentCount();
           if (audioSpool) {
             await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioTrackState, audioSpool, fetchContext);
@@ -1738,6 +1811,11 @@ async function recordLiveHlsBlob(payload) {
       } catch (err) {
         if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
           throw new Error(CANCEL_REASON);
+        }
+        if (stopCutPoll) {
+          // Stop cut the in-flight fetches: that is not a failed poll, the batch was never spooled.
+          recorderState.stopped = true;
+          break;
         }
         if (recordedSegments === 0) {
           throw err;
@@ -1772,7 +1850,7 @@ async function recordLiveHlsBlob(payload) {
       const pollDelayMs = Number.isFinite(requestedPollMs) && requestedPollMs > 0
         ? Math.min(requestedPollMs, LIMITS.LIVE_RECORD_POLL_MAX_MS)
         : Math.min(
-            Math.max((latestMediaPlaylist.targetDurationSec || 4) * 500, LIMITS.LIVE_RECORD_POLL_MIN_MS),
+            Math.max((latestMediaPlaylist.targetDurationSec || LIMITS.LIVE_DEFAULT_TARGET_DURATION_SEC) * (UNIT_CONVERSIONS.MS_PER_SECOND / LIMITS.LIVE_POLL_TARGET_DURATION_DIVISOR), LIMITS.LIVE_RECORD_POLL_MIN_MS),
             LIMITS.LIVE_RECORD_POLL_MAX_MS
           );
       await waitForLivePollDelay(pollDelayMs, recorderState, buildController.signal);
@@ -1822,7 +1900,8 @@ async function recordLiveHlsBlob(payload) {
       blobUrl,
       outputExtension,
       byteLength,
-      ...(liveEndReason ? { liveEndReason } : {})
+      ...(liveEndReason ? { liveEndReason } : {}),
+      ...(latestMediaPlaylist && latestMediaPlaylist.segmentsTruncated === true ? { segmentsTruncated: true } : {})
     };
   } finally {
     fullBodyCache.clear();
@@ -2077,12 +2156,6 @@ function hasPreparedTrayIcon(packRequestId) {
 }
 
 /**
- * Upper bound on MSE captures held at once: assemblies still receiving chunks plus video-only
- * captures staged for an animated conversion (both hold the captured bytes in memory).
- */
-const MAX_CONCURRENT_MSE_ASSEMBLIES = 8;
-
-/**
  * Sums the bytes held by MSE assemblies, by staged animated sources, and by animated conversions
  * still running, checked against LIMITS.MAX_HLS_BUFFER_BYTES before each append.
  * @returns {number}
@@ -2207,7 +2280,7 @@ function handleMseBlobMessage(message, sender = null) {
       return { ok: false, error: 'FORBIDDEN_SENDER' };
     }
     if (!session) {
-      if (activeMseAssemblies.size + mseAnimatedSources.size >= MAX_CONCURRENT_MSE_ASSEMBLIES) {
+      if (activeMseAssemblies.size + mseAnimatedSources.size >= LIMITS.MAX_CONCURRENT_MSE_ASSEMBLIES) {
         return { ok: false, error: 'STREAM_TOO_LARGE' };
       }
       session = { videoChunks: [], audioChunks: [], totalBytes: 0, ownerTabId: senderTabId, updatedAt: Date.now() };
@@ -3263,7 +3336,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       qualityPreference: message.qualityPreference
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'HLS_ERROR' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'HLS_ERROR') }));
     return true;
   }
 
@@ -3280,7 +3353,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       maxBufferBytes: message.maxBufferBytes
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'HLS_ERROR' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'HLS_ERROR') }));
     return true;
   }
 
@@ -3288,17 +3361,11 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     if (message.requestId) {
       const recorder = activeLiveRecorders.get(message.requestId);
       if (recorder) {
-        recorder.stopped = true;
-        if (typeof recorder.wakeUp === 'function') {
-          recorder.wakeUp();
-        }
+        requestLiveRecorderStop(recorder);
       }
     } else {
       for (const recorder of activeLiveRecorders.values()) {
-        recorder.stopped = true;
-        if (typeof recorder.wakeUp === 'function') {
-          recorder.wakeUp();
-        }
+        requestLiveRecorderStop(recorder);
       }
     }
     sendResponse({ ok: true });
@@ -3314,7 +3381,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       concurrency: message.concurrency
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'HLS_ERROR' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'HLS_ERROR') }));
     return true;
   }
 
@@ -3346,7 +3413,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
         .catch((err) => {
           URL.revokeObjectURL(mseResult.blobUrl);
           activeBlobUrls.delete(mseResult.blobUrl);
-          sendResponse({ ok: false, error: (err && err.message) || 'NO_AUDIO_TRACK' });
+          sendResponse({ ok: false, error: toErrorCode(err, 'NO_AUDIO_TRACK') });
         });
       return true;
     }
@@ -3368,7 +3435,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'IMAGE_CONVERT_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'IMAGE_CONVERT_FAILED') }));
     return true;
   }
 
@@ -3380,7 +3447,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'DOWNLOAD_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'DOWNLOAD_FAILED') }));
     return true;
   }
 
@@ -3392,7 +3459,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'NO_AUDIO_TRACK' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'NO_AUDIO_TRACK') }));
     return true;
   }
 
@@ -3407,7 +3474,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'DOWNLOAD_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'DOWNLOAD_FAILED') }));
     return true;
   }
 
@@ -3427,7 +3494,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
         requestId
       })
         .then((result) => sendResponse({ ok: true, ...result }))
-        .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
+        .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'ANIMATED_CONVERT_FAILED') }));
       return true;
     }
     convertAnimatedMediaBlob({
@@ -3441,7 +3508,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'ANIMATED_CONVERT_FAILED') }));
     return true;
   }
 
@@ -3457,7 +3524,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'ANIMATED_CONVERT_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'ANIMATED_CONVERT_FAILED') }));
     return true;
   }
 
@@ -3470,7 +3537,7 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
       requestId
     })
       .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((err) => sendResponse({ ok: false, error: err.message || 'TAB_CAPTURE_FAILED' }));
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'TAB_CAPTURE_FAILED') }));
     return true;
   }
 

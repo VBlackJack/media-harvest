@@ -107,6 +107,18 @@ test('applyFilenameTemplate formats default, host_stem, and date_stem consistent
   assert.equal(isFolderFilenameTemplate(FILENAME_TEMPLATES.HOST_STEM), false);
 });
 
+test('applyFilenameTemplate keeps path separators of the title out of the filename', () => {
+  const now = new Date(2026, 10, 14);
+  const context = { stem: 'AC/DC - Live/2024', pageUrl: 'https://www.x.com/user/status/1', now };
+  const hostFolder = applyFilenameTemplate(FILENAME_TEMPLATES.HOST_FOLDER, context);
+  assert.equal(hostFolder, 'x.com/AC_DC - Live_2024');
+  assert.equal(hostFolder.split('/').length, 2);
+  const dateFolder = applyFilenameTemplate(FILENAME_TEMPLATES.DATE_FOLDER, context);
+  assert.equal(dateFolder.split('/').length, 2);
+  assert.equal(applyFilenameTemplate(FILENAME_TEMPLATES.DEFAULT, { stem: 'a\\b/c' }), 'a_b_c');
+  assert.equal(applyFilenameTemplate(FILENAME_TEMPLATES.HOST_STEM, { stem: 'a/b', pageUrl: 'https://x.com/' }), 'x.com_a_b');
+});
+
 test('loadSettings and saveSettings interact cleanly with chrome.storage.sync', async () => {
   const prevChrome = globalThis.chrome;
   const syncStore = {};

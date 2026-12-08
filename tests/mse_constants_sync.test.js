@@ -101,3 +101,8 @@ test('bridge captured URL and title bounds mirror LIMITS', () => {
   assert.equal(bridgeConfig.MAX_CAPTURED_URL_CHARS, LIMITS.MAX_CAPTURED_URL_CHARS);
   assert.equal(bridgeConfig.MAX_CAPTURED_TITLE_CHARS, LIMITS.MAX_CAPTURED_TITLE_CHARS);
 });
+
+test('hook and bridge default buffer cap mirror MSE_CONSTANTS', () => {
+  assert.equal(hookConfig.DEFAULT_BUFFER_CAP_BYTES, MSE_CONSTANTS.DEFAULT_BUFFER_CAP_BYTES);
+  assert.equal(bridgeConfig.DEFAULT_BUFFER_CAP_BYTES, MSE_CONSTANTS.DEFAULT_BUFFER_CAP_BYTES);
+});

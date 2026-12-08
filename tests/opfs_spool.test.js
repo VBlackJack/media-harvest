@@ -172,3 +172,53 @@ test('createOpfsSpool dispose is idempotent and also removes a spool that was ne
   await memorySpool.dispose();
   await memorySpool.dispose();
 });
+
+test('createOpfsSpool waits for the orphan prune started by pruneOrphanedOpfsSpools before creating its temp file', async () => {
+  // Fresh module instance: the prune promise is module state
+  const fresh = await import('../src/offscreen/opfs_spool.js?prune-order');
+  const events = [];
+  let releaseKeys;
+  const keysGate = new Promise((resolve) => { releaseKeys = resolve; });
+  const spoolDir = {
+    keys: async function* keys() {
+      await keysGate;
+      events.push('prune-listed');
+      yield 'old_1.bin';
+    },
+    removeEntry: async (name) => { events.push(`remove:${name}`); },
+    getFileHandle: async () => {
+      events.push('spool-file-created');
+      return { createWritable: async () => ({ write: async () => {}, close: async () => {} }) };
+    }
+  };
+  const storage = {
+    getDirectory: async () => ({ getDirectoryHandle: async () => spoolDir })
+  };
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { storage }, configurable: true, writable: true });
+  try {
+    const prunePromise = fresh.pruneOrphanedOpfsSpools();
+    const spoolPromise = fresh.createOpfsSpool('rec_p28', 'video/webm', { storageApi: storage });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(events, [], 'spool must not touch OPFS while the prune is still listing');
+    releaseKeys();
+    await prunePromise;
+    const spool = await spoolPromise;
+    assert.deepEqual(events, ['prune-listed', 'remove:old_1.bin', 'spool-file-created']);
+    await spool.dispose();
+  } finally {
+    if (realNavigator) {
+      Object.defineProperty(globalThis, 'navigator', realNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
+test('pruneOrphanedOpfsSpools runs once per context and returns the same promise', async () => {
+  const fresh = await import('../src/offscreen/opfs_spool.js?prune-once');
+  const first = fresh.pruneOrphanedOpfsSpools();
+  const second = fresh.pruneOrphanedOpfsSpools();
+  assert.equal(first, second);
+  await first;
+});

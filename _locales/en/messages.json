@@ -152,8 +152,8 @@
     "description": "Error when active tab is missing or restricted."
   },
   "popup_error_restricted_page": {
-    "message": "Chrome restricts extensions on internal browser pages.",
-    "description": "Error when scanning chrome:// or extension pages."
+    "message": "The browser restricts extensions on its internal pages.",
+    "description": "Error when scanning an internal browser page (chrome://, about: or extension pages)."
   },
   "popup_error_download_failed": {
     "message": "Download failed: $REASON$",
@@ -703,10 +703,6 @@
       }
     }
   },
-  "popup_card_select_aria": {
-    "message": "Select item for batch download",
-    "description": "Accessible checkbox label on each media card."
-  },
   "popup_subtitle_select_label": {
     "message": "Subtitle track",
     "description": "Accessible label for stream subtitle track selector."
@@ -856,8 +852,8 @@
     "description": "Toggle in options to enable or disable the inline video download button on non-social sites."
   },
   "options_enable_companion_cookies": {
-    "message": "Pass Chrome browser cookies to the local yt-dlp companion (for logged-in pages)",
-    "description": "Opt-in toggle in options to allow yt-dlp to read Chrome cookies."
+    "message": "Pass browser cookies to the local yt-dlp companion (for logged-in pages)",
+    "description": "Opt-in toggle in options to allow yt-dlp to read the browser cookies."
   },
   "popup_status_companion_progress": {
     "message": "Local yt-dlp companion downloading ($PERCENT$%)...",
@@ -898,8 +894,8 @@
     "description": "Description explaining the default global extension shortcut."
   },
   "options_action_configure_shortcuts": {
-    "message": "Configure in Chrome",
-    "description": "Button to open the Chrome extensions shortcuts settings page."
+    "message": "Configure in browser settings",
+    "description": "Button to open the browser extensions shortcuts settings page."
   },
   "options_unsaved_changes": {
     "message": "Unsaved changes",
@@ -1081,10 +1077,6 @@
       }
     }
   },
-  "popup_action_lightbox_open": {
-    "message": "Inspect image preview",
-    "description": "Accessible label to open full lightbox preview for an image or SVG."
-  },
   "popup_lightbox_close": {
     "message": "Close",
     "description": "Button label to dismiss the image lightbox modal."
@@ -1168,10 +1160,6 @@
   "popup_lightbox_reset_colors": {
     "message": "Reset colors",
     "description": "Lightbox button to restore original SVG colors after recoloring."
-  },
-  "popup_action_load_more": {
-    "message": "Show more ($1 remaining)",
-    "description": "Button to render the next page of media cards when a page has many items."
   },
   "popup_action_subtitle_srt": {
     "message": "SRT",
@@ -1742,5 +1730,157 @@
   "popup_error_clipboard": {
     "message": "Copy failed.",
     "description": "Error shown when copying to the clipboard fails."
+  },
+  "popup_error_no_frames": {
+    "message": "No frames could be extracted from this media.",
+    "description": "Error when an animated export finds no frame to encode."
+  },
+  "popup_error_invalid_frame": {
+    "message": "A frame of this animation is invalid and could not be encoded.",
+    "description": "Error when an extracted animation frame is invalid or cannot be encoded (covers the WebP, PNG and raw frame buffer codes)."
+  },
+  "popup_error_opus_unavailable": {
+    "message": "Opus encoding is not available in this browser. Choose another audio format.",
+    "description": "Error when the browser has no Opus encoder for an Opus audio export."
+  },
+  "popup_error_opus_failed": {
+    "message": "Could not encode this audio as Opus.",
+    "description": "Error when Opus encoding fails or produces no audio frames."
+  },
+  "popup_error_webm_audio_codec": {
+    "message": "This WebM audio format cannot be merged into the video.",
+    "description": "Error when the audio codec of a WebM stream is not supported for merging."
+  },
+  "popup_error_empty_fmp4": {
+    "message": "The stream contains no media fragments.",
+    "description": "Error when an fMP4 stream has an initialization segment but no media fragment."
+  },
+  "popup_error_invalid_audio": {
+    "message": "The audio data is invalid or could not be decoded.",
+    "description": "Error when audio bytes handed to an audio export cannot be decoded."
+  },
+  "popup_error_batch_running": {
+    "message": "A batch is already running. Wait for it to finish or stop it.",
+    "description": "Error when a second batch is started while one is still running."
+  },
+  "popup_error_unexpected": {
+    "message": "Unexpected error. Please try again.",
+    "description": "Generic reason shown when an error code is not recognized, instead of the raw code."
+  },
+  "popup_error_offscreen_unavailable": {
+    "message": "The component that builds downloads could not be started. Reload the extension and try again.",
+    "description": "Error when the offscreen runtime (Chrome offscreen document or Firefox background page) cannot be reached."
+  },
+  "options_error_load_failed": {
+    "message": "Could not load settings.",
+    "description": "Error shown in options when the saved settings cannot be loaded and defaults are displayed."
+  },
+  "popup_status_batch_stopped": {
+    "message": "Batch stopped. Downloads already started continue.",
+    "description": "Status shown after the user stops a batch: downloads already handed to the browser are not cancelled."
+  },
+  "popup_card_select_named": {
+    "message": "Select for batch download: $NAME$",
+    "description": "Accessible checkbox label on a media card, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_lightbox_open_named": {
+    "message": "Inspect image preview: $NAME$",
+    "description": "Accessible name of the thumbnail button that opens the lightbox, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "photo.jpg"
+      }
+    }
+  },
+  "popup_history_status_error_detail": {
+    "message": "Failed: $REASON$",
+    "description": "Badge label for a failed download in recent history, followed by the localized reason.",
+    "placeholders": {
+      "reason": {
+        "content": "$1",
+        "example": "Server returned HTTP 404."
+      }
+    }
+  },
+  "popup_media_type_image": {
+    "message": "Image",
+    "description": "Media type label shown on a thumbnail without a preview."
+  },
+  "popup_media_type_video": {
+    "message": "Video",
+    "description": "Media type label shown on a thumbnail without a preview."
+  },
+  "popup_media_type_audio": {
+    "message": "Audio",
+    "description": "Media type label shown on a thumbnail without a preview."
+  },
+  "popup_media_type_stream": {
+    "message": "Stream",
+    "description": "Media type label shown on a thumbnail without a preview."
+  },
+  "popup_media_type_subtitle": {
+    "message": "Subtitle",
+    "description": "Media type label shown on a thumbnail without a preview."
+  },
+  "popup_action_load_more_one": {
+    "message": "Show more ($COUNT$ remaining)",
+    "description": "Button to render the next page of media cards when exactly one item remains.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "1"
+      }
+    }
+  },
+  "popup_action_load_more_other": {
+    "message": "Show more ($COUNT$ remaining)",
+    "description": "Button to render the next page of media cards when several items remain.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "120"
+      }
+    }
+  },
+  "popup_action_stop_capture_title": {
+    "message": "Stop recording the active tab and save the file",
+    "description": "Tooltip of the tab capture button while a recording is running."
+  },
+  "saver_status_milestone": {
+    "message": "Streaming: $PERCENT$% complete",
+    "description": "Status announced to screen readers when the direct disk streaming passes a progress milestone.",
+    "placeholders": {
+      "percent": {
+        "content": "$1",
+        "example": "50"
+      }
+    }
+  },
+  "popup_status_stream_truncated": {
+    "message": "The stream was cut at the segment limit ($LIMIT$ segments). The file is incomplete.",
+    "description": "Note shown when a DASH stream was truncated because it exceeds the maximum number of segments.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "10000"
+      }
+    }
+  },
+  "popup_status_live_segments_skipped": {
+    "message": "Some segments could not be downloaded and were skipped ($COUNT$). The recording has gaps.",
+    "description": "Note shown when a live recording skipped segments that kept failing.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
   }
 }

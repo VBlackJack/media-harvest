@@ -16,11 +16,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { packageExtension } from '../scripts/package_extension.mjs';
 
@@ -314,5 +315,23 @@ test('requireGit: true throws when git is unavailable', () => {
     );
   } finally {
     cleanupAll(cleanups);
+  }
+});
+
+test('an unsupported target is rejected before anything is written', () => {
+  const outDir = path.join(os.tmpdir(), 'mh-pkg-unknown-target-never-created');
+  assert.throws(() => packageExtension({ target: 'safari', outDir }), /Unsupported --target "safari"/);
+  assert.throws(() => packageExtension({ target: '', outDir }), /Unsupported --target/);
+  assert.equal(fs.existsSync(outDir), false);
+});
+
+test('CLI: an unknown or empty --target exits non-zero with a clear message', () => {
+  const scriptPath = fileURLToPath(new URL('../scripts/package_extension.mjs', import.meta.url));
+  for (const args of [['--target', 'safari'], ['--target']]) {
+    const res = spawnSync(process.execPath, [scriptPath, ...args], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `expected failure for ${args.join(' ')}`);
+    assert.match(res.stderr, /Unsupported --target/);
+    assert.match(res.stderr, /chromium, firefox/);
+    assert.equal(res.stdout, '');
   }
 });

@@ -19,7 +19,8 @@ import {
   ANIMATED_FIT_MODES,
   ANIMATED_PRESET_SPECS,
   LIMITS,
-  MIME_EXTENSION_MAP
+  MIME_EXTENSION_MAP,
+  UNIT_CONVERSIONS
 } from '../config/constants.js';
 import {
   assembleAnimatedWebp,
@@ -50,11 +51,6 @@ function inferMimeTypeFromUrl(url, fallbackMime = '') {
   return 'video/mp4';
 }
 
-const VIDEO_SEEK_TIMEOUT_MS = 4000;
-const MIN_CANVAS_PX = 16;
-const DEFAULT_SINGLE_FRAME_DELAY_MS = 100;
-const MAX_EXTRACTED_FRAMES = 120;
-const SUBSAMPLE_TOLERANCE_FRAME_RATIO = 0.5;
 /** HTML MediaError code for a source the browser cannot decode (fallback when MediaError is unavailable). */
 const MEDIA_ERR_SRC_NOT_SUPPORTED_CODE = 4;
 /** Progress steps reported for a decode that is not frame-by-frame (animated image or static image). */
@@ -84,13 +80,13 @@ export function resolvePresetSpec(presetId) {
 export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1, fitMode = ANIMATED_FIT_MODES.CONTAIN) {
   const safeSrcW = Math.max(1, Math.round(Number(srcWidth) || spec.maxWidthPx));
   const safeSrcH = Math.max(1, Math.round(Number(srcHeight) || spec.maxHeightPx));
-  const clampedScale = Math.max(0.25, Math.min(1, Number(scaleFactor) || 1));
+  const clampedScale = Math.max(LIMITS.ANIMATED_MIN_SCALE_FACTOR, Math.min(1, Number(scaleFactor) || 1));
   const isCover = fitMode === ANIMATED_FIT_MODES.COVER;
 
   if (spec.exactSquare) {
-    const canvasSize = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
+    const canvasSize = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
     const pad = Math.round((spec.paddingPx || 0) * clampedScale);
-    const innerSize = Math.max(MIN_CANVAS_PX, canvasSize - pad * 2);
+    const innerSize = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, canvasSize - pad * 2);
 
     if (isCover) {
       const cropSide = Math.min(safeSrcW, safeSrcH);
@@ -129,8 +125,8 @@ export function computeCanvasLayout(srcWidth, srcHeight, spec, scaleFactor = 1, 
     };
   }
 
-  const maxW = Math.max(MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
-  const maxH = Math.max(MIN_CANVAS_PX, Math.round(spec.maxHeightPx * clampedScale));
+  const maxW = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, Math.round(spec.maxWidthPx * clampedScale));
+  const maxH = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, Math.round(spec.maxHeightPx * clampedScale));
   if (isCover) {
     const side = Math.max(2, Math.round(Math.min(maxW, maxH) / 2) * 2);
     const cropSide = Math.min(safeSrcW, safeSrcH);
@@ -208,7 +204,7 @@ function seekVideoElement(video, targetTime) {
         cleanup();
         resolve();
       }
-    }, VIDEO_SEEK_TIMEOUT_MS);
+    }, LIMITS.ANIMATED_VIDEO_SEEK_TIMEOUT_MS);
 
     const onSeeked = () => {
       if (!settled) {
@@ -429,7 +425,7 @@ async function decodeAnimatedImageFrames(blob, mimeType, spec, fps, scaleFactor,
     let accumDelayMs = 0;
     let layout = null;
 
-    for (let i = 0; i < totalFrames && captured.length < MAX_EXTRACTED_FRAMES; i += 1) {
+    for (let i = 0; i < totalFrames && captured.length < LIMITS.ANIMATED_MAX_EXTRACTED_FRAMES; i += 1) {
       throwIfAborted(cancelSignal);
       const result = await decoder.decode({ frameIndex: i });
       const videoFrame = result.image;
@@ -509,11 +505,11 @@ async function decodeVideoFrames(blob, spec, options) {
   const { video, dispose } = await loadVideoFromBlob(blob, options.cancelSignal || null);
   try {
     const rawDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : spec.maxDurationSec;
-    const startSec = Math.max(0, Math.min(rawDuration - 0.1, Number(options.startSec) || 0));
+    const startSec = Math.max(0, Math.min(rawDuration - LIMITS.ANIMATED_MIN_DURATION_SEC, Number(options.startSec) || 0));
     const requestedDur = Number(options.durationSec) > 0 ? Number(options.durationSec) : rawDuration - startSec;
-    const effectiveDur = Math.max(0.1, Math.min(spec.maxDurationSec, requestedDur, rawDuration - startSec));
+    const effectiveDur = Math.max(LIMITS.ANIMATED_MIN_DURATION_SEC, Math.min(spec.maxDurationSec, requestedDur, rawDuration - startSec));
     const fps = Math.max(1, options.fps || spec.defaultFps);
-    const frameCount = Math.max(1, Math.min(MAX_EXTRACTED_FRAMES, Math.round(effectiveDur * fps)));
+    const frameCount = Math.max(1, Math.min(LIMITS.ANIMATED_MAX_EXTRACTED_FRAMES, Math.round(effectiveDur * fps)));
     const delayMs = Math.max(LIMITS.ANIMATED_MIN_FRAME_DELAY_MS, Math.round((effectiveDur * 1000) / frameCount));
     const layout = computeCanvasLayout(video.videoWidth, video.videoHeight, spec, options.scaleFactor, options.fitMode);
 
@@ -522,7 +518,7 @@ async function decodeVideoFrames(blob, spec, options) {
     for (let i = 0; i < frameCount; i += 1) {
       throwIfAborted(options.cancelSignal);
       const t = startSec + (frameCount === 1 ? 0 : (i * effectiveDur) / frameCount);
-      await seekVideoElement(video, Math.min(Math.max(0, rawDuration - 0.01), Math.max(0, t)));
+      await seekVideoElement(video, Math.min(Math.max(0, rawDuration - LIMITS.ANIMATED_END_SEEK_MARGIN_SEC), Math.max(0, t)));
       const canvas = createCanvas(layout.canvasWidth, layout.canvasHeight);
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.clearRect(0, 0, layout.canvasWidth, layout.canvasHeight);
@@ -585,10 +581,10 @@ async function decodeStaticImageFrame(blob, spec, scaleFactor, fitMode, cancelSi
     layout.drawH
   );
   return {
-    frames: [{ canvas, delayMs: DEFAULT_SINGLE_FRAME_DELAY_MS }],
+    frames: [{ canvas, delayMs: LIMITS.ANIMATED_DEFAULT_SINGLE_FRAME_DELAY_MS }],
     width: layout.canvasWidth,
     height: layout.canvasHeight,
-    durationSec: DEFAULT_SINGLE_FRAME_DELAY_MS / 1000
+    durationSec: LIMITS.ANIMATED_DEFAULT_SINGLE_FRAME_DELAY_MS / UNIT_CONVERSIONS.MS_PER_SECOND
   };
 }
 
@@ -673,7 +669,7 @@ export function subsampleDecodedFrames(baseDecoded, targetFps) {
     startsMs.push(totalMs);
     totalMs += Math.max(0, Number(frame.delayMs) || 0);
   }
-  const toleranceMs = (totalMs / frames.length) * SUBSAMPLE_TOLERANCE_FRAME_RATIO;
+  const toleranceMs = (totalMs / frames.length) * LIMITS.ANIMATED_SUBSAMPLE_TOLERANCE_FRAME_RATIO;
 
   const keptIndexes = [];
   let nextGridMs = 0;
@@ -714,8 +710,8 @@ export function downscaleDecodedFrames(decoded, scaleFactor) {
   if (!decoded || scaleFactor >= 0.999) {
     return decoded;
   }
-  const targetW = Math.max(MIN_CANVAS_PX, Math.round(decoded.width * scaleFactor));
-  const targetH = Math.max(MIN_CANVAS_PX, Math.round(decoded.height * scaleFactor));
+  const targetW = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, Math.round(decoded.width * scaleFactor));
+  const targetH = Math.max(LIMITS.ANIMATED_MIN_CANVAS_PX, Math.round(decoded.height * scaleFactor));
   if (targetW === decoded.width && targetH === decoded.height) {
     return decoded;
   }

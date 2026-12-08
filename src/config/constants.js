@@ -246,6 +246,10 @@ export const LIMITS = Object.freeze({
   MAX_IMAGE_RESIZE_OPTIONS: Object.freeze([0, 512, 1024, 1920, 2560, 3840]),
   JPEG_EXPORT_QUALITY: 0.92,
   LIVE_RECORD_POLL_MIN_MS: 1500,
+  /** Live recording: target duration assumed when the playlist declares none. */
+  LIVE_DEFAULT_TARGET_DURATION_SEC: 4,
+  /** Live recording: the poll delay is the target duration divided by this (two polls per segment). */
+  LIVE_POLL_TARGET_DURATION_DIVISOR: 2,
   LIVE_RECORD_POLL_MAX_MS: 5000,
   LIVE_RECORD_MAX_FAILED_POLLS: 3,
   MSE_ASSEMBLY_TTL_MS: 5 * 60 * 1000,
@@ -283,7 +287,65 @@ export const LIMITS = Object.freeze({
   /** Page titles stored with captured entries are truncated to this many characters. */
   MAX_CAPTURED_TITLE_CHARS: 512,
   /** Approximate budget for the serialized captured entries of one tab in session storage. */
-  MAX_CAPTURED_BYTES_PER_TAB: 512 * 1024
+  MAX_CAPTURED_BYTES_PER_TAB: 512 * 1024,
+  /** DASH SegmentTimeline: most segments one representation may expand to (the variant is flagged truncated beyond it). */
+  MAX_DASH_TIMELINE_SEGMENTS: 10000,
+  /** Single-track live recording: consecutive failed polls of one segment before it is skipped. */
+  LIVE_SEGMENT_MAX_FAILED_POLLS: 3,
+  /** Live recording: most the first segments of the video and audio playlists may be offset by a fetch race, in segments. */
+  LIVE_TRACK_SKEW_SEGMENTS: 1,
+  /** Live recording: first segments whose durations differ by less than this (seconds) count as equal. */
+  LIVE_TRACK_DURATION_TOLERANCE_SEC: 0.05,
+  /** Stream Saver: largest 200 body kept in memory when a server ignores Range, so later segments reuse it. */
+  SAVER_FULL_BODY_CACHE_MAX_BYTES: 64 * 1024 * 1024,
+  /** Stream Saver: byte-range requests on one URL before its full body is worth buffering. */
+  SAVER_FULL_BODY_CACHE_MIN_RANGED_USES: 2,
+  /** Audio export: most decoded PCM bytes (Opus path) before the export is refused. */
+  MAX_DECODED_PCM_BYTES: 1024 * 1024 * 1024,
+  /** Audio export: sample rate assumed when estimating the decoded size from a duration hint. */
+  WAV_ESTIMATE_SAMPLE_RATE: 48000,
+  /** Audio export: channel count assumed when estimating the decoded size from a duration hint. */
+  WAV_ESTIMATE_CHANNELS: 2,
+  /** DOM scan: most canvases serialized per scan. */
+  MAX_SCAN_CANVASES: 8,
+  /** DOM scan: most canvas serialization attempts per scan, tainted canvases that throw included. */
+  MAX_SCAN_CANVAS_ATTEMPTS: 32,
+  /** DOM scan: canvases with more pixels than this are not serialized. */
+  MAX_SCAN_CANVAS_PIXELS: 4096 * 4096,
+  /** Offscreen: MSE captures held at once (assemblies still receiving chunks plus staged animated sources). */
+  MAX_CONCURRENT_MSE_ASSEMBLIES: 8,
+  /** Animated export: how long one video seek may take before the frame is taken as is. */
+  ANIMATED_VIDEO_SEEK_TIMEOUT_MS: 4000,
+  /** Animated export: smallest canvas side. */
+  ANIMATED_MIN_CANVAS_PX: 16,
+  /** Animated export: delay of a single-frame result. */
+  ANIMATED_DEFAULT_SINGLE_FRAME_DELAY_MS: 100,
+  /** Animated export: most frames sampled from a video. */
+  ANIMATED_MAX_EXTRACTED_FRAMES: 120,
+  /** Animated export: fraction of a frame step within which a decoded frame counts as the sampled one. */
+  ANIMATED_SUBSAMPLE_TOLERANCE_FRAME_RATIO: 0.5,
+  /** Animated export: smallest scale factor a fit ladder may apply. */
+  ANIMATED_MIN_SCALE_FACTOR: 0.25,
+  /** Animated export: shortest clip duration and start margin before the end of the source (seconds). */
+  ANIMATED_MIN_DURATION_SEC: 0.1,
+  /** Animated export: margin kept before the end of the source when seeking (seconds). */
+  ANIMATED_END_SEEK_MARGIN_SEC: 0.01,
+  /** Animated encoders: delay used for a frame that carries no valid delay. */
+  ANIMATED_FALLBACK_FRAME_DELAY_MS: 80,
+  /** Opus export: default encoder bitrate (bits per second). */
+  AUDIO_OPUS_DEFAULT_BITRATE_BPS: 128000,
+  /** Opus export: PCM frames handed to the encoder per chunk (100 ms at 48 kHz). */
+  AUDIO_OPUS_CHUNK_FRAMES: 4800,
+  /** Opus export: duration assumed for a packet without one (microseconds). */
+  AUDIO_OPUS_FRAME_DURATION_US: 20000,
+  /** Track alignment: a fragment or cluster this much before the target start is still dropped (seconds). */
+  TRACK_ALIGN_TRIM_TOLERANCE_SEC: 0.05,
+  /** Same tolerance expressed in milliseconds (WebM clusters). */
+  TRACK_ALIGN_TRIM_TOLERANCE_MS: 50,
+  /** Track alignment: start gap between video and audio from which an ABR reset is corrected (seconds). */
+  ABR_ALIGN_THRESHOLD_SEC: 0.5,
+  /** Same threshold expressed in milliseconds (WebM clusters). */
+  ABR_ALIGN_THRESHOLD_MS: 500
 });
 
 /** Role tags added to live recording spool file names so each spool of a request is distinguishable. */
@@ -585,7 +647,16 @@ export const MSE_CONSTANTS = Object.freeze({
   // Doubles as the cap on the ids one MSE_LIST_STREAMS answer may carry (bridge and service worker validation).
   MAX_REMOVAL_IDS: 32,
   // How long the service worker waits for one frame to answer an MSE_LIST_STREAMS probe.
-  FRAME_PROBE_TIMEOUT_MS: 1000
+  FRAME_PROBE_TIMEOUT_MS: 1000,
+  // Default per-stream capture cap in bytes. The classic content scripts keep a local copy (they cannot import).
+  DEFAULT_BUFFER_CAP_BYTES: 150 * 1024 * 1024
+});
+
+/** Shape of generated request ids: prefix, timestamp, then a short base-36 random suffix (String.slice bounds). */
+export const GENERATED_REQUEST_ID = Object.freeze({
+  RANDOM_RADIX: 36,
+  RANDOM_START: 2,
+  RANDOM_END: 8
 });
 
 /** Sticker & GIF Pack MSE items: each is staged and converted under `<pack request id><SUB_ID_SEPARATOR><index>`. */
@@ -680,5 +751,7 @@ export const UNIT_CONVERSIONS = Object.freeze({
   BYTES_PER_MB: 1024 * 1024,
   BYTES_PER_GB: 1024 * 1024 * 1024,
   BITS_PER_KBPS: 1000,
+  BITS_PER_MBPS: 1000 * 1000,
+  MS_PER_SECOND: 1000,
   SECONDS_PER_MINUTE: 60
 });

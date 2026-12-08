@@ -32,6 +32,8 @@
     CANCEL_MESSAGE_TYPE: 'CANCEL_DOWNLOAD',
     PROGRESS_MESSAGE_TYPE: 'DOWNLOAD_PROGRESS',
     DEBOUNCE_MS: 300,
+    // Upper bound on how long continuous DOM mutations may postpone attachButtons.
+    DEBOUNCE_MAX_WAIT_MS: 2000,
     RESET_DELAY_MS: 3000,
     ICON_SIZE_PX: 13,
     BEST_QUALITY: 'best'
@@ -343,9 +345,32 @@
   }
 
   let debounceTimer = null;
+  let maxWaitTimer = null;
+
+  /**
+   * Cancels the pending debounced attach and its max-wait guard.
+   */
+  function cancelPendingAttach() {
+    clearTimeout(debounceTimer);
+    clearTimeout(maxWaitTimer);
+    debounceTimer = null;
+    maxWaitTimer = null;
+  }
+
+  /**
+   * Runs the attach pass and resets both timers.
+   */
+  function runPendingAttach() {
+    cancelPendingAttach();
+    attachButtons();
+  }
+
   const observer = new MutationObserver(() => {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(attachButtons, OVERLAY_CONFIG.DEBOUNCE_MS);
+    debounceTimer = setTimeout(runPendingAttach, OVERLAY_CONFIG.DEBOUNCE_MS);
+    if (maxWaitTimer === null) {
+      maxWaitTimer = setTimeout(runPendingAttach, OVERLAY_CONFIG.DEBOUNCE_MAX_WAIT_MS);
+    }
   });
 
   /**
@@ -364,8 +389,7 @@
    */
   function disableOverlay() {
     isEnabled = false;
-    clearTimeout(debounceTimer);
-    debounceTimer = null;
+    cancelPendingAttach();
     observer.disconnect();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();

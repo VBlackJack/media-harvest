@@ -317,3 +317,19 @@ test('sanitizeFilename neutralizes Windows reserved names, leading dots, tilde, 
     '_CON/clip.mp4'
   );
 });
+
+const LONE_SURROGATE_PATTERN = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+test('sanitizeFilename never leaves a lone surrogate when the cut falls inside an emoji', () => {
+  const name = `${'a'.repeat(LIMITS.MAX_FILENAME_LENGTH - 1)}\u{1F600}tail`;
+  const cleaned = sanitizeFilename(name, 'mp4');
+  assert.equal(LONE_SURROGATE_PATTERN.test(cleaned), false);
+  assert.ok(cleaned.endsWith('.mp4'));
+  const folder = sanitizeFilename(`${'b'.repeat(LIMITS.MAX_FILENAME_LENGTH - 1)}\u{1F600}x/leaf`, 'mp4', { allowFolders: true });
+  assert.equal(LONE_SURROGATE_PATTERN.test(folder), false);
+});
+
+test('sanitizeFilename keeps a whole emoji that ends exactly at the limit', () => {
+  const stem = `${'a'.repeat(LIMITS.MAX_FILENAME_LENGTH - 2)}\u{1F600}`;
+  assert.equal(sanitizeFilename(`${stem}tail`, 'mp4'), `${stem}.mp4`);
+});

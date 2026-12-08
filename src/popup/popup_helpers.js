@@ -59,7 +59,7 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   COMPANION_FAILED: 'popup_error_companion_failed',
   COMPANION_OUTDATED: 'popup_error_companion_outdated',
   DOWNLOAD_FAILED: 'popup_error_generic_download',
-  OFFSCREEN_UNAVAILABLE: 'popup_error_generic_download',
+  OFFSCREEN_UNAVAILABLE: 'popup_error_offscreen_unavailable',
   DRM_PROTECTED: 'popup_error_encrypted_stream',
   HLS_EMPTY: 'popup_error_empty_playlist',
   STREAM_ERROR: 'popup_error_stream_failed',
@@ -67,8 +67,35 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   ANIMATED_CONVERT_FAILED: 'popup_error_animated_convert_failed',
   INVALID_WEBM_INIT: 'popup_error_invalid_fmp4',
   INVALID_WEBM_TRACKS: 'popup_error_invalid_fmp4',
-  EMPTY_WEBM_CLUSTERS: 'popup_error_invalid_fmp4'
+  EMPTY_WEBM_CLUSTERS: 'popup_error_invalid_fmp4',
+  NO_FRAMES: 'popup_error_no_frames',
+  INVALID_WEBP_FRAME: 'popup_error_invalid_frame',
+  INVALID_PNG_FRAME: 'popup_error_invalid_frame',
+  INVALID_FRAME_BUFFER: 'popup_error_invalid_frame',
+  OPUS_ENCODER_UNAVAILABLE: 'popup_error_opus_unavailable',
+  OPUS_ENCODE_FAILED: 'popup_error_opus_failed',
+  OPUS_EMPTY_FRAMES: 'popup_error_opus_failed',
+  UNSUPPORTED_WEBM_AUDIO_CODEC: 'popup_error_webm_audio_codec',
+  EMPTY_FMP4_FRAGMENTS: 'popup_error_empty_fmp4',
+  INVALID_AUDIO_BUFFER: 'popup_error_invalid_audio',
+  BATCH_ALREADY_RUNNING: 'popup_error_batch_running'
 });
+
+/**
+ * Feature-detects whether tab capture can work in this browser: it needs both
+ * the tabCapture API and the offscreen document API.
+ * @param {object} chromeApi
+ * @returns {boolean}
+ */
+export function isTabCaptureSupported(chromeApi) {
+  return Boolean(
+    chromeApi
+    && chromeApi.tabCapture
+    && typeof chromeApi.tabCapture.getMediaStreamId === 'function'
+    && chromeApi.offscreen
+    && typeof chromeApi.offscreen.createDocument === 'function'
+  );
+}
 
 const HTTP_ERROR_PATTERN = /^HTTP[ _](\d{3})$/;
 
@@ -134,7 +161,8 @@ function isKnownErrorCode(errorCode) {
 
 /**
  * Returns the localized reason for an internal error code, without any
- * "Download failed" prefix. Unknown codes are returned as-is.
+ * "Download failed" prefix. Unknown codes never surface raw: they map to the
+ * generic unexpected-error message.
  * @param {string} errorCode
  * @param {(key: string, substitutions?: Array<string>) => string} [translateFn=t]
  * @returns {string}
@@ -157,22 +185,25 @@ export function describeErrorReason(errorCode, translateFn = t) {
   if (Object.hasOwn(ERROR_KEY_BY_CODE, errorCode)) {
     return translateFn(ERROR_KEY_BY_CODE[errorCode]);
   }
-  return String(errorCode);
+  return translateFn('popup_error_unexpected');
 }
 
 /**
  * Maps internal error codes from background/offscreen to localized messages.
- * Known codes yield their bare reason; unknown codes are wrapped in the
- * generic "Download failed" message.
+ * Known codes yield their bare reason; unknown codes yield the generic
+ * unexpected-error message (a raw code is never shown).
  * @param {string} errorCode
  * @param {(key: string, substitutions?: Array<string>) => string} [translateFn=t]
  * @returns {string}
  */
 export function localizeError(errorCode, translateFn = t) {
+  if (!errorCode) {
+    return translateFn('popup_error_download_failed', [translateFn('popup_error_unknown')]);
+  }
   if (isKnownErrorCode(errorCode)) {
     return describeErrorReason(errorCode, translateFn);
   }
-  return translateFn('popup_error_download_failed', [errorCode || translateFn('popup_error_unknown')]);
+  return translateFn('popup_error_unexpected');
 }
 
 /**

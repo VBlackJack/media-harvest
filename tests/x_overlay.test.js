@@ -32,7 +32,46 @@ const DEFAULT_VIDEO_CONFIG = Object.freeze({
   currentSrc: ''
 });
 
-function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {}) {
+/**
+ * Minimal manual clock: setTimeout and clearTimeout that only fire on advance().
+ * @returns {{ setTimeout: Function, clearTimeout: Function, advance: (ms: number) => void }}
+ */
+function createFakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    setTimeout: (fn, delay) => {
+      const id = nextId++;
+      pending.set(id, { fn, at: now + (Number(delay) || 0) });
+      return id;
+    },
+    clearTimeout: (id) => {
+      pending.delete(id);
+    },
+    advance: (ms) => {
+      const target = now + ms;
+      for (;;) {
+        let nextId2 = null;
+        for (const [id, entry] of pending) {
+          if (entry.at <= target && (nextId2 === null || entry.at < pending.get(nextId2).at)) {
+            nextId2 = id;
+          }
+        }
+        if (nextId2 === null) {
+          break;
+        }
+        const entry = pending.get(nextId2);
+        pending.delete(nextId2);
+        now = entry.at;
+        entry.fn();
+      }
+      now = target;
+    }
+  };
+}
+
+function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, timers = null } = {}) {
   const videoCfg = { ...DEFAULT_VIDEO_CONFIG, ...videoConfig };
   class FakeElement {
     constructor(tagName) {
@@ -208,12 +247,17 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {
   const runtimeMessageListeners = [];
   const sentMessages = [];
   const observerState = { observeCalls: 0, disconnectCalls: 0 };
+  let queryCalls = 0;
+  let mutationCallback = null;
   let sendMessageResponder = async (msg) => {
     sentMessages.push(msg);
     return { ok: true, downloadId: 1 };
   };
 
   class FakeMutationObserver {
+    constructor(callback) {
+      mutationCallback = callback;
+    }
     observe() {
       observerState.observeCalls += 1;
     }
@@ -227,11 +271,14 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {
       body,
       createElement: (tag) => new FakeElement(tag),
       createElementNS: (_ns, tag) => new FakeElement(tag),
-      querySelectorAll: (sel) => body.querySelectorAll(sel)
+      querySelectorAll: (sel) => {
+        queryCalls += 1;
+        return body.querySelectorAll(sel);
+      }
     },
     MutationObserver: FakeMutationObserver,
-    setTimeout,
-    clearTimeout,
+    setTimeout: timers ? timers.setTimeout : setTimeout,
+    clearTimeout: timers ? timers.clearTimeout : clearTimeout,
     chrome: {
       i18n: {
         getMessage: (key, subs) => (Array.isArray(subs) && subs.length ? `${key}:${subs.join(',')}` : key),
@@ -265,6 +312,8 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {} } = {
     storageListeners,
     runtimeMessageListeners,
     observerState,
+    queryCount: () => queryCalls,
+    fireMutation: () => mutationCallback(),
     setResponder: (fn) => {
       sendMessageResponder = fn;
     }
@@ -479,4 +528,18 @@ test('x_overlay shares the common error labels, best quality value, lang attribu
   const options = harness.body.querySelectorAll('.mh-x-quality-option');
   await options[0].trigger('click');
   assert.equal(harness.sentMessages.at(-1).payload.qualityPreference, 'best');
+});
+
+test('x_overlay debounce has a max wait under continuous mutations', async () => {
+  const clock = createFakeClock();
+  const harness = createDomHarness({ initialEnableXOverlay: true, timers: clock });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.observerState.observeCalls, 1);
+  const before = harness.queryCount();
+  // A mutation every 100 ms for 5 s: a plain 300 ms debounce would never fire.
+  for (let elapsed = 0; elapsed < 5000; elapsed += 100) {
+    harness.fireMutation();
+    clock.advance(100);
+  }
+  assert.ok(harness.queryCount() > before, 'attachButtons never ran while mutations continued');
 });

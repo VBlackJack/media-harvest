@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { LIMITS } from '../config/constants.js';
+
 const ID_EBML = 0x1a45dfa3;
 const ID_SEGMENT = 0x18538067;
 const ID_INFO = 0x1549a966;
@@ -377,6 +379,11 @@ export function splitWebmInitAndClusters(input) {
     if (el.id !== ID_CLUSTER) {
       continue;
     }
+    if (el.unknownSize) {
+      // An unknown-size Cluster stretches to the buffer end here: split it at the next level-1 element.
+      collectKnownSizeClusters(bytes, el, clusters);
+      continue;
+    }
     if (!el.truncated) {
       clusters.push(bytes.subarray(el.start, el.end));
       continue;
@@ -645,7 +652,7 @@ function trimLeadingWebmClusters(clusters, targetScaledTs, scale) {
   let keepFrom = 0;
   for (let i = 0; i < clusters.length - 1; i += 1) {
     const nextMs = (readClusterTimestamp(clusters[i + 1]) * scale) / 1e6;
-    if (nextMs <= targetScaledTs + 50) {
+    if (nextMs <= targetScaledTs + LIMITS.TRACK_ALIGN_TRIM_TOLERANCE_MS) {
       keepFrom = i + 1;
     } else {
       break;
@@ -675,9 +682,9 @@ export function mergeWebmVideoAndAudioParts(videoInput, audioInput, options = {}
   if (options && options.alignAbr) {
     const vStartMs = (readClusterTimestamp(videoClusters[0]) * video.timestampScale) / 1e6;
     const aStartMs = (readClusterTimestamp(audioClusters[0]) * audio.timestampScale) / 1e6;
-    if (vStartMs - aStartMs >= 500) {
+    if (vStartMs - aStartMs >= LIMITS.ABR_ALIGN_THRESHOLD_MS) {
       audioClusters = trimLeadingWebmClusters(audioClusters, vStartMs, audio.timestampScale);
-    } else if (aStartMs - vStartMs >= 500) {
+    } else if (aStartMs - vStartMs >= LIMITS.ABR_ALIGN_THRESHOLD_MS) {
       videoClusters = trimLeadingWebmClusters(videoClusters, aStartMs, video.timestampScale);
     }
   }

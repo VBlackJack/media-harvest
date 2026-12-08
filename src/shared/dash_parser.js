@@ -16,7 +16,7 @@
 
 import { DEFAULT_FILENAMES, LIMITS } from '../config/constants.js';
 
-const MAX_TIMELINE_SEGMENTS = 10000;
+const MAX_TIMELINE_SEGMENTS = LIMITS.MAX_DASH_TIMELINE_SEGMENTS;
 // Absorbs float noise so an exact multiple (6.0 / 2) is not bumped up by Math.ceil.
 const SEGMENT_COUNT_EPSILON = 1e-9;
 const DECIMAL_RADIX = 10;
@@ -414,16 +414,18 @@ function mergeSegmentConfigs(node, inheritedTemplate, inheritedList) {
  * @param {string} repBaseUrl
  * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
  * @param {number} periodDurationSec
- * @returns {Array<{ url: string, duration: number, byteRange: null }>}
+ * @returns {{ segments: Array<{ url: string, duration: number, byteRange: null }>, truncated: boolean }}
  */
 function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
   const { repId, bandwidth, startNumber, timescale } = ctx;
   const segments = [];
+  let truncated = false;
   // The running time is a BigInt: live epoch timestamps exceed Number.MAX_SAFE_INTEGER.
   let currentTime = 0n;
   let segNumber = startNumber;
+  const sNodes = findChildren(template.timeline, 'S');
 
-  for (const sNode of findChildren(template.timeline, 'S')) {
+  for (const [sIndex, sNode] of sNodes.entries()) {
     if (sNode.attrs.t !== undefined) {
       currentTime = parseTimelineTicks(sNode.attrs.t);
     }
@@ -431,14 +433,23 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
     const d = Number(dTicks);
     let r = sNode.attrs.r !== undefined ? Number.parseInt(sNode.attrs.r, 10) : 0;
     if (r < 0) {
-      if (d > 0 && periodDurationSec > 0) {
+      const nextNode = sNodes[sIndex + 1];
+      if (d > 0 && nextNode && nextNode.attrs.t !== undefined) {
+        // A negative repeat on a non-last S runs up to the start of the next S (ISO/IEC 23009-1).
+        const spanTicks = Number(parseTimelineTicks(nextNode.attrs.t) - currentTime);
+        r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil(spanTicks / d) - 1));
+      } else if (d > 0 && periodDurationSec > 0) {
         const totalTicks = Math.ceil(((periodDurationSec * timescale) - Number(currentTime)) / d);
         r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, totalTicks - 1));
       } else {
         r = 0;
       }
     }
-    const count = Math.min(r + 1, MAX_TIMELINE_SEGMENTS - segments.length);
+    const remaining = MAX_TIMELINE_SEGMENTS - segments.length;
+    const count = Math.min(r + 1, remaining);
+    if (r + 1 > remaining) {
+      truncated = true;
+    }
     for (let i = 0; i < count; i += 1) {
       const mediaPath = expandDashTemplate(template.attrs.media, {
         repId,
@@ -454,10 +465,13 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
       segNumber += 1;
     }
     if (segments.length >= MAX_TIMELINE_SEGMENTS) {
+      if (sIndex < sNodes.length - 1) {
+        truncated = true;
+      }
       break;
     }
   }
-  return segments;
+  return { segments, truncated };
 }
 
 /**
@@ -466,18 +480,19 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
  * @param {string} repBaseUrl
  * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
  * @param {number} periodDurationSec
- * @returns {Array<{ url: string, duration: number, byteRange: null }>}
+ * @returns {{ segments: Array<{ url: string, duration: number, byteRange: null }>, truncated: boolean }}
  */
 function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
   const { repId, bandwidth, startNumber, timescale } = ctx;
   const segDurationTicks = Number.parseInt(attrs.duration, 10) || 0;
   const segDurationSec = segDurationTicks / timescale;
   if (segDurationSec <= 0 || periodDurationSec <= 0 || !attrs.media) {
-    return [];
+    return { segments: [], truncated: false };
   }
 
   const segments = [];
-  const count = Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil((periodDurationSec / segDurationSec) - SEGMENT_COUNT_EPSILON));
+  const wanted = Math.ceil((periodDurationSec / segDurationSec) - SEGMENT_COUNT_EPSILON);
+  const count = Math.min(MAX_TIMELINE_SEGMENTS, wanted);
   const offsetTicks = parseTimelineTicks(attrs.presentationTimeOffset);
   for (let i = 0; i < count; i += 1) {
     const mediaPath = expandDashTemplate(attrs.media, {
@@ -491,7 +506,7 @@ function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
       segments.push({ url, duration: segDurationSec, byteRange: null });
     }
   }
-  return segments;
+  return { segments, truncated: wanted > MAX_TIMELINE_SEGMENTS };
 }
 
 /**
@@ -581,6 +596,18 @@ function computePeriodBounds(periods, mpdDurationSec) {
 }
 
 /**
+ * Returns the duration implied by computed period bounds, or 0 when the start is unknown or the end is open.
+ * @param {{ startSec: number | null, endSec: number } | undefined} bounds
+ * @returns {number}
+ */
+function boundedPeriodDurationSec(bounds) {
+  if (!bounds || bounds.startSec === null || !Number.isFinite(bounds.endSec)) {
+    return 0;
+  }
+  return Math.max(0, bounds.endSec - bounds.startSec);
+}
+
+/**
  * Derives the per-period live view from the MPD live context.
  * A period whose start cannot be computed gets a NaN start, which yields no live segments.
  * @param {object | null} liveContext
@@ -653,27 +680,61 @@ function buildLiveDurationSegments(attrs, repBaseUrl, ctx, live) {
 }
 
 /**
+ * Parses a DASH byte range written "first-last" (both inclusive) into the HLS byte range shape.
+ * @param {string | undefined} raw
+ * @returns {{ offset: number, length: number } | null}
+ */
+function parseDashByteRange(raw) {
+  const match = typeof raw === 'string' ? raw.match(/^\s*(\d+)\s*-\s*(\d+)\s*$/) : null;
+  if (!match) {
+    return null;
+  }
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) {
+    return null;
+  }
+  return { offset: first, length: last - first + 1 };
+}
+
+/**
  * Resolves SegmentList child entries into validated HTTP(S) segment descriptors.
  * @param {object} list
  * @param {string} repBaseUrl
- * @returns {{ initSegmentUrl: string | null, segments: Array<{ url: string, duration: number, byteRange: null }>, isProgressive: boolean }}
+ * @returns {{ initSegmentUrl: string | null, initSegmentByteRange?: { offset: number, length: number }, segments: Array<{ url: string, duration: number, byteRange: { offset: number, length: number } | null }>, isProgressive: boolean }}
  */
 function buildSegmentListEntries(list, repBaseUrl) {
   const initEl = findChildren(list, 'Initialization')[0];
-  const initSegmentUrl = initEl && initEl.attrs.sourceURL
-    ? resolveUrlSafe(initEl.attrs.sourceURL, repBaseUrl) || null
-    : null;
+  const initRange = initEl ? parseDashByteRange(initEl.attrs.range) : null;
+  let initSegmentUrl = null;
+  if (initEl && initEl.attrs.sourceURL) {
+    initSegmentUrl = resolveUrlSafe(initEl.attrs.sourceURL, repBaseUrl) || null;
+  } else if (initRange && repBaseUrl) {
+    // An Initialization with only a range addresses the Representation BaseURL.
+    initSegmentUrl = repBaseUrl;
+  }
   const timescale = Number.parseInt(list.attrs.timescale, 10) || 1;
   const duration = (Number.parseInt(list.attrs.duration, 10) || 0) / timescale;
   const segments = findChildren(list, 'SegmentURL')
-    .filter((s) => s.attrs.media)
-    .map((s) => ({
-      url: resolveUrlSafe(s.attrs.media, repBaseUrl),
-      duration,
-      byteRange: null
-    }))
-    .filter((s) => Boolean(s.url));
-  return { initSegmentUrl, segments, isProgressive: false };
+    .map((s) => {
+      const byteRange = parseDashByteRange(s.attrs.mediaRange);
+      if (!s.attrs.media && !byteRange) {
+        return null;
+      }
+      return {
+        // A SegmentURL without @media addresses the Representation BaseURL (its byte range selects the part).
+        url: s.attrs.media ? resolveUrlSafe(s.attrs.media, repBaseUrl) : repBaseUrl,
+        duration,
+        byteRange
+      };
+    })
+    .filter((s) => s !== null && Boolean(s.url));
+  return {
+    initSegmentUrl,
+    ...(initSegmentUrl && initRange ? { initSegmentByteRange: initRange } : {}),
+    segments,
+    isProgressive: false
+  };
 }
 
 /**
@@ -707,10 +768,15 @@ function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurat
         targetDurationSec: Number.parseInt(attrs.duration, 10) / timescale
       };
     }
-    const segments = template.timeline
+    const { segments, truncated } = template.timeline
       ? buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec)
       : buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec);
-    return { initSegmentUrl: initUrlCandidate || null, segments, isProgressive: false };
+    return {
+      initSegmentUrl: initUrlCandidate || null,
+      segments,
+      isProgressive: false,
+      ...(truncated ? { segmentsTruncated: true } : {})
+    };
   }
 
   if (list) {
@@ -813,8 +879,10 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         bandwidth,
         url: `${ctx.baseUrl}#dash-audio-${repId}`,
         initSegmentUrl: built.initSegmentUrl,
+        ...(built.initSegmentByteRange ? { initSegmentByteRange: built.initSegmentByteRange } : {}),
         segments: built.segments,
-        isProgressive: built.isProgressive
+        isProgressive: built.isProgressive,
+        ...(built.segmentsTruncated ? { segmentsTruncated: true } : {})
       };
       out.audioTracks.push(track);
     } else {
@@ -828,8 +896,10 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         audioGroup: 'dash-audio',
         url: `${ctx.baseUrl}#dash-video-${repId}`,
         initSegmentUrl: built.initSegmentUrl,
+        ...(built.initSegmentByteRange ? { initSegmentByteRange: built.initSegmentByteRange } : {}),
         segments: built.segments,
         isProgressive: built.isProgressive,
+        ...(built.segmentsTruncated ? { segmentsTruncated: true } : {}),
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
       };
       out.variants.push(track);
@@ -874,7 +944,9 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
 
   const periods = findChildren(mpd, 'Period');
   const liveContext = buildLiveContext(mpd, isDynamic, { nowMs, liveStartMs });
-  const periodBounds = liveContext ? computePeriodBounds(periods, mpdDurationSec) : [];
+  // Static multi-period manifests derive a missing Period@duration from the Period starts (S-05).
+  const deriveStaticDurations = !isDynamic && periods.length > 1;
+  const periodBounds = liveContext || deriveStaticDurations ? computePeriodBounds(periods, mpdDurationSec) : [];
   let summedPeriodDurationSec = 0;
 
   if (periods.length <= 1) {
@@ -899,7 +971,8 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
     const mergedAudioByKey = new Map();
     for (const [periodIndex, period] of periods.entries()) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
-      const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration) || 0;
+      const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration)
+        || (deriveStaticDurations ? boundedPeriodDurationSec(periodBounds[periodIndex]) : 0);
       const live = buildPeriodLive(liveContext, periodBounds[periodIndex]);
       summedPeriodDurationSec += periodDurationSec;
       const periodConfig = mergeSegmentConfigs(period, mpdConfig.template, mpdConfig.list);
@@ -917,6 +990,9 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         if (existing) {
           existing.segments.push(...v.segments);
           existing.isProgressive = false;
+          if (v.segmentsTruncated) {
+            existing.segmentsTruncated = true;
+          }
         } else {
           mergedVideoByKey.set(key, { ...v, segments: [...v.segments] });
         }
@@ -927,6 +1003,9 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         if (existing) {
           existing.segments.push(...a.segments);
           existing.isProgressive = false;
+          if (a.segmentsTruncated) {
+            existing.segmentsTruncated = true;
+          }
         } else {
           mergedAudioByKey.set(key, { ...a, segments: [...a.segments] });
         }

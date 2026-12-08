@@ -25,6 +25,11 @@ const AAC_SAMPLES_PER_FRAME = 1024;
 const ADTS_BASE_HEADER_BYTES = 7;
 const ADTS_CRC_HEADER_BYTES = 9;
 const AUDIO_TRACK_ID = 1;
+// Fallback AAC configuration (AAC-LC, 44.1 kHz, stereo) used until the first ADTS header is read.
+const DEFAULT_AAC_OBJECT_TYPE = 2;
+const DEFAULT_ADTS_FREQ_INDEX = 4;
+const DEFAULT_ADTS_SAMPLE_RATE = 44100;
+const DEFAULT_ADTS_CHANNEL_CONFIG = 2;
 
 function toUint8(input) {
   return input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -98,10 +103,10 @@ export function looksLikeAdtsAudio(input) {
 export function parseAdtsFrames(input) {
   const bytes = toUint8(input);
   let cursor = skipLeadingId3v2Tags(bytes, 0);
-  let objectType = 2;
-  let freqIndex = 4;
-  let sampleRate = 44100;
-  let channelConfig = 2;
+  let objectType = DEFAULT_AAC_OBJECT_TYPE;
+  let freqIndex = DEFAULT_ADTS_FREQ_INDEX;
+  let sampleRate = DEFAULT_ADTS_SAMPLE_RATE;
+  let channelConfig = DEFAULT_ADTS_CHANNEL_CONFIG;
   const rawFrames = [];
 
   while (cursor + ADTS_BASE_HEADER_BYTES <= bytes.byteLength) {

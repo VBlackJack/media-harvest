@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { LIMITS } from '../config/constants.js';
+
 const BOX_HEADER_SIZE = 8;
 const FULL_BOX_VERSION_OFFSET = 8;
 const TKHD_V0_TRACK_ID_OFFSET = 20;
@@ -797,7 +799,7 @@ function trimEarlierFragments(fragments, timescale, targetStartSec) {
   let keepFrom = 0;
   for (let i = 0; i < fragments.length - 1; i += 1) {
     const nextSec = readFragmentDecodeTimeSec(fragments[i + 1], timescale);
-    if (nextSec !== null && nextSec <= targetStartSec + 0.05) {
+    if (nextSec !== null && nextSec <= targetStartSec + LIMITS.TRACK_ALIGN_TRIM_TOLERANCE_SEC) {
       keepFrom = i + 1;
     } else {
       break;
@@ -823,7 +825,7 @@ export function alignFmp4MseFragments(videoInit, videoFrags, audioInit, audioFra
   const audioScale = readTrackTimescaleFromInit(audioInit);
   const vStartSec = readFragmentDecodeTimeSec(videoFrags[0], videoScale);
   const aStartSec = readFragmentDecodeTimeSec(audioFrags[0], audioScale);
-  if (vStartSec === null || aStartSec === null || Math.abs(vStartSec - aStartSec) < 0.5) {
+  if (vStartSec === null || aStartSec === null || Math.abs(vStartSec - aStartSec) < LIMITS.ABR_ALIGN_THRESHOLD_SEC) {
     return { videoFrags, audioFrags };
   }
   if (vStartSec > aStartSec) {

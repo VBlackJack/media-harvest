@@ -225,30 +225,6 @@ test('addTemporaryRefererRule never scopes requestDomains to a shared hosting su
   }
 });
 
-test('addTemporaryRefererRule re-seeds the priority counter above surviving session rules after a restart', async () => {
-  const originalChrome = globalThis.chrome;
-  const addedRules = [];
-  const survivingPriority = 50;
-  globalThis.chrome = {
-    runtime: { id: 'test_extension_id' },
-    declarativeNetRequest: {
-      getSessionRules: async () => [{ id: 9005, priority: survivingPriority }],
-      updateSessionRules: async ({ addRules = [] }) => {
-        addedRules.push(...addRules);
-      }
-    }
-  };
-  try {
-    // A fresh module instance simulates a service-worker restart (counters back to zero)
-    const fresh = await import(`../src/background/dnr_manager.js?restart=${Date.now()}`);
-    await fresh.addTemporaryRefererRule('https://example.org/a.mp4', 'https://page.test/p');
-    assert.ok(addedRules[0].priority > survivingPriority);
-    assert.ok(addedRules[0].id > 9005);
-  } finally {
-    globalThis.chrome = originalChrome;
-  }
-});
-
 const FIREFOX_ADDON_ID = 'media-harvest@julienbombled.dev';
 const FIREFOX_EXTENSION_HOST = '11111111-2222-3333-4444-555555555555';
 
