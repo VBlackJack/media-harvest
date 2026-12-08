@@ -17,11 +17,15 @@
 /*
  * Fixture routes for the live TS discontinuity end-to-end flows: a single-variant media playlist
  * of H.264 MPEG-TS segments whose PTS timeline restarts at a fixed segment index. The playlist
- * is an endless live sliding window that advances by one segment on every GET. Two modes:
+ * is a live sliding window that advances by one segment on every GET and stops sliding at the end
+ * of the segment pool (POOL_SEGMENTS), where it keeps listing the last window. Two modes:
  * - "tagged": the window lists EXT-X-DISCONTINUITY before the restart segment while it is in the
  *   window, and EXT-X-DISCONTINUITY-SEQUENCE moves from 0 to 1 once that segment slid out.
- * - "skipped": the GET that would first list the restart segment jumps past it, so the segment
- *   is never listed and only the discontinuity sequence (1, no tag) reveals the break.
+ * - "skipped": the first GET after the segment before the restart was served jumps past the
+ *   restart segment, so it is never listed and only the discontinuity sequence (1, no tag)
+ *   reveals the break. This models a client that missed polls: a compliant server would publish
+ *   the restart segment. The jump is keyed on the served segment, not on a GET count, so an extra
+ *   probe or a retried GET cannot make the recorder miss the segment before the break.
  */
 
 import { buildTsVideoSegments, TS_CLOCK_HZ } from '../../tests/live_media_fixtures.js';
@@ -48,6 +52,7 @@ const WINDOW_SEGMENTS = 3;
 /** Number of segments of the first timeline and of the second one. */
 const FIRST_TIMELINE_SEGMENTS = LIVE_DISCONTINUITY_BREAK_INDEX;
 const SECOND_TIMELINE_SEGMENTS = 20;
+/** Total number of prebuilt segments; the window stops sliding at its end. */
 const POOL_SEGMENTS = FIRST_TIMELINE_SEGMENTS + SECOND_TIMELINE_SEGMENTS;
 /** The second timeline restarts at the first one's start, so it is lower than the first one's end. */
 const FIRST_TIMELINE_START_TICKS = TS_CLOCK_HZ;
@@ -57,9 +62,12 @@ const TARGET_DURATION_SECONDS = 1;
 /** Discontinuity sequence before and after the restart segment left the window. */
 const DISCONTINUITY_SEQUENCE_BEFORE = 0;
 const DISCONTINUITY_SEQUENCE_AFTER = 1;
-/** Number of segments skipped by the jump of the "skipped" mode: the window that would list the break first. */
-const SKIP_FIRST_GET = LIVE_DISCONTINUITY_BREAK_INDEX - (WINDOW_SEGMENTS - 1);
-const SKIP_JUMP = WINDOW_SEGMENTS;
+/** Segment whose service arms the jump of the "skipped" mode: the one just before the restart. */
+const SKIP_TRIGGER_SEGMENT = LIVE_DISCONTINUITY_BREAK_INDEX - 1;
+/** First segment listed after the jump of the "skipped" mode: the one right after the restart segment. */
+const SKIP_LANDING_INDEX = LIVE_DISCONTINUITY_BREAK_INDEX + 1;
+/** Media sequence held in "skipped" mode until the trigger segment is served: its window ends on that segment. */
+const SKIP_HOLD_INDEX = SKIP_TRIGGER_SEGMENT - (WINDOW_SEGMENTS - 1);
 
 const MIME_HLS = 'application/vnd.apple.mpegurl';
 const MIME_TS = 'video/mp2t';
@@ -117,7 +125,11 @@ export function createLiveDiscontinuityRoutes(mode) {
   ];
   const stats = { playlistGets: 0, segmentsServed: new Set(), highestExposed: -1, segmentsListed: new Set() };
 
+  /** First segment listed by the next GET once the "skipped" mode jumped, else null. */
+  let skippedCursor = null;
+
   function reset() {
+    skippedCursor = null;
     stats.playlistGets = 0;
     stats.segmentsServed.clear();
     stats.segmentsListed.clear();
@@ -136,8 +148,19 @@ export function createLiveDiscontinuityRoutes(mode) {
   /** @returns {number} Media sequence (index of the first listed segment) of the current GET. */
   function firstListedIndex() {
     let first = stats.playlistGets;
-    if (mode === LIVE_DISCONTINUITY_MODE_SKIPPED && first >= SKIP_FIRST_GET) {
-      first += SKIP_JUMP;
+    if (mode === LIVE_DISCONTINUITY_MODE_SKIPPED) {
+      if (skippedCursor === null) {
+        // Hold the window ending on the trigger segment until it was served, then jump past the break.
+        first = Math.min(first, SKIP_HOLD_INDEX);
+        if (first === SKIP_HOLD_INDEX && stats.segmentsServed.has(SKIP_TRIGGER_SEGMENT)) {
+          skippedCursor = SKIP_LANDING_INDEX;
+        }
+      } else {
+        skippedCursor += 1;
+      }
+      if (skippedCursor !== null) {
+        first = skippedCursor;
+      }
     }
     return Math.min(first, POOL_SEGMENTS - WINDOW_SEGMENTS);
   }

@@ -18,11 +18,13 @@
  * Chromium end-to-end flows for a live H.264 MPEG-TS media playlist whose PTS timeline restarts
  * at a fixed segment: once with EXT-X-DISCONTINUITY listed before that segment, once with the
  * window jumping over it so that only EXT-X-DISCONTINUITY-SEQUENCE reveals the break. Both check
- * in the saved fragmented MP4 that the decode times stay continuous across the break.
+ * in the saved fragmented MP4 that the decode times are exactly continuous across the break: the
+ * first fragment starts at 0, every fragment starts exactly where the previous one ends, and the
+ * last one ends at the total sample count times the frame duration.
  */
 
 import assert from 'node:assert/strict';
-import { describeFmp4, totalSamples } from '../../tests/live_media_fixtures.js';
+import { describeFmp4, TICKS_PER_FRAME, totalSamples } from '../../tests/live_media_fixtures.js';
 import {
   assertDownloadLocation,
   assertSpoolCleaned,
@@ -146,15 +148,13 @@ async function flowLiveDiscontinuity(ctx, mode) {
   const fragments = description.fragments.filter((fragment) => fragment.trackId === videoTrack.trackId);
   assert.ok(fragments.length > 1, `${flowName}: expected several fragments, got ${fragments.length}`);
   const times = fragments.map((fragment) => fragment.baseDecodeTime);
+  assert.equal(times[0], 0, `${flowName}: first tfdt is ${times[0]}, expected 0: ${JSON.stringify(times)}`);
+  let previousEnd = 0;
   fragments.forEach((fragment, position) => {
-    if (position === 0) {
-      return;
-    }
-    const previous = fragments[position - 1];
-    assert.ok(fragment.baseDecodeTime > previous.baseDecodeTime, `${flowName}: tfdt does not strictly increase: ${JSON.stringify(times)}`);
-    const previousEnd = previous.baseDecodeTime + previous.sampleDurations.reduce((sum, duration) => sum + duration, 0);
-    assert.ok(fragment.baseDecodeTime >= previousEnd, `${flowName}: fragment ${position} starts at ${fragment.baseDecodeTime}, before the end ${previousEnd} of the previous one: ${JSON.stringify(times)}`);
+    assert.equal(fragment.baseDecodeTime, previousEnd, `${flowName}: fragment ${position} starts at ${fragment.baseDecodeTime}, expected exactly the end ${previousEnd} of the previous one: ${JSON.stringify(times)}`);
+    previousEnd = fragment.baseDecodeTime + fragment.sampleDurations.reduce((sum, duration) => sum + duration, 0);
   });
+  assert.equal(previousEnd, totalSamples(description, videoTrack.trackId) * TICKS_PER_FRAME, `${flowName}: last fragment ends at ${previousEnd}, expected total samples x ${TICKS_PER_FRAME}`);
 
   await assertSpoolCleaned(ctx, requestId);
 }
