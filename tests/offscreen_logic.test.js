@@ -29,6 +29,7 @@ import {
   parseEbmlElements,
   readUintPayload
 } from '../src/shared/webm_muxer.js';
+import { loadMuxjs } from './live_media_fixtures.js';
 
 v8.setFlagsFromString('--expose-gc');
 const forceGc = vm.runInNewContext('gc');
@@ -2772,6 +2773,33 @@ for (const [label, audioKind, withAudio] of [
     }
   });
 }
+
+test('live recording of fMP4 video + ADTS audio with mux.js loaded keeps both tracks', async () => {
+  const segmentCount = 4;
+  const prevMux = globalThis.muxjs;
+  const opfs = installFakeOpfs();
+  globalThis.muxjs = loadMuxjs();
+  try {
+    const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: true, audioKind: 'adts' });
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-adts-real-mux',
+      url: fixture.entryUrl,
+      stopAtSegments: segmentCount,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), 2);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMux === undefined) {
+      delete globalThis.muxjs;
+    } else {
+      globalThis.muxjs = prevMux;
+    }
+    opfs.restore();
+  }
+});
 
 test('live recording of MPEG-TS flushes the transmuxer per window of segments and once at the end', async () => {
   const prevMux = globalThis.muxjs;

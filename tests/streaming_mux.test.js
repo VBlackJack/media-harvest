@@ -23,14 +23,34 @@ import {
   createDualWebmStreamMuxer,
   createIncrementalTsTransmuxer
 } from '../src/shared/streaming_mux.js';
+import {
+  buildAdtsSegments,
+  buildTsVideoSegments,
+  concatBytes,
+  describeFmp4,
+  loadMuxjs,
+  totalSamples
+} from './live_media_fixtures.js';
 
-/** Fake mux.js Transmuxer: every flush emits one init + one fragment per pending push. */
+const REAL_SEGMENT_COUNT = 4;
+const REAL_VIDEO_FRAMES_PER_SEGMENT = 5;
+const REAL_AUDIO_FRAMES_PER_SEGMENT = 7;
+const EXPECTED_TRACK_COUNT = 2;
+const BOX_HEADER_BYTES = 8;
+const BOX_TYPE_OFFSET = 4;
+const NOT_PUSHED_MESSAGE = "Cannot read properties of undefined (reading 'flush')";
+
+/**
+ * Fake mux.js Transmuxer: every flush emits one init + one fragment per pending push. Like the real
+ * one, it throws when flushed or ended before its first push.
+ */
 function createFakeTransmuxerCtor(log = []) {
   const FAKE_INIT = makeFmp4Init(1);
   return class FakeTransmuxer {
     constructor() {
       this._handlers = [];
       this._pending = [];
+      this._pushed = false;
     }
     on(event, fn) {
       if (event === 'data') {
@@ -39,9 +59,13 @@ function createFakeTransmuxerCtor(log = []) {
     }
     push(chunk) {
       log.push('push');
+      this._pushed = true;
       this._pending.push(chunk[0]);
     }
     flush() {
+      if (!this._pushed) {
+        throw new TypeError(NOT_PUSHED_MESSAGE);
+      }
       log.push('flush');
       for (const byte of this._pending) {
         for (const fn of this._handlers) {
@@ -51,6 +75,9 @@ function createFakeTransmuxerCtor(log = []) {
       this._pending = [];
     }
     endTimeline() {
+      if (!this._pushed) {
+        throw new TypeError(NOT_PUSHED_MESSAGE);
+      }
       log.push('endTimeline');
     }
   };
@@ -329,3 +356,81 @@ test('dual WebM muxer keeps every audio block of a multi-cluster audio segment',
   assert.equal(perTrack.get(1), 1);
   assert.equal(perTrack.get(2), 4);
 });
+
+const { Transmuxer: RealTransmuxer } = loadMuxjs();
+
+/**
+ * Drives a dual muxer over pairs of TS video and packed ADTS audio, then finishes it.
+ * @param {object} options Extra createDualFmp4StreamMuxer options.
+ * @param {Array<Uint8Array>} videoSegments
+ * @param {Array<Uint8Array>} audioSegments
+ * @returns {Uint8Array} Every written part, concatenated.
+ */
+function runDualMux(options, videoSegments, audioSegments) {
+  const muxer = createDualFmp4StreamMuxer({ TransmuxerCtor: RealTransmuxer, ...options });
+  const parts = [...muxer.start()];
+  videoSegments.forEach((video, i) => {
+    parts.push(...muxer.pushPair(i, video, audioSegments[i]));
+  });
+  parts.push(...muxer.finish());
+  return concatBytes(parts);
+}
+
+test('flush and endTimeline before any push return no fragments', () => {
+  const tx = createIncrementalTsTransmuxer(RealTransmuxer);
+  assert.deepEqual(tx.flush(), { initSegment: null, fragments: [] });
+  assert.deepEqual(tx.flush({ endTimeline: true }), { initSegment: null, fragments: [] });
+  // A discontinuity on the very first push has no previous timeline to close.
+  const [segment] = buildTsVideoSegments({ segmentCount: 1, framesPerSegment: REAL_VIDEO_FRAMES_PER_SEGMENT });
+  tx.push(segment, { discontinuity: true });
+  const out = tx.flush({ endTimeline: true });
+  assert.ok(out.initSegment);
+  assert.ok(out.fragments.length > 0);
+});
+
+for (const [label, counts] of [
+  ['live-style finish', {}],
+  ['VOD-style segment counts', { videoSegmentCount: REAL_SEGMENT_COUNT, audioSegmentCount: REAL_SEGMENT_COUNT }]
+]) {
+  test(`TS video + ADTS without init finishes with two tracks (${label})`, () => {
+    const video = buildTsVideoSegments({ segmentCount: REAL_SEGMENT_COUNT, framesPerSegment: REAL_VIDEO_FRAMES_PER_SEGMENT });
+    const audio = buildAdtsSegments({ segmentCount: REAL_SEGMENT_COUNT, framesPerSegment: REAL_AUDIO_FRAMES_PER_SEGMENT });
+    const description = describeFmp4(runDualMux(counts, video, audio));
+    assert.deepEqual(description.tracks.map((track) => track.handler), ['vide', 'soun']);
+    const [videoTrack, audioTrack] = description.tracks;
+    assert.equal(totalSamples(description, videoTrack.trackId), REAL_SEGMENT_COUNT * REAL_VIDEO_FRAMES_PER_SEGMENT);
+    assert.equal(totalSamples(description, audioTrack.trackId), REAL_SEGMENT_COUNT * REAL_AUDIO_FRAMES_PER_SEGMENT);
+  });
+}
+
+test('fMP4 video with init + ADTS finishes with audio', () => {
+  const videoSegments = Array.from({ length: REAL_SEGMENT_COUNT }, (_, i) => makeFmp4Frag(1, i + 1));
+  const audio = buildAdtsSegments({ segmentCount: REAL_SEGMENT_COUNT, framesPerSegment: REAL_AUDIO_FRAMES_PER_SEGMENT });
+  const bytes = runDualMux({ videoInit: makeFmp4Init(1) }, videoSegments, audio);
+  assert.equal(countTracksInInit(bytes), EXPECTED_TRACK_COUNT);
+  const audioFragmentCount = describeFmp4Fragments(bytes);
+  assert.ok(audioFragmentCount >= REAL_SEGMENT_COUNT * EXPECTED_TRACK_COUNT);
+});
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {number} Number of moof boxes in the stream.
+ */
+function describeFmp4Fragments(bytes) {
+  return parseTopLevelTypes(bytes).filter((type) => type === 'moof').length;
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {Array<string>}
+ */
+function parseTopLevelTypes(bytes) {
+  const types = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let cursor = 0;
+  while (cursor + BOX_HEADER_BYTES <= bytes.byteLength) {
+    types.push(String.fromCharCode(...bytes.subarray(cursor + BOX_TYPE_OFFSET, cursor + BOX_HEADER_BYTES)));
+    cursor += view.getUint32(cursor);
+  }
+  return types;
+}

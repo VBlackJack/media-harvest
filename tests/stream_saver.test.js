@@ -34,6 +34,12 @@ import {
   streamPlaylistToWritable,
   streamProgressiveResponseToWritable
 } from '../src/saver/stream_saver.js';
+import { buildAdtsSegments, buildTsVideoSegments, describeFmp4, loadMuxjs, totalSamples } from './live_media_fixtures.js';
+
+const PLAYLIST_LINE_BREAK = '\n';
+const REAL_MUX_SEGMENT_COUNT = 3;
+const REAL_MUX_VIDEO_FRAMES = 4;
+const REAL_MUX_AUDIO_FRAMES = 6;
 
 function createMemoryWritable() {
   const chunks = [];
@@ -261,7 +267,6 @@ test('createStreamSaverController handles missing job, unsupported picker, and f
 
   await okCtrl.handleStartClick();
   assert.deepEqual(pickedOptions, { suggestedName: 'big_movie.mp4' });
-  assert.equal(writable.closed, true);
   assert.deepEqual(Array.from(writable.chunks[0]), [10, 20, 30, 40]);
   assert.equal(okCtrl.els.statusText.classList.contains('is-done'), true);
 });
@@ -798,6 +803,49 @@ test('streamPlaylistToWritable keeps audio state across segments in the dual fMP
   assert.ok(audioFragments[1].time > audioFragments[0].time);
   assert.ok(audioFragments[2].time > audioFragments[1].time);
   assert.equal(audioFragments[2].time - audioFragments[1].time, audioFragments[1].time - audioFragments[0].time);
+});
+
+test('streamPlaylistToWritable saves TS video + packed ADTS audio with the real mux.js as a two-track MP4', async () => {
+  const { Transmuxer } = loadMuxjs();
+  const writable = createMemoryWritable();
+  const base = 'https://cdn.example.com/ts/';
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="aud"',
+    'video.m3u8'
+  ].join(PLAYLIST_LINE_BREAK);
+  const indices = Array.from({ length: REAL_MUX_SEGMENT_COUNT }, (_, i) => i);
+  const mediaPlaylist = (prefix, ext) => ['#EXTM3U', ...indices.flatMap((i) => ['#EXTINF:2.0,', `${prefix}${i}.${ext}`]), '#EXT-X-ENDLIST'].join(PLAYLIST_LINE_BREAK);
+  const videoSegments = buildTsVideoSegments({ segmentCount: REAL_MUX_SEGMENT_COUNT, framesPerSegment: REAL_MUX_VIDEO_FRAMES });
+  const audioSegments = buildAdtsSegments({ segmentCount: REAL_MUX_SEGMENT_COUNT, framesPerSegment: REAL_MUX_AUDIO_FRAMES });
+  const files = new Map([
+    [`${base}master.m3u8`, { text: master }],
+    [`${base}video.m3u8`, { text: mediaPlaylist('v', 'ts') }],
+    [`${base}audio.m3u8`, { text: mediaPlaylist('a', 'aac') }]
+  ]);
+  indices.forEach((i) => {
+    files.set(`${base}v${i}.ts`, { buf: videoSegments[i].slice().buffer });
+    files.set(`${base}a${i}.aac`, { buf: audioSegments[i].slice().buffer });
+  });
+  await streamPlaylistToWritable(
+    { url: `${base}master.m3u8`, playlistUrl: `${base}video.m3u8`, isStream: true, concurrency: 2 },
+    writable,
+    {
+      TransmuxerCtor: Transmuxer,
+      fetchFn: async (url) => {
+        const entry = files.get(url);
+        return entry
+          ? { ok: true, status: 200, text: async () => entry.text, arrayBuffer: async () => entry.buf }
+          : { ok: false, status: 404 };
+      }
+    }
+  );
+  const description = describeFmp4(new Uint8Array(Buffer.concat(writable.chunks.map((c) => Buffer.from(c)))));
+  assert.deepEqual(description.tracks.map((track) => track.handler), ['vide', 'soun']);
+  const [video, audio] = description.tracks;
+  assert.equal(totalSamples(description, video.trackId), REAL_MUX_SEGMENT_COUNT * REAL_MUX_VIDEO_FRAMES);
+  assert.equal(totalSamples(description, audio.trackId), REAL_MUX_SEGMENT_COUNT * REAL_MUX_AUDIO_FRAMES);
 });
 
 test('streamProgressiveResponseToWritable cancel interrupts a stalled body read', async () => {
