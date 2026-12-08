@@ -643,8 +643,6 @@ const MAX_VINT_BYTES = 8;
 const BITS_PER_VINT_BYTE = 7;
 /** TimestampScale of one millisecond per tick, in nanoseconds. */
 export const WEBM_MS_TIMESTAMP_SCALE = 1000000;
-export const WEBM_TRACK_TYPE_VIDEO_VALUE = 1;
-export const WEBM_TRACK_TYPE_AUDIO_VALUE = 2;
 /** Spacing between the blocks of a cluster, in timestamp ticks. */
 export const WEBM_BLOCK_SPACING_TICKS = 20;
 
@@ -736,16 +734,14 @@ export function buildWebmCluster({ timestamp, trackNumber = 1, blockCount }) {
 /* ---------------------------------------------------------------- storage and readers */
 
 /**
- * In-memory stand-in for navigator.storage (OPFS) that records created and removed files.
+ * In-memory stand-in for navigator.storage (OPFS) that keeps the files currently present.
  * @returns {{
  *   storage: { getDirectory: () => Promise<object> },
- *   files: Map<string, Array<Uint8Array>>,
- *   removed: Array<string>
+ *   files: Map<string, Array<Uint8Array>>
  * }}
  */
 export function createMemoryStorage() {
   const files = new Map();
-  const removed = [];
   const dir = {
     async getFileHandle(name) {
       const chunks = [];
@@ -766,14 +762,12 @@ export function createMemoryStorage() {
       };
     },
     async removeEntry(name) {
-      removed.push(name);
       files.delete(name);
     }
   };
   return {
     storage: { getDirectory: async () => ({ getDirectoryHandle: async () => dir }) },
-    files,
-    removed
+    files
   };
 }
 
@@ -800,4 +794,77 @@ export async function buildReader({ storageApi, requestId, role, mimeType, init 
     await spool.appendSegment(segments[i], { discontinuity: marked.has(i) });
   }
   return spool.finalize(mimeType);
+}
+
+const EBML_CLUSTER_ID = 0x1f43b675;
+const EBML_SEGMENT_ID = 0x18538067;
+const EBML_CLUSTER_TIMESTAMP_ID = 0xe7;
+const EBML_SIMPLE_BLOCK_ID = 0xa3;
+const EBML_UNKNOWN_SIZE = -1;
+const MAX_ID_BYTES = 4;
+
+/**
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @returns {{ id: number, idLength: number, size: number, sizeLength: number }}
+ */
+function readElementHeader(bytes, offset) {
+  const idLength = Math.clz32(bytes[offset]) - 24 + 1;
+  if (idLength > MAX_ID_BYTES) {
+    throw new Error(`Invalid EBML id at offset ${offset}`);
+  }
+  let id = 0;
+  for (let i = 0; i < idLength; i += 1) {
+    id = (id * BYTE_RANGE) + bytes[offset + i];
+  }
+  const sizeStart = offset + idLength;
+  const sizeLength = Math.clz32(bytes[sizeStart]) - 24 + 1;
+  let size = bytes[sizeStart] & ((VINT_MARKER_BASE >> (sizeLength - 1)) - 1);
+  let allOnes = size === (VINT_MARKER_BASE >> (sizeLength - 1)) - 1;
+  for (let i = 1; i < sizeLength; i += 1) {
+    size = (size * BYTE_RANGE) + bytes[sizeStart + i];
+    allOnes = allOnes && bytes[sizeStart + i] === 0xff;
+  }
+  return { id, idLength, size: allOnes ? EBML_UNKNOWN_SIZE : size, sizeLength };
+}
+
+/**
+ * Lists the clusters of a WebM file with their timestamp and the track of their first block.
+ * Descends into the Segment (known or unknown size); clusters must have a known size.
+ * @param {Uint8Array} bytes
+ * @returns {Array<{ timestamp: number, trackNumber: number }>}
+ */
+export function readWebmClusters(bytes) {
+  const clusters = [];
+  const walk = (start, end) => {
+    let offset = start;
+    while (offset < end) {
+      const header = readElementHeader(bytes, offset);
+      const dataStart = offset + header.idLength + header.sizeLength;
+      const dataEnd = header.size === EBML_UNKNOWN_SIZE ? end : dataStart + header.size;
+      if (header.id === EBML_SEGMENT_ID) {
+        walk(dataStart, dataEnd);
+      } else if (header.id === EBML_CLUSTER_ID) {
+        const cluster = { timestamp: 0, trackNumber: 0 };
+        let inner = dataStart;
+        while (inner < dataEnd) {
+          const child = readElementHeader(bytes, inner);
+          const childStart = inner + child.idLength + child.sizeLength;
+          if (child.id === EBML_CLUSTER_TIMESTAMP_ID) {
+            cluster.timestamp = 0;
+            for (let i = childStart; i < childStart + child.size; i += 1) {
+              cluster.timestamp = (cluster.timestamp * BYTE_RANGE) + bytes[i];
+            }
+          } else if (child.id === EBML_SIMPLE_BLOCK_ID && cluster.trackNumber === 0) {
+            cluster.trackNumber = bytes[childStart] & (VINT_MARKER_BASE - 1);
+          }
+          inner = childStart + child.size;
+        }
+        clusters.push(cluster);
+      }
+      offset = dataEnd;
+    }
+  };
+  walk(0, bytes.byteLength);
+  return clusters;
 }

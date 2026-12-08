@@ -16,7 +16,8 @@
 
 /*
  * Runs assembleLiveRecording on real media fixtures with the real vendored mux.js, over readers
- * built by the real live segment spool. Every other test of the assembly uses a fake transmuxer.
+ * built by the real live segment spool. Every other test of the assembly uses a fake transmuxer;
+ * only the last test here does too, on purpose, to force a failed transmux.
  */
 
 import test from 'node:test';
@@ -35,9 +36,8 @@ import {
   createMemoryStorage,
   describeFmp4,
   loadMuxjs,
-  totalSamples,
-  WEBM_TRACK_TYPE_AUDIO_VALUE,
-  WEBM_TRACK_TYPE_VIDEO_VALUE
+  readWebmClusters,
+  totalSamples
 } from './live_media_fixtures.js';
 
 const { Transmuxer } = loadMuxjs();
@@ -52,6 +52,9 @@ const WEBM_VIDEO_BLOCKS_PER_CLUSTER = 3;
 const WEBM_AUDIO_BLOCKS_PER_CLUSTER = 4;
 const WEBM_CLUSTER_SPACING_MS = 100;
 const WEBM_MERGED_AUDIO_TRACK_NUMBER = 2;
+/** Audio ticks are half as long as the 1 ms video ticks, so raw audio timestamps are doubled. */
+const WEBM_AUDIO_TIMESTAMP_SCALE = 500000;
+const WEBM_AUDIO_TICKS_PER_VIDEO_TICK = 2;
 const DISCONTINUITY_INDEX = 3;
 const DISCONTINUITY_FLUSH_WINDOWS = [1, 2, SEGMENT_COUNT];
 const EBML_MAGIC = [0x1a, 0x45, 0xdf, 0xa3];
@@ -211,11 +214,12 @@ test('real TS video plus fMP4 audio with an init segment merges into two tracks'
   assert.equal(totalSamples(description, audio.trackId), SEGMENT_COUNT * AUDIO_FRAMES_PER_SEGMENT);
   assert.ok(isStrictlyIncreasing(videoFragments));
   assert.ok(isStrictlyIncreasing(audioTrackFragments));
-  assert.equal(
-    audioTrackFragments[audioTrackFragments.length - 1].baseDecodeTime,
-    (SEGMENT_COUNT - 1) * AUDIO_FRAMES_PER_SEGMENT * AAC_SAMPLES_PER_FRAME,
-    'audio decode time advances by one AAC frame duration per sample'
-  );
+  // Each audio fragment starts where the previous one ended: one AAC frame is 1024 ticks.
+  let expectedStart = 0;
+  for (const fragment of audioTrackFragments) {
+    assert.equal(fragment.baseDecodeTime, expectedStart);
+    expectedStart += fragment.sampleCount * AAC_SAMPLES_PER_FRAME;
+  }
   await assertRawReadersDisposed(rig, [videoReader, audioReader], result);
 });
 
@@ -256,8 +260,12 @@ for (const concurrency of DISCONTINUITY_FLUSH_WINDOWS) {
 
 test('real dual WebM keeps every video and audio block on its own track', async () => {
   const rig = createMemoryStorage();
-  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO_VALUE, codec: 'V_VP8' });
-  const audioInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_AUDIO_VALUE, codec: 'A_OPUS' });
+  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO, codec: 'V_VP8' });
+  const audioInit = buildWebmInit({
+    trackType: WEBM_TRACK_TYPE_AUDIO,
+    codec: 'A_OPUS',
+    timestampScale: WEBM_AUDIO_TIMESTAMP_SCALE
+  });
   const videoSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => concatBytes(
     Array.from({ length: WEBM_VIDEO_CLUSTERS_PER_SEGMENT }, (__, c) => buildWebmCluster({
       timestamp: ((s * WEBM_VIDEO_CLUSTERS_PER_SEGMENT) + c) * WEBM_CLUSTER_SPACING_MS,
@@ -266,7 +274,7 @@ test('real dual WebM keeps every video and audio block on its own track', async 
   ));
   // Exactly one cluster per audio segment.
   const audioSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => buildWebmCluster({
-    timestamp: s * WEBM_VIDEO_CLUSTERS_PER_SEGMENT * WEBM_CLUSTER_SPACING_MS,
+    timestamp: s * WEBM_VIDEO_CLUSTERS_PER_SEGMENT * WEBM_CLUSTER_SPACING_MS * WEBM_AUDIO_TICKS_PER_VIDEO_TICK,
     blockCount: WEBM_AUDIO_BLOCKS_PER_CLUSTER
   }));
   const videoReader = await buildReader({
@@ -297,6 +305,12 @@ test('real dual WebM keeps every video and audio block on its own track', async 
   );
   assert.equal(description.tracks[1].blockCount, WEBM_SEGMENT_COUNT * WEBM_AUDIO_BLOCKS_PER_CLUSTER);
   assert.equal(description.clusterCount, WEBM_SEGMENT_COUNT * (WEBM_VIDEO_CLUSTERS_PER_SEGMENT + 1));
+  // Audio clusters are rewritten against the video time scale: raw ticks of 0.5 ms become 1 ms ticks.
+  const audioClusters = readWebmClusters(bytes).filter((cluster) => cluster.trackNumber === WEBM_MERGED_AUDIO_TRACK_NUMBER);
+  assert.deepEqual(
+    audioClusters.map((cluster) => cluster.timestamp),
+    Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => s * WEBM_VIDEO_CLUSTERS_PER_SEGMENT * WEBM_CLUSTER_SPACING_MS)
+  );
   await assertRawReadersDisposed(rig, [videoReader, audioReader], result);
 });
 
@@ -308,7 +322,7 @@ test('real dual WebM keeps every video and audio block on its own track', async 
  */
 function buildInlineInitAudioSegments(segmentCount) {
   const first = buildWebmInit({
-    trackType: WEBM_TRACK_TYPE_AUDIO_VALUE,
+    trackType: WEBM_TRACK_TYPE_AUDIO,
     codec: 'A_OPUS',
     clusters: [buildWebmCluster({ timestamp: 0, blockCount: WEBM_AUDIO_BLOCKS_PER_CLUSTER })]
   });
@@ -321,7 +335,7 @@ function buildInlineInitAudioSegments(segmentCount) {
 
 test('audio is detected as WebM from the EBML magic in its head bytes alone', async () => {
   const rig = createMemoryStorage();
-  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO_VALUE, codec: 'V_VP8' });
+  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO, codec: 'V_VP8' });
   const videoSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => buildWebmCluster({
     timestamp: s * WEBM_CLUSTER_SPACING_MS,
     blockCount: WEBM_VIDEO_BLOCKS_PER_CLUSTER
@@ -359,7 +373,7 @@ test('audio is detected as WebM from the EBML magic in its head bytes alone', as
 
 test('audio without a WebM hint and without the EBML magic leaves the raw WebM video as the output', async () => {
   const rig = createMemoryStorage();
-  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO_VALUE, codec: 'V_VP8' });
+  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO, codec: 'V_VP8' });
   const videoSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => buildWebmCluster({
     timestamp: s * WEBM_CLUSTER_SPACING_MS,
     blockCount: WEBM_VIDEO_BLOCKS_PER_CLUSTER
