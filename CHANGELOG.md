@@ -2,6 +2,31 @@
 
 All notable engineering changes to Media Harvest are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **Session storage exhaustion by a page:** a page could fill the 10 MB `chrome.storage.session` quota with very long media URLs or a very long document title, after which capture stopped in every tab, the Stream Saver could not open and built downloads were reported as failed. Captured entries whose URL exceeds `MAX_CAPTURED_URL_CHARS` are now dropped, titles are truncated to `MAX_CAPTURED_TITLE_CHARS`, over-long secondary URLs are emptied, and each tab's stored list is held to `MAX_CAPTURED_BYTES_PER_TAB` by evicting the oldest entries. The MSE bridge applies the same bounds before posting. A failed bookkeeping write no longer revokes a blob that was built successfully.
+- **Manifest parsers that froze the extension:** the DASH XML pre-processing, tag tokenizer and attribute reader, and the HLS attribute reader, took quadratic time on malformed input (35 s for a 320 KB manifest of unclosed comments, 42 s for a 200 KB attribute line without `=`), and they run in the service worker as soon as the popup lists a stream. They are now single forward scans (a few milliseconds on the same inputs) and return the same result for well-formed manifests.
+
+### Fixed
+- **Live HLS recording ended by an empty playlist:** a later poll that returned a playlist with no segment and no `EXT-X-ENDLIST` (an encoder restart, an error page served with status 200) ended the recording as if the stream had finished, and the file could be assembled with the wrong container. Such a poll now counts as a failed poll and is retried; the recording ends on a real `EXT-X-ENDLIST`, and the container layout comes from the first successful plan.
+- **Live recording stopped without a reason:** when a live recording was stopped and saved by the recorder itself, at the size limit or after `LIVE_RECORD_MAX_FAILED_POLLS` failed polls, the popup showed a normal finish. The result now carries `liveEndReason` and the popup says why the recording stopped and that the file was saved. The size limit itself is unchanged.
+- **Separate-audio live HLS off by one segment:** when the packager published a segment between the fetch of the video playlist and the fetch of the audio playlist, the two tracks started one segment apart for the whole file. On the first poll the leading segment of the earlier track is now dropped when the two windows differ by exactly one media sequence number and otherwise match (same length, same target duration, same first segment duration); any other difference is left alone.
+- **Multi-period DASH mixing codecs:** representations of different periods were merged on MIME type and resolution only, so two codecs at one resolution ended in a single segment list. The codecs string is now part of the merge key, for video and audio. Periods with the same codec are merged as before.
+- **Referer missing on segment hosts:** since the Referer rule is scoped per download, requests to variant, audio and segment hosts on another domain went out without it. The rule now also covers the hosts listed by the stream inspection (exact hosts only), and the variant sample fetched during inspection runs under its own scoped rule. Hosts that appear only in a playlist that was never inspected are still not covered.
+- **Firefox Referer rule never matched:** the rule named the add-on ID as initiator, while Firefox reports extension requests under the `moz-extension` host. The initiator is now taken from the extension's own URL, which is the same value as before on Chrome. Not yet measured in Firefox.
+- **Companion killed long downloads:** the 600 s limit was a total deadline, so a download still making progress was stopped and its partial files were left behind. It is now an idle timeout reset by each output line, with a 12 hour hard cap, on both the streaming and the fallback path; on timeout the whole process tree is terminated, including ffmpeg started by yt-dlp, and the partial files of that download are removed.
+- **Focus lost in the popup:** choosing a palette colour in the image viewer rebuilt the swatches and dropped focus outside the modal dialog, where Tab reached the controls behind it. Focus now returns to the same swatch and the dialog keeps Tab inside it from anywhere in the document. The sticker pack and history lists restore focus to the same control after they are rebuilt, and the batch confirmation moves focus to Confirm, back to the opening button on Cancel, and to Stop when the batch starts.
+- **Cancel on a live recording discarded everything at once:** it now asks for a second click, like the Clear buttons; Cancel on an ordinary download is unchanged.
+
+### CI
+- The release workflow now runs the full CI (unit tests, both packages, Chromium and Firefox end-to-end runs) as a required job before publishing, fails when the curated notes file is missing or the release already exists, and refuses a tag that is not on `main`.
+
+### Tests
+- 870 tests (was 792).
+- The ZIP corruption test of the end-to-end helpers picked the byte to corrupt by value, which could land in the DOS time and date of the header and made the test fail at some times of day; it now uses the data offset and runs under three fixed clocks.
+- The whole-file download of an MPEG-TS video rendition with a separate packed AAC rendition across a discontinuity, claimed in 1.10.0, now has a test.
+
 ## [1.10.0] - 2026-12-08
 
 ### Added
