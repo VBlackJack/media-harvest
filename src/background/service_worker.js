@@ -27,6 +27,7 @@ import {
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
   LIMITS,
+  LIVE_RECORD_END_REASONS,
   MEDIA_SOURCES,
   MEDIA_TYPES,
   MESSAGE_TYPES,
@@ -129,6 +130,13 @@ const activeBuilds = new Map();
 let offscreenLifecycleQueue = Promise.resolve();
 let activeOffscreenBuilds = 0;
 const downloadKeepAliveReleases = new Map();
+/**
+ * Blob URLs of in-flight downloads, by download id. Mirrors the session-storage mapping so cleanup
+ * still works when that best-effort write failed (full quota); lost on a worker restart.
+ */
+const inFlightDownloadBlobs = new Map();
+/** Inspected manifest URL -> related variant, audio, init and segment URLs, oldest first. */
+const inspectedStreams = new Map();
 
 /**
  * Single gateway to the offscreen handlers: a real offscreen document on Chrome, in-process
@@ -378,21 +386,79 @@ function clearTabMedia(tabId) {
 function toRouteKey(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
-    return `${parsed.origin}${parsed.pathname}`;
+    return `${parsed.origin}${parsed.pathname}`.slice(0, LIMITS.MAX_CAPTURED_URL_CHARS);
   } catch {
-    return rawUrl || '';
+    return typeof rawUrl === 'string' ? rawUrl.slice(0, LIMITS.MAX_CAPTURED_URL_CHARS) : '';
   }
 }
 
 /**
- * Records a captured network media item into session storage for its tab.
- * @param {number} tabId
- * @param {object} entry
+ * Bounds a page-controlled free-text field (title, MIME) before it is stored.
+ * @param {unknown} value
+ * @returns {string}
  */
-function recordNetworkMedia(tabId, entry) {
+function boundCapturedText(value) {
+  return typeof value === 'string' ? value.slice(0, LIMITS.MAX_CAPTURED_TITLE_CHARS) : '';
+}
+
+/**
+ * Bounds a secondary URL field (page URL, referer): an over-long URL is useless once truncated,
+ * so it is stored as an empty string.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function boundCapturedSecondaryUrl(value) {
+  return typeof value === 'string' && value.length <= LIMITS.MAX_CAPTURED_URL_CHARS ? value : '';
+}
+
+/**
+ * Approximates the stored size of one captured entry from its serialized length.
+ * @param {object} entry
+ * @returns {number}
+ */
+function estimateCapturedEntryBytes(entry) {
+  try {
+    return JSON.stringify(entry).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Evicts the oldest entries (the list is newest first) until the list fits the per-tab byte budget.
+ * The newest entry is always kept.
+ * @param {Array<object>} list
+ * @returns {Array<object>}
+ */
+function enforceCapturedByteBudget(list) {
+  let total = 0;
+  let keep = 0;
+  for (const item of list) {
+    total += estimateCapturedEntryBytes(item);
+    if (keep > 0 && total > LIMITS.MAX_CAPTURED_BYTES_PER_TAB) {
+      break;
+    }
+    keep += 1;
+  }
+  return keep < list.length ? list.slice(0, keep) : list;
+}
+
+/**
+ * Records a captured network media item into session storage for its tab.
+ * A write failure (for example a full session quota) is swallowed: capture is best-effort.
+ * @param {number} tabId
+ * @param {object} rawEntry
+ */
+function recordNetworkMedia(tabId, rawEntry) {
+  if (!rawEntry || typeof rawEntry.url !== 'string' || rawEntry.url.length > LIMITS.MAX_CAPTURED_URL_CHARS) {
+    return;
+  }
+  const entry = { ...rawEntry, referer: boundCapturedSecondaryUrl(rawEntry.referer) };
   enqueueTabWrite(tabId, async () => {
     const existing = await getTabNetworkMedia(tabId);
-    const capped = mergeCapturedMediaEntry(existing, entry, LIMITS.MAX_CAPTURED_PER_TAB);
+    const capped = enforceCapturedByteBudget(
+      mergeCapturedMediaEntry(existing, entry, LIMITS.MAX_CAPTURED_PER_TAB)
+    );
     await chrome.storage.session.set({ [tabStorageKey(tabId)]: capped });
     const mseItems = await getTabMseMedia(tabId);
     await updateTabBadge(tabId, [...capped, ...mseItems]);
@@ -414,7 +480,11 @@ function recordNetworkMedia(tabId, entry) {
  * @param {object} stream
  */
 function recordMseMedia(tabId, frameId, stream) {
-  if (typeof tabId !== 'number' || tabId < 0 || !stream || !stream.mseId) {
+  if (
+    typeof tabId !== 'number' || tabId < 0 || !stream
+    || typeof stream.mseId !== 'string' || !stream.mseId
+    || stream.mseId.length > MSE_CONSTANTS.MAX_MSE_ID_LENGTH
+  ) {
     return;
   }
   enqueueTabWrite(tabId, async () => {
@@ -422,9 +492,14 @@ function recordMseMedia(tabId, frameId, stream) {
     if (!settings.enableMseCapture) {
       return;
     }
-    const classified = classifyMseMime(stream.mimeType || stream.videoMime || stream.audioMime);
+    const mimeType = boundCapturedText(stream.mimeType);
+    const videoMime = boundCapturedText(stream.videoMime);
+    const audioMime = boundCapturedText(stream.audioMime);
+    const classified = classifyMseMime(mimeType || videoMime || audioMime);
+    const hasUsableUrl = typeof stream.url === 'string' && stream.url
+      && stream.url.length <= LIMITS.MAX_CAPTURED_URL_CHARS;
     const entry = {
-      url: stream.url || `${MSE_CONSTANTS.URL_PREFIX}${stream.mseId}`,
+      url: hasUsableUrl ? stream.url : `${MSE_CONSTANTS.URL_PREFIX}${stream.mseId}`,
       type: classified.type,
       ext: classified.ext,
       isStream: false,
@@ -432,16 +507,16 @@ function recordMseMedia(tabId, frameId, stream) {
       mseId: stream.mseId,
       frameId: typeof frameId === 'number' ? frameId : 0,
       source: MEDIA_SOURCES.DOM,
-      mimeType: stream.mimeType || '',
-      videoMime: stream.videoMime || '',
-      audioMime: stream.audioMime || '',
+      mimeType,
+      videoMime,
+      audioMime,
       sizeBytes: stream.totalBytes || 0,
       duration: stream.duration || 0,
       width: 0,
       height: 0,
-      title: stream.title || '',
-      referer: stream.pageUrl || '',
-      blobUrl: typeof stream.blobUrl === 'string' ? stream.blobUrl : '',
+      title: boundCapturedText(stream.title),
+      referer: boundCapturedSecondaryUrl(stream.pageUrl),
+      blobUrl: boundCapturedSecondaryUrl(stream.blobUrl),
       capped: Boolean(stream.capped),
       capturedAt: Date.now()
     };
@@ -451,7 +526,7 @@ function recordMseMedia(tabId, frameId, stream) {
       (item) => !(item.mseId === entry.mseId && (item.frameId ?? 0) === entry.frameId)
     );
     filtered.unshift(entry);
-    const cappedList = filtered.slice(0, LIMITS.MAX_CAPTURED_PER_TAB);
+    const cappedList = enforceCapturedByteBudget(filtered.slice(0, LIMITS.MAX_CAPTURED_PER_TAB));
     await chrome.storage.session.set({ [tabMseStorageKey(tabId)]: cappedList });
     const networkItems = await getTabNetworkMedia(tabId);
     await updateTabBadge(tabId, [...networkItems, ...cappedList]);
@@ -666,6 +741,10 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (details.tabId < 0 || !isSuccessOrCached) {
       return;
     }
+    if (typeof details.url !== 'string' || details.url.length > LIMITS.MAX_CAPTURED_URL_CHARS) {
+      // A truncated media URL is useless and a huge one would exhaust the session quota.
+      return;
+    }
 
     const contentType = getHeader(details.responseHeaders, 'content-type');
     const classified = classifyMedia(details.url, contentType);
@@ -795,7 +874,7 @@ async function queryOffscreenActiveBuilds() {
  * @returns {Promise<void>}
  */
 async function maybeCloseOffscreenDocument() {
-  if (activeOffscreenBuilds > 0) {
+  if (activeOffscreenBuilds > 0 || inFlightDownloadBlobs.size > 0) {
     return;
   }
   const sessionKeys = typeof chrome.storage.session.getKeys === 'function'
@@ -869,7 +948,8 @@ function releaseDownloadKeepAlive(downloadId) {
 async function cleanupDownloadBlob(downloadId, knownBlobUrl = '') {
   releaseDownloadKeepAlive(downloadId);
   const key = downloadBlobKey(downloadId);
-  let blobUrl = knownBlobUrl;
+  let blobUrl = knownBlobUrl || inFlightDownloadBlobs.get(downloadId) || '';
+  inFlightDownloadBlobs.delete(downloadId);
   if (!blobUrl) {
     const stored = await chrome.storage.session.get(key);
     blobUrl = typeof stored[key] === 'string' ? stored[key] : '';
@@ -1052,6 +1132,104 @@ async function collectMediaForTab(tabId, tabUrl) {
 }
 
 /**
+ * Collects the URLs a stream job is going to fetch from an inspection result: variants, audio
+ * renditions, init segments and one segment per distinct host (segments often live on another CDN).
+ * @param {object[]} parsedResults Parsed playlist or manifest objects (master and sample variant).
+ * @returns {string[]}
+ */
+function collectStreamRelatedUrls(parsedResults) {
+  const urls = new Set();
+  const segmentHosts = new Set();
+  const add = (candidate) => {
+    if (
+      typeof candidate === 'string'
+      && candidate.length <= LIMITS.MAX_CAPTURED_URL_CHARS
+      && isHttpUrl(candidate)
+      && urls.size < LIMITS.MAX_INSPECTED_STREAM_RELATED_URLS
+    ) {
+      urls.add(candidate);
+    }
+  };
+  const addSegments = (segments) => {
+    if (!Array.isArray(segments)) {
+      return;
+    }
+    for (const segment of segments) {
+      const segmentUrl = segment && segment.url;
+      if (typeof segmentUrl !== 'string' || segmentUrl.length > LIMITS.MAX_CAPTURED_URL_CHARS || !isHttpUrl(segmentUrl)) {
+        continue;
+      }
+      let host = '';
+      try {
+        host = new URL(segmentUrl).hostname;
+      } catch {
+        continue;
+      }
+      if (!segmentHosts.has(host)) {
+        segmentHosts.add(host);
+        add(segmentUrl);
+      }
+    }
+  };
+  const addTrack = (track) => {
+    if (!track || typeof track !== 'object') {
+      return;
+    }
+    add(track.url);
+    add(track.initSegmentUrl);
+    addSegments(track.segments);
+  };
+  for (const parsed of parsedResults) {
+    if (!parsed || typeof parsed !== 'object') {
+      continue;
+    }
+    for (const variant of Array.isArray(parsed.variants) ? parsed.variants : []) {
+      addTrack(variant);
+    }
+    for (const audio of Array.isArray(parsed.audioTracks) ? parsed.audioTracks : []) {
+      addTrack(audio);
+    }
+    add(parsed.initSegmentUrl);
+    addSegments(parsed.segments);
+  }
+  return [...urls];
+}
+
+/**
+ * Remembers the URLs an inspection saw for a stream, so a later download of the same stream can
+ * scope its Referer rule to every host it will fetch from. Bounded and in memory only.
+ * @param {string} url Inspected manifest URL.
+ * @param {object[]} parsedResults
+ * @returns {void}
+ */
+function rememberInspectedStream(url, parsedResults) {
+  const relatedUrls = collectStreamRelatedUrls(parsedResults);
+  inspectedStreams.delete(url);
+  inspectedStreams.set(url, relatedUrls);
+  while (inspectedStreams.size > LIMITS.MAX_INSPECTED_STREAMS) {
+    inspectedStreams.delete(inspectedStreams.keys().next().value);
+  }
+}
+
+/**
+ * Returns the remembered related URLs of every inspected stream that one of the given URLs belongs
+ * to (the inspected manifest itself or one of its variants and audio renditions).
+ * @param {string[]} urls
+ * @returns {string[]}
+ */
+function lookupInspectedStreamUrls(urls) {
+  const wanted = new Set(urls.filter((u) => typeof u === 'string' && u));
+  const found = new Set();
+  for (const [inspectedUrl, relatedUrls] of inspectedStreams) {
+    if (wanted.has(inspectedUrl) || relatedUrls.some((related) => wanted.has(related))) {
+      found.add(inspectedUrl);
+      relatedUrls.forEach((related) => found.add(related));
+    }
+  }
+  return [...found];
+}
+
+/**
  * Fetches and parses an HLS or DASH manifest so the UI can list variants, duration, and size.
  * @param {string} url
  * @param {string} [referer='']
@@ -1067,6 +1245,7 @@ async function inspectHlsStream(url, referer = '') {
 
     if (looksDash) {
       const parsed = parseDashManifest(text, url, { nowMs: Date.now() });
+      rememberInspectedStream(url, [parsed]);
       const durationSec = parsed.totalDurationSec;
       const variantsWithEstimate = parsed.variants.map((variant) => ({
         ...variant,
@@ -1091,12 +1270,17 @@ async function inspectHlsStream(url, referer = '') {
     let sampleBlockedEncrypted = false;
     let sampleDecryptableAes128 = false;
     let sampleOutputExtension = parsed.outputExtension;
+    let sampleParsedForHosts = null;
     if (parsed.isMaster && parsed.variants.length > 0 && !rootBlockedEncrypted) {
       try {
-        const sampleText = await fetchWithManagedTimeout(parsed.variants[0].url, {
-          responseMode: 'text'
-        });
+        // The variant often lives on another host than the master: fetch it under its own scoped rule.
+        const sampleText = await withTemporaryRefererRule(
+          parsed.variants[0].url,
+          referer,
+          () => fetchWithManagedTimeout(parsed.variants[0].url, { responseMode: 'text' })
+        );
         const sampleParsed = parseHlsPlaylist(sampleText, parsed.variants[0].url);
+        sampleParsedForHosts = sampleParsed;
         durationSec = sampleParsed.totalDurationSec;
         sampleDynamic = Boolean(sampleParsed.isDynamic);
         sampleBlockedEncrypted = Boolean(
@@ -1109,6 +1293,7 @@ async function inspectHlsStream(url, referer = '') {
       }
     }
 
+    rememberInspectedStream(url, [parsed, sampleParsedForHosts]);
     const variantsWithEstimate = parsed.variants.map((variant) => ({
       ...variant,
       durationSec,
@@ -1411,20 +1596,33 @@ async function startDirectDownload(payload, rawStem, requestId) {
   }
 }
 
+const KNOWN_LIVE_END_REASONS = new Set(Object.values(LIVE_RECORD_END_REASONS));
+
+/**
+ * Keeps a live recording end reason only when it is one of LIVE_RECORD_END_REASONS.
+ * @param {unknown} value
+ * @returns {string} The reason, or an empty string when absent or unknown.
+ */
+function sanitizeLiveEndReason(value) {
+  return typeof value === 'string' && KNOWN_LIVE_END_REASONS.has(value) ? value : '';
+}
+
 /**
  * Broadcasts stream download completion or failure to open extension UI listeners.
  * @param {string} requestId
  * @param {string} url
  * @param {boolean} ok
  * @param {string} [error='']
+ * @param {string} [liveEndReason=''] One of LIVE_RECORD_END_REASONS; omitted from the message when empty.
  */
-function notifyStreamFinished(requestId, url, ok, error = '') {
+function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = '') {
   chrome.runtime.sendMessage({
     type: MESSAGE_TYPES.DOWNLOAD_FINISHED,
     requestId,
     url,
     ok,
-    error
+    error,
+    ...(liveEndReason ? { liveEndReason } : {})
   }).catch(() => {
     // Popup may be closed
   });
@@ -1443,9 +1641,10 @@ function notifyStreamFinished(requestId, url, ok, error = '') {
  *   downloadCategory?: string,
  *   audioOnly?: boolean,
  *   mediaType?: string,
+ *   relatedUrls?: string[],
  *   buildOffscreenMessage: (settings: object) => object
  * }} params
- * @returns {Promise<{ downloadId: number, requestId: string }>}
+ * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string }>}
  */
 async function executeOffscreenBlobDownload({
   requestId,
@@ -1461,6 +1660,7 @@ async function executeOffscreenBlobDownload({
   downloadCategory = '',
   audioOnly = false,
   mediaType = '',
+  relatedUrls = [],
   buildOffscreenMessage,
   runOffscreenBuild
 }) {
@@ -1495,7 +1695,10 @@ async function executeOffscreenBlobDownload({
     const executeBuild = typeof runOffscreenBuild === 'function'
       ? () => runOffscreenBuild(settings)
       : () => offscreenTransport.send(buildOffscreenMessage(settings));
-    const result = await withTemporaryRefererRule(targetUrl, referer, executeBuild);
+    const result = await withTemporaryRefererRule(targetUrl, referer, executeBuild, {
+      extensionInitiatorOnly: true,
+      relatedUrls
+    });
 
     if (buildState.cancelled) {
       if (result && result.blobUrl) {
@@ -1543,7 +1746,12 @@ async function executeOffscreenBlobDownload({
       throw new Error('DOWNLOAD_FAILED');
     }
 
-    await chrome.storage.session.set({ [downloadBlobKey(downloadId)]: blobUrl });
+    inFlightDownloadBlobs.set(downloadId, blobUrl);
+    try {
+      await chrome.storage.session.set({ [downloadBlobKey(downloadId)]: blobUrl });
+    } catch {
+      // Best-effort bookkeeping: the in-memory mapping still releases the blob when the download ends.
+    }
     holdDownloadKeepAlive(downloadId);
     const [dlItem] = await chrome.downloads.search({ id: downloadId });
     if (!dlItem) {
@@ -1551,13 +1759,15 @@ async function executeOffscreenBlobDownload({
     } else if (dlItem.state !== 'in_progress') {
       await cleanupDownloadBlob(downloadId, blobUrl);
     }
-    notifyStreamFinished(requestId, targetUrl, true);
-    return { downloadId, requestId };
+    const liveEndReason = sanitizeLiveEndReason(result.liveEndReason);
+    notifyStreamFinished(requestId, targetUrl, true, '', liveEndReason);
+    return liveEndReason ? { downloadId, requestId, liveEndReason } : { downloadId, requestId };
   } catch (err) {
     if (typeof buildState.downloadId === 'number' && chrome.storage && chrome.storage.session) {
       await chrome.storage.session.remove(downloadBlobKey(buildState.downloadId)).catch(() => {});
     }
     if (typeof buildState.downloadId === 'number') {
+      inFlightDownloadBlobs.delete(buildState.downloadId);
       releaseDownloadKeepAlive(buildState.downloadId);
     }
     if (blobUrl) {
@@ -1608,6 +1818,11 @@ async function startStreamDownload(payload, rawStem, requestId) {
     downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : '',
     audioOnly: Boolean(payload.audioOnly),
     mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
+    relatedUrls: [
+      targetPlaylist,
+      typeof payload.audioUrl === 'string' ? payload.audioUrl : '',
+      ...lookupInspectedStreamUrls([payload.url, targetPlaylist, payload.audioUrl])
+    ],
     buildOffscreenMessage: (settings) => ({
       target: OFFSCREEN_MESSAGE_TARGET,
       type: payload.recordLive

@@ -18,6 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addTemporaryRefererRule,
+  resolveExtensionInitiatorHost,
   attachDownloadDnrRule,
   attachSaverTabDnrRule,
   detachDownloadDnrRule,
@@ -243,6 +244,176 @@ test('addTemporaryRefererRule re-seeds the priority counter above surviving sess
     await fresh.addTemporaryRefererRule('https://example.org/a.mp4', 'https://page.test/p');
     assert.ok(addedRules[0].priority > survivingPriority);
     assert.ok(addedRules[0].id > 9005);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+const FIREFOX_ADDON_ID = 'media-harvest@julienbombled.dev';
+const FIREFOX_EXTENSION_HOST = '11111111-2222-3333-4444-555555555555';
+
+/**
+ * Installs a chrome stub that records the session rules added through declarativeNetRequest.
+ * @param {object} runtime
+ * @returns {{ addedRules: object[] }}
+ */
+function installRuleRecorder(runtime) {
+  const addedRules = [];
+  globalThis.chrome = {
+    runtime,
+    declarativeNetRequest: {
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  return { addedRules };
+}
+
+test('the extension initiator host equals runtime.id on Chrome and the moz-extension UUID on Firefox', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    installRuleRecorder({ id: 'abcdefghijklmnopabcdefghijklmnop', getURL: (rel) => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${rel}` });
+    assert.equal(resolveExtensionInitiatorHost(), 'abcdefghijklmnopabcdefghijklmnop');
+    installRuleRecorder({ id: FIREFOX_ADDON_ID, getURL: (rel) => `moz-extension://${FIREFOX_EXTENSION_HOST}/${rel}` });
+    assert.equal(resolveExtensionInitiatorHost(), FIREFOX_EXTENSION_HOST);
+    installRuleRecorder({ id: 'only_an_id' });
+    assert.equal(resolveExtensionInitiatorHost(), 'only_an_id');
+    installRuleRecorder({ id: 'throwing_id', getURL: () => { throw new Error('unavailable'); } });
+    assert.equal(resolveExtensionInitiatorHost(), 'throwing_id');
+    installRuleRecorder({});
+    assert.equal(resolveExtensionInitiatorHost(), '');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule keeps the Chrome rule content and uses the UUID host on Firefox', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const chromeLike = installRuleRecorder({ id: 'test_extension_id', getURL: (rel) => `chrome-extension://test_extension_id/${rel}` });
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4', 'https://page.test/watch', { extensionInitiatorOnly: true });
+    assert.deepEqual(chromeLike.addedRules[0].condition, {
+      urlFilter: '*://*/*',
+      initiatorDomains: ['test_extension_id'],
+      resourceTypes: ['xmlhttprequest', 'media', 'other'],
+      requestDomains: ['cdn.example.com', 'example.com', 'page.test']
+    });
+
+    const firefoxLike = installRuleRecorder({ id: FIREFOX_ADDON_ID, getURL: (rel) => `moz-extension://${FIREFOX_EXTENSION_HOST}/${rel}` });
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4', 'https://page.test/watch', { extensionInitiatorOnly: true });
+    assert.deepEqual(firefoxLike.addedRules[0].condition.initiatorDomains, [FIREFOX_EXTENSION_HOST]);
+    assert.deepEqual(firefoxLike.addedRules[0].condition.requestDomains, ['cdn.example.com', 'example.com', 'page.test']);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule adds the hosts of related URLs (variants, audio) to requestDomains', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { addedRules } = installRuleRecorder({ id: 'test_extension_id' });
+    await addTemporaryRefererRule('https://cdn.example.com/master.m3u8', 'https://page.test/watch', {
+      extensionInitiatorOnly: true,
+      relatedUrls: [
+        'https://video.other-cdn.net/v/720.m3u8',
+        'https://audio.third.org/a/en.m3u8',
+        'not a url',
+        'blob:https://x.test/abc',
+        ''
+      ]
+    });
+    assert.deepEqual([...addedRules[0].condition.requestDomains].sort(), [
+      'audio.third.org',
+      'cdn.example.com',
+      'example.com',
+      'page.test',
+      'video.other-cdn.net'
+    ]);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule bounds the related hosts and never falls back to an unscoped rule', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { addedRules } = installRuleRecorder({ id: 'test_extension_id' });
+    const related = Array.from({ length: 200 }, (_, i) => `https://h${i}.cdn${i}.example/seg.ts`);
+    await addTemporaryRefererRule('https://cdn.example.com/master.m3u8', 'https://page.test/watch', {
+      extensionInitiatorOnly: true,
+      relatedUrls: related
+    });
+    const { condition } = addedRules[0];
+    assert.ok(condition.requestDomains.length > 3 && condition.requestDomains.length < 100);
+    assert.deepEqual(condition.initiatorDomains, ['test_extension_id']);
+    assert.ok(condition.requestDomains.includes('cdn.example.com'));
+    assert.ok(condition.requestDomains.includes('page.test'));
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('two concurrent jobs with different related hosts keep separate rules and domain sets', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { addedRules } = installRuleRecorder({ id: 'test_extension_id' });
+    const first = await withTemporaryRefererRule('https://a.one.test/m.m3u8', 'https://one.test/p', async () => {
+      const second = await addTemporaryRefererRule('https://b.two.test/m.m3u8', 'https://two.test/p', {
+        extensionInitiatorOnly: true,
+        relatedUrls: ['https://seg.two-cdn.test/s.ts']
+      });
+      return second;
+    }, { extensionInitiatorOnly: true, relatedUrls: ['https://seg.one-cdn.test/s.ts'] });
+    assert.equal(addedRules.length, 2);
+    assert.notEqual(addedRules[0].id, addedRules[1].id);
+    assert.equal(typeof first, 'number');
+    const oneDomains = addedRules[0].condition.requestDomains;
+    const twoDomains = addedRules[1].condition.requestDomains;
+    assert.equal(oneDomains.includes('seg.one-cdn.test'), true);
+    assert.equal(oneDomains.includes('seg.two-cdn.test'), false);
+    assert.equal(twoDomains.includes('seg.two-cdn.test'), true);
+    assert.equal(twoDomains.includes('seg.one-cdn.test'), false);
+    assert.equal(addedRules[0].action.requestHeaders[0].value, 'https://one.test/p');
+    assert.equal(addedRules[1].action.requestHeaders[0].value, 'https://two.test/p');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('related URLs add their exact host only, never the parent domain', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { addedRules } = installRuleRecorder({ id: 'test_extension_id' });
+    await addTemporaryRefererRule('https://cdn.example.com/m.m3u8', 'https://page.test/p', {
+      extensionInitiatorOnly: true,
+      relatedUrls: ['https://cdn1.example-cdn.net/s.ts']
+    });
+    const domains = addedRules[0].condition.requestDomains;
+    assert.equal(domains.includes('cdn1.example-cdn.net'), true);
+    assert.equal(domains.includes('example-cdn.net'), false);
+    // Target host keeps its parent domain
+    assert.equal(domains.includes('example.com'), true);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('concurrent jobs with related hosts on sibling subdomains get disjoint related entries', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { addedRules } = installRuleRecorder({ id: 'test_extension_id' });
+    await addTemporaryRefererRule('https://a.one.test/m.m3u8', 'https://one-page.test/p', {
+      extensionInitiatorOnly: true,
+      relatedUrls: ['https://cdn1.shared-cdn.net/s.ts']
+    });
+    await addTemporaryRefererRule('https://b.two.test/m.m3u8', 'https://two-page.test/p', {
+      extensionInitiatorOnly: true,
+      relatedUrls: ['https://cdn2.shared-cdn.net/s.ts']
+    });
+    const [one, two] = addedRules.map((rule) => rule.condition.requestDomains);
+    assert.equal(one.some((d) => two.includes(d) && d.endsWith('shared-cdn.net')), false);
+    assert.equal(one.includes('shared-cdn.net') || two.includes('shared-cdn.net'), false);
   } finally {
     globalThis.chrome = originalChrome;
   }

@@ -26,6 +26,7 @@ import {
   IMAGE_ORIENTATION_FILTERS,
   LIGHTBOX_BG_MODES,
   LIMITS,
+  LIVE_RECORD_END_REASONS,
   MEDIA_TYPES,
   MESSAGE_TYPES,
   POPUP_VIEW_MODES,
@@ -39,6 +40,7 @@ import { isFolderFilenameTemplate, loadSettings, normalizeSettings } from '../sh
 import {
   applyStreamMetadata,
   createMediaCard,
+  disarmCancelConfirm,
   markInspectionFailed,
   refreshAudioExtractButton,
   renderBadges,
@@ -238,13 +240,15 @@ export function createPopupController(deps = {}) {
    * Displays a status or error message in the popup banner.
    * @param {string} text
    * @param {boolean} [isError=false]
-   * @param {{ announce?: boolean }} [options={}] announce=false updates the visible banner only,
-   *   for high-frequency progress ticks that are announced at milestones instead
+   * @param {{ announce?: boolean, warning?: boolean }} [options={}] announce=false updates the
+   *   visible banner only, for high-frequency progress ticks that are announced at milestones
+   *   instead; warning=true uses the warning tone for a result that succeeded with a caveat
    */
   function setStatusBanner(text, isError = false, options = {}) {
     if (!text) {
       els.statusBanner.classList.add('hidden');
       els.statusBanner.classList.remove('banner-error');
+      els.statusBanner.classList.remove('banner-warning');
       els.statusBanner.textContent = '';
       mirrorStatusToLightbox('', false);
       return;
@@ -252,6 +256,7 @@ export function createPopupController(deps = {}) {
     els.statusBanner.textContent = text;
     els.statusBanner.classList.remove('hidden');
     els.statusBanner.classList.toggle('banner-error', isError);
+    els.statusBanner.classList.toggle('banner-warning', Boolean(options.warning) && !isError);
     if (options.announce !== false) {
       announceStatus(text);
     }
@@ -266,6 +271,28 @@ export function createPopupController(deps = {}) {
     if (els.statusAnnouncer) {
       els.statusAnnouncer.textContent = text || '';
     }
+  }
+
+  /**
+   * Shows the success status of a finished download. A live recording that ended early (size cap
+   * reached, or the playlist became unreachable) still saved a file, so it is shown as a warning
+   * rather than an error. Unknown or absent reasons keep the plain success message.
+   * @param {string} [liveEndReason] One of LIVE_RECORD_END_REASONS.
+   */
+  function showDownloadSuccessStatus(liveEndReason) {
+    if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
+      setStatusBanner(
+        translateFn('popup_status_live_truncated_size', [formatBytes(LIMITS.MAX_HLS_BUFFER_BYTES, translateFn)]),
+        false,
+        { warning: true }
+      );
+      return;
+    }
+    if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
+      setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
+      return;
+    }
+    setStatusBanner(translateFn('popup_status_download_started'));
   }
 
   const announcedProgressBuckets = new Map();
@@ -410,8 +437,53 @@ export function createPopupController(deps = {}) {
   function hideBatchConfirm() {
     state.pendingBatchItems = null;
     if (els.batchConfirmBar) {
-      moveFocusOutOf(els.batchConfirmBar, els.searchInput);
+      // While a batch starts, updateBatchControls hands the focus to the Stop button instead.
+      if (!state.batchRunning) {
+        moveFocusOutOf(els.batchConfirmBar, els.searchInput);
+      }
       els.batchConfirmBar.classList.add('hidden');
+    }
+  }
+
+  /** Button that opened the pending batch confirmation, so Cancel and Escape can return to it. */
+  let batchConfirmOpener = null;
+  /** Set when Confirm was pressed, so the Stop button takes focus once it is visible. */
+  let focusStopOnBatchStart = false;
+
+  /**
+   * Opens the in-DOM batch confirmation prompt and moves focus to its Confirm button, which
+   * announces the labelled group to screen readers.
+   * @param {Array<object>} batchItems
+   * @param {HTMLElement | null} opener
+   */
+  function openBatchConfirm(batchItems, opener) {
+    state.pendingBatchItems = batchItems;
+    batchConfirmOpener = opener || null;
+    els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [String(batchItems.length)]);
+    const visibleNow = getVisibleItems();
+    updateBatchControls(visibleNow.filter((item) => !item.isStream), visibleNow);
+    if (els.batchConfirmBtn && typeof els.batchConfirmBtn.focus === 'function') {
+      els.batchConfirmBtn.focus();
+    }
+  }
+
+  /**
+   * Dismisses the batch confirmation (Cancel or Escape) and returns focus to the button that
+   * opened it when that button is visible again, else to the search field.
+   */
+  function cancelBatchConfirm() {
+    const opener = batchConfirmOpener;
+    batchConfirmOpener = null;
+    hideBatchConfirm();
+    renderList();
+    const openerUsable = opener
+      && typeof opener.focus === 'function'
+      && !opener.disabled
+      && !opener.classList.contains('hidden')
+      && !(opener.closest && opener.closest('.hidden'));
+    const target = openerUsable ? opener : els.searchInput;
+    if (target && typeof target.focus === 'function') {
+      target.focus();
     }
   }
 
@@ -733,6 +805,12 @@ export function createPopupController(deps = {}) {
       moveFocusOutOf(els.batchConfirmBar, els.stopBatchBtn);
       els.downloadAllBtn.classList.add('hidden');
       els.batchConfirmBar.classList.add('hidden');
+      if (focusStopOnBatchStart) {
+        focusStopOnBatchStart = false;
+        if (typeof els.stopBatchBtn.focus === 'function') {
+          els.stopBatchBtn.focus();
+        }
+      }
       return;
     }
     moveFocusOutOf(els.stopBatchBtn, els.searchInput);
@@ -961,7 +1039,7 @@ export function createPopupController(deps = {}) {
       if (!response || !response.ok) {
         throw new Error((response && response.error) || 'DOWNLOAD_FAILED');
       }
-      setStatusBanner(translateFn('popup_status_download_started'));
+      showDownloadSuccessStatus(response.liveEndReason);
       if (isOffscreenBuild) {
         progressEl.classList.add('hidden');
       }
@@ -992,6 +1070,7 @@ export function createPopupController(deps = {}) {
         stopRecordBtn.disabled = false;
       }
       if (cancelBtn) {
+        disarmCancelConfirm(entry, cardContext);
         cancelBtn.classList.add('hidden');
         cancelBtn.disabled = false;
       }
@@ -1352,6 +1431,7 @@ export function createPopupController(deps = {}) {
       }).catch(() => {});
     },
     onStatus: setStatusBanner,
+    isStatusShowing: (text) => Boolean(els.statusBanner) && els.statusBanner.textContent === text,
     onHydrateRequest: enqueueStreamHydration
   };
 
@@ -1527,6 +1607,7 @@ export function createPopupController(deps = {}) {
         entry.activeRequestId = '';
         entry.downloadBtn.disabled = false;
         if (entry.cancelBtn) {
+          disarmCancelConfirm(entry, cardContext);
           entry.cancelBtn.classList.add('hidden');
           entry.cancelBtn.disabled = false;
         }
@@ -2172,12 +2253,13 @@ export function createPopupController(deps = {}) {
         entry.stopRecordBtn.disabled = false;
       }
       if (entry.cancelBtn) {
+        disarmCancelConfirm(entry, cardContext);
         entry.cancelBtn.classList.add('hidden');
         entry.cancelBtn.disabled = false;
       }
       if (message.ok) {
         entry.progressEl.classList.add('hidden');
-        setStatusBanner(translateFn('popup_status_download_started'));
+        showDownloadSuccessStatus(message.liveEndReason);
         updateStreamLimitWarning(entry, cardContext);
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.progressEl.className = 'progress-line';
@@ -2273,6 +2355,16 @@ export function createPopupController(deps = {}) {
         disarmClearConfirm({ clearBanner: true });
         return;
       }
+      let disarmedCancel = false;
+      for (const entry of state.cardsByUrl.values()) {
+        if (entry.cancelArmed) {
+          disarmCancelConfirm(entry, cardContext, { clearBanner: true });
+          disarmedCancel = true;
+        }
+      }
+      if (disarmedCancel) {
+        return;
+      }
       let hadActivePreview = false;
       for (const entry of state.cardsByUrl.values()) {
         if (entry.previewBox && !entry.previewBox.classList.contains('hidden')) {
@@ -2284,8 +2376,7 @@ export function createPopupController(deps = {}) {
         return;
       }
       if (state.pendingBatchItems) {
-        hideBatchConfirm();
-        renderList();
+        cancelBatchConfirm();
         return;
       }
       if (els.searchInput && doc.activeElement === els.searchInput) {
@@ -2531,10 +2622,7 @@ export function createPopupController(deps = {}) {
           return;
         }
         if (selectedItems.length >= LIMITS.BATCH_CONFIRM_THRESHOLD) {
-          state.pendingBatchItems = selectedItems;
-          els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [String(selectedItems.length)]);
-          const visibleNow = getVisibleItems();
-          updateBatchControls(visibleNow.filter((item) => !item.isStream), visibleNow);
+          openBatchConfirm(selectedItems, els.downloadSelectedBtn);
           return;
         }
         return executeBatchDownloads(selectedItems);
@@ -2561,9 +2649,7 @@ export function createPopupController(deps = {}) {
         return;
       }
       if (directItems.length >= LIMITS.BATCH_CONFIRM_THRESHOLD) {
-        state.pendingBatchItems = directItems;
-        els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [String(directItems.length)]);
-        updateBatchControls(directItems, getVisibleItems());
+        openBatchConfirm(directItems, els.downloadAllBtn);
         return;
       }
       return executeBatchDownloads(directItems);
@@ -2571,13 +2657,14 @@ export function createPopupController(deps = {}) {
 
     els.batchConfirmBtn.addEventListener('click', () => {
       const items = state.pendingBatchItems || [];
-      return executeBatchDownloads(items);
+      batchConfirmOpener = null;
+      focusStopOnBatchStart = true;
+      return executeBatchDownloads(items).finally(() => {
+        focusStopOnBatchStart = false;
+      });
     });
 
-    els.batchCancelBtn.addEventListener('click', () => {
-      hideBatchConfirm();
-      renderList();
-    });
+    els.batchCancelBtn.addEventListener('click', cancelBatchConfirm);
 
     if (els.cancelZipBtn) {
       els.cancelZipBtn.addEventListener('click', cancelActiveZip);

@@ -256,3 +256,91 @@ test('createPackController labels a captured MSE row with the MSE badge and the 
   assert.equal(directRow.title, '');
   assert.equal(directRow.children[0].children[1].textContent, 'MP4');
 });
+
+function createFocusPackHarness() {
+  const doc = { activeElement: null };
+  const track = (el) => {
+    el.focus = () => {
+      doc.activeElement = el;
+    };
+    return el;
+  };
+  doc.createElement = (tag) => track(createFakeElement(tag));
+  const els = {
+    packDrawer: createFakeElement('section'),
+    packToggleBtn: track(createFakeElement('button')),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select'),
+    packNameInput: createFakeElement('input'),
+    packFitSelect: createFakeElement('select'),
+    packWastickersCheckbox: createFakeElement('input'),
+    packWastickersLabel: createFakeElement('label'),
+    packUseCompanionCheckbox: createFakeElement('input'),
+    packUseCompanionLabel: createFakeElement('label')
+  };
+  const controller = createPackController({
+    doc,
+    els,
+    sendMessage: async () => ({ ok: true }),
+    translateFn: (k) => k,
+    setStatusBanner: () => {}
+  });
+  return { doc, els, controller };
+}
+
+const FOCUS_PACK_ITEMS = [
+  { url: 'https://cdn.example.com/a.mp4', type: 'video', ext: 'mp4', filename: 'a.mp4' },
+  { url: 'https://cdn.example.com/b.mp4', type: 'video', ext: 'mp4', filename: 'b.mp4' },
+  { url: 'https://cdn.example.com/c.mp4', type: 'video', ext: 'mp4', filename: 'c.mp4' }
+];
+
+function packRowControls(els, rowIndex) {
+  const li = els.packList.children[rowIndex];
+  const info = li.children[0];
+  const trimRow = info.children[2];
+  return { start: trimRow.children[0], duration: trimRow.children[1], remove: li.children[1] };
+}
+
+test('pack drawer restores focus to the same field of the same item after a re-render', () => {
+  const { doc, els, controller } = createFocusPackHarness();
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
+  const oldDuration = packRowControls(els, 1).duration;
+  oldDuration.focus();
+
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i, startSec: 1 })));
+
+  const newDuration = packRowControls(els, 1).duration;
+  assert.notEqual(newDuration, oldDuration);
+  assert.equal(doc.activeElement, newDuration);
+});
+
+test('pack drawer focuses the same control of the next item when the focused item is removed', () => {
+  const { doc, els, controller } = createFocusPackHarness();
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
+  packRowControls(els, 1).remove.focus();
+
+  controller.renderPackItems([FOCUS_PACK_ITEMS[0], FOCUS_PACK_ITEMS[2]].map((i) => ({ ...i })));
+  assert.equal(doc.activeElement, packRowControls(els, 1).remove, 'next item (c) takes the focus');
+
+  // Removing the last row falls back to the previous one.
+  controller.renderPackItems([FOCUS_PACK_ITEMS[0]].map((i) => ({ ...i })));
+  assert.equal(doc.activeElement, packRowControls(els, 0).remove);
+});
+
+test('pack drawer falls back to a stable drawer control when the list empties, and ignores outside focus', () => {
+  const { doc, els, controller } = createFocusPackHarness();
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
+  packRowControls(els, 0).remove.focus();
+  controller.renderPackItems([]);
+  assert.equal(doc.activeElement, els.packToggleBtn);
+
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
+  const outside = doc.createElement('input');
+  outside.focus();
+  controller.renderPackItems(FOCUS_PACK_ITEMS.map((i) => ({ ...i })));
+  assert.equal(doc.activeElement, outside, 'focus outside the list is never stolen');
+});

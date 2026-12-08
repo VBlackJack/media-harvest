@@ -24,6 +24,10 @@
     ARRAY_BUFFER_TAG: '[object ArrayBuffer]',
     MAX_KNOWN_STREAMS: 32,
     MAX_MSE_ID_LENGTH: 128,
+    // Mirrors LIMITS.MAX_CAPTURED_URL_CHARS and LIMITS.MAX_CAPTURED_TITLE_CHARS (content scripts
+    // cannot import modules). Keep in sync with src/config/constants.js.
+    MAX_CAPTURED_URL_CHARS: 16384,
+    MAX_CAPTURED_TITLE_CHARS: 512,
     MAX_PENDING_TO_HOOK: 32,
     MAX_CANDIDATE_PORTS: 4,
     REMOVAL_FLUSH_MS: 200,
@@ -235,7 +239,18 @@
     const local = {};
     for (const field of STREAM_STRING_FIELDS) {
       const value = payload[field];
-      if (typeof value === 'string') {
+      if (typeof value !== 'string') {
+        continue;
+      }
+      if (field === 'title') {
+        local[field] = value.slice(0, BRIDGE_CONFIG.MAX_CAPTURED_TITLE_CHARS);
+      } else if (field === 'pageUrl') {
+        // A truncated URL is useless: an over-long page URL becomes empty.
+        local[field] = value.length > BRIDGE_CONFIG.MAX_CAPTURED_URL_CHARS ? '' : value;
+      } else if (field === 'url' && value.length > BRIDGE_CONFIG.MAX_CAPTURED_URL_CHARS) {
+        // Dropped: the background falls back to the synthetic stream URL.
+        continue;
+      } else {
         local[field] = value;
       }
     }

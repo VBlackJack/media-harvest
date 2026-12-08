@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { estimateHlsBytes, parseHlsPlaylist, selectBestVariant } from '../src/shared/hls_parser.js';
+import { estimateHlsBytes, parseHlsAttributes, parseHlsPlaylist, selectBestVariant } from '../src/shared/hls_parser.js';
 
 test('parseHlsPlaylist parses master playlist variants sorted by resolution and bandwidth', () => {
   const master = [
@@ -310,4 +310,42 @@ test('parseHlsPlaylist numbers LL-HLS parts, and the parent segment after a tagg
   // The first part consumed the pending tag, but the parent segment still sits after it
   assert.equal(withParent.segments[0].discontinuity, false);
   assert.equal(withParent.segments[0].discontinuitySequence, 3);
+});
+
+const HLS_PERF_BOUND_MS = 1000;
+const HLS_PERF_INPUT_LENGTH = 200000;
+
+test('parseHlsAttributes parses representative attribute lists', () => {
+  assert.deepEqual(
+    parseHlsAttributes('BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"'),
+    { BANDWIDTH: '800000', RESOLUTION: '640x360', CODECS: 'avc1.4d401e,mp4a.40.2' }
+  );
+  assert.deepEqual(
+    parseHlsAttributes('METHOD=AES-128,URI="https://k.example.com/key?a=1&b=2,c",IV=0x00112233445566778899AABBCCDDEEFF'),
+    {
+      METHOD: 'AES-128',
+      URI: 'https://k.example.com/key?a=1&b=2,c',
+      IV: '0x00112233445566778899AABBCCDDEEFF'
+    }
+  );
+  assert.deepEqual(parseHlsAttributes('NAME="",LANGUAGE="en"'), { NAME: '', LANGUAGE: 'en' });
+  assert.deepEqual(parseHlsAttributes('NAME="Main audio",DEFAULT=YES'), { NAME: 'Main audio', DEFAULT: 'YES' });
+  assert.deepEqual(parseHlsAttributes('A=1, B=2'), { A: '1', B: '2' });
+  assert.deepEqual(parseHlsAttributes('A=1,\tB=2'), { A: '1', B: '2' });
+  assert.deepEqual(parseHlsAttributes('A=x=y,B=2'), { A: 'x=y', B: '2' });
+  assert.deepEqual(parseHlsAttributes('FRAME-RATE=29.970,AVERAGE-BANDWIDTH=700000'), {
+    'FRAME-RATE': '29.970',
+    'AVERAGE-BANDWIDTH': '700000'
+  });
+  assert.deepEqual(parseHlsAttributes(''), {});
+});
+
+test('parseHlsAttributes stays linear on hostile input', () => {
+  const noEquals = 'A'.repeat(HLS_PERF_INPUT_LENGTH);
+  const unterminated = `URI="${'A'.repeat(HLS_PERF_INPUT_LENGTH)}`;
+  for (const input of [noEquals, unterminated]) {
+    const startedAt = Date.now();
+    parseHlsAttributes(input);
+    assert.ok(Date.now() - startedAt < HLS_PERF_BOUND_MS);
+  }
 });

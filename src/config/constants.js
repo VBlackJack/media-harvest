@@ -251,6 +251,12 @@ export const LIMITS = Object.freeze({
   MSE_ASSEMBLY_TTL_MS: 5 * 60 * 1000,
   DNR_RULE_BASE_ID: 9000,
   DNR_MAX_RULE_OFFSET: 4000,
+  /** Upper bound on the request domains of one Referer rule (target, referer and related stream hosts). */
+  DNR_MAX_RULE_REQUEST_DOMAINS: 24,
+  /** Inspected streams remembered in memory so a later download can scope its Referer rule to their hosts. */
+  MAX_INSPECTED_STREAMS: 32,
+  /** Related URLs (variants, audio, init and segment samples) remembered per inspected stream. */
+  MAX_INSPECTED_STREAM_RELATED_URLS: 64,
   OFFSCREEN_QUERY_TIMEOUT_MS: 1500,
   /** Event page keep-alive ping period; Firefox idles an event page after 30 s without extension API activity. */
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
@@ -271,7 +277,13 @@ export const LIMITS = Object.freeze({
   /** Idle time after which offscreen drops the prepared MSE results of a pack whose service worker step died. */
   STICKER_PACK_PREPARED_IDLE_TTL_MS: 10 * 60 * 1000,
   /** Frame duration estimate (seconds) when a WebM block duration cannot be derived from the stream. */
-  MSE_ANIMATED_FALLBACK_FRAME_SEC: 1 / 30
+  MSE_ANIMATED_FALLBACK_FRAME_SEC: 1 / 30,
+  /** Captured media entries whose URL is longer than this many characters are dropped. */
+  MAX_CAPTURED_URL_CHARS: 16384,
+  /** Page titles stored with captured entries are truncated to this many characters. */
+  MAX_CAPTURED_TITLE_CHARS: 512,
+  /** Approximate budget for the serialized captured entries of one tab in session storage. */
+  MAX_CAPTURED_BYTES_PER_TAB: 512 * 1024
 });
 
 /** Role tags added to live recording spool file names so each spool of a request is distinguishable. */
@@ -280,6 +292,9 @@ export const LIVE_SPOOL_ROLES = Object.freeze({
   AUDIO: 'a',
   OUTPUT: 'out'
 });
+
+/** Reason reported when a live recording was stopped and saved by the recorder itself rather than by the user or the end of the stream. */
+export const LIVE_RECORD_END_REASONS = Object.freeze({ SIZE_CAP: 'size_cap', FAILED_POLLS: 'failed_polls' });
 
 /**
  * Multi-tenant hosting suffixes: a parent domain equal to, or under, one of these is never added to a

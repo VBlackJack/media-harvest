@@ -14,12 +14,13 @@
  * limitations under the License.
  */
 
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANIMATED_EXPORT_PRESETS, DEFAULT_SETTINGS, LIMITS, QUALITY_PREFERENCES, UNIT_CONVERSIONS } from '../src/config/constants.js';
 import {
   applyStreamMetadata,
   createMediaCard,
+  disarmCancelConfirm,
   markInspectionFailed,
   updateCardEntry
 } from '../src/popup/media_card.js';
@@ -1063,4 +1064,80 @@ test('save-large button honors the canStreamToDisk context flag (boolean, functi
   assert.equal(buildHidden({ canStreamToDisk: () => true }), false);
   assert.equal(buildHidden({ canStreamToDisk: false }), true);
   assert.equal(buildHidden({ canStreamToDisk: () => false }), true);
+});
+
+function createCancelCard({ live }) {
+  const doc = createFakeDoc();
+  const cancels = [];
+  const statuses = [];
+  let shown = '';
+  const context = {
+    documentRef: doc,
+    translateFn: (k) => k,
+    getSettings: () => DEFAULT_SETTINGS,
+    onCancel: (reqId) => cancels.push(reqId),
+    onStatus: (text) => {
+      shown = text;
+      statuses.push(text);
+    },
+    isStatusShowing: (text) => shown === text
+  };
+  const entry = createMediaCard(
+    {
+      url: 'https://cdn.example.com/live/master.m3u8',
+      type: 'stream',
+      ext: 'm3u8',
+      isStream: true,
+      source: 'network',
+      suggestedFilename: 'live.mp4'
+    },
+    context
+  );
+  entry.activeRequestId = 'req_live';
+  entry.cancelBtn.classList.remove('hidden');
+  if (live) {
+    entry.stopRecordBtn.classList.remove('hidden');
+  }
+  return { entry, cancels, statuses, context };
+}
+
+test('cancel on a live recording needs a second click, and expiry restores the label', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const { entry, cancels, statuses, context } = createCancelCard({ live: true });
+    entry.cancelBtn.dispatchEvent({ type: 'click' });
+    assert.deepEqual(cancels, []);
+    assert.equal(entry.cancelBtn.textContent, 'popup_confirm_discard_recording');
+    assert.equal(entry.cancelBtn.classList.contains('btn-danger'), true);
+    assert.equal(entry.cancelBtn.disabled, false);
+    assert.deepEqual(statuses, ['popup_status_confirm_discard_recording']);
+
+    mock.timers.tick(LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+    assert.equal(entry.cancelBtn.textContent, 'popup_action_cancel');
+    assert.equal(entry.cancelBtn.classList.contains('btn-danger'), false);
+    assert.equal(statuses.at(-1), '', 'the stale prompt is cleared from the status area');
+
+    entry.cancelBtn.dispatchEvent({ type: 'click' });
+    entry.cancelBtn.dispatchEvent({ type: 'click' });
+    assert.deepEqual(cancels, ['req_live']);
+    assert.equal(entry.cancelBtn.disabled, true);
+
+    // Escape disarms without cancelling.
+    const second = createCancelCard({ live: true });
+    second.entry.cancelBtn.dispatchEvent({ type: 'click' });
+    disarmCancelConfirm(second.entry, second.context, { clearBanner: true });
+    assert.equal(second.entry.cancelBtn.textContent, 'popup_action_cancel');
+    assert.equal(second.statuses.at(-1), '');
+    assert.deepEqual(second.cancels, []);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('cancel on an ordinary (non-live) build stays a single click', () => {
+  const { entry, cancels, statuses } = createCancelCard({ live: false });
+  entry.cancelBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(cancels, ['req_live']);
+  assert.deepEqual(statuses, []);
+  assert.equal(entry.cancelBtn.textContent, 'popup_action_cancel');
 });

@@ -22,6 +22,7 @@ import {
   HLS_SUBTITLE_CONSTANTS,
   IMAGE_CONVERT_FORMATS,
   LIMITS,
+  LIVE_RECORD_END_REASONS,
   LIVE_SPOOL_ROLES,
   MESSAGE_TYPES,
   OFFSCREEN_MESSAGE_TARGET,
@@ -1275,6 +1276,10 @@ function waitForLivePollDelay(delayMs, recorderState, cancelSignal) {
 const SPOOL_FAILURE_TAG = Symbol('liveSpoolFailure');
 /** Tags a raw network failure (a bare TypeError rejected by fetch, which fetch_utils lets through unwrapped). */
 const NETWORK_FAILURE_TAG = Symbol('liveNetworkFailure');
+/** The most a fetch race between the video and the audio playlist can skew the two windows, in segments. */
+const LIVE_TRACK_SKEW_SEGMENTS = 1;
+/** Two first segments whose durations differ by less than this (seconds) count as equal. */
+const LIVE_TRACK_DURATION_TOLERANCE_SEC = 0.05;
 const LIVE_POLL_ACTIONS = Object.freeze({ RETRY: 'retry', STOP_AND_SAVE: 'stop', FAIL: 'fail' });
 const LIVE_POLL_RETRYABLE_MESSAGES = new Set(['EMPTY_PLAYLIST', 'INVALID_DASH_MANIFEST', 'FETCH_TIMEOUT']);
 const LIVE_POLL_STOP_MESSAGES = new Set(['STREAM_TOO_LARGE', 'ENCRYPTED_STREAM']);
@@ -1342,6 +1347,16 @@ function classifyLivePollError(err) {
 }
 
 /**
+ * Builds the dedupe key of a playlist segment (URL plus byte range).
+ * @param {{ url: string, byteRange?: { offset: number, length: number } | null }} seg
+ * @returns {string}
+ */
+function buildSegmentKey(seg) {
+  const br = seg.byteRange ? `${seg.byteRange.offset}-${seg.byteRange.length}` : '';
+  return `${seg.url}#${br}`;
+}
+
+/**
  * Lists the playlist segments that were not recorded yet, in playlist order.
  * A segment is flagged as a discontinuity when it carries EXT-X-DISCONTINUITY, or when its
  * discontinuity sequence is higher than the previous segment's: that catches a tag that slid out of
@@ -1362,8 +1377,7 @@ function collectPendingSegments(playlist, seenKeys, trackState) {
   let baseline = trackState ? trackState.lastDiscontinuitySequence : null;
   for (let i = 0; i < playlist.segments.length; i += 1) {
     const seg = playlist.segments[i];
-    const br = seg.byteRange ? `${seg.byteRange.offset}-${seg.byteRange.length}` : '';
-    const key = `${seg.url}#${br}`;
+    const key = buildSegmentKey(seg);
     if (seenKeys.has(key)) {
       continue;
     }
@@ -1383,6 +1397,50 @@ function collectPendingSegments(playlist, seenKeys, trackState) {
     });
   }
   return pending;
+}
+
+/**
+ * Aligns the start of a live video track and its separate audio track after the two playlist fetches
+ * of the first poll. They are fetched one after the other, so the packager may publish one segment in
+ * between and the windows then start one segment apart; pairing tracks by index would offset the audio
+ * for the whole file. The skew a race can produce is exactly one segment, so the leading segment of the
+ * track that starts earlier is dropped only when every condition holds: both first segments carry a
+ * sequence number and those numbers differ by exactly one, the windows have the same segment count, the
+ * playlists declare the same target duration, and the first segments have the same duration. Two
+ * renditions that merely number their segments from different counters fail these checks and are left
+ * untouched. The dropped segment is added to the seen keys so it is never recorded while it stays in the
+ * window; no sequence filter outlives the first poll.
+ * @param {object} videoPlaylist
+ * @param {object} audioPlaylist
+ * @param {Set<string>} seenVideoKeys
+ * @param {Set<string>} seenAudioKeys
+ * @returns {void}
+ */
+function alignTrackStartSequences(videoPlaylist, audioPlaylist, seenVideoKeys, seenAudioKeys) {
+  const videoSegments = videoPlaylist && Array.isArray(videoPlaylist.segments) ? videoPlaylist.segments : [];
+  const audioSegments = audioPlaylist && Array.isArray(audioPlaylist.segments) ? audioPlaylist.segments : [];
+  if (videoSegments.length === 0 || videoSegments.length !== audioSegments.length) {
+    return;
+  }
+  const videoFirst = videoSegments[0];
+  const audioFirst = audioSegments[0];
+  if (!Number.isFinite(videoFirst.sequenceNumber) || !Number.isFinite(audioFirst.sequenceNumber)) {
+    return;
+  }
+  if (Math.abs(videoFirst.sequenceNumber - audioFirst.sequenceNumber) !== LIVE_TRACK_SKEW_SEGMENTS) {
+    return;
+  }
+  if (!Number.isFinite(videoPlaylist.targetDurationSec) || videoPlaylist.targetDurationSec !== audioPlaylist.targetDurationSec) {
+    return;
+  }
+  if (Math.abs((videoFirst.duration || 0) - (audioFirst.duration || 0)) > LIVE_TRACK_DURATION_TOLERANCE_SEC) {
+    return;
+  }
+  if (videoFirst.sequenceNumber < audioFirst.sequenceNumber) {
+    seenVideoKeys.add(buildSegmentKey(videoFirst));
+  } else {
+    seenAudioKeys.add(buildSegmentKey(audioFirst));
+  }
 }
 
 /**
@@ -1466,7 +1524,8 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
  * the muxers into the output file, so memory stays bounded to a few segments at any time.
  * `maxBufferBytes` is an internal field that can only lower `LIMITS.MAX_HLS_BUFFER_BYTES`, never raise it.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number, maxBufferBytes?: number }} payload
- * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string }>}
+ *   `liveEndReason` is set only when the recorder itself ended the recording (size cap or failed polls).
  */
 async function recordLiveHlsBlob(payload) {
   const { playlistUrl, originalUrl, requestId } = payload;
@@ -1505,6 +1564,8 @@ async function recordLiveHlsBlob(payload) {
   let audioSpool = null;
   let recordedSegments = 0;
   let retainRawVideo = false;
+  /** Why the recorder itself ended the recording; stays undefined for a user stop or an ended stream. */
+  let liveEndReason;
 
   const getSpooledBytes = () => (
     (videoSpool ? videoSpool.getBytesSpooled() : 0) + (audioSpool ? audioSpool.getBytesSpooled() : 0)
@@ -1535,6 +1596,12 @@ async function recordLiveHlsBlob(payload) {
 
     let latestMediaPlaylist = initialPlan.mediaPlaylist;
     let latestAudioPlaylist = initialPlan.audioPlaylist;
+    // The container decisions of the final file (init segment, extension) come from the first plan:
+    // a later poll can only add segments to the recording, never change its layout.
+    const layoutMediaPlaylist = initialPlan.mediaPlaylist;
+    const layoutAudioPlaylist = initialPlan.audioPlaylist;
+    // Set once a poll shows the stream has ended (ENDLIST), not when a poll merely lists no segment.
+    let streamEnded = !latestMediaPlaylist.isDynamic;
     const isDashStream = initialPlan.format === 'dash';
     const videoPlaylistUrl = initialPlan.videoPlaylistUrl || playlistUrl;
     const audioPlaylistUrl = initialPlan.audioPlaylistUrl || '';
@@ -1598,9 +1665,20 @@ async function recordLiveHlsBlob(payload) {
               cancelSignal: buildController.signal,
               retries: LIMITS.SEGMENT_FETCH_RETRIES
             }));
-            latestMediaPlaylist = parseHlsPlaylist(videoText, videoPlaylistUrl);
-            if (isBlockedPlaylistEncryption(latestMediaPlaylist)) {
+            const parsedVideo = parseHlsPlaylist(videoText, videoPlaylistUrl);
+            if (isBlockedPlaylistEncryption(parsedVideo)) {
               throw new Error('ENCRYPTED_STREAM');
+            }
+            if (parsedVideo.segments.length === 0) {
+              // A playlist without segments is not an ended stream: only ENDLIST ends it. The poll is
+              // skipped and the last playlist that had segments stays the reference.
+              if (!parsedVideo.hasEndList) {
+                throw new Error('EMPTY_PLAYLIST');
+              }
+              streamEnded = true;
+            } else {
+              latestMediaPlaylist = parsedVideo;
+              streamEnded = !parsedVideo.isDynamic;
             }
             if (audioPlaylistUrl && latestAudioPlaylist) {
               const audioText = await runNetworkStep(() => fetchWithManagedTimeout(audioPlaylistUrl, {
@@ -1623,6 +1701,9 @@ async function recordLiveHlsBlob(payload) {
         );
         if (audioHasSegments && !audioSpool) {
           audioSpool = await runSpoolStep(() => createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.AUDIO }));
+          if (!isDashStream && videoSpool.getSegmentCount() === 0) {
+            alignTrackStartSequences(latestMediaPlaylist, latestAudioPlaylist, seenVideoKeys, seenAudioKeys);
+          }
         }
         await spoolTrackInitSegment(latestMediaPlaylist, videoInitState, videoSpool, fetchContext);
         if (audioSpool) {
@@ -1666,6 +1747,9 @@ async function recordLiveHlsBlob(payload) {
           throw err;
         }
         if (action === LIVE_POLL_ACTIONS.STOP_AND_SAVE) {
+          if (err && err.message === 'STREAM_TOO_LARGE') {
+            liveEndReason = LIVE_RECORD_END_REASONS.SIZE_CAP;
+          }
           recorderState.stopped = true;
           break;
         }
@@ -1673,13 +1757,14 @@ async function recordLiveHlsBlob(payload) {
         // retried from the same position on the next one.
         failedPolls += 1;
         if (failedPolls >= LIMITS.LIVE_RECORD_MAX_FAILED_POLLS) {
+          liveEndReason = LIVE_RECORD_END_REASONS.FAILED_POLLS;
           recorderState.stopped = true;
           break;
         }
         pollFailed = true;
       }
 
-      if (recorderState.stopped || (!pollFailed && !latestMediaPlaylist.isDynamic)) {
+      if (recorderState.stopped || (!pollFailed && streamEnded)) {
         break;
       }
 
@@ -1710,8 +1795,8 @@ async function recordLiveHlsBlob(payload) {
     const videoReader = await videoSpool.finalize();
     const audioReader = audioSpool && audioSpool.getSegmentCount() > 0 ? await audioSpool.finalize() : null;
     const assembled = await assembleLiveRecording({
-      mediaPlaylist: latestMediaPlaylist,
-      audioPlaylist: latestAudioPlaylist,
+      mediaPlaylist: layoutMediaPlaylist,
+      audioPlaylist: layoutAudioPlaylist || latestAudioPlaylist,
       videoReader,
       audioReader,
       requestId,
@@ -1736,7 +1821,8 @@ async function recordLiveHlsBlob(payload) {
     return {
       blobUrl,
       outputExtension,
-      byteLength
+      byteLength,
+      ...(liveEndReason ? { liveEndReason } : {})
     };
   } finally {
     fullBodyCache.clear();

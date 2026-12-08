@@ -115,7 +115,86 @@ export function createPackController({
     return { fitMode, useCompanion };
   }
 
+  /** Row controls keyed to their item and field, so focus can survive a full re-render. */
+  const controlMeta = new WeakMap();
+  const PACK_FIELDS = Object.freeze({ START: 'start', DURATION: 'duration', REMOVE: 'remove' });
+
+  /**
+   * Remembers which row control holds focus (item URL, field and text selection).
+   * @returns {{ url: string, field: string, selStart: ?number, selEnd: ?number } | null}
+   */
+  function capturePackFocus() {
+    const active = doc && doc.activeElement;
+    const meta = active ? controlMeta.get(active) : null;
+    if (!meta) {
+      return null;
+    }
+    let selStart = null;
+    let selEnd = null;
+    try {
+      selStart = typeof active.selectionStart === 'number' ? active.selectionStart : null;
+      selEnd = typeof active.selectionEnd === 'number' ? active.selectionEnd : null;
+    } catch {
+      // Number inputs refuse the selection API: nothing to preserve.
+    }
+    return { ...meta, selStart, selEnd };
+  }
+
+  /**
+   * Restores focus after a re-render: same control of the same item, else the same control of
+   * the next surviving item, else the previous one, else a stable control of the drawer.
+   * @param {{ url: string, field: string, selStart: ?number, selEnd: ?number } | null} snapshot
+   * @param {string[]} previousUrls Item order before the re-render.
+   * @param {Map<string, object>} controls Rendered controls keyed by item URL then field.
+   */
+  function restorePackFocus(snapshot, previousUrls, controls) {
+    if (!snapshot) {
+      return;
+    }
+    const pick = (url) => {
+      const row = controls.get(url);
+      return row ? (row[snapshot.field] || row[PACK_FIELDS.REMOVE] || null) : null;
+    };
+    let target = pick(snapshot.url);
+    if (!target) {
+      const idx = previousUrls.indexOf(snapshot.url);
+      const after = idx >= 0 ? previousUrls.slice(idx + 1) : [];
+      const before = idx >= 0 ? previousUrls.slice(0, idx).reverse() : [];
+      for (const url of [...after, ...before]) {
+        target = pick(url);
+        if (target) {
+          break;
+        }
+      }
+    }
+    if (!target) {
+      target = els.packToggleBtn || null;
+    }
+    if (!target || typeof target.focus !== 'function') {
+      return;
+    }
+    target.focus();
+    if (
+      target !== els.packToggleBtn
+      && snapshot.selStart !== null
+      && snapshot.selEnd !== null
+      && controlMeta.get(target)
+      && controlMeta.get(target).url === snapshot.url
+      && controlMeta.get(target).field === snapshot.field
+      && typeof target.setSelectionRange === 'function'
+    ) {
+      try {
+        target.setSelectionRange(snapshot.selStart, snapshot.selEnd);
+      } catch {
+        // Not every input type supports a selection range.
+      }
+    }
+  }
+
   function renderPackItems(items) {
+    const focusSnapshot = capturePackFocus();
+    const previousUrls = packItems.map((entry) => entry.url);
+    const controls = new Map();
     packItems = Array.isArray(items) ? items : [];
     updateBadge();
     syncPresetOptionsVisibility();
@@ -136,6 +215,8 @@ export function createPackController({
 
     for (const item of packItems) {
       const li = doc.createElement('li');
+      const rowControls = {};
+      controls.set(item.url, rowControls);
       li.className = 'history-item pack-item';
       if (item.isMse) {
         // A captured stream is read from its tab at export time, so the row explains that dependency.
@@ -173,6 +254,8 @@ export function createPackController({
         startInput.title = translateFn('popup_pack_trim_start_title');
         startInput.setAttribute('aria-label', translateFn('popup_pack_trim_start_title'));
         startInput.value = item.startSec > 0 ? String(item.startSec) : '';
+        controlMeta.set(startInput, { url: item.url, field: PACK_FIELDS.START });
+        rowControls[PACK_FIELDS.START] = startInput;
         startInput.addEventListener('change', () => {
           const val = Number(startInput.value);
           item.startSec = Number.isFinite(val) && val > 0 ? val : 0;
@@ -193,6 +276,8 @@ export function createPackController({
         durInput.title = translateFn('popup_pack_trim_duration_title');
         durInput.setAttribute('aria-label', translateFn('popup_pack_trim_duration_title'));
         durInput.value = item.durationSec > 0 ? String(item.durationSec) : '';
+        controlMeta.set(durInput, { url: item.url, field: PACK_FIELDS.DURATION });
+        rowControls[PACK_FIELDS.DURATION] = durInput;
         durInput.addEventListener('change', () => {
           const val = Number(durInput.value);
           item.durationSec = Number.isFinite(val) && val > 0 ? val : 0;
@@ -215,10 +300,13 @@ export function createPackController({
       removeBtn.className = 'btn btn-secondary btn-compact pack-remove-btn';
       removeBtn.textContent = translateFn('popup_pack_remove');
       removeBtn.addEventListener('click', () => removeItem(item.url));
+      controlMeta.set(removeBtn, { url: item.url, field: PACK_FIELDS.REMOVE });
+      rowControls[PACK_FIELDS.REMOVE] = removeBtn;
       li.appendChild(removeBtn);
 
       els.packList.appendChild(li);
     }
+    restorePackFocus(focusSnapshot, previousUrls, controls);
   }
 
   async function refreshPack() {

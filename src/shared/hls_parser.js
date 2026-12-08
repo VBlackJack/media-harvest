@@ -22,6 +22,13 @@ import {
 } from '../config/constants.js';
 import { isBase64DataUri } from './hls_crypto.js';
 
+const CHAR_CODE_UPPER_A = 65;
+const CHAR_CODE_UPPER_Z = 90;
+const CHAR_CODE_DIGIT_0 = 48;
+const CHAR_CODE_DIGIT_9 = 57;
+const CHAR_CODE_HYPHEN = 45;
+const HLS_WHITESPACE_PATTERN = /\s/;
+
 /**
  * Parses comma-separated HLS attribute lists (e.g. BANDWIDTH=800000,URI="...").
  * @param {string} rawAttributes
@@ -29,17 +36,62 @@ import { isBase64DataUri } from './hls_crypto.js';
  */
 export function parseHlsAttributes(rawAttributes) {
   const attrs = {};
-  const pattern = /([A-Z0-9-]+)=("([^"]*)"|[^,]*)/g;
-  let match = pattern.exec(rawAttributes);
+  const text = String(rawAttributes);
+  const length = text.length;
+  let pos = 0;
 
-  while (match !== null) {
-    const key = match[1];
-    const value = match[3] !== undefined ? match[3] : match[2];
+  // Single forward pass: every character is visited a bounded number of times.
+  while (pos < length) {
+    while (pos < length && (text[pos] === ',' || HLS_WHITESPACE_PATTERN.test(text[pos]))) {
+      pos += 1;
+    }
+    const nameStart = pos;
+    while (pos < length && isHlsAttributeNameChar(text.charCodeAt(pos))) {
+      pos += 1;
+    }
+    if (pos === nameStart || text[pos] !== '=') {
+      pos = skipToNextComma(text, pos);
+      continue;
+    }
+    const key = text.slice(nameStart, pos);
+    pos += 1;
+
+    let value;
+    const closingQuote = text[pos] === '"' ? text.indexOf('"', pos + 1) : -1;
+    if (closingQuote !== -1) {
+      value = text.slice(pos + 1, closingQuote);
+      pos = closingQuote + 1;
+    } else {
+      const valueEnd = skipToNextComma(text, pos);
+      value = text.slice(pos, valueEnd);
+      pos = valueEnd;
+    }
     attrs[key] = value;
-    match = pattern.exec(rawAttributes);
   }
 
   return attrs;
+}
+
+/**
+ * Tells whether a UTF-16 code unit belongs to an HLS attribute name ([A-Z0-9-]).
+ * @param {number} code
+ * @returns {boolean}
+ */
+function isHlsAttributeNameChar(code) {
+  return (code >= CHAR_CODE_UPPER_A && code <= CHAR_CODE_UPPER_Z)
+    || (code >= CHAR_CODE_DIGIT_0 && code <= CHAR_CODE_DIGIT_9)
+    || code === CHAR_CODE_HYPHEN;
+}
+
+/**
+ * Returns the index of the next comma at or after `from`, or the text length when there is none.
+ * @param {string} text
+ * @param {number} from
+ * @returns {number}
+ */
+function skipToNextComma(text, from) {
+  const index = text.indexOf(',', from);
+  return index === -1 ? text.length : index;
 }
 
 /**

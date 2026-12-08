@@ -112,13 +112,122 @@ function parseTimelineTicks(raw) {
  */
 function parseXmlAttributes(attrChunk) {
   const attrs = {};
-  const attrPattern = /([A-Za-z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let match = attrPattern.exec(attrChunk);
-  while (match !== null) {
-    attrs[match[1]] = decodeXmlEntities(match[2] !== undefined ? match[2] : match[3]);
-    match = attrPattern.exec(attrChunk);
+  const namePattern = new RegExp(XML_ATTR_NAME_SOURCE, 'y');
+  const length = attrChunk.length;
+  let pos = 0;
+
+  // Single forward pass: an unterminated quoted value ends the attribute list.
+  while (pos < length) {
+    namePattern.lastIndex = pos;
+    const nameMatch = namePattern.exec(attrChunk);
+    if (nameMatch === null) {
+      pos += 1;
+      continue;
+    }
+    const name = nameMatch[0];
+    pos += name.length;
+    pos = skipXmlWhitespace(attrChunk, pos);
+    if (attrChunk[pos] !== '=') {
+      continue;
+    }
+    pos = skipXmlWhitespace(attrChunk, pos + 1);
+    const quote = attrChunk[pos];
+    if (quote !== '"' && quote !== "'") {
+      continue;
+    }
+    const close = attrChunk.indexOf(quote, pos + 1);
+    if (close === -1) {
+      break;
+    }
+    attrs[name] = decodeXmlEntities(attrChunk.slice(pos + 1, close));
+    pos = close + 1;
   }
   return attrs;
+}
+
+/**
+ * Returns the index of the first non-whitespace character at or after `from`.
+ * @param {string} text
+ * @param {number} from
+ * @returns {number}
+ */
+function skipXmlWhitespace(text, from) {
+  let pos = from;
+  while (pos < text.length && /\s/.test(text[pos])) {
+    pos += 1;
+  }
+  return pos;
+}
+
+const XML_TAG_NAME_SOURCE = '(\\/?)([A-Za-z0-9_:-]+)';
+const XML_ATTR_NAME_SOURCE = '[A-Za-z0-9_:-]+';
+const XML_COMMENT_OPEN ='<!--';
+const XML_COMMENT_CLOSE = '-->';
+const XML_CDATA_OPEN = '<![CDATA[';
+const XML_CDATA_CLOSE = ']]>';
+const XML_PI_OPEN = '<?';
+const XML_PI_CLOSE = '?>';
+const XML_DECLARATION_OPEN = '<!';
+const XML_DECLARATION_CLOSE = '>';
+
+/**
+ * Removes comments, processing instructions and declarations, and unwraps CDATA sections, in one
+ * forward pass. An unterminated construct is skipped to the next '>' (or ends the document when there is
+ * none), and a marker found absent is never searched again, so the cost stays linear.
+ * @param {string} text
+ * @returns {string}
+ */
+function stripXmlNonElementMarkup(text) {
+  const parts = [];
+  const absentCloseTokens = new Set();
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf('<', pos);
+    if (open === -1) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    parts.push(text.slice(pos, open));
+    let openToken;
+    let closeToken;
+    if (text.startsWith(XML_COMMENT_OPEN, open)) {
+      openToken = XML_COMMENT_OPEN;
+      closeToken = XML_COMMENT_CLOSE;
+    } else if (text.startsWith(XML_CDATA_OPEN, open)) {
+      openToken = XML_CDATA_OPEN;
+      closeToken = XML_CDATA_CLOSE;
+    } else if (text.startsWith(XML_PI_OPEN, open)) {
+      openToken = XML_PI_OPEN;
+      closeToken = XML_PI_CLOSE;
+    } else if (text.startsWith(XML_DECLARATION_OPEN, open)) {
+      openToken = XML_DECLARATION_OPEN;
+      closeToken = XML_DECLARATION_CLOSE;
+    } else {
+      parts.push('<');
+      pos = open + 1;
+      continue;
+    }
+    const bodyStart = open + openToken.length;
+    const close = absentCloseTokens.has(closeToken) ? -1 : text.indexOf(closeToken, bodyStart);
+    if (close === -1) {
+      // Lenient recovery: remember the marker never closes again, then skip this opener to the next '>'.
+      absentCloseTokens.add(closeToken);
+      const recoverAt = absentCloseTokens.has(XML_DECLARATION_CLOSE)
+        ? -1
+        : text.indexOf(XML_DECLARATION_CLOSE, bodyStart);
+      if (recoverAt === -1) {
+        absentCloseTokens.add(XML_DECLARATION_CLOSE);
+        break;
+      }
+      pos = recoverAt + XML_DECLARATION_CLOSE.length;
+      continue;
+    }
+    if (openToken === XML_CDATA_OPEN) {
+      parts.push(text.slice(bodyStart, close));
+    }
+    pos = close + closeToken.length;
+  }
+  return parts.join('');
 }
 
 /**
@@ -130,32 +239,47 @@ export function parseXmlTree(xmlText) {
   if (typeof xmlText !== 'string' || !xmlText.trim()) {
     return null;
   }
-  const cleaned = xmlText
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<![^>]*>/g, '');
+  const cleaned = stripXmlNonElementMarkup(xmlText);
 
   const root = { tag: '#root', attrs: {}, text: '', children: [] };
   const stack = [root];
-  const tokenPattern = /<(\/?)([A-Za-z0-9_:-]+)([^>]*?)(\/?)>/g;
+  const tagNamePattern = new RegExp(XML_TAG_NAME_SOURCE, 'y');
   let lastIndex = 0;
-  let match = tokenPattern.exec(cleaned);
+  let searchFrom = 0;
 
-  while (match !== null) {
+  // Forward-only tokenizer: a '<' without a closing '>' ends the document instead of being rescanned.
+  while (searchFrom < cleaned.length) {
+    const tagStart = cleaned.indexOf('<', searchFrom);
+    if (tagStart === -1) {
+      break;
+    }
+    tagNamePattern.lastIndex = tagStart + 1;
+    const nameMatch = tagNamePattern.exec(cleaned);
+    if (nameMatch === null) {
+      searchFrom = tagStart + 1;
+      continue;
+    }
+    const tagEnd = cleaned.indexOf('>', tagStart + 1 + nameMatch[0].length);
+    if (tagEnd === -1) {
+      break;
+    }
+    searchFrom = tagEnd + 1;
+
     const parent = stack[stack.length - 1];
-    if (match.index > lastIndex) {
-      const textChunk = decodeXmlEntities(cleaned.slice(lastIndex, match.index)).trim();
+    if (tagStart > lastIndex) {
+      const textChunk = decodeXmlEntities(cleaned.slice(lastIndex, tagStart)).trim();
       if (textChunk) {
         parent.text += textChunk;
       }
     }
-    lastIndex = tokenPattern.lastIndex;
+    lastIndex = tagEnd + 1;
 
-    const isClosing = match[1] === '/';
-    const tag = match[2].includes(':') ? match[2].split(':').pop() : match[2];
-    const attrStr = match[3] || '';
-    const isSelfClosing = match[4] === '/' || /\/\s*$/.test(attrStr);
+    const isClosing = nameMatch[1] === '/';
+    const rawName = nameMatch[2];
+    const tag = rawName.includes(':') ? rawName.split(':').pop() : rawName;
+    const rawAttrs = cleaned.slice(tagStart + 1 + nameMatch[0].length, tagEnd);
+    const attrStr = rawAttrs.endsWith('/') ? rawAttrs.slice(0, -1) : rawAttrs;
+    const isSelfClosing = rawAttrs.endsWith('/') || rawAttrs.trimEnd().endsWith('/');
 
     if (isClosing) {
       if (stack.length > 1) {
@@ -173,8 +297,6 @@ export function parseXmlTree(xmlText) {
         stack.push(node);
       }
     }
-
-    match = tokenPattern.exec(cleaned);
   }
 
   return root.children[0] || null;
@@ -683,7 +805,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
     const repId = rep.attrs.id || `${width}x${height}_${bandwidth}`;
 
     if (isAudio) {
-      out.audioTracks.push({
+      const track = {
         groupId: 'dash-audio',
         name: lang || repId || 'audio',
         language: lang,
@@ -693,9 +815,10 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         initSegmentUrl: built.initSegmentUrl,
         segments: built.segments,
         isProgressive: built.isProgressive
-      });
+      };
+      out.audioTracks.push(track);
     } else {
-      out.variants.push({
+      const track = {
         id: repId,
         bandwidth,
         width,
@@ -708,7 +831,8 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         segments: built.segments,
         isProgressive: built.isProgressive,
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
-      });
+      };
+      out.variants.push(track);
     }
   }
 }

@@ -21,6 +21,7 @@ import {
   HOST_ACCESS_ORIGINS,
   IMAGE_CONVERT_FORMATS,
   LIMITS,
+  LIVE_RECORD_END_REASONS,
   MESSAGE_TYPES,
   POPUP_VIEW_MODES,
   SORT_MODES,
@@ -28,6 +29,8 @@ import {
   UNIT_CONVERSIONS
 } from '../src/config/constants.js';
 import { createLightboxController } from '../src/popup/lightbox_controller.js';
+import { formatBytes } from '../src/popup/popup_helpers.js';
+import { createHistoryController } from '../src/popup/history_controller.js';
 import { createPopupController } from '../src/popup/popup.js';
 
 function createFakeNode(tagName, id = '', initialClasses = []) {
@@ -2332,4 +2335,462 @@ test('host access denial returns keyboard focus to the enabled grant button', as
 
   assert.equal(controller.els.hostAccessGrantBtn.focusCount, 1);
   assert.equal(controller.els.hostAccessGrantBtn.disabled, false);
+});
+
+/**
+ * Builds a focus-aware fake DOM for the lightbox: focus() updates doc.activeElement, nodes
+ * know their parent, and the document records its keydown listeners.
+ */
+function createFocusAwareLightboxDom() {
+  const docListeners = [];
+  const doc = {
+    activeElement: null,
+    addEventListener: (type, fn, capture) => docListeners.push({ type, fn, capture }),
+    removeEventListener: (type, fn) => {
+      const idx = docListeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (idx >= 0) {
+        docListeners.splice(idx, 1);
+      }
+    },
+    createElement: (tag) => makeNode(tag)
+  };
+  function makeNode(tag, hidden = false) {
+    const classes = new Set(hidden ? ['hidden'] : []);
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentNode: null,
+      disabled: false,
+      textContent: '',
+      value: '',
+      src: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+          return on;
+        },
+        contains: (c) => classes.has(c)
+      },
+      setAttribute() {},
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      fire: (type, ev = {}) => listeners.get(type)({ type, ...ev }),
+      focus: () => {
+        doc.activeElement = node;
+      },
+      appendChild: (child) => {
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      replaceChildren: () => {
+        node.children.forEach((c) => {
+          c.parentNode = null;
+        });
+        node.children.length = 0;
+      },
+      contains: (other) => {
+        for (let cur = other; cur; cur = cur.parentNode) {
+          if (cur === node) {
+            return true;
+          }
+        }
+        return false;
+      },
+      closest: () => {
+        for (let cur = node; cur; cur = cur.parentNode) {
+          if (cur.classList && cur.classList.contains('hidden')) {
+            return cur;
+          }
+        }
+        return null;
+      },
+      querySelectorAll: () => {
+        const found = [];
+        const walk = (n) => {
+          for (const child of n.children) {
+            if ((child.tagName === 'BUTTON' || child.tagName === 'INPUT') && !child.disabled
+              && !child.classList.contains('hidden')) {
+              found.push(child);
+            }
+            walk(child);
+          }
+        };
+        walk(node);
+        return found;
+      }
+    };
+    return node;
+  }
+  const els = {
+    imageLightbox: makeNode('div', true),
+    lightboxImg: makeNode('img'),
+    lightboxTitle: makeNode('span'),
+    lightboxMeta: makeNode('span'),
+    lightboxCloseBtn: makeNode('button'),
+    lightboxCopyBtn: makeNode('button'),
+    lightboxPaletteBar: makeNode('div', true),
+    lightboxPaletteSwatches: makeNode('div'),
+    lightboxCurrentColorBtn: makeNode('button'),
+    lightboxResetColorsBtn: makeNode('button', true),
+    lightboxStatus: makeNode('div', true)
+  };
+  const outsideBtn = makeNode('button');
+  for (const name of [
+    'lightboxCloseBtn', 'lightboxCopyBtn', 'lightboxPaletteBar', 'lightboxCurrentColorBtn', 'lightboxResetColorsBtn'
+  ]) {
+    els.imageLightbox.appendChild(els[name]);
+  }
+  els.lightboxPaletteBar.appendChild(els.lightboxPaletteSwatches);
+  return { doc, els, docListeners, outsideBtn };
+}
+
+function openFocusAwareLightbox() {
+  const dom = createFocusAwareLightboxDom();
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg">'
+    + '<path fill="#ff0000" d="M0 0h1v1z"/><path fill="#00ff00" d="M0 0h1v1z"/><path fill="#0000ff" d="M0 0h1v1z"/></svg>';
+  const item = { url: 'https://cdn.example.com/a.svg', ext: 'svg', type: 'image', svgMarkup: svg };
+  const state = { lightboxEntry: null, lightboxBg: 'checker', lightboxSvgMarkup: '' };
+  const controller = createLightboxController({
+    doc: dom.doc,
+    els: dom.els,
+    state,
+    translateFn: (k) => k,
+    setStatusBanner: () => {}
+  });
+  controller.bindLightboxEvents(() => {});
+  controller.openLightbox({ item, thumbEl: null });
+  return { ...dom, controller, state, svg };
+}
+
+test('lightbox keeps focus on the same swatch index after a recolor re-renders the palette', () => {
+  const { doc, els, controller } = openFocusAwareLightbox();
+  const before = els.lightboxPaletteSwatches.children;
+  assert.equal(before.length, 3);
+  const oldInput = before[1].children.find((c) => c.tagName === 'INPUT');
+  oldInput.focus();
+  oldInput.value = '#123456';
+  oldInput.fire('change');
+
+  const after = els.lightboxPaletteSwatches.children;
+  const newInput = after[1].children.find((c) => c.tagName === 'INPUT');
+  assert.notEqual(newInput, oldInput, 'the swatch was re-rendered');
+  assert.equal(doc.activeElement, newInput);
+  assert.ok(controller);
+});
+
+test('lightbox focuses the nearest swatch when the focused swatch no longer exists', () => {
+  const { doc, els } = openFocusAwareLightbox();
+  const inputs = () => els.lightboxPaletteSwatches.children.map((c) => c.children.find((n) => n.tagName === 'INPUT'));
+  const last = inputs()[2];
+  last.focus();
+  // Recolor the last swatch to an existing colour: the palette shrinks to two entries.
+  last.value = '#ff0000';
+  last.fire('change');
+  const now = inputs();
+  assert.equal(now.length, 2);
+  assert.equal(doc.activeElement, now[1]);
+});
+
+test('lightbox moves focus inside the dialog when the focused Reset button hides itself', () => {
+  const { doc, els } = openFocusAwareLightbox();
+  const input = els.lightboxPaletteSwatches.children[0].children.find((n) => n.tagName === 'INPUT');
+  input.value = '#123456';
+  input.fire('change');
+  assert.equal(els.lightboxResetColorsBtn.classList.contains('hidden'), false);
+  els.lightboxResetColorsBtn.focus();
+  els.lightboxResetColorsBtn.fire('click');
+  assert.equal(els.lightboxResetColorsBtn.classList.contains('hidden'), true);
+  assert.notEqual(doc.activeElement, els.lightboxResetColorsBtn);
+  assert.equal(els.imageLightbox.contains(doc.activeElement), true);
+});
+
+test('lightbox document-level trap pulls Tab back inside and is removed on close', () => {
+  const { doc, els, docListeners, outsideBtn, controller } = openFocusAwareLightbox();
+  assert.equal(docListeners.filter((l) => l.type === 'keydown').length, 1);
+  const trap = docListeners.find((l) => l.type === 'keydown').fn;
+
+  doc.activeElement = outsideBtn;
+  let prevented = 0;
+  trap({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented += 1; } });
+  assert.equal(prevented, 1);
+  assert.equal(doc.activeElement, els.lightboxCloseBtn, 'forward Tab lands on the first focusable');
+
+  doc.activeElement = outsideBtn;
+  trap({ key: 'Tab', shiftKey: true, preventDefault: () => {} });
+  const focusables = els.imageLightbox.querySelectorAll();
+  assert.equal(doc.activeElement, focusables[focusables.length - 1], 'Shift+Tab lands on the last focusable');
+
+  doc.activeElement = els.lightboxCopyBtn;
+  prevented = 0;
+  trap({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented += 1; } });
+  assert.equal(prevented, 0, 'focus already inside the dialog is left alone');
+
+  controller.closeLightbox();
+  assert.equal(docListeners.filter((l) => l.type === 'keydown').length, 0);
+});
+
+test('history drawer restores focus to the same entry retry button after a re-render', () => {
+  const { doc, els } = createFocusAwareLightboxDom();
+  els.historyList = doc.createElement('ul');
+  els.historyEmpty = doc.createElement('p');
+  els.historyToggleBtn = doc.createElement('button');
+  const controller = createHistoryController({
+    doc,
+    els,
+    sendMessage: async () => ({ ok: true }),
+    translateFn: (k) => k,
+    setStatusBanner: () => {}
+  });
+  const entries = [
+    { id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true },
+    { id: 'h2', url: 'https://cdn.example.com/b.mp4', filename: 'b.mp4', ok: true }
+  ];
+  const retryOf = (idx) => els.historyList.children[idx].children.find((c) => c.tagName === 'BUTTON');
+
+  controller.renderHistoryEntries(entries);
+  const oldRetry = retryOf(1);
+  oldRetry.focus();
+  controller.renderHistoryEntries(entries.map((e) => ({ ...e })));
+  assert.notEqual(retryOf(1), oldRetry);
+  assert.equal(doc.activeElement, retryOf(1));
+
+  // The focused entry disappears: focus falls back to a stable drawer control.
+  controller.renderHistoryEntries([entries[0]]);
+  assert.equal(doc.activeElement, els.historyToggleBtn);
+
+  // Focus held outside the list is left alone.
+  const outside = doc.createElement('input');
+  outside.focus();
+  controller.renderHistoryEntries(entries);
+  assert.equal(doc.activeElement, outside);
+});
+
+async function createBatchFocusHarness() {
+  const doc = createFakePopupDocument();
+  doc.activeElement = null;
+  const urls = Array.from({ length: LIMITS.BATCH_CONFIRM_THRESHOLD }, (_, idx) => `https://cdn.example.com/f_${idx}.jpg`);
+  const items = urls.map((url, idx) => ({
+    url, type: 'image', isStream: false, source: 'dom', suggestedFilename: `f_${idx}.jpg`
+  }));
+  let releaseDownload = null;
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/gallery' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items, hasBlobVideo: false };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+            await new Promise((resolve) => {
+              releaseDownload = resolve;
+            });
+            return { ok: true, downloadId: 1 };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    batchDelayMs: 0
+  });
+  await controller.init();
+  for (const name of [
+    'downloadAllBtn', 'downloadSelectedBtn', 'batchConfirmBtn', 'batchCancelBtn', 'stopBatchBtn', 'searchInput'
+  ]) {
+    const el = controller.els[name];
+    el.focus = () => {
+      doc.activeElement = el;
+    };
+  }
+  return { doc, controller, release: () => releaseDownload && releaseDownload() };
+}
+
+test('batch confirmation: opening focuses Confirm, Cancel and Escape return focus to the opener', async () => {
+  const { doc, controller } = await createBatchFocusHarness();
+  const { els } = controller;
+
+  els.downloadAllBtn.focus();
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.batchConfirmBar.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement, els.batchConfirmBtn);
+
+  await els.batchCancelBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.batchConfirmBar.classList.contains('hidden'), true);
+  assert.equal(els.downloadAllBtn.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement, els.downloadAllBtn);
+
+  els.downloadAllBtn.focus();
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  assert.equal(doc.activeElement, els.batchConfirmBtn);
+  controller.handleGlobalKeyDown({ key: 'Escape' });
+  assert.equal(els.batchConfirmBar.classList.contains('hidden'), true);
+  assert.equal(doc.activeElement, els.downloadAllBtn);
+});
+
+test('batch confirmation: Download selection opens the prompt on Confirm and Cancel returns to the opener or search', async () => {
+  const { doc, controller } = await createBatchFocusHarness();
+  const { els } = controller;
+  controller.state.items.forEach((item) => controller.state.selectedUrls.add(item.url));
+  controller.state.items.forEach((item) => {
+    const entry = controller.state.cardsByUrl.get(item.url);
+    if (entry && entry.selectCheckbox) {
+      entry.selectCheckbox.checked = true;
+    }
+  });
+  const visible = controller.state.items;
+  assert.ok(visible.length >= LIMITS.BATCH_CONFIRM_THRESHOLD);
+
+  els.downloadSelectedBtn.focus();
+  await els.downloadSelectedBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.batchConfirmBar.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement, els.batchConfirmBtn);
+
+  await els.batchCancelBtn.dispatchEvent({ type: 'click' });
+  // The selection bar is visible again, so the opener gets the focus back.
+  assert.equal(els.selectionBar.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement, els.downloadSelectedBtn);
+});
+
+test('batch confirmation: after Confirm the Stop button receives focus', async () => {
+  const { doc, controller, release } = await createBatchFocusHarness();
+  const { els } = controller;
+
+  els.downloadAllBtn.focus();
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  assert.equal(doc.activeElement, els.batchConfirmBtn);
+  const running = els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), false);
+  assert.equal(doc.activeElement, els.stopBatchBtn);
+  controller.state.batchAbortRequested = true;
+  release();
+  await running;
+});
+
+test('batch confirmation container is a labelled group and Confirm is described by the prompt text', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
+  const bar = html.match(/<div id="batchConfirmBar"[^>]*>/)[0];
+  assert.match(bar, /role="group"/);
+  assert.match(bar, /data-i18n-aria="popup_batch_confirm_label"/);
+  assert.match(html.match(/<button id="batchConfirmBtn"[^>]*>/)[0], /aria-describedby="batchConfirmText"/);
+});
+
+async function createLiveEndHarness(downloadResponse) {
+  const doc = createFakePopupDocument();
+  const items = [{
+    url: 'https://cdn.example.com/live/master.m3u8',
+    type: 'stream',
+    isStream: true,
+    source: 'network',
+    suggestedFilename: 'live.mp4'
+  }];
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 21, url: 'https://example.com/live' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items, hasBlobVideo: false };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+            return downloadResponse;
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    batchDelayMs: 0
+  });
+  await controller.init();
+  return { controller, entry: controller.state.cardsByUrl.get(items[0].url) };
+}
+
+test('a live recording stopped by the size cap shows a warning with the formatted limit (response path)', async () => {
+  const { controller, entry } = await createLiveEndHarness({
+    ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  const limit = formatBytes(LIMITS.MAX_HLS_BUFFER_BYTES, (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k));
+  const expected = `popup_status_live_truncated_size:${limit}`;
+  assert.equal(controller.els.statusBanner.textContent, expected);
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+  assert.equal(controller.els.statusBanner.classList.contains('banner-error'), false);
+  assert.equal(controller.els.statusAnnouncer.textContent, expected, 'announced through the live region');
+});
+
+test('a live recording that lost its playlist shows the unreachable warning (response path)', async () => {
+  const { controller, entry } = await createLiveEndHarness({
+    ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.FAILED_POLLS
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_live_stopped_unreachable');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+  assert.equal(controller.els.statusAnnouncer.textContent, 'popup_status_live_stopped_unreachable');
+});
+
+test('absent or unknown liveEndReason keeps the plain success message and tone', async () => {
+  for (const response of [
+    { ok: true, downloadId: 3 },
+    { ok: true, downloadId: 3, liveEndReason: 'something_else' }
+  ]) {
+    const { controller, entry } = await createLiveEndHarness(response);
+    await controller.triggerDownload(entry, entry.item.url);
+    assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_started');
+    assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), false);
+  }
+});
+
+test('DOWNLOAD_FINISHED carrying liveEndReason shows the same warnings, and none keeps the plain message', async () => {
+  const { controller, entry } = await createLiveEndHarness({ ok: true });
+  const finish = (extra) => {
+    entry.activeRequestId = 'req-live-end';
+    controller.handleRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_FINISHED,
+      requestId: 'req-live-end',
+      url: entry.item.url,
+      ok: true,
+      ...extra
+    });
+  };
+  finish({ liveEndReason: LIVE_RECORD_END_REASONS.FAILED_POLLS });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_live_stopped_unreachable');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+
+  finish({ liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP });
+  assert.match(controller.els.statusBanner.textContent, /^popup_status_live_truncated_size:/);
+
+  finish({});
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_started');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), false);
 });

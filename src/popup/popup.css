@@ -321,6 +321,12 @@ input:focus-visible {
   color: var(--text);
 }
 
+.banner-status.banner-warning {
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+}
+
 .banner-error {
   background: var(--danger-bg);
   border: 1px solid var(--danger-border-soft);

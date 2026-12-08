@@ -55,6 +55,18 @@ function formatHistoryLabel(filename, url) {
  * @returns {object}
  */
 export function createHistoryController({ doc, els, sendMessage, translateFn, setStatusBanner }) {
+  /** Retry buttons mapped to their entry identity, so focus survives a full re-render. */
+  const retryButtonKeys = new WeakMap();
+
+  /**
+   * Stable identity of a history entry across refreshes.
+   * @param {object} entry
+   * @returns {string}
+   */
+  function historyEntryKey(entry) {
+    return String(entry && (entry.id || entry.url) || '');
+  }
+
   /**
    * Renders the given history entries inside the drawer list.
    * @param {Array<object>} entries
@@ -63,6 +75,9 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     if (!els.historyList || !els.historyEmpty) {
       return;
     }
+    const activeEl = doc && doc.activeElement;
+    const focusedKey = activeEl && retryButtonKeys.has(activeEl) ? retryButtonKeys.get(activeEl) : null;
+    let restoreTarget = null;
     if (typeof els.historyList.replaceChildren === 'function') {
       els.historyList.replaceChildren();
     } else {
@@ -134,9 +149,21 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           }
         });
         li.appendChild(retryBtn);
+        const entryKey = historyEntryKey(entry);
+        retryButtonKeys.set(retryBtn, entryKey);
+        if (focusedKey !== null && entryKey === focusedKey) {
+          restoreTarget = retryBtn;
+        }
       }
 
       els.historyList.appendChild(li);
+    }
+    if (focusedKey !== null) {
+      // The entry may be gone (or no longer retryable): fall back to a control that always exists.
+      const target = restoreTarget || els.historyToggleBtn;
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
     }
   }
 

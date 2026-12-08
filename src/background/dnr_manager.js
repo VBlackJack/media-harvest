@@ -114,32 +114,82 @@ function isSharedDomainSuffix(domain) {
 }
 
 /**
- * Builds the requestDomains scope for an extension-initiator rule: target host, its parent domain
- * (when the host has enough labels and is not an IP address) and the referer host.
- * @param {string} targetUrl
- * @param {string} refererUrl
- * @returns {string[]}
+ * Resolves the host that identifies the extension's own requests as their initiator. It equals
+ * runtime.id on Chrome but is the per-install moz-extension UUID on Firefox, so it is read from
+ * the extension origin and only falls back to runtime.id when getURL is unavailable.
+ * @returns {string} The initiator host, or an empty string when none can be determined.
  */
-function buildRequestDomains(targetUrl, refererUrl) {
-  const domains = new Set();
-  const targetHost = safeHostname(targetUrl);
-  if (targetHost) {
-    domains.add(targetHost);
-    if (!IPV4_HOST_PATTERN.test(targetHost)) {
-      const labels = targetHost.split('.');
-      if (labels.length >= MIN_LABELS_FOR_PARENT_DOMAIN) {
-        const parentDomain = labels.slice(1).join('.');
-        if (!isSharedDomainSuffix(parentDomain)) {
-          domains.add(parentDomain);
-        }
+export function resolveExtensionInitiatorHost() {
+  if (typeof chrome === 'undefined' || !chrome.runtime) {
+    return '';
+  }
+  if (typeof chrome.runtime.getURL === 'function') {
+    try {
+      const host = new URL(chrome.runtime.getURL('')).hostname;
+      if (host) {
+        return host;
+      }
+    } catch {
+      // Fall back to the runtime id below
+    }
+  }
+  return chrome.runtime.id || '';
+}
+
+/**
+ * Adds a URL's host and, unless exactHostOnly, (when it has enough labels, is not an IP address and
+ * is not a shared suffix) its parent domain to a request-domain set.
+ * @param {Set<string>} domains
+ * @param {string} url
+ * @param {boolean} [exactHostOnly=false]
+ */
+function addHostScope(domains, url, exactHostOnly = false) {
+  const host = safeHostname(url);
+  if (!host) {
+    return;
+  }
+  domains.add(host);
+  if (exactHostOnly) {
+    return;
+  }
+  if (!IPV4_HOST_PATTERN.test(host)) {
+    const labels = host.split('.');
+    if (labels.length >= MIN_LABELS_FOR_PARENT_DOMAIN) {
+      const parentDomain = labels.slice(1).join('.');
+      if (!isSharedDomainSuffix(parentDomain)) {
+        domains.add(parentDomain);
       }
     }
   }
+}
+
+/**
+ * Builds the requestDomains scope for an extension-initiator rule: target host, its parent domain
+ * (when the host has enough labels and is not an IP address), the referer host, and the hosts of
+ * related URLs the same job fetches (variants, audio renditions, known segments). Related hosts
+ * come after the mandatory ones and are bounded, so a hostile playlist cannot grow the rule.
+ * @param {string} targetUrl
+ * @param {string} refererUrl
+ * @param {string[]} [relatedUrls=[]]
+ * @returns {string[]}
+ */
+function buildRequestDomains(targetUrl, refererUrl, relatedUrls = []) {
+  const domains = new Set();
+  addHostScope(domains, targetUrl);
   const refererHost = safeHostname(refererUrl);
   if (refererHost) {
     domains.add(refererHost);
   }
-  return [...domains];
+  for (const relatedUrl of relatedUrls) {
+    if (domains.size >= LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS) {
+      break;
+    }
+    if (typeof relatedUrl === 'string' && isHttpUrl(relatedUrl)) {
+      // Exact host only: parents of segment CDNs would widen the Referer overlap between concurrent jobs.
+      addHostScope(domains, relatedUrl, true);
+    }
+  }
+  return [...domains].slice(0, LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS);
 }
 
 /**
@@ -149,6 +199,8 @@ function buildRequestDomains(targetUrl, refererUrl) {
  * @param {object} [options={}]
  * @param {boolean} [options.extensionInitiatorOnly=false]
  * @param {number[]} [options.tabIds]
+ * @param {string[]} [options.relatedUrls] Other URLs of the same job (stream variants, audio, segments)
+ *   whose hosts must receive the Referer too; only used for extension-initiator rules.
  * @returns {Promise<number | null>}
  */
 export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {}) {
@@ -166,19 +218,20 @@ export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {
     await ensureDnrCounterSeeded();
     const refererOrigin = new URL(refererUrl).origin;
     const extensionInitiatorOnly = Boolean(options && options.extensionInitiatorOnly);
-    const runtimeId = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id ? chrome.runtime.id : '';
+    const initiatorHost = resolveExtensionInitiatorHost();
+    const relatedUrls = Array.isArray(options && options.relatedUrls) ? options.relatedUrls : [];
     const validTabIds = Array.isArray(options && options.tabIds)
       ? options.tabIds.filter((id) => typeof id === 'number' && id >= 0)
       : [];
     const hasTabScope = validTabIds.length > 0;
-    const requestDomains = extensionInitiatorOnly && runtimeId && !hasTabScope
-      ? buildRequestDomains(targetUrl, refererUrl)
+    const requestDomains = extensionInitiatorOnly && initiatorHost && !hasTabScope
+      ? buildRequestDomains(targetUrl, refererUrl, relatedUrls)
       : [];
     let condition;
-    if (extensionInitiatorOnly && runtimeId) {
+    if (extensionInitiatorOnly && initiatorHost) {
       condition = {
         urlFilter: requestDomains.length > 0 || hasTabScope ? '*://*/*' : targetUrl,
-        initiatorDomains: [runtimeId],
+        initiatorDomains: [initiatorHost],
         resourceTypes: ['xmlhttprequest', 'media', 'other']
       };
       if (requestDomains.length > 0) {

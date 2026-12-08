@@ -1003,6 +1003,20 @@
       }
     }
   },
+  "popup_status_live_truncated_size": {
+    "message": "Recording stopped at the size limit ($LIMIT$). The file was saved.",
+    "description": "Status shown when a live recording was stopped and saved because it reached the size limit.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "512 MB"
+      }
+    }
+  },
+  "popup_status_live_stopped_unreachable": {
+    "message": "Recording stopped: the stream stopped responding. The file was saved.",
+    "description": "Status shown when a live recording was stopped and saved after repeated failed playlist polls."
+  },
   "popup_action_download_zip": {
     "message": "Download ZIP ($COUNT$)",
     "description": "Button label to bundle selected items into a single ZIP archive.",
@@ -1604,6 +1618,14 @@
   "popup_status_confirm_clear": {
     "message": "Click again to confirm clearing.",
     "description": "Status prompt shown on the first click of a destructive clear button."
+  },
+  "popup_confirm_discard_recording": {
+    "message": "Discard recording?",
+    "description": "Second-click confirmation label on the button that discards a live recording."
+  },
+  "popup_status_confirm_discard_recording": {
+    "message": "Click again to discard the recording. Nothing will be saved.",
+    "description": "Status prompt shown on the first click of the discard live recording button."
   },
   "popup_error_http_status": {
     "message": "Server returned HTTP $STATUS$.",

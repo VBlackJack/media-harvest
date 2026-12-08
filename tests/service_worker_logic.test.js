@@ -16,7 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
@@ -26,6 +26,9 @@ const sessionStore = new Map();
 const syncStore = new Map();
 const localStore = new Map();
 const messageHandlers = [];
+const headersReceivedHandlers = [];
+// When set, a session.set call whose entries make this predicate true rejects like a full quota.
+let sessionSetFailure = null;
 const downloadChangedHandlers = [];
 const downloads = [];
 const cancelledDownloads = [];
@@ -80,6 +83,9 @@ globalThis.chrome = {
         return out;
       },
       set: async (entries) => {
+        if (sessionSetFailure && sessionSetFailure(entries)) {
+          throw new Error('QUOTA_BYTES quota exceeded');
+        }
         for (const [k, v] of Object.entries(entries)) {
           sessionStore.set(k, v);
         }
@@ -109,7 +115,7 @@ globalThis.chrome = {
     }
   },
   webRequest: {
-    onHeadersReceived: { addListener: () => {} },
+    onHeadersReceived: { addListener: (fn) => headersReceivedHandlers.push(fn) },
     onBeforeRequest: { addListener: () => {} }
   },
   tabs: {
@@ -160,7 +166,8 @@ globalThis.chrome = {
   },
   runtime: {
     id: 'test-ext-id',
-    getURL: (rel) => `chrome-extension://test-id/${rel}`,
+    // Chrome-like: the extension origin host equals runtime.id.
+    getURL: (rel) => `chrome-extension://test-ext-id/${rel}`,
     getContexts: async () => (offscreenCallLog.push('getContexts'), offscreenExists ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
     sendMessage: async (msg) => {
       if (msg && msg.target === 'offscreen') {
@@ -214,6 +221,7 @@ function dispatchRuntimeMessage(message, sender = {}) {
 }
 
 beforeEach(() => {
+  sessionSetFailure = null;
   sessionStore.clear();
   syncStore.clear();
   downloads.length = 0;
@@ -3282,4 +3290,368 @@ test('service_worker export failure joining an in-flight listing still gets a fr
   });
   assert.deepEqual(storedMseIds(FRAME_PROBE_TAB), ['0:keep_a']);
   assert.equal(mediaUpdatedBroadcasts(FRAME_PROBE_TAB).length >= broadcastsBefore + 1, true);
+});
+
+const CAPTURE_SETTLE_MS = 40;
+const CAPTURE_TAB_BASE = 9100;
+const CAPTURE_BIG_URL_CHARS = 10000;
+
+/**
+ * Feeds one successful media response to the webRequest capture listener.
+ * @param {number} tabId
+ * @param {string} url
+ */
+function fireCapturedResponse(tabId, url) {
+  for (const handler of headersReceivedHandlers) {
+    handler({
+      tabId,
+      url,
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'Content-Type', value: 'video/mp4' },
+        { name: 'Content-Length', value: '5000000' }
+      ]
+    });
+  }
+}
+
+/**
+ * Sends one MSE stream summary the way the content bridge does.
+ * @param {number} tabId
+ * @param {object} stream
+ */
+function fireMseSummary(tabId, stream) {
+  for (const handler of messageHandlers) {
+    handler({ type: MESSAGE_TYPES.MSE_STREAM_UPDATED, stream }, { tab: { id: tabId }, frameId: 0 }, () => {});
+  }
+}
+
+const settleCapture = () => new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS));
+const storedNetwork = (tabId) => sessionStore.get(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}${tabId}`) || [];
+const storedMse = (tabId) => sessionStore.get(`${STORAGE_KEYS.TAB_MSE_PREFIX}${tabId}`) || [];
+
+test('service_worker drops a captured network URL longer than the URL cap and keeps a normal one', async () => {
+  const tabId = CAPTURE_TAB_BASE + 1;
+  fireCapturedResponse(tabId, `https://cdn.example.com/${'a'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}.mp4`);
+  fireCapturedResponse(tabId, 'https://cdn.example.com/ok.mp4');
+  await settleCapture();
+  assert.deepEqual(storedNetwork(tabId).map((item) => item.url), ['https://cdn.example.com/ok.mp4']);
+});
+
+test('service_worker empties an over-long referer on a captured network entry', async () => {
+  const tabId = CAPTURE_TAB_BASE + 2;
+  for (const handler of headersReceivedHandlers) {
+    handler({
+      tabId,
+      url: 'https://cdn.example.com/clip.mp4',
+      statusCode: 200,
+      documentUrl: `https://page.example.com/${'d'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`,
+      responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '5000000' }]
+    });
+  }
+  await settleCapture();
+  assert.equal(storedNetwork(tabId).length, 1);
+  assert.equal(storedNetwork(tabId)[0].referer, '');
+});
+
+test('service_worker truncates a long MSE title and empties an over-long pageUrl and url', async () => {
+  const tabId = CAPTURE_TAB_BASE + 3;
+  fireMseSummary(tabId, {
+    mseId: 'mse_long',
+    url: `https://cdn.example.com/${'u'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`,
+    mimeType: 'video/mp4',
+    videoMime: 'video/mp4',
+    totalBytes: 1000,
+    title: 't'.repeat(LIMITS.MAX_CAPTURED_TITLE_CHARS * 20),
+    pageUrl: `https://page.example.com/${'p'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`
+  });
+  await settleCapture();
+  const [entry] = storedMse(tabId);
+  assert.ok(entry);
+  assert.equal(entry.title.length, LIMITS.MAX_CAPTURED_TITLE_CHARS);
+  assert.equal(entry.referer, '');
+  assert.equal(entry.url, `${MSE_CONSTANTS.URL_PREFIX}mse_long`);
+});
+
+test('service_worker ignores an MSE summary whose id exceeds the id bound', async () => {
+  const tabId = CAPTURE_TAB_BASE + 4;
+  fireMseSummary(tabId, { mseId: 'x'.repeat(MSE_CONSTANTS.MAX_MSE_ID_LENGTH + 1), mimeType: 'video/mp4', totalBytes: 1 });
+  await settleCapture();
+  assert.deepEqual(storedMse(tabId), []);
+});
+
+test('service_worker keeps the stored network list under the per-tab byte budget, evicting the oldest first', async () => {
+  const tabId = CAPTURE_TAB_BASE + 5;
+  const total = Math.ceil(LIMITS.MAX_CAPTURED_BYTES_PER_TAB / CAPTURE_BIG_URL_CHARS) + 20;
+  for (let i = 0; i < total; i += 1) {
+    fireCapturedResponse(tabId, `https://cdn.example.com/${String(i).padStart(4, '0')}/${'b'.repeat(CAPTURE_BIG_URL_CHARS)}.mp4`);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  await settleCapture();
+  const list = storedNetwork(tabId);
+  assert.ok(list.length > 0 && list.length < total);
+  assert.equal(JSON.stringify(list).length <= LIMITS.MAX_CAPTURED_BYTES_PER_TAB, true);
+  assert.ok(list[0].url.includes(`/${String(total - 1).padStart(4, '0')}/`), 'the newest entry is kept first');
+  assert.equal(list.some((item) => item.url.includes('/0000/')), false, 'the oldest entry is evicted');
+});
+
+test('service_worker keeps the stored MSE list under the per-tab byte budget', async () => {
+  const tabId = CAPTURE_TAB_BASE + 6;
+  const total = Math.ceil(LIMITS.MAX_CAPTURED_BYTES_PER_TAB / CAPTURE_BIG_URL_CHARS) + 20;
+  for (let i = 0; i < total; i += 1) {
+    fireMseSummary(tabId, {
+      mseId: `mse_${i}`,
+      mimeType: 'video/mp4',
+      videoMime: 'video/mp4',
+      totalBytes: 1000,
+      title: 'x'.repeat(LIMITS.MAX_CAPTURED_TITLE_CHARS),
+      pageUrl: `https://page.example.com/${'p'.repeat(CAPTURE_BIG_URL_CHARS)}`
+    });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  await settleCapture();
+  const list = storedMse(tabId);
+  assert.ok(list.length > 0 && list.length < total);
+  assert.equal(JSON.stringify(list).length <= LIMITS.MAX_CAPTURED_BYTES_PER_TAB, true);
+  assert.equal(list[0].mseId, `mse_${total - 1}`);
+});
+
+test('service_worker survives a rejected session write during capture and captures again once writes succeed', async () => {
+  const tabId = CAPTURE_TAB_BASE + 7;
+  sessionSetFailure = () => true;
+  fireCapturedResponse(tabId, 'https://cdn.example.com/first.mp4');
+  fireMseSummary(tabId, { mseId: 'mse_quota', mimeType: 'video/mp4', videoMime: 'video/mp4', totalBytes: 10 });
+  await settleCapture();
+  assert.deepEqual(storedNetwork(tabId), []);
+  assert.deepEqual(storedMse(tabId), []);
+  sessionSetFailure = null;
+  fireCapturedResponse(tabId, 'https://cdn.example.com/second.mp4');
+  fireMseSummary(tabId, { mseId: 'mse_ok', mimeType: 'video/mp4', videoMime: 'video/mp4', totalBytes: 10 });
+  await settleCapture();
+  assert.deepEqual(storedNetwork(tabId).map((item) => item.url), ['https://cdn.example.com/second.mp4']);
+  assert.deepEqual(storedMse(tabId).map((item) => item.mseId), ['mse_ok']);
+});
+
+test('service_worker keeps a built blob and reports success when only the blob-key write is rejected', async () => {
+  sessionSetFailure = (entries) => Object.keys(entries).some((key) => key.startsWith(STORAGE_KEYS.DOWNLOAD_BLOB_PREFIX));
+  downloadSearchState = 'in_progress';
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/hls/quota.m3u8',
+      playlistUrl: 'https://cdn.example.com/hls/quota.m3u8',
+      isStream: true,
+      filename: 'quota.mp4'
+    }
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(offscreenMessages.some((m) => m.type === MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB), false);
+  const finished = runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_FINISHED);
+  assert.equal(finished.length, 1);
+  assert.equal(finished[0].ok, true);
+  // The completed download still releases its blob although the key was never stored.
+  for (const listener of downloadChangedHandlers) {
+    listener({ id: resp.downloadId, state: { current: 'complete' } });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(offscreenMessages.some(
+    (m) => m.type === MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB && m.blobUrl === 'blob:chrome-extension://id/1'
+  ));
+});
+
+test('service_worker fails OPEN_STREAM_SAVER through the error response when the job write is rejected', async () => {
+  let tabsCreated = 0;
+  globalThis.chrome.tabs.create = async (opts) => {
+    tabsCreated += 1;
+    return { id: 710, ...opts };
+  };
+  try {
+    sessionSetFailure = (entries) => Object.keys(entries).some((key) => key.startsWith(STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX));
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.OPEN_STREAM_SAVER,
+      payload: { url: 'https://cdn.example.com/big/master.m3u8', isStream: true, filename: 'big.mp4' }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(typeof resp.error, 'string');
+    assert.equal(tabsCreated, 0);
+  } finally {
+    delete globalThis.chrome.tabs.create;
+  }
+});
+
+const DNR_REFERER = 'https://page.example.com/watch';
+
+/**
+ * Returns the request domains of every extension-initiator rule added since dnrUpdates was last cleared.
+ * @returns {string[][]}
+ */
+function addedRequestDomains() {
+  return dnrUpdates
+    .flatMap((update) => update.addRules || [])
+    .map((rule) => rule.condition.requestDomains || []);
+}
+
+test('service_worker scopes a stream download rule to the variant, audio and segment hosts it inspected', async () => {
+  const masterUrl = 'https://cdn.example.com/hls/dnr_master.m3u8';
+  const variantUrl = 'https://video.vcdn.net/v/720.m3u8';
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key === masterUrl) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="en",LANGUAGE="en",DEFAULT=YES,URI="https://audio.acdn.org/a/en.m3u8"',
+          '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="aud"',
+          variantUrl
+        ].join('\n')
+      };
+    }
+    if (key === variantUrl) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => ['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXTINF:4,', 'https://seg.scdn.io/s/1.ts', '#EXT-X-ENDLIST'].join('\n')
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${key}`);
+  };
+  dnrUpdates.length = 0;
+  const inspect = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.INSPECT_HLS, url: masterUrl, referer: DNR_REFERER });
+  assert.equal(inspect.ok, true);
+  // The variant sample fetch runs under its own rule scoped to the variant host.
+  assert.ok(addedRequestDomains().some((domains) => domains.includes('video.vcdn.net')));
+
+  dnrUpdates.length = 0;
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: masterUrl, playlistUrl: masterUrl, isStream: true, filename: 'dnr.mp4', referer: DNR_REFERER }
+  });
+  assert.equal(resp.ok, true);
+  const [domains] = addedRequestDomains();
+  for (const host of ['cdn.example.com', 'page.example.com', 'video.vcdn.net', 'audio.acdn.org', 'seg.scdn.io']) {
+    assert.equal(domains.includes(host), true, host);
+  }
+});
+
+test('service_worker adds the playlist and audio payload hosts to the stream rule without any inspection', async () => {
+  dnrUpdates.length = 0;
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://quality.qcdn.net/v/1080.m3u8',
+      playlistUrl: 'https://master.mcdn.org/hls/never_inspected.m3u8',
+      audioUrl: 'https://audio.acdn2.io/a.m3u8',
+      isStream: true,
+      filename: 'plain.mp4',
+      referer: DNR_REFERER
+    }
+  });
+  assert.equal(resp.ok, true);
+  const [domains] = addedRequestDomains();
+  for (const host of ['quality.qcdn.net', 'master.mcdn.org', 'audio.acdn2.io']) {
+    assert.equal(domains.includes(host), true, host);
+  }
+});
+
+test('service_worker keeps separate rules for two concurrent stream jobs on different hosts', async () => {
+  dnrUpdates.length = 0;
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  offscreenResponder = async () => {
+    await gate;
+    return { ok: true, blobUrl: 'blob:chrome-extension://id/1', outputExtension: 'mp4' };
+  };
+  const first = dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://a.one-host.test/m.m3u8', isStream: true, filename: 'one.mp4', referer: 'https://one-page.test/p', audioUrl: 'https://aud.one-audio.test/a.m3u8' }
+  });
+  const second = dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: 'https://b.two-host.test/m.m3u8', isStream: true, filename: 'two.mp4', referer: 'https://two-page.test/p', audioUrl: 'https://aud.two-audio.test/a.m3u8' }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  release();
+  await Promise.all([first, second]);
+  const rules = dnrUpdates.flatMap((update) => update.addRules || []);
+  const oneRule = rules.find((rule) => rule.condition.requestDomains.includes('a.one-host.test'));
+  const twoRule = rules.find((rule) => rule.condition.requestDomains.includes('b.two-host.test'));
+  assert.ok(oneRule && twoRule && oneRule.id !== twoRule.id);
+  assert.equal(oneRule.condition.requestDomains.includes('aud.one-audio.test'), true);
+  assert.equal(oneRule.condition.requestDomains.includes('aud.two-audio.test'), false);
+  assert.equal(twoRule.condition.requestDomains.includes('aud.two-audio.test'), true);
+  assert.equal(twoRule.condition.requestDomains.includes('b.two-host.test') && oneRule.condition.requestDomains.includes('b.two-host.test'), false);
+});
+
+/**
+ * Runs a live-record stream download whose offscreen build returns the given end reason.
+ * @param {unknown} liveEndReason
+ * @returns {Promise<{ resp: object, finished: object }>}
+ */
+async function recordLiveWithEndReason(liveEndReason) {
+  offscreenResponder = async () => ({
+    ok: true,
+    blobUrl: 'blob:chrome-extension://id/1',
+    outputExtension: 'ts',
+    liveEndReason
+  });
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/live/end_reason.m3u8',
+      isStream: true,
+      recordLive: true,
+      filename: 'live.ts',
+      requestId: `req-live-${String(liveEndReason)}`
+    }
+  });
+  const finished = runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_FINISHED).pop();
+  return { resp, finished };
+}
+
+test('service_worker forwards a known liveEndReason to the download response and the finished broadcast', async () => {
+  for (const reason of Object.values(LIVE_RECORD_END_REASONS)) {
+    runtimeBroadcasts.length = 0;
+    const { resp, finished } = await recordLiveWithEndReason(reason);
+    assert.equal(resp.ok, true);
+    assert.equal(resp.liveEndReason, reason);
+    assert.equal(finished.ok, true);
+    assert.equal(finished.liveEndReason, reason);
+  }
+});
+
+test('service_worker drops an unknown or mistyped liveEndReason', async () => {
+  for (const reason of ['bogus', 42, null, undefined, { size_cap: true }]) {
+    runtimeBroadcasts.length = 0;
+    const { resp, finished } = await recordLiveWithEndReason(reason);
+    assert.equal(resp.ok, true);
+    assert.equal('liveEndReason' in resp, false);
+    assert.equal('liveEndReason' in finished, false);
+  }
+});
+
+test('service_worker does not remember inspected related URLs longer than the URL cap', async () => {
+  const masterUrl = 'https://cdn.example.com/hls/longurl_master.m3u8';
+  const longVariant = `https://long.vcdn.net/${'v'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}.m3u8`;
+  globalThis.fetch = async (url) => {
+    const key = String(url);
+    if (key === masterUrl) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => ['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720', longVariant].join('\n')
+      };
+    }
+    return { ok: true, status: 200, text: async () => ['#EXTM3U', '#EXTINF:4,', 'https://seg.longseg.io/1.ts', '#EXT-X-ENDLIST'].join('\n') };
+  };
+  const inspect = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.INSPECT_HLS, url: masterUrl, referer: DNR_REFERER });
+  assert.equal(inspect.ok, true);
+  dnrUpdates.length = 0;
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: masterUrl, playlistUrl: masterUrl, isStream: true, filename: 'long.mp4', referer: DNR_REFERER }
+  });
+  const [domains] = addedRequestDomains();
+  assert.equal(domains.includes('long.vcdn.net'), false);
 });
