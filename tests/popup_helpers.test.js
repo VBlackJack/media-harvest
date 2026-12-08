@@ -406,3 +406,9 @@ test('buildStickerPackItem keeps the direct pack item shape and records the MSE 
   assert.equal(noTab.tabId, -1);
   assert.equal(noTab.videoMime, '');
 });
+
+test('MIXED_PERIOD_INITS maps to its localized reason, bare and wrapped', () => {
+  const translate = (key, args = []) => (args.length ? `${key}:${args.join(',')}` : key);
+  assert.equal(describeErrorReason('MIXED_PERIOD_INITS', translate), 'popup_error_mixed_period_inits');
+  assert.equal(localizeError('MIXED_PERIOD_INITS', translate), 'popup_error_mixed_period_inits');
+});

@@ -2972,3 +2972,33 @@ test('history entries with an error use the single detail key, not a concatenate
   assert.ok(texts.includes('popup_history_status_error_detail:popup_error_encrypted_stream'), texts.join('|'));
   assert.ok(texts.includes('popup_history_status_error'));
 });
+
+test('excluded stream periods show their duration as a warning, after every other note in severity', async () => {
+  const excluded = await createLiveEndHarness({ ok: true, downloadId: 3, excludedDurationSec: 30 });
+  await excluded.controller.triggerDownload(excluded.entry, excluded.entry.item.url);
+  assert.equal(excluded.controller.els.statusBanner.textContent, 'popup_status_periods_excluded:0:30');
+  assert.equal(excluded.controller.els.statusBanner.classList.contains('banner-warning'), true);
+
+  const withSkipped = await createLiveEndHarness({ ok: true, downloadId: 3, excludedDurationSec: 30, liveSkippedSegments: 4 });
+  await withSkipped.controller.triggerDownload(withSkipped.entry, withSkipped.entry.item.url);
+  assert.equal(withSkipped.controller.els.statusBanner.textContent, 'popup_status_live_segments_skipped:4');
+
+  const withTruncated = await createLiveEndHarness({ ok: true, downloadId: 3, excludedDurationSec: 30, segmentsTruncated: true });
+  await withTruncated.controller.triggerDownload(withTruncated.entry, withTruncated.entry.item.url);
+  assert.equal(withTruncated.controller.els.statusBanner.textContent, `popup_status_stream_truncated:${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`);
+
+  for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '30', null]) {
+    const plain = await createLiveEndHarness({ ok: true, downloadId: 3, excludedDurationSec: bad });
+    await plain.controller.triggerDownload(plain.entry, plain.entry.item.url);
+    assert.equal(plain.controller.els.statusBanner.textContent, 'popup_status_download_started', String(bad));
+  }
+});
+
+test('DOWNLOAD_FINISHED carrying excludedDurationSec shows the excluded periods note', async () => {
+  const { controller, entry } = await createLiveEndHarness({ ok: true });
+  entry.activeRequestId = 'req-excluded';
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: 'req-excluded', url: entry.item.url, ok: true, excludedDurationSec: 95
+  });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_periods_excluded:1:35');
+});
