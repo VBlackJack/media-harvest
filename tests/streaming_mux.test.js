@@ -315,8 +315,9 @@ test('dual WebM muxer keeps every audio block of a multi-cluster audio segment',
     makeCluster(3, [0x04])
   ]));
   const muxer = createDualWebmStreamMuxer({ videoInit: makeInit(), audioInit: makeInit() });
+  assert.ok(muxer.start().length > 0);
   const parts = muxer.pushPair(0, makeCluster(1, [0xaa]), audioSegment);
-  const bytes = new Uint8Array(Buffer.concat(parts.slice(4)));
+  const bytes = new Uint8Array(Buffer.concat(parts));
   const perTrack = new Map();
   for (const cluster of parseEbmlElements(bytes)) {
     for (const child of parseEbmlElements(bytes, cluster.dataStart, cluster.end)) {

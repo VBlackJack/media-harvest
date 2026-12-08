@@ -547,9 +547,37 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
 }
 
 /**
- * Rewrites every top-level Cluster of a WebM audio segment for streaming insertion against a merged
- * target TrackNumber, keeping their order. Non-Cluster elements (Cues, Void...) are dropped, as
- * splitWebmInitAndClusters does. Empty or Cluster-less input is returned unchanged.
+ * Flattens a Cluster element into known-size Cluster byte arrays. An unknown-size Cluster stretches
+ * to the end of the buffer in parseEbmlElements, so a nested Cluster child ends the current one.
+ * @param {Uint8Array} bytes
+ * @param {{ dataStart: number, end: number }} clusterEl
+ * @param {Array<Uint8Array>} out
+ */
+function collectKnownSizeClusters(bytes, clusterEl, out) {
+  let pending = [];
+  const flush = () => {
+    if (pending.length > 0) {
+      out.push(buildEbmlElement(ID_CLUSTER, pending));
+      pending = [];
+    }
+  };
+  for (const child of parseEbmlElements(bytes, clusterEl.dataStart, clusterEl.end)) {
+    if (child.id === ID_CLUSTER) {
+      flush();
+      collectKnownSizeClusters(bytes, child, out);
+    } else {
+      pending.push(bytes.subarray(child.start, child.end));
+    }
+  }
+  flush();
+}
+
+/**
+ * Rewrites every Cluster of a WebM audio segment for streaming insertion against a merged target
+ * TrackNumber, keeping their order. Clusters are read at top level, or inside a Segment when the
+ * input is a self-initializing WebM. Non-Cluster elements (Cues, Void...) are dropped, as
+ * splitWebmInitAndClusters does. Input without any Cluster yields an empty array, so no stray
+ * EBML header or Segment reaches the merged stream.
  * @param {ArrayBuffer | Uint8Array} clusterInput
  * @param {number} targetTrackNumber
  * @param {number} srcScale
@@ -558,12 +586,24 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
  */
 export function rewriteAudioClusterForMux(clusterInput, targetTrackNumber, srcScale, dstScale) {
   const bytes = toUint8(clusterInput);
-  const clusterElements = parseEbmlElements(bytes).filter((el) => el.id === ID_CLUSTER);
+  const topElements = parseEbmlElements(bytes);
+  let clusterElements = topElements.filter((el) => el.id === ID_CLUSTER);
   if (clusterElements.length === 0) {
-    return bytes;
+    const segmentEl = topElements.find((el) => el.id === ID_SEGMENT);
+    if (segmentEl) {
+      clusterElements = parseEbmlElements(bytes, segmentEl.dataStart, segmentEl.end)
+        .filter((el) => el.id === ID_CLUSTER);
+    }
   }
-  const rewritten = clusterElements.map((el) =>
-    rewriteAudioCluster(bytes.subarray(el.start, el.end), targetTrackNumber, srcScale, dstScale).bytes
+  const clusters = [];
+  for (const el of clusterElements) {
+    collectKnownSizeClusters(bytes, el, clusters);
+  }
+  if (clusters.length === 0) {
+    return new Uint8Array(0);
+  }
+  const rewritten = clusters.map((cluster) =>
+    rewriteAudioCluster(cluster, targetTrackNumber, srcScale, dstScale).bytes
   );
   return rewritten.length === 1 ? rewritten[0] : concatUint8Parts(rewritten);
 }

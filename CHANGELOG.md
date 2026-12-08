@@ -5,7 +5,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **Audio lost after the first cluster in dual-track WebM:** a DASH WebM audio segment can hold several Clusters, but live recordings and streamed saves rewrote only the first one, so the audio after it was missing from the saved file. `rewriteAudioClusterForMux` now remaps and rescales every Cluster of the segment and keeps their order. The whole-array merge path already handled each cluster separately and is unchanged.
+- **Audio lost after the first cluster in dual-track WebM:** a DASH WebM audio segment can hold several Clusters, but live recordings and streamed saves rewrote only the first one, so the audio after it was missing from the saved file. `rewriteAudioClusterForMux` now remaps and rescales every Cluster of the segment and keeps their order, including segments that carry their own EBML header and Segment and Clusters of unknown size; input without any Cluster now contributes nothing instead of raw bytes. The whole-array merge path already handled each cluster separately and is unchanged.
 
 ## [1.9.3] - 2026-12-07
 
