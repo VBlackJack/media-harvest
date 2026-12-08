@@ -16,6 +16,8 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Tests
 - Chromium E2E flow `live-ts-aac`: a live recording of a master playlist with an H.264 MPEG-TS video playlist and a separate packed AAC (ADTS) audio rendition (EXT-X-MEDIA) is stopped, and the saved file is checked as a two-track fragmented MP4 (ftyp, moov, moof/mdat pairs, `vide` and `soun` handlers, video sample count equal to the frames of the served segments, the exact audio sample count, strictly increasing `tfdt` per track, OPFS spool cleaned up). It runs the real mux.js transmux in the offscreen document.
+- Chromium E2E flow `live-ts-discontinuity`: a live recording of a single H.264 MPEG-TS media playlist whose PTS timeline restarts at a fixed segment, with EXT-X-DISCONTINUITY listed before it and EXT-X-DISCONTINUITY-SEQUENCE moving from 0 to 1 once it slid out of the window, is stopped after segments on both sides of the break were served. The saved file is checked as a fragmented MP4 (video sample count equal to the frames of the served segments, `tfdt` strictly increasing across the whole file, each fragment starting at or after the end of the previous one).
+- Chromium E2E flow `live-ts-discontinuity-skipped`: same stream, but the playlist window jumps over the restart segment so it is never listed or served and only EXT-X-DISCONTINUITY-SEQUENCE reveals the break; the same continuity checks apply, plus that the restart segment was never served. It fails without the discontinuity-sequence detection of the live recorder.
 
 ## [1.9.3] - 2026-12-07
 

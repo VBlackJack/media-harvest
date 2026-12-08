@@ -40,7 +40,9 @@
  * Another flow (mse-iframe-prune) checks that captures of a reloaded or removed iframe leave
  * the tab listing. A live TS + packed AAC flow (scripts/e2e/live_transmux_flows.mjs) records a
  * master playlist with an H.264 TS video playlist and a separate ADTS audio rendition and checks
- * the two-track fragmented MP4 it saves.
+ * the two-track fragmented MP4 it saves. Two more flows (scripts/e2e/live_discontinuity_flows.mjs)
+ * record a live TS playlist whose PTS timeline restarts, with the discontinuity tagged and with the
+ * restart segment never listed, and check that the decode times stay continuous.
  *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
@@ -57,6 +59,12 @@ import { runDownloadFlows } from './e2e/flows.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
 import { createLiveTransmuxRoutes } from './e2e/live_transmux_fixtures.mjs';
 import { runLiveTransmuxFlows } from './e2e/live_transmux_flows.mjs';
+import {
+  createLiveDiscontinuityRoutes,
+  LIVE_DISCONTINUITY_MODE_SKIPPED,
+  LIVE_DISCONTINUITY_MODE_TAGGED
+} from './e2e/live_discontinuity_fixtures.mjs';
+import { runLiveDiscontinuityFlows } from './e2e/live_discontinuity_flows.mjs';
 import { runMseFlows } from './e2e/mse_flows.mjs';
 import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
@@ -142,6 +150,10 @@ function seedProfilePreferences(userDataDir, downloadDir) {
 function createFixtureServer() {
   const routes = createMediaRoutes();
   const liveTs = createLiveTransmuxRoutes();
+  const liveDiscontinuity = {
+    [LIVE_DISCONTINUITY_MODE_TAGGED]: createLiveDiscontinuityRoutes(LIVE_DISCONTINUITY_MODE_TAGGED),
+    [LIVE_DISCONTINUITY_MODE_SKIPPED]: createLiveDiscontinuityRoutes(LIVE_DISCONTINUITY_MODE_SKIPPED)
+  };
   const recorded = createRecordedMediaRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const html = `<!DOCTYPE html>
@@ -179,7 +191,9 @@ function createFixtureServer() {
 </html>`;
 
   const server = http.createServer((req, res) => {
-    if (recorded.handle(req, res) || routes.handle(req, res) || liveTs.handle(req, res)) {
+    if (recorded.handle(req, res) || routes.handle(req, res) || liveTs.handle(req, res)
+      || liveDiscontinuity[LIVE_DISCONTINUITY_MODE_TAGGED].handle(req, res)
+      || liveDiscontinuity[LIVE_DISCONTINUITY_MODE_SKIPPED].handle(req, res)) {
       return;
     }
     const reqUrl = String(req.url || '/');
@@ -196,7 +210,7 @@ function createFixtureServer() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, liveTs, recorded });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, liveTs, liveDiscontinuity, recorded });
     });
   });
 }
@@ -513,7 +527,7 @@ async function executeE2E(state, chromePath, strictMode) {
   state.downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), DOWNLOAD_DIR_PREFIX));
   const { downloadDir } = state;
   seedProfilePreferences(state.userDataDir, downloadDir);
-  const { server, baseUrl, routes, liveTs, recorded } = await createFixtureServer();
+  const { server, baseUrl, routes, liveTs, liveDiscontinuity, recorded } = await createFixtureServer();
   state.server = server;
 
   const launched = await launchChromeWithExtension(chromePath, state.userDataDir);
@@ -742,6 +756,15 @@ async function executeE2E(state, chromePath, strictMode) {
       downloadDir,
       routes,
       liveTs,
+      log: (line) => console.log(line)
+    });
+    await runLiveDiscontinuityFlows({
+      cdp,
+      sessionId: popupSessionId,
+      baseUrl,
+      downloadDir,
+      routes,
+      liveDiscontinuity,
       log: (line) => console.log(line)
     });
 
