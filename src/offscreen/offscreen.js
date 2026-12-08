@@ -1382,116 +1382,139 @@ async function recordLiveHlsBlob(payload) {
     notifyProgress(requestId, originalUrl, 0, 0, { isLiveRecord: true, bytes: 0 });
 
     // The first poll always runs, so a Stop pressed while the initial plan resolves still saves its first batch.
+    let failedPolls = 0;
     for (let pollIndex = 0; !recorderState.stopped || pollIndex === 0; pollIndex += 1) {
       if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
         throw new Error(CANCEL_REASON);
       }
 
-      if (pollIndex > 0) {
-        if (isDashStream) {
-          const xmlText = await fetchWithManagedTimeout(videoPlaylistUrl, {
-            responseMode: 'text',
-            cancelSignal: buildController.signal,
-            retries: LIMITS.SEGMENT_FETCH_RETRIES
-          });
-          const dashParsed = parseDashManifest(xmlText, videoPlaylistUrl);
-          if (dashParsed.encrypted) {
-            throw new Error('ENCRYPTED_STREAM');
-          }
-          const matchedVariant = (
-            initialPlan.selectedVariantId
-            && dashParsed.variants.find((v) => v.id === initialPlan.selectedVariantId)
-          ) || pickStreamVariant(dashParsed.variants, playlistUrl, qualityPreference);
-          if (!matchedVariant || matchedVariant.segments.length === 0) {
-            throw new Error('EMPTY_PLAYLIST');
-          }
-          const isWebm = matchedVariant.mimeType === WEBM_VIDEO_MIME;
-          latestMediaPlaylist = {
-            ...matchedVariant,
-            isDynamic: Boolean(dashParsed.isDynamic),
-            initSegmentByteRange: null,
-            outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.HLS_FMP4_EXT
-          };
-          const matchedAudio = resolveDashAudioTrack(
-            dashParsed.audioTracks,
-            isWebm,
-            preferredAudioUrl,
-            initialPlan.selectedAudioId
-          );
-          latestAudioPlaylist = matchedAudio
-            ? { ...matchedAudio, initSegmentByteRange: null, outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
-            : null;
-        } else {
-          const videoText = await fetchWithManagedTimeout(videoPlaylistUrl, {
-            responseMode: 'text',
-            cancelSignal: buildController.signal,
-            retries: LIMITS.SEGMENT_FETCH_RETRIES
-          });
-          latestMediaPlaylist = parseHlsPlaylist(videoText, videoPlaylistUrl);
-          if (isBlockedPlaylistEncryption(latestMediaPlaylist)) {
-            throw new Error('ENCRYPTED_STREAM');
-          }
-          if (audioPlaylistUrl && latestAudioPlaylist) {
-            const audioText = await fetchWithManagedTimeout(audioPlaylistUrl, {
+      let pollFailed = false;
+      try {
+        if (pollIndex > 0) {
+          if (isDashStream) {
+            const xmlText = await fetchWithManagedTimeout(videoPlaylistUrl, {
               responseMode: 'text',
               cancelSignal: buildController.signal,
               retries: LIMITS.SEGMENT_FETCH_RETRIES
             });
-            const parsedAudio = parseHlsPlaylist(audioText, audioPlaylistUrl);
-            if (!isBlockedPlaylistEncryption(parsedAudio) && parsedAudio.segments.length > 0) {
-              latestAudioPlaylist = parsedAudio;
+            const dashParsed = parseDashManifest(xmlText, videoPlaylistUrl);
+            if (dashParsed.encrypted) {
+              throw new Error('ENCRYPTED_STREAM');
+            }
+            if (!dashParsed.isDynamic) {
+              // The event ended: a static MPD lists the whole event from its start, so it must not be
+              // queued after the live part that was already recorded.
+              recorderState.stopped = true;
+              break;
+            }
+            const matchedVariant = (
+              initialPlan.selectedVariantId
+              && dashParsed.variants.find((v) => v.id === initialPlan.selectedVariantId)
+            ) || pickStreamVariant(dashParsed.variants, playlistUrl, qualityPreference);
+            if (!matchedVariant || matchedVariant.segments.length === 0) {
+              throw new Error('EMPTY_PLAYLIST');
+            }
+            const isWebm = matchedVariant.mimeType === WEBM_VIDEO_MIME;
+            latestMediaPlaylist = {
+              ...matchedVariant,
+              isDynamic: Boolean(dashParsed.isDynamic),
+              initSegmentByteRange: null,
+              outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.HLS_FMP4_EXT
+            };
+            const matchedAudio = resolveDashAudioTrack(
+              dashParsed.audioTracks,
+              isWebm,
+              preferredAudioUrl,
+              initialPlan.selectedAudioId
+            );
+            latestAudioPlaylist = matchedAudio
+              ? { ...matchedAudio, initSegmentByteRange: null, outputExtension: isWebm ? DEFAULT_FILENAMES.WEBM_EXT : DEFAULT_FILENAMES.AUDIO_M4A_EXT }
+              : null;
+          } else {
+            const videoText = await fetchWithManagedTimeout(videoPlaylistUrl, {
+              responseMode: 'text',
+              cancelSignal: buildController.signal,
+              retries: LIMITS.SEGMENT_FETCH_RETRIES
+            });
+            latestMediaPlaylist = parseHlsPlaylist(videoText, videoPlaylistUrl);
+            if (isBlockedPlaylistEncryption(latestMediaPlaylist)) {
+              throw new Error('ENCRYPTED_STREAM');
+            }
+            if (audioPlaylistUrl && latestAudioPlaylist) {
+              const audioText = await fetchWithManagedTimeout(audioPlaylistUrl, {
+                responseMode: 'text',
+                cancelSignal: buildController.signal,
+                retries: LIMITS.SEGMENT_FETCH_RETRIES
+              });
+              const parsedAudio = parseHlsPlaylist(audioText, audioPlaylistUrl);
+              if (!isBlockedPlaylistEncryption(parsedAudio) && parsedAudio.segments.length > 0) {
+                latestAudioPlaylist = parsedAudio;
+              }
             }
           }
         }
-      }
 
-      try {
-        const audioHasSegments = Boolean(
-          latestAudioPlaylist
-          && Array.isArray(latestAudioPlaylist.segments)
-          && latestAudioPlaylist.segments.length > 0
-        );
-        if (audioHasSegments && !audioSpool) {
-          audioSpool = await createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.AUDIO });
-        }
-        await spoolTrackInitSegment(latestMediaPlaylist, videoInitState, videoSpool, fetchContext);
-        if (audioSpool) {
-          await spoolTrackInitSegment(latestAudioPlaylist, audioInitState, audioSpool, fetchContext);
-        }
-
-        const pendingVideo = collectPendingSegments(latestMediaPlaylist, seenVideoKeys);
-        const pendingAudio = audioSpool ? collectPendingSegments(latestAudioPlaylist, seenAudioKeys) : [];
-        const batchCount = Math.ceil(Math.max(pendingVideo.length, pendingAudio.length) / concurrency);
-        for (let batchIndex = 0; batchIndex < batchCount; batchIndex += 1) {
-          if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
-            throw new Error(CANCEL_REASON);
+          const audioHasSegments = Boolean(
+            latestAudioPlaylist
+            && Array.isArray(latestAudioPlaylist.segments)
+            && latestAudioPlaylist.segments.length > 0
+          );
+          if (audioHasSegments && !audioSpool) {
+            audioSpool = await createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.AUDIO });
           }
-          if (recorderState.stopped && recordedSegments > 0) {
-            // Batches already spooled are kept; the rest of this poll is dropped. The first batch is
-            // always saved so an early Stop never ends with an empty recording.
-            break;
-          }
-          const from = batchIndex * concurrency;
-          const to = from + concurrency;
-          await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoSpool, fetchContext);
-          recordedSegments = videoSpool.getSegmentCount();
+          await spoolTrackInitSegment(latestMediaPlaylist, videoInitState, videoSpool, fetchContext);
           if (audioSpool) {
-            await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioSpool, fetchContext);
+            await spoolTrackInitSegment(latestAudioPlaylist, audioInitState, audioSpool, fetchContext);
           }
-        }
-        notifyProgress(requestId, originalUrl, recordedSegments, 0, {
-          isLiveRecord: true,
-          bytes: getSpooledBytes()
-        });
+
+          const pendingVideo = collectPendingSegments(latestMediaPlaylist, seenVideoKeys);
+          const pendingAudio = audioSpool ? collectPendingSegments(latestAudioPlaylist, seenAudioKeys) : [];
+          const batchCount = Math.ceil(Math.max(pendingVideo.length, pendingAudio.length) / concurrency);
+          for (let batchIndex = 0; batchIndex < batchCount; batchIndex += 1) {
+            if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
+              throw new Error(CANCEL_REASON);
+            }
+            if (recorderState.stopped && recordedSegments > 0) {
+              // Batches already spooled are kept; the rest of this poll is dropped. The first batch is
+              // always saved so an early Stop never ends with an empty recording.
+              break;
+            }
+            const from = batchIndex * concurrency;
+            const to = from + concurrency;
+            await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoSpool, fetchContext);
+            recordedSegments = videoSpool.getSegmentCount();
+            if (audioSpool) {
+              await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioSpool, fetchContext);
+            }
+          }
+          notifyProgress(requestId, originalUrl, recordedSegments, 0, {
+            isLiveRecord: true,
+            bytes: getSpooledBytes()
+          });
+        failedPolls = 0;
       } catch (err) {
-        if (err && err.message === 'STREAM_TOO_LARGE' && recordedSegments > 0) {
+        if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
+          throw new Error(CANCEL_REASON);
+        }
+        if (recordedSegments === 0) {
+          throw err;
+        }
+        const errorCode = err && err.message;
+        if (errorCode === 'STREAM_TOO_LARGE' || errorCode === 'ENCRYPTED_STREAM') {
           recorderState.stopped = true;
           break;
         }
-        throw err;
+        // Segments are only marked as seen once their whole batch is spooled, so an abandoned poll is
+        // retried from the same position on the next one.
+        failedPolls += 1;
+        if (failedPolls >= LIMITS.LIVE_RECORD_MAX_FAILED_POLLS) {
+          recorderState.stopped = true;
+          break;
+        }
+        pollFailed = true;
       }
 
-      if (recorderState.stopped || !latestMediaPlaylist.isDynamic) {
+      if (recorderState.stopped || (!pollFailed && !latestMediaPlaylist.isDynamic)) {
         break;
       }
 
