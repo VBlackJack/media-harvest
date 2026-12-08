@@ -177,7 +177,9 @@ export async function runBatchDownloads({
 
     if (typeof setStatusBanner === 'function') {
       if (state.batchAbortRequested) {
-        setStatusBanner(translateFn('popup_status_download_cancelled'));
+        setStatusBanner(translateFn(
+          startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'
+        ));
       } else if (failedCount > 0 && startedCount > 0) {
         setStatusBanner(
           translateFn('popup_status_batch_partial', [

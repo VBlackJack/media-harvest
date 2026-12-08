@@ -703,10 +703,6 @@
       }
     }
   },
-  "popup_card_select_aria": {
-    "message": "Sélectionner pour le téléchargement groupé",
-    "description": "Libellé accessible de la case à cocher sur chaque carte média."
-  },
   "popup_subtitle_select_label": {
     "message": "Piste de sous-titres",
     "description": "Libellé accessible du sélecteur de piste de sous-titres."
@@ -1081,10 +1077,6 @@
       }
     }
   },
-  "popup_action_lightbox_open": {
-    "message": "Agrandir l'aperçu",
-    "description": "Libellé accessible pour ouvrir l'image ou le SVG en grand format."
-  },
   "popup_lightbox_close": {
     "message": "Fermer",
     "description": "Bouton pour fermer la fenêtre d'aperçu d'image."
@@ -1168,10 +1160,6 @@
   "popup_lightbox_reset_colors": {
     "message": "Réinitialiser",
     "description": "Bouton pour restaurer les couleurs d'origine du SVG après recoloration."
-  },
-  "popup_action_load_more": {
-    "message": "Afficher plus ($1 restants)",
-    "description": "Bouton pour afficher la tranche suivante de cartes médias sur les pages denses."
   },
   "popup_action_subtitle_srt": {
     "message": "SRT",

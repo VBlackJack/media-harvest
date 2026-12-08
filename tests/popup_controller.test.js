@@ -470,7 +470,7 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
 
   await controller.els.batchConfirmBtn.dispatchEvent({ type: 'click' });
   assert.equal(downloadedUrls.length, 2);
-  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_batch_stopped');
 });
 
 test('popup controller reattaches active builds, handles filtered empty state reset, and summarizes partial batch failures', async () => {
@@ -2793,4 +2793,182 @@ test('DOWNLOAD_FINISHED carrying liveEndReason shows the same warnings, and none
   finish({});
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_started');
   assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), false);
+});
+
+async function createSimpleHarness({ items, chromeExtra = {}, onSend = null, deps = {} }) {
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 21, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items, hasBlobVideo: false };
+          }
+          if (onSend) {
+            const custom = onSend(msg, controller);
+            if (custom !== undefined) {
+              return custom;
+            }
+          }
+          return { ok: true };
+        }
+      },
+      ...chromeExtra
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    batchDelayMs: 0,
+    ...deps
+  });
+  await controller.init();
+  return controller;
+}
+
+const makeStreamItem = (overrides = {}) => ({
+  url: 'https://cdn.example.com/vod/master.mpd',
+  type: 'stream',
+  isStream: true,
+  source: 'network',
+  suggestedFilename: 'vod.mp4',
+  ...overrides
+});
+
+test('a stream cut at the segment cap shows the truncation warning with the cap, ahead of other notes', async () => {
+  const { controller, entry } = await createLiveEndHarness({
+    ok: true, downloadId: 3, segmentsTruncated: true, liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP, liveSkippedSegments: 2
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(controller.els.statusBanner.textContent, `popup_status_stream_truncated:${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`);
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+});
+
+test('skipped live segments show their count as a warning, after the end reason in severity', async () => {
+  const skipped = await createLiveEndHarness({ ok: true, downloadId: 3, liveSkippedSegments: 4 });
+  await skipped.controller.triggerDownload(skipped.entry, skipped.entry.item.url);
+  assert.equal(skipped.controller.els.statusBanner.textContent, 'popup_status_live_segments_skipped:4');
+  assert.equal(skipped.controller.els.statusBanner.classList.contains('banner-warning'), true);
+
+  const both = await createLiveEndHarness({
+    ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.FAILED_POLLS, liveSkippedSegments: 4
+  });
+  await both.controller.triggerDownload(both.entry, both.entry.item.url);
+  assert.equal(both.controller.els.statusBanner.textContent, 'popup_status_live_stopped_unreachable');
+
+  for (const bad of [0, -1, 1.5, '3', null]) {
+    const plain = await createLiveEndHarness({ ok: true, downloadId: 3, liveSkippedSegments: bad });
+    await plain.controller.triggerDownload(plain.entry, plain.entry.item.url);
+    assert.equal(plain.controller.els.statusBanner.textContent, 'popup_status_download_started', String(bad));
+  }
+});
+
+test('DOWNLOAD_FINISHED carrying the new notes shows the same warnings', async () => {
+  const { controller, entry } = await createLiveEndHarness({ ok: true });
+  const finish = (extra) => {
+    entry.activeRequestId = 'req-notes';
+    controller.handleRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: 'req-notes', url: entry.item.url, ok: true, ...extra
+    });
+  };
+  finish({ segmentsTruncated: true });
+  assert.equal(controller.els.statusBanner.textContent, `popup_status_stream_truncated:${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`);
+  finish({ liveSkippedSegments: 2 });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_live_segments_skipped:2');
+});
+
+test('a direct VTT to SRT download shows the neutral preparing status, an HLS subtitle keeps the HLS one', async () => {
+  const banners = [];
+  const items = [
+    { url: 'https://cdn.example.com/subs/en.vtt', type: 'subtitle', ext: 'vtt', isStream: false, source: 'network', suggestedFilename: 'en.vtt' },
+    makeStreamItem({ url: 'https://cdn.example.com/master.m3u8', ext: 'mp4' })
+  ];
+  const controller = await createSimpleHarness({
+    items,
+    onSend: (msg, ctrl) => {
+      if (msg.type === MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE) {
+        banners.push(ctrl.els.statusBanner.textContent);
+        return { ok: true };
+      }
+      return undefined;
+    }
+  });
+  const vttEntry = controller.state.cardsByUrl.get(items[0].url);
+  await vttEntry.subtitleSrtBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(banners, ['popup_status_preparing']);
+
+  const streamEntry = controller.state.cardsByUrl.get(items[1].url);
+  await controller.triggerSubtitleDownload(streamEntry, 'https://cdn.example.com/subs/en.m3u8', 'vtt');
+  assert.equal(banners[1], 'popup_status_hls_preparing');
+});
+
+test('the tab capture button is hidden without tabCapture and offscreen APIs, shown with both, and its title follows the state', async () => {
+  const items = [makeStreamItem()];
+  const bare = await createSimpleHarness({ items });
+  assert.equal(bare.els.tabCaptureBtn.classList.contains('hidden'), true);
+
+  const partial = await createSimpleHarness({ items, chromeExtra: { tabCapture: { getMediaStreamId: () => {} } } });
+  assert.equal(partial.els.tabCaptureBtn.classList.contains('hidden'), true);
+
+  const full = await createSimpleHarness({
+    items,
+    chromeExtra: {
+      tabCapture: { getMediaStreamId: () => {} },
+      offscreen: { createDocument: () => {} }
+    },
+    onSend: (msg) => (msg.type === MESSAGE_TYPES.START_TAB_CAPTURE ? new Promise(() => {}) : undefined)
+  });
+  assert.equal(full.els.tabCaptureBtn.classList.contains('hidden'), false);
+  full.toggleTabCapture();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(full.els.tabCaptureBtn.title, 'popup_action_stop_capture_title');
+});
+
+test('load more uses the singular key for one remaining item and the plural key otherwise', async () => {
+  const makeItems = (n) => Array.from({ length: n }, (_, i) => ({
+    url: `https://cdn.example.com/i${i}.png`, type: 'image', ext: 'png', source: 'dom', suggestedFilename: `i${i}.png`
+  }));
+  const findLoadMore = (ctrl) => ctrl.els.mediaList.children.find((c) => String(c.className).includes('load-more-btn'));
+
+  const one = await createSimpleHarness({ items: makeItems(3), deps: { renderPageSize: 2 } });
+  assert.equal(findLoadMore(one).textContent, 'popup_action_load_more_one:1');
+
+  const many = await createSimpleHarness({ items: makeItems(5), deps: { renderPageSize: 2 } });
+  assert.equal(findLoadMore(many).textContent, 'popup_action_load_more_other:3');
+});
+
+test('history entries with an error use the single detail key, not a concatenated label', async () => {
+  const controller = await createSimpleHarness({
+    items: [makeStreamItem()],
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+        return {
+          ok: true,
+          history: [
+            { id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: false, error: 'DRM_PROTECTED' },
+            { id: 'h2', url: 'https://cdn.example.com/b.mp4', filename: 'b.mp4', ok: false, error: '' }
+          ]
+        };
+      }
+      return undefined;
+    }
+  });
+  await controller.els.historyToggleBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const texts = [];
+  const walk = (node) => {
+    texts.push(node.textContent);
+    (node.children || []).forEach(walk);
+  };
+  walk(controller.els.historyList);
+  assert.ok(texts.includes('popup_history_status_error_detail:popup_error_encrypted_stream'), texts.join('|'));
+  assert.ok(texts.includes('popup_history_status_error'));
 });

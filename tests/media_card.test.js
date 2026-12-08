@@ -931,7 +931,7 @@ test('createMediaCard and updateCardEntry display only the leaf file name while 
   const fullName = 'example.com/2026-12-06/clip.mp4';
   const context = {
     documentRef: doc,
-    translateFn: (k) => k,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
     hlsMetaByUrl: new Map(),
     getSettings: () => DEFAULT_SETTINGS
   };
@@ -949,7 +949,7 @@ test('createMediaCard and updateCardEntry display only the leaf file name while 
   assert.equal(card.nameEl.textContent, 'clip.mp4');
   assert.ok(card.nameEl.title.includes(fullName));
   assert.equal(card.item.suggestedFilename, fullName);
-  assert.ok(card.selectCheckbox.getAttribute('aria-label').endsWith(': clip.mp4'));
+  assert.equal(card.selectCheckbox.getAttribute('aria-label'), 'popup_card_select_named:clip.mp4');
 
   const nextName = 'other.org/2026-12-07/next.mp4';
   updateCardEntry(card, { ...card.item, suggestedFilename: nextName }, context);
@@ -1140,4 +1140,44 @@ test('cancel on an ordinary (non-live) build stays a single click', () => {
   assert.deepEqual(cancels, ['req_live']);
   assert.deepEqual(statuses, []);
   assert.equal(entry.cancelBtn.textContent, 'popup_action_cancel');
+});
+
+test('card labels use the named locale keys and the thumbnail fallback shows the localized type label', () => {
+  const doc = createFakeDoc();
+  const context = {
+    documentRef: doc,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS
+  };
+  const video = createMediaCard({
+    url: 'https://cdn.example.com/a.mp4',
+    type: 'video',
+    ext: '',
+    isStream: false,
+    source: 'network',
+    suggestedFilename: 'a.mp4'
+  }, context);
+  assert.equal(video.thumbEl.getAttribute('aria-label'), 'popup_action_preview_named:a.mp4');
+  assert.equal(video.thumbEl.textContent, 'popup_media_type_video');
+
+  const image = createMediaCard({
+    url: 'https://cdn.example.com/b.png',
+    type: 'image',
+    ext: 'png',
+    isStream: false,
+    source: 'dom',
+    suggestedFilename: 'b.png'
+  }, context);
+  assert.equal(image.thumbEl.getAttribute('aria-label'), 'popup_action_lightbox_open_named:b.png');
+
+  const subtitle = createMediaCard({
+    url: 'https://cdn.example.com/c.vtt',
+    type: 'subtitle',
+    ext: '',
+    isStream: false,
+    source: 'network',
+    suggestedFilename: 'c.vtt'
+  }, context);
+  assert.equal(subtitle.thumbEl.textContent, 'popup_media_type_subtitle');
 });

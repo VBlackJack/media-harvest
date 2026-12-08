@@ -107,7 +107,9 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
       statusEl.className = `history-item-status ${entry.ok ? 'is-done' : 'is-error'}`;
       statusEl.textContent = entry.ok
         ? translateFn('popup_history_status_done')
-        : `${translateFn('popup_history_status_error')}${entry.error ? `: ${localizeError(entry.error, translateFn)}` : ''}`;
+        : (entry.error
+          ? translateFn('popup_history_status_error_detail', [localizeError(entry.error, translateFn)])
+          : translateFn('popup_history_status_error'));
 
       info.appendChild(nameEl);
       info.appendChild(statusEl);

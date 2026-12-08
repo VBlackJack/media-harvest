@@ -226,3 +226,42 @@ test('runBatchDownloads applies selected batch image conversion format only when
   assert.equal(sentMessages[1].payload.filename, 'icon.png');
   assert.equal(sentMessages[1].payload.requestId, '');
 });
+
+test('runBatchDownloads reports "batch stopped" when stopped after items started, and "cancelled" when nothing started', async () => {
+  const makeState = () => ({
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    cardsByUrl: new Map(),
+    localPendingRequestIds: new Set(),
+    selectedUrls: new Set()
+  });
+  const batchItems = [
+    { url: 'https://example.com/v1.mp4', suggestedFilename: 'v1.mp4' },
+    { url: 'https://example.com/v2.mp4', suggestedFilename: 'v2.mp4' }
+  ];
+
+  const startedState = makeState();
+  const startedBanners = [];
+  await runBatchDownloads({
+    batchItems,
+    state: startedState,
+    chromeApi: { runtime: { sendMessage: async () => { startedState.batchAbortRequested = true; return { ok: true }; } } },
+    translateFn: (k) => k,
+    setStatusBanner: (text) => startedBanners.push(text),
+    batchDelayMs: 0
+  });
+  assert.equal(startedBanners.at(-1), 'popup_status_batch_stopped');
+
+  const idleState = makeState();
+  const idleBanners = [];
+  await runBatchDownloads({
+    batchItems,
+    state: idleState,
+    chromeApi: { runtime: { sendMessage: async () => { idleState.batchAbortRequested = true; return { ok: false, error: 'DOWNLOAD_FAILED' }; } } },
+    translateFn: (k) => k,
+    setStatusBanner: (text) => idleBanners.push(text),
+    batchDelayMs: 0
+  });
+  assert.equal(idleBanners.at(-1), 'popup_status_download_cancelled');
+});

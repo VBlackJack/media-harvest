@@ -81,7 +81,9 @@ export function createPackController({
       els.packClearBtn.disabled = packItems.length === 0 || exporting;
     }
     if (els.packExportBtn) {
-      els.packExportBtn.disabled = packItems.length === 0 || exporting;
+      // While an export runs the button is the Cancel control: it must stay usable
+      // whatever the pack contents do in the meantime.
+      els.packExportBtn.disabled = exporting ? false : packItems.length === 0;
     }
   }
 

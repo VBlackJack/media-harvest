@@ -52,6 +52,7 @@ import {
   buildStickerPackItem,
   formatBytes,
   formatDuration,
+  isTabCaptureSupported,
   localizeError,
   matchesFilter,
   matchesImageQuickFilters,
@@ -274,12 +275,23 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Shows the success status of a finished download. A live recording that ended early (size cap
-   * reached, or the playlist became unreachable) still saved a file, so it is shown as a warning
-   * rather than an error. Unknown or absent reasons keep the plain success message.
-   * @param {string} [liveEndReason] One of LIVE_RECORD_END_REASONS.
+   * Shows the success status of a finished download. A recording or stream that completed with
+   * a caveat (cut at the segment cap, ended early by the size cap or an unreachable playlist,
+   * or missing some segments) still saved a file, so it is shown as a warning rather than an
+   * error. Only the most severe note is shown: truncated, then end reason, then skipped
+   * segments. Unknown or absent notes keep the plain success message.
+   * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number }} [result]
    */
-  function showDownloadSuccessStatus(liveEndReason) {
+  function showDownloadSuccessStatus(result = {}) {
+    const { liveEndReason, segmentsTruncated, liveSkippedSegments } = result || {};
+    if (segmentsTruncated === true) {
+      setStatusBanner(
+        translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]),
+        false,
+        { warning: true }
+      );
+      return;
+    }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
       setStatusBanner(
         translateFn('popup_status_live_truncated_size', [formatBytes(LIMITS.MAX_HLS_BUFFER_BYTES, translateFn)]),
@@ -290,6 +302,14 @@ export function createPopupController(deps = {}) {
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
       setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
+      return;
+    }
+    if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
+      setStatusBanner(
+        translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]),
+        false,
+        { warning: true }
+      );
       return;
     }
     setStatusBanner(translateFn('popup_status_download_started'));
@@ -1039,7 +1059,7 @@ export function createPopupController(deps = {}) {
       if (!response || !response.ok) {
         throw new Error((response && response.error) || 'DOWNLOAD_FAILED');
       }
-      showDownloadSuccessStatus(response.liveEndReason);
+      showDownloadSuccessStatus(response);
       if (isOffscreenBuild) {
         progressEl.classList.add('hidden');
       }
@@ -1118,7 +1138,9 @@ export function createPopupController(deps = {}) {
     if (entry.subtitleSrtBtn) {
       entry.subtitleSrtBtn.disabled = true;
     }
-    setStatusBanner(translateFn('popup_status_hls_preparing'));
+    // A direct subtitle file (VTT to SRT) involves no HLS playlist: keep the status neutral.
+    const isDirectSubtitle = entry.item.type === MEDIA_TYPES.SUBTITLE && !entry.item.isStream;
+    setStatusBanner(translateFn(isDirectSubtitle ? 'popup_status_preparing' : 'popup_status_hls_preparing'));
     try {
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
@@ -1651,7 +1673,10 @@ export function createPopupController(deps = {}) {
       const loadMoreBtn = doc.createElement('button');
       loadMoreBtn.type = 'button';
       loadMoreBtn.className = 'btn btn-secondary btn-compact load-more-btn';
-      loadMoreBtn.textContent = translateFn('popup_action_load_more', [String(remaining)]);
+      loadMoreBtn.textContent = translateFn(
+        remaining === 1 ? 'popup_action_load_more_one' : 'popup_action_load_more_other',
+        [String(remaining)]
+      );
       loadMoreBtn.addEventListener('click', () => {
         state.renderLimit += renderPageSize;
         renderList();
@@ -2041,6 +2066,11 @@ export function createPopupController(deps = {}) {
     if (els.tabCaptureBtn) {
       els.tabCaptureBtn.classList.toggle('is-recording', isRecording);
     }
+    if (els.tabCaptureBtn) {
+      els.tabCaptureBtn.title = translateFn(
+        isRecording ? 'popup_action_stop_capture_title' : 'popup_action_capture_tab_title'
+      );
+    }
     if (els.tabCaptureLabel) {
       els.tabCaptureLabel.textContent = translateFn(
         isRecording ? 'popup_action_stop_capture' : 'popup_action_capture_tab'
@@ -2259,7 +2289,7 @@ export function createPopupController(deps = {}) {
       }
       if (message.ok) {
         entry.progressEl.classList.add('hidden');
-        showDownloadSuccessStatus(message.liveEndReason);
+        showDownloadSuccessStatus(message);
         updateStreamLimitWarning(entry, cardContext);
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.progressEl.className = 'progress-line';
@@ -2681,6 +2711,11 @@ export function createPopupController(deps = {}) {
       }
     });
 
+    // Tab capture needs both the tabCapture API and the offscreen document API (absent on Firefox).
+    if (els.tabCaptureBtn && !isTabCaptureSupported(chromeApi)) {
+      els.tabCaptureBtn.classList.add('hidden');
+    }
+
     if (els.sidePanelBtn) {
       if (chromeApi.sidePanel && typeof chromeApi.sidePanel.open === 'function') {
         els.sidePanelBtn.addEventListener('click', async () => {
@@ -2793,6 +2828,7 @@ export function createPopupController(deps = {}) {
     executeBatchDownloads,
     executeBatchZip,
     toggleTabCapture,
+    triggerSubtitleDownload,
     openLightbox,
     closeLightbox,
     applyLightboxBg,

@@ -389,3 +389,55 @@ test('options companion check shows the update warning even when yt-dlp is missi
   await controller.checkCompanion();
   assert.equal(controller.els.companionUpdate.classList.contains('hidden'), true);
 });
+
+test('options shows the load error (not the save error) when loading settings fails', async () => {
+  const doc = createFakeDocument();
+  const { controller } = createController(doc, {
+    loadSettingsFn: async () => { throw new Error('STORAGE_ERROR'); }
+  });
+  await controller.init();
+  assert.equal(controller.els.statusBanner.textContent, 'options_error_load_failed');
+  assert.equal(controller.els.statusBanner.classList.contains('status-error'), true);
+});
+
+test('options copy feedback appears only when the clipboard write succeeded', async () => {
+  const doc = createFakeDocument();
+  const { controller } = createController(doc, {
+    writeClipboardFn: async () => { throw new Error('denied'); }
+  });
+  await controller.init();
+  controller.els.companionCmd.textContent = 'cmd';
+  await controller.handleCopyCompanionCmd();
+  assert.equal(controller.els.copyCompanionCmdBtn.classList.contains('is-copied'), false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_error_clipboard');
+  assert.equal(controller.els.statusBanner.classList.contains('status-error'), true);
+});
+
+test('options shortcuts action uses the native API when present and hides itself when nothing can open it', async () => {
+  // Native API (Firefox): used instead of the chrome:// page.
+  let nativeCalls = 0;
+  let tabCreates = 0;
+  const native = createController(createFakeDocument(), {
+    chromeCommandsApi: { openShortcutSettings: async () => { nativeCalls += 1; } },
+    chromeTabsApi: { create: () => { tabCreates += 1; } }
+  });
+  await native.controller.init();
+  await native.controller.els.openShortcutsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(nativeCalls, 1);
+  assert.equal(tabCreates, 0);
+
+  // No way to open settings: the action is hidden, not left dead.
+  const none = createController(createFakeDocument(), { chromeCommandsApi: {}, chromeTabsApi: {} });
+  await none.controller.init();
+  assert.equal(none.controller.els.openShortcutsBtn.classList.contains('hidden'), true);
+
+  // chrome:// page refused: caught, and the action is hidden.
+  const refused = createController(createFakeDocument(), {
+    chromeCommandsApi: {},
+    chromeTabsApi: { create: async () => { throw new Error('Cannot open'); } }
+  });
+  await refused.controller.init();
+  assert.equal(refused.controller.els.openShortcutsBtn.classList.contains('hidden'), false);
+  await refused.controller.els.openShortcutsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(refused.controller.els.openShortcutsBtn.classList.contains('hidden'), true);
+});

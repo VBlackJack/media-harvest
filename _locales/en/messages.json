@@ -703,10 +703,6 @@
       }
     }
   },
-  "popup_card_select_aria": {
-    "message": "Select item for batch download",
-    "description": "Accessible checkbox label on each media card."
-  },
   "popup_subtitle_select_label": {
     "message": "Subtitle track",
     "description": "Accessible label for stream subtitle track selector."
@@ -1081,10 +1077,6 @@
       }
     }
   },
-  "popup_action_lightbox_open": {
-    "message": "Inspect image preview",
-    "description": "Accessible label to open full lightbox preview for an image or SVG."
-  },
   "popup_lightbox_close": {
     "message": "Close",
     "description": "Button label to dismiss the image lightbox modal."
@@ -1168,10 +1160,6 @@
   "popup_lightbox_reset_colors": {
     "message": "Reset colors",
     "description": "Lightbox button to restore original SVG colors after recoloring."
-  },
-  "popup_action_load_more": {
-    "message": "Show more ($1 remaining)",
-    "description": "Button to render the next page of media cards when a page has many items."
   },
   "popup_action_subtitle_srt": {
     "message": "SRT",

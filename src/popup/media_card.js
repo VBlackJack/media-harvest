@@ -104,13 +104,22 @@ function createPlayOverlay(doc) {
   return badge;
 }
 
+const MEDIA_TYPE_LABEL_KEYS = Object.freeze({
+  [MEDIA_TYPES.IMAGE]: 'popup_media_type_image',
+  [MEDIA_TYPES.VIDEO]: 'popup_media_type_video',
+  [MEDIA_TYPES.AUDIO]: 'popup_media_type_audio',
+  [MEDIA_TYPES.STREAM]: 'popup_media_type_stream',
+  [MEDIA_TYPES.SUBTITLE]: 'popup_media_type_subtitle'
+});
+
 /**
  * Renders the visual content inside a thumbnail container.
  * @param {HTMLElement} thumbEl
  * @param {object} item
  * @param {Document} doc
+ * @param {(key: string, substitutions?: string[]) => string} translate
  */
-function renderThumbnailContent(thumbEl, item, doc) {
+function renderThumbnailContent(thumbEl, item, doc, translate) {
   const isVideoLike = item.type === MEDIA_TYPES.VIDEO || item.type === MEDIA_TYPES.STREAM;
   const isSvgImage = item.type === MEDIA_TYPES.IMAGE && (
     (item.ext || '').toLowerCase() === DEFAULT_FILENAMES.SVG_EXT || isSvgDataUrl(item.url)
@@ -143,7 +152,8 @@ function renderThumbnailContent(thumbEl, item, doc) {
     return;
   }
 
-  thumbEl.textContent = item.ext || item.type;
+  const typeKey = MEDIA_TYPE_LABEL_KEYS[item.type];
+  thumbEl.textContent = item.ext || (typeKey ? translate(typeKey) : '');
 }
 
 /**
@@ -805,7 +815,7 @@ export function createMediaCard(item, context = {}) {
   const selectCheckbox = doc.createElement('input');
   selectCheckbox.type = 'checkbox';
   selectCheckbox.className = 'card-select';
-  selectCheckbox.setAttribute('aria-label', `${translate('popup_card_select_aria')}: ${displayName}`);
+  selectCheckbox.setAttribute('aria-label', translate('popup_card_select_named', [displayName]));
   selectCheckbox.checked = Boolean(context.isSelected && context.isSelected(item.url));
   selectCheckbox.disabled = Boolean(item.isBlocked);
   row.appendChild(selectCheckbox);
@@ -814,16 +824,16 @@ export function createMediaCard(item, context = {}) {
   if (canPreview) {
     thumbEl.type = 'button';
     thumbEl.className = 'thumb thumb-btn is-clickable';
-    thumbEl.setAttribute('aria-label', `${translate('popup_action_preview')}: ${displayName}`);
+    thumbEl.setAttribute('aria-label', translate('popup_action_preview_named', [displayName]));
     thumbEl.setAttribute('aria-expanded', 'false');
   } else if (canLightbox) {
     thumbEl.type = 'button';
     thumbEl.className = 'thumb thumb-btn is-clickable';
-    thumbEl.setAttribute('aria-label', `${translate('popup_action_lightbox_open')}: ${displayName}`);
+    thumbEl.setAttribute('aria-label', translate('popup_action_lightbox_open_named', [displayName]));
   } else {
     thumbEl.className = 'thumb';
   }
-  renderThumbnailContent(thumbEl, item, doc);
+  renderThumbnailContent(thumbEl, item, doc, translate);
   row.appendChild(thumbEl);
 
   const meta = doc.createElement('div');
@@ -1217,7 +1227,7 @@ export function createMediaCard(item, context = {}) {
  * @param {object} context
  */
 export function updateCardEntry(entry, nextItem, context = {}) {
-  const { doc } = resolveCardDeps(context);
+  const { doc, translate } = resolveCardDeps(context);
   const prevBlocked = Boolean(entry.item && entry.item.isBlocked);
   entry.item = nextItem;
   if (prevBlocked) {
@@ -1240,7 +1250,7 @@ export function updateCardEntry(entry, nextItem, context = {}) {
       entry.selectCheckbox.checked = !entry.item.isBlocked && Boolean(context.isSelected(nextItem.url));
     }
   }
-  renderThumbnailContent(entry.thumbEl, nextItem, doc);
+  renderThumbnailContent(entry.thumbEl, nextItem, doc, translate);
   if (hasRecolor) {
     const thumbImg = entry.thumbEl.tagName === 'IMG'
       ? entry.thumbEl

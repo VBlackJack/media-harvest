@@ -30,6 +30,7 @@ const ARIA_INVALID_ATTRIBUTE = 'aria-invalid';
 const ARIA_INVALID_TRUE = 'true';
 const HIDDEN_CLASS = 'hidden';
 const EXTENSION_ID_PLACEHOLDER = '<EXTENSION_ID>';
+const SHORTCUT_SETTINGS_URL = 'chrome://extensions/shortcuts';
 
 /**
  * Builds the id of the inline error element paired with a download folder input.
@@ -211,9 +212,10 @@ export function createOptionsController(deps = {}) {
       return;
     }
     try {
-      if (writeClipboardFn) {
-        await writeClipboardFn(textToCopy);
+      if (!writeClipboardFn) {
+        throw new Error('CLIPBOARD_UNAVAILABLE');
       }
+      await writeClipboardFn(textToCopy);
       const labelSpan = (typeof els.copyCompanionCmdBtn.querySelector === 'function'
         ? els.copyCompanionCmdBtn.querySelector('span')
         : null) || els.copyCompanionCmdBtn;
@@ -225,7 +227,54 @@ export function createOptionsController(deps = {}) {
         els.copyCompanionCmdBtn.classList.remove('is-copied');
       }, LIMITS.COPY_FEEDBACK_MS);
     } catch {
-      // Non-fatal if clipboard write fails
+      showStatus(translateFn('popup_error_clipboard'), true);
+    }
+  }
+
+  /**
+   * Resolves the commands API (Firefox exposes openShortcutSettings there).
+   * @returns {object|null}
+   */
+  function getCommandsApi() {
+    return deps.chromeCommandsApi || (typeof chrome !== 'undefined' && chrome.commands) || null;
+  }
+
+  /**
+   * Resolves the tabs API used to open the Chromium shortcuts page.
+   * @returns {object|null}
+   */
+  function getTabsApi() {
+    return deps.chromeTabsApi || (typeof chrome !== 'undefined' && chrome.tabs) || null;
+  }
+
+  /**
+   * Feature-detects a way to reach the browser's shortcut settings.
+   * @returns {boolean}
+   */
+  function canOpenShortcutSettings() {
+    const commandsApi = getCommandsApi();
+    if (commandsApi && typeof commandsApi.openShortcutSettings === 'function') {
+      return true;
+    }
+    const tabsApi = getTabsApi();
+    return Boolean(tabsApi && typeof tabsApi.create === 'function');
+  }
+
+  /**
+   * Opens the browser's shortcut settings: the native API when present, else the
+   * Chromium shortcuts page. When the page cannot be opened the action is hidden
+   * instead of failing silently.
+   */
+  async function handleOpenShortcuts() {
+    try {
+      const commandsApi = getCommandsApi();
+      if (commandsApi && typeof commandsApi.openShortcutSettings === 'function') {
+        await commandsApi.openShortcutSettings();
+        return;
+      }
+      await getTabsApi().create({ url: SHORTCUT_SETTINGS_URL });
+    } catch {
+      els.openShortcutsBtn.classList.add('hidden');
     }
   }
 
@@ -575,12 +624,11 @@ export function createOptionsController(deps = {}) {
       els.copyCompanionCmdBtn.addEventListener('click', handleCopyCompanionCmd);
     }
     if (els.openShortcutsBtn) {
-      els.openShortcutsBtn.addEventListener('click', () => {
-        const tabsApi = deps.chromeTabsApi || (typeof chrome !== 'undefined' && chrome.tabs);
-        if (tabsApi && typeof tabsApi.create === 'function') {
-          tabsApi.create({ url: 'chrome://extensions/shortcuts' });
-        }
-      });
+      if (canOpenShortcutSettings()) {
+        els.openShortcutsBtn.addEventListener('click', handleOpenShortcuts);
+      } else {
+        els.openShortcutsBtn.classList.add('hidden');
+      }
     }
     if (doc && typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', handleGlobalKeyDown);
@@ -598,7 +646,7 @@ export function createOptionsController(deps = {}) {
       renderForm(loaded);
     } catch {
       renderForm(DEFAULT_SETTINGS);
-      showStatus(translateFn('options_error_save_failed'), true);
+      showStatus(translateFn('options_error_load_failed'), true);
     }
     await checkCompanion();
   }
