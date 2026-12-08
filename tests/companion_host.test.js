@@ -161,6 +161,140 @@ finally:
   assert.ok(result.stdout.includes('PY_TIMEOUT_OK'));
 });
 
+const TIMEOUT_TEST_PRELUDE = `
+import io, importlib.util, os, shutil, sys, tempfile, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.stringify(HOST_SCRIPT)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+shutil.which = lambda name: sys.executable if name == 'yt-dlp' else ''
+work_dir = Path(tempfile.mkdtemp(prefix='mh_timeout_test_'))
+mod.resolve_output_dir = lambda base_dir=None: work_dir
+
+def stub_child(code):
+    mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [sys.executable, '-u', '-c', code]
+
+def run_stream(payload, **kwargs):
+    out_buf = io.BytesIO()
+    started = time.monotonic()
+    mod.stream_download(dict(payload, streamProgress=True), stream=out_buf, **kwargs)
+    elapsed = time.monotonic() - started
+    out_buf.seek(0)
+    msgs = []
+    while True:
+        m = mod.read_native_message(out_buf)
+        if m is None:
+            break
+        msgs.append(m)
+    return msgs, elapsed
+`;
+
+function runPythonTimeoutScenario(t, body, marker) {
+  const py = detectPythonCommand();
+  if (!py) {
+    t.skip('Python 3 runtime not available on test runner');
+    return;
+  }
+  const script = `${TIMEOUT_TEST_PRELUDE}
+try:
+${body.split('\n').map((line) => `    ${line}`).join('\n')}
+    print(${JSON.stringify(marker)})
+finally:
+    shutil.rmtree(work_dir, ignore_errors=True)
+`;
+  const result = spawnSync(py[0], [...py[1], '-B', '-c', script], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(result.stdout.includes(marker), result.stdout);
+}
+
+test('companion host idle timeout is reset by output: a progressing child outlives the idle window', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time\\nfor i in range(1, 16):\\n    print("[download] %d.0%%" % (i * 6), flush=True)\\n    time.sleep(0.2)')
+msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=1.0, max_total_seconds=30)
+assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is True, msgs
+assert elapsed > 1.0, elapsed
+`, 'PY_IDLE_RESET_OK');
+});
+
+test('companion host idle timeout fires on a silent child and reports COMPANION_TIMEOUT', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time; time.sleep(60)')
+msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=0.6, max_total_seconds=30)
+assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is False and msgs[-1]['error'] == 'COMPANION_TIMEOUT', msgs
+assert elapsed < 20, elapsed
+`, 'PY_IDLE_SILENT_OK');
+});
+
+test('companion host hard cap triggers even when the child keeps printing', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time\\nwhile True:\\n    print("[download] 5.0%", flush=True)\\n    time.sleep(0.1)')
+msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=30, max_total_seconds=1.0)
+assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is False and msgs[-1]['error'] == 'COMPANION_TIMEOUT', msgs
+assert elapsed < 20, elapsed
+`, 'PY_HARD_CAP_OK');
+});
+
+test('companion host removes only this download partial files after a timeout', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time; time.sleep(60)')
+mine = ['clip.f137.mp4.part', 'clip.mp4.ytdl', 'clip.f140.m4a.part-Frag3']
+others = ['clip.mp4', 'clipper.mp4.part', 'other.mp4.part', 'notes.txt']
+for name in mine + others:
+    (work_dir / name).write_bytes(b'x')
+msgs, elapsed = run_stream({'url': 'https://example.com/v', 'filename': 'clip.mp4'}, timeout_seconds=0.6, max_total_seconds=30)
+assert msgs[-1]['error'] == 'COMPANION_TIMEOUT', msgs
+remaining = sorted(p.name for p in work_dir.iterdir())
+assert remaining == sorted(others), remaining
+`, 'PY_PARTIAL_CLEANUP_OK');
+});
+
+test('companion host non-streaming download kills the whole process tree on timeout', (t) => {
+  runPythonTimeoutScenario(t, `
+marker = work_dir / 'grandchild_alive.txt'
+grandchild = "import time\\nfor i in range(100):\\n    open(r'%s', 'a').write('x')\\n    time.sleep(0.2)" % marker
+child = "import subprocess, sys, time\\nsubprocess.Popen([sys.executable, '-c', %r])\\ntime.sleep(60)" % grandchild
+stub_child(child)
+mod.DOWNLOAD_MAX_TOTAL_SECONDS = 1.5
+started = time.monotonic()
+response = mod.handle_message({'action': 'download', 'url': 'https://example.com/v'})
+assert response == {'ok': False, 'error': 'COMPANION_TIMEOUT'}, response
+assert time.monotonic() - started < 30
+time.sleep(0.5)
+size_after_kill = marker.stat().st_size if marker.exists() else 0
+time.sleep(1.0)
+size_later = marker.stat().st_size if marker.exists() else 0
+assert size_later == size_after_kill, (size_after_kill, size_later)
+`, 'PY_NONSTREAM_TREE_OK');
+});
+
+test('companion host non-streaming download is killed by the idle timeout when the child is silent', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time; time.sleep(60)')
+mod.DOWNLOAD_IDLE_TIMEOUT_SECONDS = 0.6
+mod.DOWNLOAD_MAX_TOTAL_SECONDS = 40
+(work_dir / 'clip.f1.mp4.part').write_bytes(b'x')
+(work_dir / 'keep.txt').write_bytes(b'x')
+started = time.monotonic()
+response = mod.handle_message({'action': 'download', 'url': 'https://example.com/v', 'filename': 'clip.mp4'})
+assert response == {'ok': False, 'error': 'COMPANION_TIMEOUT'}, response
+assert time.monotonic() - started < 20
+assert sorted(p.name for p in work_dir.iterdir()) == ['keep.txt']
+`, 'PY_NONSTREAM_IDLE_OK');
+});
+
+test('companion host non-streaming download outlives the idle window while the child keeps printing', (t) => {
+  runPythonTimeoutScenario(t, `
+stub_child('import time\\nfor i in range(15):\\n    print("line", i, flush=True)\\n    time.sleep(0.2)')
+mod.DOWNLOAD_IDLE_TIMEOUT_SECONDS = 1.0
+mod.DOWNLOAD_MAX_TOTAL_SECONDS = 40
+started = time.monotonic()
+response = mod.handle_message({'action': 'download', 'url': 'https://example.com/v'})
+assert response == {'ok': True, 'outputDir': str(work_dir)}, response
+assert time.monotonic() - started > 1.0
+`, 'PY_NONSTREAM_PROGRESS_OK');
+});
+
 test('companion host builds the Signal sticker ffmpeg command with a transparent palettegen/paletteuse filter', (t) => {
   const py = detectPythonCommand();
   if (!py) {

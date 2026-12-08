@@ -34,7 +34,16 @@ from urllib.parse import urlparse
 HOST_VERSION = '1.3.0'
 HOST_NAME = 'com.mediaharvest.companion'
 MAX_MESSAGE_BYTES = 1024 * 1024
-DOWNLOAD_TIMEOUT_SECONDS = 600
+# Streaming downloads: the idle timer resets whenever the child prints a line.
+DOWNLOAD_IDLE_TIMEOUT_SECONDS = 600
+# Absolute bound on one download, even if the child keeps printing (12 hours).
+DOWNLOAD_MAX_TOTAL_SECONDS = 12 * 60 * 60
+# Wall-clock budget of one ffmpeg sticker conversion (the child is silent, no idle signal).
+ANIMATED_CONVERT_TIMEOUT_SECONDS = 600
+MIN_TIMEOUT_SECONDS = 0.1
+PARTIAL_FILE_SUFFIXES = ('.part', '.ytdl')
+PARTIAL_FRAGMENT_MARKER = '.part-Frag'
+RESTRICTED_STEM_UNSAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
 VERSION_QUERY_TIMEOUT_SECONDS = 10
 PROCESS_KILL_WAIT_SECONDS = 5
 STREAM_POLL_INTERVAL_SECONDS = 0.25
@@ -382,7 +391,7 @@ def convert_file_to_animated_preset(
     cfg = ANIMATED_PRESET_CONFIG[preset]
     ext = cfg['ext']
     max_bytes = cfg['max_bytes']
-    effective_deadline = deadline if deadline is not None else (time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS)
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + ANIMATED_CONVERT_TIMEOUT_SECONDS)
     safe_stem = sanitize_output_stem(stem_hint) or sanitize_output_stem(Path(input_path).stem) or 'sticker'
     final_path = Path(output_dir) / f'{safe_stem}.{ext}'
     counter = 1
@@ -460,6 +469,101 @@ def query_ytdlp_version(ytdlp_bin):
         return ''
 
 
+def build_popen_group_kwargs():
+    """Returns Popen keyword arguments that put the child in its own group so the tree can be killed."""
+    if os.name == 'nt':
+        return {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {'start_new_session': True}
+
+
+def start_line_reader(proc):
+    """Drains proc.stdout on a daemon thread into a queue; a None item marks end of output."""
+    line_queue = queue.Queue()
+
+    def read_stdout():
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line_queue.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            line_queue.put(None)
+
+    threading.Thread(target=read_stdout, daemon=True).start()
+    return line_queue
+
+
+def run_process_tree_bounded(cmd, idle_seconds, max_total_seconds):
+    """Runs cmd to completion with an idle timeout (reset per output line) and a hard cap.
+
+    Output is merged and drained so the pipe can never fill. On timeout the whole process
+    tree is terminated and TimeoutError is raised.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors='replace',
+        shell=False,
+        **build_popen_group_kwargs(),
+    )
+    line_queue = start_line_reader(proc)
+    idle_span = max(MIN_TIMEOUT_SECONDS, float(idle_seconds))
+    hard_deadline = time.monotonic() + max(MIN_TIMEOUT_SECONDS, float(max_total_seconds))
+    idle_deadline = time.monotonic() + idle_span
+    try:
+        while True:
+            remaining = min(idle_deadline, hard_deadline) - time.monotonic()
+            if remaining <= 0:
+                terminate_process_tree(proc)
+                raise TimeoutError('COMPANION_TIMEOUT')
+            try:
+                line = line_queue.get(timeout=min(STREAM_POLL_INTERVAL_SECONDS, remaining))
+            except queue.Empty:
+                continue
+            idle_deadline = time.monotonic() + idle_span
+            if line is None:
+                break
+        remaining = max(MIN_TIMEOUT_SECONDS, min(idle_deadline, hard_deadline) - time.monotonic())
+        try:
+            return proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            terminate_process_tree(proc)
+            raise TimeoutError('COMPANION_TIMEOUT')
+    finally:
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def remove_partial_downloads(output_dir, raw_filename):
+    """Best-effort removal of yt-dlp partial files belonging to this download (matched by output stem)."""
+    try:
+        stem = sanitize_output_stem(raw_filename)
+        if not stem:
+            return
+        prefixes = tuple({f'{stem}.', f'{RESTRICTED_STEM_UNSAFE_RE.sub("_", stem)}.'})
+        for entry in Path(output_dir).iterdir():
+            name = entry.name
+            if not name.startswith(prefixes):
+                continue
+            if not (name.endswith(PARTIAL_FILE_SUFFIXES) or PARTIAL_FRAGMENT_MARKER in name):
+                continue
+            try:
+                if entry.is_file():
+                    entry.unlink()
+            except OSError:
+                continue
+    except Exception:
+        return
+
+
 def handle_message(payload):
     """Processes one Native Messaging JSON request object and returns a response dict."""
     if not isinstance(payload, dict):
@@ -495,15 +599,10 @@ def handle_message(payload):
                 staging_dir = tempfile.mkdtemp(prefix='mh_stage_')
                 target_dir = Path(staging_dir)
             cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, target_dir)
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=DOWNLOAD_TIMEOUT_SECONDS,
-                check=False,
+            returncode = run_process_tree_bounded(
+                cmd, DOWNLOAD_IDLE_TIMEOUT_SECONDS, DOWNLOAD_MAX_TOTAL_SECONDS
             )
-            if proc.returncode != 0:
+            if returncode != 0:
                 return {'ok': False, 'error': 'COMPANION_FAILED'}
             if animated_preset:
                 downloaded = sorted(
@@ -532,6 +631,10 @@ def handle_message(payload):
             return {'ok': True, 'outputDir': str(out_dir)}
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
+        except TimeoutError:
+            if not animated_preset and target_dir is not None:
+                remove_partial_downloads(target_dir, payload.get('filename', ''))
+            return {'ok': False, 'error': 'COMPANION_TIMEOUT'}
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return {'ok': False, 'error': 'COMPANION_FAILED'}
         finally:
@@ -615,10 +718,14 @@ def stream_download(
     payload,
     stream=None,
     stdin_stream=None,
-    timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS,
+    timeout_seconds=DOWNLOAD_IDLE_TIMEOUT_SECONDS,
     control_queue=None,
+    max_total_seconds=DOWNLOAD_MAX_TOTAL_SECONDS,
 ):
-    """Streams yt-dlp progress events over Native Messaging stdout with wall-clock timeout and cancellation."""
+    """Streams yt-dlp progress events over Native Messaging stdout.
+
+    timeout_seconds is an idle timeout reset by every output line; max_total_seconds is a hard cap.
+    """
     ytdlp_bin = shutil.which('yt-dlp') or ''
     ffmpeg_bin = shutil.which('ffmpeg') or ''
     if not ytdlp_bin:
@@ -637,11 +744,8 @@ def stream_download(
         'stderr': subprocess.STDOUT,
         'text': True,
         'shell': False,
+        **build_popen_group_kwargs(),
     }
-    if os.name == 'nt':
-        popen_kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs['start_new_session'] = True
 
     staging_dir = None
     try:
@@ -663,23 +767,10 @@ def stream_download(
         safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
         return
 
-    line_queue = queue.Queue()
     cancel_event = threading.Event()
     disconnect_event = threading.Event()
     done_event = threading.Event()
-
-    def read_stdout():
-        try:
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    line_queue.put(line)
-        except OSError:
-            pass
-        finally:
-            line_queue.put(None)
-
-    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
-    stdout_thread.start()
+    line_queue = start_line_reader(proc)
 
     control_thread = None
     if control_queue is not None:
@@ -721,9 +812,18 @@ def stream_download(
 
             threading.Thread(target=read_control, daemon=True).start()
 
-    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    idle_seconds = max(MIN_TIMEOUT_SECONDS, float(timeout_seconds))
+    hard_deadline = time.monotonic() + max(MIN_TIMEOUT_SECONDS, float(max_total_seconds))
+    idle_deadline = time.monotonic() + idle_seconds
     last_percent = -1
     eof_reached = False
+    cleanup_stem = '' if animated_preset else payload.get('filename', '')
+
+    def fail_with_timeout():
+        terminate_process_tree(proc)
+        if not animated_preset:
+            remove_partial_downloads(out_dir, cleanup_stem)
+        safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
 
     try:
         while not eof_reached:
@@ -733,10 +833,12 @@ def stream_download(
                     safe_write_native_message({'event': 'done', 'ok': False, 'error': 'CANCELLED'}, stream)
                 return
 
-            remaining = deadline - time.monotonic()
+            # The poll below always wakes within STREAM_POLL_INTERVAL_SECONDS even when the child is
+            # silent (queue.get has a timeout), so both deadlines are re-checked on every iteration.
+            now = time.monotonic()
+            remaining = min(idle_deadline, hard_deadline) - now
             if remaining <= 0:
-                terminate_process_tree(proc)
-                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
+                fail_with_timeout()
                 return
 
             try:
@@ -744,6 +846,7 @@ def stream_download(
             except queue.Empty:
                 continue
 
+            idle_deadline = time.monotonic() + idle_seconds
             if line is None:
                 eof_reached = True
                 break
@@ -757,12 +860,11 @@ def stream_download(
                         terminate_process_tree(proc)
                         return
 
-        remaining = max(0.1, deadline - time.monotonic())
+        remaining = max(MIN_TIMEOUT_SECONDS, min(idle_deadline, hard_deadline) - time.monotonic())
         try:
             code = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            terminate_process_tree(proc)
-            safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
+            fail_with_timeout()
             return
 
         if cancel_event.is_set():
@@ -793,7 +895,7 @@ def stream_download(
                     start_sec=payload.get('startSec'),
                     duration_sec=payload.get('durationSec'),
                     cancel_event=cancel_event,
-                    deadline=deadline,
+                    deadline=min(hard_deadline, time.monotonic() + ANIMATED_CONVERT_TIMEOUT_SECONDS),
                 )
             except TimeoutError:
                 safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
