@@ -138,6 +138,8 @@ export function resolveHlsMasterAudioTrack(audioTracks, chosenVariant, preferred
  * @param {boolean} [params.skipAudio=false] Skips resolving separate audio playlists/tracks
  * @param {string} [params.encryptedErrorCode='ENCRYPTED_STREAM']
  * @param {string} [params.emptyErrorCode='EMPTY_PLAYLIST']
+ * @param {number | null} [params.nowMs=null] Live clock forwarded to the DASH parser
+ * @param {number | null} [params.liveStartMs=null] Fixed live window anchor forwarded to the DASH parser
  * @returns {Promise<{
  *   format: 'hls' | 'dash',
  *   mediaPlaylist: object,
@@ -159,13 +161,15 @@ export async function resolveStreamPlan({
   variantTarget = null,
   skipAudio = false,
   encryptedErrorCode = 'ENCRYPTED_STREAM',
-  emptyErrorCode = 'EMPTY_PLAYLIST'
+  emptyErrorCode = 'EMPTY_PLAYLIST',
+  nowMs = null,
+  liveStartMs = null
 }) {
   const rootText = await fetchText(masterOrMediaUrl);
   const looksDash = isDashDescriptor(masterOrMediaUrl) || looksLikeDashXml(rootText);
 
   if (looksDash) {
-    const dashParsed = parseDashManifest(rootText, masterOrMediaUrl);
+    const dashParsed = parseDashManifest(rootText, masterOrMediaUrl, { nowMs, liveStartMs });
     if (dashParsed.encrypted || dashParsed.drmEncrypted) {
       throw new Error(encryptedErrorCode);
     }

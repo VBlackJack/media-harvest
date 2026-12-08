@@ -193,6 +193,10 @@ export const LIMITS = Object.freeze({
   // RIFF/WAV stores the data size in a 32-bit field; the 44-byte header counts against the same limit.
   MAX_WAV_OUTPUT_BYTES: 0xFFFFFFFF - 44,
   DASH_TEMPLATE_MAX_PAD_WIDTH: 20,
+  // Live DASH: segments within this many durations of the live edge are not exposed yet.
+  DASH_LIVE_EDGE_SEGMENTS: 3,
+  // Live DASH: seconds of already-available media exposed before the recording start anchor.
+  DASH_LIVE_WINDOW_SEC: 30,
   ANIMATED_MIN_FRAME_DELAY_MS: 20,
   ANIMATED_MIN_DECODE_STEP_MS: 10,
   ANIMATED_DEFAULT_FRAME_DURATION_US: 80000,
