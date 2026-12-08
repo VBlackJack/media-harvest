@@ -44,6 +44,12 @@
  * record a live TS playlist whose PTS timeline restarts, with the discontinuity tagged and with the
  * restart segment never listed, and check that the decode times stay continuous.
  *
+ * The shared download flows end with referer-scope: the master and media playlists are served on
+ * 127.0.0.1 while init and segments are absolute URLs on a second listener bound to 127.0.0.2,
+ * and every request under /referer/ is refused with 403 unless it carries the page URL as Referer.
+ * When 127.0.0.2 cannot be bound the flow is reported as SKIPPED (a visible note, not a pass and
+ * not a failure) in the closing summary line.
+ *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
  */
@@ -57,6 +63,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runDownloadFlows } from './e2e/flows.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
+import { createRefererRoutes, listenOnSecondHost } from './e2e/referer_scope.mjs';
 import { createLiveTransmuxRoutes } from './e2e/live_transmux_fixtures.mjs';
 import { runLiveTransmuxFlows } from './e2e/live_transmux_flows.mjs';
 import {
@@ -147,7 +154,7 @@ function seedProfilePreferences(userDataDir, downloadDir) {
   fs.writeFileSync(path.join(profileDir, PREFERENCES_FILE_NAME), JSON.stringify(preferences));
 }
 
-function createFixtureServer() {
+async function createFixtureServer() {
   const routes = createMediaRoutes();
   const liveTs = createLiveTransmuxRoutes();
   const liveDiscontinuity = {
@@ -155,6 +162,7 @@ function createFixtureServer() {
     [LIVE_DISCONTINUITY_MODE_SKIPPED]: createLiveDiscontinuityRoutes(LIVE_DISCONTINUITY_MODE_SKIPPED)
   };
   const recorded = createRecordedMediaRoutes();
+  const referer = createRefererRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -190,8 +198,8 @@ function createFixtureServer() {
 </body>
 </html>`;
 
-  const server = http.createServer((req, res) => {
-    if (recorded.handle(req, res) || routes.handle(req, res) || liveTs.handle(req, res)
+  const requestHandler = (req, res) => {
+    if (referer.handle(req, res) || recorded.handle(req, res) || routes.handle(req, res) || liveTs.handle(req, res)
       || liveDiscontinuity[LIVE_DISCONTINUITY_MODE_TAGGED].handle(req, res)
       || liveDiscontinuity[LIVE_DISCONTINUITY_MODE_SKIPPED].handle(req, res)) {
       return;
@@ -204,15 +212,31 @@ function createFixtureServer() {
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
-  });
+  };
+  const server = http.createServer(requestHandler);
 
-  return new Promise((resolve, reject) => {
+  const first = await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, liveTs, liveDiscontinuity, recorded });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
     });
   });
+  // Second listener, same handler: the referer-scope flow needs a different host, not another port.
+  const second = await listenOnSecondHost(requestHandler);
+  const refererScope = second.skipped
+    ? { routes: referer, secondBaseUrl: '', skipReason: second.skipped }
+    : { routes: referer, secondBaseUrl: second.baseUrl, skipReason: '' };
+  return {
+    server: first.server,
+    secondServer: second.server || null,
+    baseUrl: first.baseUrl,
+    routes,
+    liveTs,
+    liveDiscontinuity,
+    recorded,
+    refererScope
+  };
 }
 
 class CdpClient {
@@ -492,7 +516,7 @@ function removeTempDir(dir) {
 /**
  * Stops Chrome and the fixture server and removes the temporary directories. Every resource
  * is optional because the run may have failed before it was created.
- * @param {{ userDataDir: string|null, downloadDir: string|null, server: import('node:http').Server|null, proc: import('node:child_process').ChildProcess|null, cdp: CdpClient|null }} state
+ * @param {{ userDataDir: string|null, downloadDir: string|null, server: import('node:http').Server|null, secondServer: import('node:http').Server|null, proc: import('node:child_process').ChildProcess|null, cdp: CdpClient|null }} state
  */
 async function releaseResources(state) {
   if (state.cdp) {
@@ -505,11 +529,13 @@ async function releaseResources(state) {
   const exited = waitForProcessExit(state.proc, CHROME_EXIT_WAIT_MS);
   terminateChromeProcess(state.proc);
   await exited;
-  if (state.server) {
-    if (typeof state.server.closeAllConnections === 'function') {
-      state.server.closeAllConnections();
+  for (const fixtureServer of [state.server, state.secondServer]) {
+    if (fixtureServer) {
+      if (typeof fixtureServer.closeAllConnections === 'function') {
+        fixtureServer.closeAllConnections();
+      }
+      fixtureServer.close();
     }
-    state.server.close();
   }
   removeTempDir(state.userDataDir);
   removeTempDir(state.downloadDir);
@@ -527,8 +553,9 @@ async function executeE2E(state, chromePath, strictMode) {
   state.downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), DOWNLOAD_DIR_PREFIX));
   const { downloadDir } = state;
   seedProfilePreferences(state.userDataDir, downloadDir);
-  const { server, baseUrl, routes, liveTs, liveDiscontinuity, recorded } = await createFixtureServer();
+  const { server, secondServer, baseUrl, routes, liveTs, liveDiscontinuity, recorded, refererScope } = await createFixtureServer();
   state.server = server;
+  state.secondServer = secondServer;
 
   const launched = await launchChromeWithExtension(chromePath, state.userDataDir);
   state.proc = launched.proc;
@@ -741,12 +768,13 @@ async function executeE2E(state, chromePath, strictMode) {
     assert.equal(saverCheck.result.value.hasMuxjs, true);
 
     // 5. Real download flows driven through the extension message API
-    await runDownloadFlows({
+    const downloadFlows = await runDownloadFlows({
       cdp,
       sessionId: popupSessionId,
       baseUrl,
       downloadDir,
       routes,
+      refererScope,
       log: (line) => console.log(line)
     });
     await runLiveTransmuxFlows({
@@ -781,7 +809,8 @@ async function executeE2E(state, chromePath, strictMode) {
       log: (line) => console.log(line)
     });
 
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
+    const skippedFlowNotes = downloadFlows.skipped.map((entry) => ` SKIPPED download flow ${entry.name}: ${entry.reason}.`).join('');
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).${skippedFlowNotes}`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }
@@ -805,7 +834,7 @@ async function runE2E() {
     return;
   }
 
-  const state = { userDataDir: null, downloadDir: null, server: null, proc: null, cdp: null, aborted: false };
+  const state = { userDataDir: null, downloadDir: null, server: null, secondServer: null, proc: null, cdp: null, aborted: false };
   let deadlineTimer = null;
   const deadline = new Promise((_, reject) => {
     deadlineTimer = setTimeout(() => {

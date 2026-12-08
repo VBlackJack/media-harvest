@@ -20,7 +20,9 @@
  * byte for byte on the file Chrome wrote to the download directory.
  *
  * Flows: direct MP4, HLS VOD (fMP4), ZIP batch export, live recording refused without
- * recordLive, live recording stopped by the user, live recording that ends by itself.
+ * recordLive, live recording stopped by the user, live recording that ends by itself, and
+ * referer-scope (master on one host, init and segments on a second host, all behind a Referer
+ * gate; see referer_scope.mjs).
  *
  * What the live flows cover: the raw hand-off path, where a single-track fragmented MP4
  * live stream is spooled to the OPFS live spool once per playlist poll and then handed
@@ -68,6 +70,15 @@ import {
   PNG_IMAGE_B,
   VOD_SEGMENT_COUNT
 } from './fixtures.mjs';
+import {
+  PATH_REFERER_MASTER,
+  REFERER_FIRST_HOST,
+  REFERER_SECOND_HOST,
+  buildRefererPageUrl,
+  countRefererRequestsOnHost,
+  describeRefererLog,
+  findRefererViolations
+} from './referer_scope.mjs';
 import { readZipEntries } from './zip_reader.mjs';
 
 const MSG_DOWNLOAD_MEDIA = 'DOWNLOAD_MEDIA';
@@ -91,6 +102,9 @@ const REQUEST_LIVE_NEG = 'e2eliveneg';
 const REQUEST_VOD = 'e2evod1';
 const REQUEST_DIRECT = 'e2edirect1';
 const REQUEST_ZIP = 'e2ezip1';
+const FILE_REFERER_SCOPE = 'e2e_referer_scope.mp4';
+const REQUEST_REFERER_SCOPE = 'e2erefererscope1';
+const FLOW_REFERER_SCOPE = 'referer-scope';
 const SPOOL_PREFIX = `${REQUEST_LIVE}_v_`;
 const PAGE_STATE_KEY = '__e2e';
 const RESPONSE_KEY_LIVE = 'live';
@@ -802,16 +816,77 @@ async function flowLiveEnds(ctx) {
 }
 
 /**
- * Runs every real download flow in order.
+ * Flow 7: a download started with no prior inspection whose media playlist (not the master)
+ * points init and segments at a second host. The extension must put the page URL in the Referer
+ * of every request, on both hosts: the second host is only known once the media playlist is read,
+ * so the Referer rule has to be extended to it. The page URL goes in payload.referer, the field
+ * the extension turns into its per-download Referer rule; the server refuses with 403 any
+ * request under /referer/ whose Referer is not exactly that URL.
+ * @param {object} ctx Runner context extended with `refererScope`: { routes, secondBaseUrl }.
+ */
+async function flowRefererScope(ctx) {
+  const scope = ctx.refererScope;
+  assert.ok(scope && scope.routes && scope.secondBaseUrl, 'the runner provided no referer-scope fixture (ctx.refererScope)');
+  const pageUrl = buildRefererPageUrl(ctx.baseUrl);
+  scope.routes.reset();
+  scope.routes.configure({ expectedReferer: pageUrl, secondBaseUrl: scope.secondBaseUrl });
+
+  let downloaded = null;
+  let failure = null;
+  try {
+    downloaded = await downloadAndRead(ctx, 'referer', {
+      type: MSG_DOWNLOAD_MEDIA,
+      payload: {
+        url: `${ctx.baseUrl}${PATH_REFERER_MASTER}`,
+        isStream: true,
+        filename: FILE_REFERER_SCOPE,
+        requestId: REQUEST_REFERER_SCOPE,
+        referer: pageUrl
+      }
+    }, FILE_REFERER_SCOPE);
+  } catch (err) {
+    failure = err;
+  }
+  const description = describeRefererLog(scope.routes.log, pageUrl);
+  if (failure) {
+    throw new Error(`${failure.message}\n  referer gate: ${description}`, { cause: failure });
+  }
+
+  const violations = findRefererViolations(scope.routes.log, pageUrl);
+  assert.equal(
+    violations.length,
+    0,
+    `${violations.length} request(s) under /referer/ did not carry the page URL as Referer\n  referer gate: ${description}`
+  );
+  assert.ok(
+    countRefererRequestsOnHost(scope.routes.log, REFERER_FIRST_HOST) >= 1,
+    `no request reached the first host ${REFERER_FIRST_HOST}\n  referer gate: ${description}`
+  );
+  assert.ok(
+    countRefererRequestsOnHost(scope.routes.log, REFERER_SECOND_HOST) >= 1,
+    `no request reached the second host ${REFERER_SECOND_HOST}\n  referer gate: ${description}`
+  );
+  assert.ok(
+    Buffer.from(expectedVodFile()).equals(downloaded.bytes),
+    `referer-scope bytes differ from init + segments 0..3\n  referer gate: ${description}`
+  );
+}
+
+/**
+ * Runs every real download flow in order. The referer-scope flow needs a second loopback host;
+ * when the runner could not bind one (ctx.refererScope.skipReason) the flow is logged as SKIPPED
+ * with that reason instead of running, so a skip is never taken for a pass.
  * @param {{
- *   cdp: object,
- *   sessionId: string,
+ *   cdp?: object,
+ *   sessionId?: string,
+ *   evaluate?: (expression: string, awaitPromise: boolean) => Promise<*>,
  *   baseUrl: string,
  *   downloadDir: string,
  *   routes: object,
+ *   refererScope: { routes: object, secondBaseUrl: string, skipReason: string },
  *   log: (line: string) => void
  * }} ctx
- * @returns {Promise<void>}
+ * @returns {Promise<{ skipped: Array<{ name: string, reason: string }> }>}
  */
 export async function runDownloadFlows(ctx) {
   const flows = [
@@ -820,13 +895,21 @@ export async function runDownloadFlows(ctx) {
     ['zip-batch', flowZip],
     ['live-refused', flowLiveRefused],
     ['live-stop', flowLiveStop],
-    ['live-ends-by-itself', flowLiveEnds]
+    ['live-ends-by-itself', flowLiveEnds],
+    [FLOW_REFERER_SCOPE, flowRefererScope]
   ];
+  const skipped = [];
   ctx.log('Download flows:');
   for (const [name, fn] of flows) {
+    if (name === FLOW_REFERER_SCOPE && ctx.refererScope && ctx.refererScope.skipReason) {
+      skipped.push({ name, reason: ctx.refererScope.skipReason });
+      ctx.log(`  flow ${name}: SKIPPED (${ctx.refererScope.skipReason})`);
+      continue;
+    }
     if (LIVE_RESET_FLOWS.has(name)) {
       ctx.routes.reset();
     }
     await runFlow(ctx, name, () => fn(ctx));
   }
+  return { skipped };
 }
