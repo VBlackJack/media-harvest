@@ -53,6 +53,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runDownloadFlows } from './e2e/flows.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
+import { createLiveTransmuxRoutes } from './e2e/live_transmux_fixtures.mjs';
+import { runLiveTransmuxFlows } from './e2e/live_transmux_flows.mjs';
 import { runMseFlows } from './e2e/mse_flows.mjs';
 import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
@@ -137,6 +139,7 @@ function seedProfilePreferences(userDataDir, downloadDir) {
 
 function createFixtureServer() {
   const routes = createMediaRoutes();
+  const liveTs = createLiveTransmuxRoutes();
   const recorded = createRecordedMediaRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const html = `<!DOCTYPE html>
@@ -174,7 +177,7 @@ function createFixtureServer() {
 </html>`;
 
   const server = http.createServer((req, res) => {
-    if (recorded.handle(req, res) || routes.handle(req, res)) {
+    if (recorded.handle(req, res) || routes.handle(req, res) || liveTs.handle(req, res)) {
       return;
     }
     const reqUrl = String(req.url || '/');
@@ -191,7 +194,7 @@ function createFixtureServer() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, recorded });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, routes, liveTs, recorded });
     });
   });
 }
@@ -508,7 +511,7 @@ async function executeE2E(state, chromePath, strictMode) {
   state.downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), DOWNLOAD_DIR_PREFIX));
   const { downloadDir } = state;
   seedProfilePreferences(state.userDataDir, downloadDir);
-  const { server, baseUrl, routes, recorded } = await createFixtureServer();
+  const { server, baseUrl, routes, liveTs, recorded } = await createFixtureServer();
   state.server = server;
 
   const launched = await launchChromeWithExtension(chromePath, state.userDataDir);
@@ -730,6 +733,15 @@ async function executeE2E(state, chromePath, strictMode) {
       routes,
       log: (line) => console.log(line)
     });
+    await runLiveTransmuxFlows({
+      cdp,
+      sessionId: popupSessionId,
+      baseUrl,
+      downloadDir,
+      routes,
+      liveTs,
+      log: (line) => console.log(line)
+    });
 
     // 6. MSE capture to GIF, on clips recorded in this browser (WebM, then fMP4)
     const mse = await runMseFlows({
@@ -744,7 +756,7 @@ async function executeE2E(state, chromePath, strictMode) {
       log: (line) => console.log(line)
     });
 
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }
