@@ -820,13 +820,15 @@ describe('createRefererRoutes', () => {
 
   /**
    * Plain HTTP GET with arbitrary headers (fetch would refuse or rewrite a Referer header).
+   * Each request opens its own connection: a reused keep-alive socket that the server closes
+   * at the same moment surfaces as ECONNRESET on a loaded machine.
    * @param {string} url
    * @param {object} [headers]
    * @returns {Promise<{status: number, body: Buffer, type: string}>}
    */
   function get(url, headers = {}) {
     return new Promise((resolve, reject) => {
-      const request = http.get(url, { headers }, (res) => {
+      const request = http.get(url, { headers, agent: false }, (res) => {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
         res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks), type: String(res.headers['content-type'] || '') }));
