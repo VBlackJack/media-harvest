@@ -64,29 +64,39 @@ function toUint8(buf) {
  * }}
  */
 export function createIncrementalTsTransmuxer(TransmuxerCtor) {
-  const transmuxer = new TransmuxerCtor({ keepOriginalTimestamps: false });
+  // mux.js builds its pipeline on the first push: flushing or ending a timeline before that throws,
+  // so the instance is created lazily and an instance that never received a push is never flushed.
+  let transmuxer = null;
   const initHolder = { initSegment: null };
   const chunks = [];
-  transmuxer.on('data', (segment) => {
-    if (!initHolder.initSegment && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
-      initHolder.initSegment = new Uint8Array(segment.initSegment);
+  const ensureTransmuxer = () => {
+    if (!transmuxer) {
+      transmuxer = new TransmuxerCtor({ keepOriginalTimestamps: false });
+      transmuxer.on('data', (segment) => {
+        if (!initHolder.initSegment && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
+          initHolder.initSegment = new Uint8Array(segment.initSegment);
+        }
+        if (segment && segment.data && segment.data.byteLength > 0) {
+          chunks.push(new Uint8Array(segment.data));
+        }
+      });
     }
-    if (segment && segment.data && segment.data.byteLength > 0) {
-      chunks.push(new Uint8Array(segment.data));
-    }
-  });
+    return transmuxer;
+  };
   return {
     push(buf, options = {}) {
-      if (options.discontinuity && typeof transmuxer.endTimeline === 'function') {
+      if (options.discontinuity && transmuxer && typeof transmuxer.endTimeline === 'function') {
         transmuxer.endTimeline();
         transmuxer.flush();
       }
-      transmuxer.push(toUint8(buf));
+      ensureTransmuxer().push(toUint8(buf));
     },
     flush(options = {}) {
-      transmuxer.flush();
-      if (options.endTimeline && typeof transmuxer.endTimeline === 'function') {
-        transmuxer.endTimeline();
+      if (transmuxer) {
+        transmuxer.flush();
+        if (options.endTimeline && typeof transmuxer.endTimeline === 'function') {
+          transmuxer.endTimeline();
+        }
       }
       return { initSegment: initHolder.initSegment, fragments: chunks.splice(0, chunks.length) };
     }

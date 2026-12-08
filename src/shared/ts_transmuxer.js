@@ -32,6 +32,11 @@ export function transmuxTsSegmentsToMp4Parts(
     throw new Error('TRANSMUXER_UNAVAILABLE');
   }
 
+  if (tsSegments.length === 0) {
+    // mux.js builds its pipeline on the first push, so flushing an untouched instance would throw a TypeError.
+    throw new Error('TRANSMUX_EMPTY');
+  }
+
   const discontinuitySet = discontinuityIndices instanceof Set
     ? discontinuityIndices
     : new Set(Array.isArray(discontinuityIndices) ? discontinuityIndices : []);

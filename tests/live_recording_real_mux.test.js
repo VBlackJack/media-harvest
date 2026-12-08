@@ -63,6 +63,7 @@ const TS_MIME = 'video/mp2t';
 const WEBM_MIME = 'video/webm';
 const AUDIO_WEBM_MIME = 'audio/webm';
 const AUDIO_MP4_MIME = 'audio/mp4';
+const AUDIO_AAC_MIME = 'audio/aac';
 const EXTENSION_MP4 = 'mp4';
 const EXTENSION_WEBM = 'webm';
 const READER_DISPOSED_PATTERN = /SPOOL_READER_DISPOSED/;
@@ -220,6 +221,34 @@ test('real TS video plus fMP4 audio with an init segment merges into two tracks'
     assert.equal(fragment.baseDecodeTime, expectedStart);
     expectedStart += fragment.sampleCount * AAC_SAMPLES_PER_FRAME;
   }
+  await assertRawReadersDisposed(rig, [videoReader, audioReader], result);
+});
+
+test('real TS video + packed ADTS audio gives two tracks', async () => {
+  const rig = createMemoryStorage();
+  const videoSegments = buildTsVideoSegments({ segmentCount: SEGMENT_COUNT, framesPerSegment: FRAMES_PER_SEGMENT });
+  const adtsSegments = buildAdtsSegments({ segmentCount: SEGMENT_COUNT, framesPerSegment: AUDIO_FRAMES_PER_SEGMENT });
+  const videoReader = await buildReader({
+    storageApi: rig.storage, requestId: 'ts-adts-audio', role: 'v', mimeType: TS_MIME, segments: videoSegments
+  });
+  const audioReader = await buildReader({
+    storageApi: rig.storage, requestId: 'ts-adts-audio', role: 'a', mimeType: AUDIO_AAC_MIME, segments: adtsSegments
+  });
+  const result = await assemble({
+    mediaPlaylist: { outputExtension: 'ts' },
+    audioPlaylist: { mimeType: AUDIO_AAC_MIME },
+    videoReader,
+    audioReader,
+    storageApi: rig.storage
+  });
+
+  assert.equal(result.outputExtension, EXTENSION_MP4);
+  assert.equal(result.retainedRawVideo, false);
+  const description = assertFragmentedLayout(await outputBytes(result));
+  assert.deepEqual(description.tracks.map((track) => track.handler), ['vide', 'soun']);
+  const [video, audio] = description.tracks;
+  assert.equal(totalSamples(description, video.trackId), SEGMENT_COUNT * FRAMES_PER_SEGMENT);
+  assert.equal(totalSamples(description, audio.trackId), SEGMENT_COUNT * AUDIO_FRAMES_PER_SEGMENT);
   await assertRawReadersDisposed(rig, [videoReader, audioReader], result);
 });
 

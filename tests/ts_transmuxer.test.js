@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { transmuxTsSegmentsToMp4, transmuxTsSegmentsToMp4Parts } from '../src/shared/ts_transmuxer.js';
+import { loadMuxjs } from './live_media_fixtures.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -89,6 +90,12 @@ test('transmuxTsSegmentsToMp4 throws on missing transmuxer or empty output and a
     () => transmuxTsSegmentsToMp4([new Uint8Array([0x47]).buffer], EmptyTransmuxer),
     /TRANSMUX_EMPTY/
   );
+});
+
+test('transmuxTsSegmentsToMp4 with no input raises the empty-output error with the real mux.js', () => {
+  const { Transmuxer } = loadMuxjs();
+  assert.throws(() => transmuxTsSegmentsToMp4([], Transmuxer), /TRANSMUX_EMPTY/);
+  assert.throws(() => transmuxTsSegmentsToMp4Parts([], Transmuxer), /TRANSMUX_EMPTY/);
 });
 
 test('transmuxTsSegmentsToMp4Parts exposes initSegment, dataChunks, and flushPerSegment option', () => {
