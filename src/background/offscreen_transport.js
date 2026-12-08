@@ -24,8 +24,80 @@ import {
   OFFSCREEN_MESSAGE_TARGET,
   OFFSCREEN_TRANSPORT_MODES,
   OFFSCREEN_UNAVAILABLE_ERROR,
-  LIMITS
+  LIMITS,
+  MESSAGE_TYPES
 } from '../config/constants.js';
+
+/**
+ * In-process handler for referer scope extension requests. Set only on Firefox, where the offscreen
+ * logic runs inside the background page and runtime.sendMessage cannot loop back to its own listener.
+ * @type {((message: any) => Promise<any>) | null}
+ */
+let localRefererScopeHandler = null;
+
+/**
+ * Sets (or clears) the in-process handler that answers referer scope extension requests.
+ * @param {((message: any) => Promise<any>) | null | undefined} handler
+ * @returns {void}
+ */
+export function setLocalRefererScopeHandler(handler) {
+  localRefererScopeHandler = typeof handler === 'function' ? handler : null;
+}
+
+/**
+ * Asks the background to add the hosts of the given URLs to the Referer rule of a running job.
+ * Routes to the in-process handler on Firefox and through runtime.sendMessage elsewhere. Bounded by
+ * LIMITS.REFERER_SCOPE_EXTEND_TIMEOUT_MS and never rejects: any error or timeout resolves { ok: false },
+ * so a caller can always proceed as it did before this request existed.
+ * @param {string} requestId Job request id.
+ * @param {string[]} urls URLs whose hosts need the Referer.
+ * @param {{
+ *   timeoutMs?: number,
+ *   setTimeoutFn?: Function,
+ *   clearTimeoutFn?: Function,
+ *   sendMessageFn?: (message: any) => Promise<any>
+ * }} [options] Test seams.
+ * @returns {Promise<{ ok: boolean, added?: number }>}
+ */
+export function requestRefererScopeExtension(requestId, urls, options = {}) {
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : LIMITS.REFERER_SCOPE_EXTEND_TIMEOUT_MS;
+  const setTimeoutFn = typeof options.setTimeoutFn === 'function' ? options.setTimeoutFn : setTimeout;
+  const clearTimeoutFn = typeof options.clearTimeoutFn === 'function' ? options.clearTimeoutFn : clearTimeout;
+  return new Promise((resolve) => {
+    let timer = null;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== null) {
+        clearTimeoutFn(timer);
+      }
+      resolve(value);
+    };
+    const normalize = (response) => (
+      response && response.ok === true && Number.isFinite(response.added)
+        ? { ok: true, added: response.added }
+        : { ok: false }
+    );
+    timer = setTimeoutFn(() => finish({ ok: false }), timeoutMs);
+    try {
+      const message = { type: MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE, requestId, urls };
+      let pending;
+      if (typeof options.sendMessageFn === 'function') {
+        pending = options.sendMessageFn(message);
+      } else if (localRefererScopeHandler) {
+        pending = localRefererScopeHandler(structuredClone(message));
+      } else {
+        pending = globalThis.chrome.runtime.sendMessage(message);
+      }
+      Promise.resolve(pending).then((response) => finish(normalize(response)), () => finish({ ok: false }));
+    } catch {
+      finish({ ok: false });
+    }
+  });
+}
 
 /**
  * Tells whether the browser exposes the Chrome offscreen document API. Firefox has
@@ -50,6 +122,7 @@ export function hasOffscreenDocumentApi(chromeApi) {
  *   }>,
  *   inProcessSenderPath?: string,
  *   onLocalMessage?: (message: any) => void,
+ *   onExtendRefererScope?: (message: any, sender: any) => Promise<any>,
  *   keepAliveIntervalMs?: number,
  *   setIntervalFn?: Function,
  *   clearIntervalFn?: Function,
@@ -81,6 +154,13 @@ export function createOffscreenTransport(deps) {
     ? OFFSCREEN_TRANSPORT_MODES.DOCUMENT
     : OFFSCREEN_TRANSPORT_MODES.IN_PROCESS);
   const isDocumentMode = mode === OFFSCREEN_TRANSPORT_MODES.DOCUMENT;
+  if (!isDocumentMode && typeof deps.onExtendRefererScope === 'function') {
+    const api = getChrome();
+    setLocalRefererScopeHandler((message) => deps.onExtendRefererScope(
+      message,
+      { id: api.runtime.id, url: api.runtime.getURL(inProcessSenderPath) }
+    ));
+  }
 
   let modulePromise = null;
   let moduleLoaded = false;

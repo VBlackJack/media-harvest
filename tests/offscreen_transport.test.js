@@ -17,10 +17,16 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createOffscreenTransport, hasOffscreenDocumentApi } from '../src/background/offscreen_transport.js';
+import {
+  createOffscreenTransport,
+  hasOffscreenDocumentApi,
+  requestRefererScopeExtension,
+  setLocalRefererScopeHandler
+} from '../src/background/offscreen_transport.js';
 import {
   FIREFOX_BACKGROUND_PAGE_PATH,
   LIMITS,
+  MESSAGE_TYPES,
   OFFSCREEN_DOCUMENT_JUSTIFICATION,
   OFFSCREEN_DOCUMENT_PATH,
   OFFSCREEN_DOCUMENT_REASONS,
@@ -410,4 +416,138 @@ test('bridge listener: a synchronous throw without a message falls back to OFFSC
     calls.listeners[0]({ target: 'offscreen' }, {}, resolve);
   });
   assert.deepEqual(response, { ok: false, error: 'OFFSCREEN_UNAVAILABLE' });
+});
+
+/**
+ * Fake timers: setTimeoutFn records the callback so a test can fire it by hand.
+ * @returns {{ pending: Map<number, Function>, cleared: number[], setTimeoutFn: Function, clearTimeoutFn: Function, delays: number[] }}
+ */
+function makeTimeoutFakes() {
+  const pending = new Map();
+  const cleared = [];
+  const delays = [];
+  let next = 1;
+  return {
+    pending,
+    cleared,
+    delays,
+    setTimeoutFn: (fn, ms) => {
+      const id = next;
+      next += 1;
+      pending.set(id, fn);
+      delays.push(ms);
+      return id;
+    },
+    clearTimeoutFn: (id) => {
+      cleared.push(id);
+      pending.delete(id);
+    }
+  };
+}
+
+test('requestRefererScopeExtension resolves the acknowledgement and clears its timer', async () => {
+  const fakes = makeTimeoutFakes();
+  const sent = [];
+  const result = await requestRefererScopeExtension('req-1', ['https://seg.example.net/a.ts'], {
+    setTimeoutFn: fakes.setTimeoutFn,
+    clearTimeoutFn: fakes.clearTimeoutFn,
+    sendMessageFn: async (message) => {
+      sent.push(message);
+      return { ok: true, added: 2 };
+    }
+  });
+  assert.deepEqual(result, { ok: true, added: 2 });
+  assert.deepEqual(sent, [{
+    type: MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE,
+    requestId: 'req-1',
+    urls: ['https://seg.example.net/a.ts']
+  }]);
+  assert.deepEqual(fakes.delays, [LIMITS.REFERER_SCOPE_EXTEND_TIMEOUT_MS]);
+  assert.equal(fakes.cleared.length, 1);
+  assert.equal(fakes.pending.size, 0);
+});
+
+test('requestRefererScopeExtension resolves { ok: false } on timeout without real waiting', async () => {
+  const fakes = makeTimeoutFakes();
+  const promise = requestRefererScopeExtension('req-2', ['https://seg.example.net/a.ts'], {
+    setTimeoutFn: fakes.setTimeoutFn,
+    clearTimeoutFn: fakes.clearTimeoutFn,
+    sendMessageFn: () => new Promise(() => {})
+  });
+  assert.equal(fakes.pending.size, 1);
+  [...fakes.pending.values()][0]();
+  assert.deepEqual(await promise, { ok: false });
+});
+
+test('requestRefererScopeExtension never rejects: errors and malformed answers become { ok: false }', async () => {
+  const fakes = makeTimeoutFakes();
+  const base = { setTimeoutFn: fakes.setTimeoutFn, clearTimeoutFn: fakes.clearTimeoutFn };
+  assert.deepEqual(await requestRefererScopeExtension('r', [], { ...base, sendMessageFn: async () => { throw new Error('x'); } }), { ok: false });
+  assert.deepEqual(await requestRefererScopeExtension('r', [], { ...base, sendMessageFn: () => { throw new Error('sync'); } }), { ok: false });
+  assert.deepEqual(await requestRefererScopeExtension('r', [], { ...base, sendMessageFn: async () => undefined }), { ok: false });
+  assert.deepEqual(await requestRefererScopeExtension('r', [], { ...base, sendMessageFn: async () => ({ ok: true, added: 'many' }) }), { ok: false });
+  assert.deepEqual(await requestRefererScopeExtension('r', [], { ...base, sendMessageFn: async () => ({ ok: false }) }), { ok: false });
+});
+
+test('requestRefererScopeExtension uses runtime.sendMessage when no local handler is set', async () => {
+  const { chromeApi, calls } = makeChrome({ withOffscreen: true });
+  const previous = globalThis.chrome;
+  globalThis.chrome = chromeApi;
+  setLocalRefererScopeHandler(null);
+  try {
+    const fakes = makeTimeoutFakes();
+    const result = await requestRefererScopeExtension('req-3', ['https://s.example.net/a.ts'], {
+      setTimeoutFn: fakes.setTimeoutFn,
+      clearTimeoutFn: fakes.clearTimeoutFn
+    });
+    assert.deepEqual(result, { ok: false });
+    assert.equal(calls.sendMessage.length, 1);
+    assert.equal(calls.sendMessage[0].type, MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE);
+  } finally {
+    globalThis.chrome = previous;
+  }
+});
+
+test('in-process (Firefox) transport routes the extension request to the local handler with the background page sender', async () => {
+  const { chromeApi, calls } = makeChrome();
+  const handled = [];
+  const { transport } = build(chromeApi, makeModule(echo).load, {
+    onExtendRefererScope: async (message, sender) => {
+      handled.push({ message, sender });
+      return { ok: true, added: 3 };
+    }
+  });
+  assert.equal(transport.mode, OFFSCREEN_TRANSPORT_MODES.IN_PROCESS);
+  const previous = globalThis.chrome;
+  globalThis.chrome = chromeApi;
+  try {
+    const fakes = makeTimeoutFakes();
+    const result = await requestRefererScopeExtension('req-4', ['https://s.example.net/a.ts'], {
+      setTimeoutFn: fakes.setTimeoutFn,
+      clearTimeoutFn: fakes.clearTimeoutFn
+    });
+    assert.deepEqual(result, { ok: true, added: 3 });
+    assert.equal(calls.sendMessage.length, 0);
+    assert.equal(handled.length, 1);
+    assert.equal(handled[0].message.requestId, 'req-4');
+    assert.deepEqual(handled[0].sender, { id: EXT_ID, url: BASE_URL + FIREFOX_BACKGROUND_PAGE_PATH });
+  } finally {
+    globalThis.chrome = previous;
+    setLocalRefererScopeHandler(null);
+  }
+});
+
+test('document-mode transport never installs the local referer scope handler', async () => {
+  setLocalRefererScopeHandler(null);
+  const { chromeApi, calls } = makeChrome({ withOffscreen: true });
+  build(chromeApi, makeModule(echo).load, { onExtendRefererScope: async () => ({ ok: true, added: 9 }) });
+  const previous = globalThis.chrome;
+  globalThis.chrome = chromeApi;
+  try {
+    const fakes = makeTimeoutFakes();
+    await requestRefererScopeExtension('req-5', [], { setTimeoutFn: fakes.setTimeoutFn, clearTimeoutFn: fakes.clearTimeoutFn });
+    assert.equal(calls.sendMessage.length, 1);
+  } finally {
+    globalThis.chrome = previous;
+  }
 });

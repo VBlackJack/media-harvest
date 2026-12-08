@@ -16,8 +16,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { LIMITS } from '../src/config/constants.js';
 import {
   addTemporaryRefererRule,
+  extendRefererRuleDomains,
+  refererRuleChainSize,
   resolveExtensionInitiatorHost,
   attachDownloadDnrRule,
   attachSaverTabDnrRule,
@@ -390,6 +393,168 @@ test('concurrent jobs with related hosts on sibling subdomains get disjoint rela
     const [one, two] = addedRules.map((rule) => rule.condition.requestDomains);
     assert.equal(one.some((d) => two.includes(d) && d.endsWith('shared-cdn.net')), false);
     assert.equal(one.includes('shared-cdn.net') || two.includes('shared-cdn.net'), false);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+/**
+ * Installs a stateful session-rules mock. getSessionRules yields to the event loop so concurrent
+ * callers interleave; updateSessionRules applies removals then additions like the browser.
+ * @returns {{ rules: Map<number, any>, updates: any[] }}
+ */
+function installStatefulRules() {
+  const rules = new Map();
+  const updates = [];
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      getSessionRules: async () => {
+        const snapshot = [...rules.values()].map((r) => structuredClone(r));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return snapshot;
+      },
+      updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        updates.push({ addRules, removeRuleIds });
+        for (const id of removeRuleIds) {
+          rules.delete(id);
+        }
+        for (const rule of addRules) {
+          rules.set(rule.id, structuredClone(rule));
+        }
+      }
+    }
+  };
+  return { rules, updates };
+}
+
+async function createJobRule() {
+  return addTemporaryRefererRule('https://a.example.com/m.m3u8', 'https://example.com/watch', {
+    extensionInitiatorOnly: true
+  });
+}
+
+test('extendRefererRuleDomains applies two concurrent extensions without losing either', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { rules, updates } = installStatefulRules();
+    const ruleId = await createJobRule();
+    updates.length = 0;
+    const [first, second] = await Promise.all([
+      extendRefererRuleDomains(ruleId, ['https://seg1.cdn-one.net/a.ts']),
+      extendRefererRuleDomains(ruleId, ['https://seg2.cdn-two.net/b.ts'])
+    ]);
+    assert.equal(first, 1);
+    assert.equal(second, 1);
+    const domains = rules.get(ruleId).condition.requestDomains;
+    assert.equal(domains.includes('seg1.cdn-one.net'), true);
+    assert.equal(domains.includes('seg2.cdn-two.net'), true);
+    // Each extension is one call that removes and adds the same id.
+    assert.equal(updates.length, 2);
+    for (const update of updates) {
+      assert.deepEqual(update.removeRuleIds, [ruleId]);
+      assert.equal(update.addRules.length, 1);
+      assert.equal(update.addRules[0].id, ruleId);
+    }
+    // Referer headers and priority survive the replacement.
+    assert.equal(rules.get(ruleId).action.requestHeaders[0].value, 'https://example.com/watch');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('extendRefererRuleDomains keeps exact hosts, drops invalid and duplicate hosts, and holds the cap', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { rules } = installStatefulRules();
+    const ruleId = await createJobRule();
+    const before = rules.get(ruleId).condition.requestDomains.length;
+    const added = await extendRefererRuleDomains(ruleId, [
+      'https://seg.cdn-one.net/a.ts',
+      'https://seg.cdn-one.net/b.ts',
+      'https://a.example.com/c.ts',
+      'javascript:alert(1)',
+      'blob:https://x.test/abc',
+      'not a url',
+      'http://[::1]/x.ts',
+      42,
+      null
+    ]);
+    assert.equal(added, 1);
+    const domains = rules.get(ruleId).condition.requestDomains;
+    assert.equal(domains.length, before + 1);
+    assert.equal(domains.includes('seg.cdn-one.net'), true);
+    // Exact host only: no parent domain is added for extension hosts.
+    assert.equal(domains.includes('cdn-one.net'), false);
+
+    const flood = Array.from({ length: 100 }, (_, i) => `https://h${i}.flood.net/s.ts`);
+    const floodAdded = await extendRefererRuleDomains(ruleId, flood);
+    const finalDomains = rules.get(ruleId).condition.requestDomains;
+    assert.equal(finalDomains.length, LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS);
+    assert.equal(floodAdded, LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS - before - 1);
+    assert.equal(await extendRefererRuleDomains(ruleId, ['https://more.other.net/s.ts']), 0);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('extendRefererRuleDomains is a no-op for an unknown rule or when nothing is new', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { updates } = installStatefulRules();
+    assert.equal(await extendRefererRuleDomains(987654, ['https://seg.cdn-one.net/a.ts']), 0);
+    assert.equal(updates.length, 0);
+    const ruleId = await createJobRule();
+    updates.length = 0;
+    assert.equal(await extendRefererRuleDomains(ruleId, ['https://a.example.com/x.ts']), 0);
+    assert.equal(await extendRefererRuleDomains(ruleId, []), 0);
+    assert.equal(updates.length, 0);
+    assert.equal(await extendRefererRuleDomains('nope', ['https://seg.cdn-one.net/a.ts']), 0);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('extendRefererRuleDomains never resurrects a removed rule and releases its chain entry', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { rules } = installStatefulRules();
+    const ruleId = await createJobRule();
+    const pending = extendRefererRuleDomains(ruleId, ['https://seg.cdn-one.net/a.ts']);
+    const removal = removeTemporaryRefererRule(ruleId);
+    const late = extendRefererRuleDomains(ruleId, ['https://late.cdn-two.net/a.ts']);
+    assert.equal(await pending, 1);
+    await removal;
+    assert.equal(await late, 0);
+    assert.equal(rules.has(ruleId), false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(refererRuleChainSize(), 0);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('withTemporaryRefererRule reports rule creation and removal on success and on failure', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    installStatefulRules();
+    const events = [];
+    const options = {
+      extensionInitiatorOnly: true,
+      onRuleCreated: (id) => events.push(['created', typeof id]),
+      onRuleRemoved: (id) => events.push(['removed', typeof id])
+    };
+    await withTemporaryRefererRule('https://a.example.com/m.m3u8', 'https://example.com/w', async () => {}, options);
+    await assert.rejects(
+      withTemporaryRefererRule('https://a.example.com/m.m3u8', 'https://example.com/w', async () => {
+        throw new Error('boom');
+      }, options),
+      /boom/
+    );
+    assert.deepEqual(events, [
+      ['created', 'number'], ['removed', 'number'],
+      ['created', 'number'], ['removed', 'number']
+    ]);
   } finally {
     globalThis.chrome = originalChrome;
   }

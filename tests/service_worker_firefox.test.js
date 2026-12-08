@@ -17,6 +17,7 @@
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../src/config/constants.js';
+import { requestRefererScopeExtension } from '../src/background/offscreen_transport.js';
 import { buildIsoBox } from '../src/shared/fmp4_muxer.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
@@ -36,6 +37,8 @@ const downloadChangedHandlers = [];
 const downloads = [];
 const tabMessages = [];
 const runtimeBroadcasts = [];
+const dnrLiveRules = new Map();
+const extendViaRuntime = [];
 const intervals = [];
 const clearedIntervals = [];
 const revokedUrls = [];
@@ -103,7 +106,17 @@ globalThis.chrome = {
       return { ok: true };
     }
   },
-  declarativeNetRequest: { updateSessionRules: async () => {} },
+  declarativeNetRequest: {
+    updateSessionRules: async (update) => {
+      for (const id of update.removeRuleIds || []) {
+        dnrLiveRules.delete(id);
+      }
+      for (const rule of update.addRules || []) {
+        dnrLiveRules.set(rule.id, structuredClone(rule));
+      }
+    },
+    getSessionRules: async () => [...dnrLiveRules.values()].map((rule) => structuredClone(rule))
+  },
   scripting: { executeScript: async () => [] },
   downloads: {
     download: async (opts) => {
@@ -129,6 +142,9 @@ globalThis.chrome = {
       return { os: 'win' };
     },
     sendMessage: async (msg) => {
+      if (msg && msg.type === MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE) {
+        extendViaRuntime.push(msg);
+      }
       if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS) {
         runtimeBroadcasts.push(msg);
       }
@@ -893,4 +909,27 @@ test('firefox listing probes the frame, keeps captures on a no-answer and drops 
   } finally {
     globalThis.chrome.tabs.sendMessage = originalTabSend;
   }
+});
+
+test('firefox routes the referer scope extension to the background handler locally, for the running job only', async () => {
+  const answers = {};
+  const rulesBefore = dnrLiveRules.size;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('.m3u8')) {
+      answers.known = await requestRefererScopeExtension('ff-scope-1', ['https://seg.cdn-ff.net/a.ts']);
+      answers.unknown = await requestRefererScopeExtension('ff-unknown', ['https://seg.cdn-ff.net/a.ts']);
+      answers.domains = [...dnrLiveRules.values()].pop().condition.requestDomains;
+    }
+    return makeHlsFetch()(url);
+  };
+  const message = streamMessage('ff-scope-1');
+  message.payload.referer = 'https://example.com/watch';
+  const { responses } = await deliver(message);
+  assert.equal(responses[0].ok, true);
+  assert.deepEqual(answers.known, { ok: true, added: 1 });
+  assert.deepEqual(answers.unknown, { ok: false });
+  assert.equal(answers.domains.includes('seg.cdn-ff.net'), true);
+  assert.equal(extendViaRuntime.length, 0);
+  assert.equal(dnrLiveRules.size, rulesBefore);
+  assert.deepEqual(await requestRefererScopeExtension('ff-scope-1', ['https://seg.cdn-ff.net/a.ts']), { ok: false });
 });

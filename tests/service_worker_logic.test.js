@@ -47,6 +47,8 @@ let offscreenResponder = async () => ({
 });
 
 const dnrUpdates = [];
+// Live session rules, kept in step with updateSessionRules like the browser does.
+const dnrLiveRules = new Map();
 const tabMessages = [];
 const nativeMessages = [];
 const runtimeBroadcasts = [];
@@ -129,7 +131,14 @@ globalThis.chrome = {
   declarativeNetRequest: {
     updateSessionRules: async (update) => {
       dnrUpdates.push(update);
-    }
+      for (const id of update.removeRuleIds || []) {
+        dnrLiveRules.delete(id);
+      }
+      for (const rule of update.addRules || []) {
+        dnrLiveRules.set(rule.id, structuredClone(rule));
+      }
+    },
+    getSessionRules: async () => [...dnrLiveRules.values()].map((rule) => structuredClone(rule))
   },
   scripting: {
     executeScript: async (injection) => scriptInjections.push(injection) && [{
@@ -3778,4 +3787,165 @@ test('service_worker does not remember inspected related URLs longer than the UR
   });
   const [domains] = addedRequestDomains();
   assert.equal(domains.includes('long.vcdn.net'), false);
+});
+
+const OFFSCREEN_SENDER = { id: 'test-ext-id', url: 'chrome-extension://test-ext-id/src/offscreen/offscreen.html' };
+
+/**
+ * Runs a stream download with a Referer rule and calls `duringBuild` while the offscreen build is
+ * in flight, so the job's requestId and rule exist. Resolves with what the callback returned and the
+ * download response.
+ * @param {string} requestId
+ * @param {(ctx: { ruleId: number }) => Promise<any>} duringBuild
+ * @param {object} [extraResult] Extra fields of the offscreen build result.
+ * @returns {Promise<{ during: any, resp: object, ruleId: number | undefined }>}
+ */
+async function runJobWithRule(requestId, duringBuild, extraResult = {}) {
+  let during;
+  let ruleId;
+  offscreenResponder = async (msg) => {
+    if (msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD) {
+      return { ok: true };
+    }
+    ruleId = [...dnrLiveRules.keys()].pop();
+    during = await duringBuild({ ruleId });
+    return { ok: true, blobUrl: 'blob:chrome-extension://id/1', outputExtension: 'mp4', ...extraResult };
+  };
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/hls/ext_scope.m3u8',
+      playlistUrl: 'https://cdn.example.com/hls/ext_scope.m3u8',
+      isStream: true,
+      filename: 'scope.mp4',
+      requestId,
+      referer: 'https://example.com/watch'
+    }
+  });
+  return { during, resp, ruleId };
+}
+
+function extendMessage(requestId, urls) {
+  return { type: MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE, requestId, urls };
+}
+
+test('service_worker extends the Referer rule of a running job from its own offscreen document', async () => {
+  dnrLiveRules.clear();
+  const { during, resp, ruleId } = await runJobWithRule('req-ext-1', async ({ ruleId: id }) => {
+    const answer = await dispatchRuntimeMessage(
+      extendMessage('req-ext-1', ['https://seg.cdn-ext.net/a.ts', 'https://seg.cdn-ext.net/b.ts', 'https://key.cdn-ext.net/k']),
+      OFFSCREEN_SENDER
+    );
+    return { answer, domains: dnrLiveRules.get(id).condition.requestDomains };
+  });
+  assert.equal(resp.ok, true);
+  assert.deepEqual(during.answer, { ok: true, added: 2 });
+  assert.equal(during.domains.includes('seg.cdn-ext.net'), true);
+  assert.equal(during.domains.includes('key.cdn-ext.net'), true);
+  // The rule is gone after the job, and the job is no longer known.
+  assert.equal(dnrLiveRules.has(ruleId), false);
+  const after = await dispatchRuntimeMessage(extendMessage('req-ext-1', ['https://x.cdn-ext.net/a.ts']), OFFSCREEN_SENDER);
+  assert.deepEqual(after, { ok: false });
+});
+
+test('service_worker refuses an extension request from a content script, a web page or another extension page', async () => {
+  dnrLiveRules.clear();
+  const { during } = await runJobWithRule('req-ext-2', async ({ ruleId }) => {
+    const before = dnrLiveRules.get(ruleId).condition.requestDomains.length;
+    const urls = ['https://evil.cdn-ext.net/a.ts'];
+    const answers = {
+      contentScript: await dispatchRuntimeMessage(extendMessage('req-ext-2', urls), { tab: { id: 5, url: 'https://evil.example.org/' }, url: 'https://evil.example.org/', frameId: 0 }),
+      webPage: await dispatchRuntimeMessage(extendMessage('req-ext-2', urls), { url: 'https://evil.example.org/page' }),
+      otherExtension: await dispatchRuntimeMessage(extendMessage('req-ext-2', urls), { id: 'other-ext', url: 'chrome-extension://other-ext/x.html' }),
+      popup: await dispatchRuntimeMessage(extendMessage('req-ext-2', urls), { id: 'test-ext-id', url: 'chrome-extension://test-ext-id/src/popup/popup.html' }),
+      extensionTab: await dispatchRuntimeMessage(extendMessage('req-ext-2', urls), { id: 'test-ext-id', tab: { id: 6 }, url: OFFSCREEN_SENDER.url })
+    };
+    return { answers, unchanged: dnrLiveRules.get(ruleId).condition.requestDomains.length === before };
+  });
+  for (const answer of Object.values(during.answers)) {
+    assert.equal(answer.ok, false);
+  }
+  assert.equal(during.unchanged, true);
+});
+
+test('service_worker refuses an extension request for an unknown requestId and a malformed URL list', async () => {
+  dnrLiveRules.clear();
+  const { during } = await runJobWithRule('req-ext-3', async () => ({
+    unknown: await dispatchRuntimeMessage(extendMessage('not-a-job', ['https://s.cdn-ext.net/a.ts']), OFFSCREEN_SENDER),
+    noList: await dispatchRuntimeMessage({ type: MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE, requestId: 'req-ext-3', urls: 'https://s.cdn-ext.net/a.ts' }, OFFSCREEN_SENDER),
+    badId: await dispatchRuntimeMessage({ type: MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE, requestId: 7, urls: [] }, OFFSCREEN_SENDER)
+  }));
+  assert.deepEqual(during.unknown, { ok: false });
+  assert.deepEqual(during.noList, { ok: false });
+  assert.deepEqual(during.badId, { ok: false });
+});
+
+test('service_worker caps the URL list and drops oversized or non-string entries', async () => {
+  dnrLiveRules.clear();
+  const { during } = await runJobWithRule('req-ext-4', async ({ ruleId }) => {
+    const longUrl = `https://long.cdn-ext.net/${'a'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`;
+    const answerBad = await dispatchRuntimeMessage(extendMessage('req-ext-4', [longUrl, 12, null, {}, 'https://ok.cdn-ext.net/a.ts']), OFFSCREEN_SENDER);
+    const domains = dnrLiveRules.get(ruleId).condition.requestDomains;
+    // Only the first MAX_REFERER_SCOPE_EXTEND_URLS entries are considered: the host in the last slot is ignored.
+    const many = Array.from({ length: LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS }, () => 'https://filler.example.com/s.ts');
+    many.push('https://beyond.cdn-ext.net/s.ts');
+    const answerMany = await dispatchRuntimeMessage(extendMessage('req-ext-4', many), OFFSCREEN_SENDER);
+    return { answerBad, answerMany, domains, finalDomains: dnrLiveRules.get(ruleId).condition.requestDomains };
+  });
+  assert.deepEqual(during.answerBad, { ok: true, added: 1 });
+  assert.equal(during.domains.includes('long.cdn-ext.net'), false);
+  assert.equal(during.domains.includes('ok.cdn-ext.net'), true);
+  assert.equal(during.answerMany.ok, true);
+  assert.equal(during.finalDomains.includes('beyond.cdn-ext.net'), false);
+});
+
+test('service_worker clears the requestId to rule map when the build fails or is cancelled', async () => {
+  dnrLiveRules.clear();
+  // Failure path.
+  let failedRule;
+  offscreenResponder = async (msg) => {
+    if (msg.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD) {
+      return { ok: true };
+    }
+    failedRule = [...dnrLiveRules.keys()].pop();
+    const inside = await dispatchRuntimeMessage(extendMessage('req-ext-5', ['https://f.cdn-ext.net/a.ts']), OFFSCREEN_SENDER);
+    assert.equal(inside.ok, true);
+    return { ok: false, error: 'HLS_ERROR' };
+  };
+  const failed = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/hls/fail_scope.m3u8',
+      playlistUrl: 'https://cdn.example.com/hls/fail_scope.m3u8',
+      isStream: true,
+      filename: 'f.mp4',
+      requestId: 'req-ext-5',
+      referer: 'https://example.com/watch'
+    }
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(dnrLiveRules.has(failedRule), false);
+  assert.deepEqual(await dispatchRuntimeMessage(extendMessage('req-ext-5', ['https://f2.cdn-ext.net/a.ts']), OFFSCREEN_SENDER), { ok: false });
+
+  // Cancellation path: the cancel lands while the build is in flight.
+  const cancelled = await runJobWithRule('req-ext-6', async () => {
+    await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: 'req-ext-6' });
+    return null;
+  });
+  assert.equal(cancelled.resp.ok, false);
+  assert.equal(dnrLiveRules.has(cancelled.ruleId), false);
+  assert.deepEqual(await dispatchRuntimeMessage(extendMessage('req-ext-6', ['https://c.cdn-ext.net/a.ts']), OFFSCREEN_SENDER), { ok: false });
+});
+
+test('service_worker forwards a positive finite excludedDurationSec and drops invalid values', async () => {
+  const good = await recordLiveWithExtras({ excludedDurationSec: 30.5 }, 'excl-ok');
+  assert.equal(good.resp.excludedDurationSec, 30.5);
+  assert.equal(good.finished.excludedDurationSec, 30.5);
+  const invalid = [0, -1, Number.NaN, Infinity, '30', null, true, {}];
+  for (const [index, value] of invalid.entries()) {
+    const { resp, finished } = await recordLiveWithExtras({ excludedDurationSec: value }, `excl-bad${index}`);
+    assert.equal(resp.ok, true);
+    assert.equal('excludedDurationSec' in resp, false);
+    assert.equal('excludedDurationSec' in finished, false);
+  }
 });

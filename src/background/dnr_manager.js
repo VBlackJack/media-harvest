@@ -27,6 +27,8 @@ let dnrCounterSeedPromise = null;
 const downloadDnrRules = new Map();
 const saverTabDnrRules = new Map();
 const temporaryScopedDnrRules = new Set();
+/** ruleId -> tail of the promise chain serializing extensions and removal of that rule. */
+const refererRuleChains = new Map();
 
 function hasSessionStorage() {
   return (
@@ -284,9 +286,101 @@ export async function removeTemporaryRefererRule(ruleId) {
   ) {
     return;
   }
-  await chrome.declarativeNetRequest.updateSessionRules({
+  const removeNow = () => chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [ruleId]
   }).catch(() => {});
+  if (refererRuleChains.has(ruleId)) {
+    // Queue behind pending extensions so a late extension cannot resurrect the removed rule.
+    await enqueueRefererRuleTask(ruleId, removeNow);
+    return;
+  }
+  await removeNow();
+}
+
+/**
+ * Runs a task after every task already queued for the same rule. The chain entry is released as
+ * soon as the queue drains, so no entry outlives the work it serializes.
+ * @template T
+ * @param {number} ruleId
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function enqueueRefererRuleTask(ruleId, task) {
+  const previous = refererRuleChains.get(ruleId) || Promise.resolve();
+  const run = previous.then(task);
+  const tail = run.then(() => {}, () => {}).then(() => {
+    if (refererRuleChains.get(ruleId) === tail) {
+      refererRuleChains.delete(ruleId);
+    }
+  });
+  refererRuleChains.set(ruleId, tail);
+  return run;
+}
+
+/**
+ * Number of rules that currently have a queued extension or removal. Exposed for leak tests.
+ * @returns {number}
+ */
+export function refererRuleChainSize() {
+  return refererRuleChains.size;
+}
+
+/**
+ * Adds exact hosts to the requestDomains of an existing per-job Referer rule. The browser's session
+ * rule list is the source of truth: the rule is read back from it, so a rule that was removed (or
+ * never host-scoped) is left alone. Hosts go through the same validation as at creation, are
+ * deduplicated, and the total stays within LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS (extra hosts are
+ * dropped). The rule is replaced (remove + add of the same id) in one updateSessionRules call, and
+ * calls for the same rule are serialized so concurrent extensions are all applied.
+ * @param {number} ruleId
+ * @param {string[]} urls
+ * @returns {Promise<number>} Number of hosts added; 0 when nothing changed.
+ */
+export function extendRefererRuleDomains(ruleId, urls) {
+  if (
+    typeof ruleId !== 'number' ||
+    !Array.isArray(urls) ||
+    typeof chrome === 'undefined' ||
+    !chrome.declarativeNetRequest ||
+    typeof chrome.declarativeNetRequest.getSessionRules !== 'function' ||
+    typeof chrome.declarativeNetRequest.updateSessionRules !== 'function'
+  ) {
+    return Promise.resolve(0);
+  }
+  return enqueueRefererRuleTask(ruleId, async () => {
+    try {
+      const rules = await chrome.declarativeNetRequest.getSessionRules();
+      const rule = Array.isArray(rules) ? rules.find((r) => r && r.id === ruleId) : null;
+      const current = rule && rule.condition && Array.isArray(rule.condition.requestDomains)
+        ? rule.condition.requestDomains
+        : null;
+      if (!current) {
+        return 0;
+      }
+      const candidates = new Set();
+      for (const url of urls) {
+        if (typeof url === 'string' && isHttpUrl(url)) {
+          addHostScope(candidates, url, true);
+        }
+      }
+      const known = new Set(current);
+      const room = Math.max(0, LIMITS.DNR_MAX_RULE_REQUEST_DOMAINS - current.length);
+      const fresh = [...candidates].filter((host) => !known.has(host)).slice(0, room);
+      if (fresh.length === 0) {
+        return 0;
+      }
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [ruleId],
+        addRules: [{
+          ...rule,
+          condition: { ...rule.condition, requestDomains: [...current, ...fresh] }
+        }]
+      });
+      return fresh.length;
+    } catch {
+      return 0;
+    }
+  });
 }
 
 /**
@@ -437,19 +531,29 @@ export async function pruneOrphanedSessionDnrRules() {
  * @param {string} targetUrl
  * @param {string} refererUrl
  * @param {() => Promise<T>} task
- * @param {object} [options={ extensionInitiatorOnly: true }]
+ * @param {object} [options={ extensionInitiatorOnly: true }] Also accepts the addTemporaryRefererRule options,
+ *   plus onRuleCreated(ruleId) called once a rule exists and onRuleRemoved(ruleId) called on every exit
+ *   path (success, failure, cancellation) just before the rule is removed.
  * @returns {Promise<T>}
  */
 export async function withTemporaryRefererRule(targetUrl, refererUrl, task, options = { extensionInitiatorOnly: true }) {
   const ruleId = await addTemporaryRefererRule(targetUrl, refererUrl, options);
+  const onRuleCreated = options && typeof options.onRuleCreated === 'function' ? options.onRuleCreated : null;
+  const onRuleRemoved = options && typeof options.onRuleRemoved === 'function' ? options.onRuleRemoved : null;
   if (typeof ruleId === 'number') {
     temporaryScopedDnrRules.add(ruleId);
+    if (onRuleCreated) {
+      onRuleCreated(ruleId);
+    }
   }
   try {
     return await task();
   } finally {
     if (typeof ruleId === 'number') {
       temporaryScopedDnrRules.delete(ruleId);
+      if (onRuleRemoved) {
+        onRuleRemoved(ruleId);
+      }
     }
     await removeTemporaryRefererRule(ruleId);
   }
