@@ -190,6 +190,14 @@ export const LIMITS = Object.freeze({
   MAX_HLS_CONCURRENCY: 8,
   INSPECT_CONCURRENCY: 3,
   MAX_HLS_BUFFER_BYTES: 512 * 1024 * 1024,
+  /** Live recording on a disk spool: absolute ceiling of the byte cap, whatever the free quota. */
+  LIVE_DISK_SPOOL_MAX_BYTES: 3584 * 1024 * 1024,
+  /** Live recording on a disk spool: share of the free storage quota the cap may use (split across concurrent recordings). */
+  LIVE_DISK_SPOOL_QUOTA_SHARE: 0.4,
+  /** Tab capture on a disk spool: share of the free storage quota the capture may use (split across active captures). */
+  TAB_CAPTURE_DISK_QUOTA_SHARE: 0.8,
+  /** Multi-period DASH: excluded periods shorter than this many seconds are not reported to the user. */
+  MIN_REPORTED_EXCLUDED_DURATION_SEC: 1,
   MAX_AUDIO_DECODE_INPUT_BYTES: 512 * 1024 * 1024,
   // RIFF/WAV stores the data size in a 32-bit field; the 44-byte header counts against the same limit.
   MAX_WAV_OUTPUT_BYTES: 0xFFFFFFFF - 44,
@@ -296,8 +304,6 @@ export const LIMITS = Object.freeze({
   MAX_CAPTURED_BYTES_PER_TAB: 512 * 1024,
   /** DASH SegmentTimeline: most segments one representation may expand to (the variant is flagged truncated beyond it). */
   MAX_DASH_TIMELINE_SEGMENTS: 10000,
-  /** Single-track live recording: consecutive failed polls of one segment before it is skipped. */
-  LIVE_SEGMENT_MAX_FAILED_POLLS: 3,
   /** Live recording: most the first segments of the video and audio playlists may be offset by a fetch race, in segments. */
   LIVE_TRACK_SKEW_SEGMENTS: 1,
   /** Live recording: first segments whose durations differ by less than this (seconds) count as equal. */

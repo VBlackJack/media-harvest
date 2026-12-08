@@ -1877,6 +1877,28 @@
       }
     }
   },
+  "saver_status_done_truncated": {
+    "message": "Enregistré ($SIZE$). Le flux dépassait $COUNT$ segments et n'a été enregistré qu'en partie.",
+    "description": "Statut de fin du Stream Saver quand un flux DASH dépasse le nombre maximal de segments et que seule la première partie a été écrite.",
+    "placeholders": {
+      "size": {
+        "content": "$1",
+        "example": "812.4 Mo"
+      },
+      "count": {
+        "content": "$2",
+        "example": "10000"
+      }
+    }
+  },
+  "x_btn_done_partial": {
+    "message": "Enregistré, incomplet",
+    "description": "Libellé du bouton intégré après un téléchargement terminé dont une partie du flux a été omise."
+  },
+  "overlay_note_stream_truncated": {
+    "message": "Le flux était trop long et n'a été enregistré qu'en partie.",
+    "description": "Info-bulle du bouton intégré quand le flux dépasse le nombre maximal de segments et que le fichier est incomplet."
+  },
   "popup_status_periods_excluded": {
     "message": "Des parties du flux dont l'encodage est incompatible ont été exclues ($DURATION$). Le fichier ne contient que le contenu principal.",
     "description": "Note affichée quand un téléchargement DASH multi-périodes a écarté les périodes dont le segment d'initialisation diffère de la première (par exemple des publicités insérées), avec la durée totale exclue.",

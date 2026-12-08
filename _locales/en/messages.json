@@ -1877,6 +1877,28 @@
       }
     }
   },
+  "saver_status_done_truncated": {
+    "message": "Saved ($SIZE$). The stream was longer than $COUNT$ segments and was saved only in part.",
+    "description": "Stream Saver completion status when the DASH stream exceeded the maximum number of segments and only the first part was written.",
+    "placeholders": {
+      "size": {
+        "content": "$1",
+        "example": "812.4 MB"
+      },
+      "count": {
+        "content": "$2",
+        "example": "10000"
+      }
+    }
+  },
+  "x_btn_done_partial": {
+    "message": "Saved, incomplete",
+    "description": "Inline button label after a download that completed but left part of the stream out."
+  },
+  "overlay_note_stream_truncated": {
+    "message": "The stream was too long and was saved only in part.",
+    "description": "Tooltip on the inline button when the stream exceeded the maximum number of segments and the file is incomplete."
+  },
   "popup_status_periods_excluded": {
     "message": "Parts of the stream that use incompatible encoding were left out ($DURATION$). The file contains the main content only.",
     "description": "Note shown when a multi-period DASH download dropped the periods whose init segment differs from the first period (for example inserted ads), with the total duration left out.",
