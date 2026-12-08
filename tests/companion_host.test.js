@@ -340,7 +340,7 @@ spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.strin
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-assert mod.HOST_VERSION == '1.3.0', mod.HOST_VERSION
+assert mod.HOST_VERSION == '1.3.1', mod.HOST_VERSION
 
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp) / 'home'
