@@ -2749,6 +2749,45 @@ test('a live recording stopped by the size cap shows a warning with the formatte
   assert.equal(controller.els.statusAnnouncer.textContent, expected, 'announced through the live region');
 });
 
+test('a live recording stopped by a larger cap shows the real cap, and falls back to the default for an invalid one', async () => {
+  const fakeT = (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k);
+  const realCap = LIMITS.MAX_HLS_BUFFER_BYTES * 4;
+  const { controller, entry } = await createLiveEndHarness({
+    ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP, liveCapBytes: realCap
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(controller.els.statusBanner.textContent, `popup_status_live_truncated_size:${formatBytes(realCap, fakeT)}`);
+  assert.notEqual(realCap, LIMITS.MAX_HLS_BUFFER_BYTES);
+
+  for (const bad of [0, -1, 1.5, NaN, Infinity, '2048', null]) {
+    const fallback = await createLiveEndHarness({
+      ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP, liveCapBytes: bad
+    });
+    await fallback.controller.triggerDownload(fallback.entry, fallback.entry.item.url);
+    assert.equal(
+      fallback.controller.els.statusBanner.textContent,
+      `popup_status_live_truncated_size:${formatBytes(LIMITS.MAX_HLS_BUFFER_BYTES, fakeT)}`,
+      String(bad)
+    );
+  }
+});
+
+test('DOWNLOAD_FINISHED carrying liveCapBytes shows the real cap in the size-cap warning', async () => {
+  const fakeT = (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k);
+  const { controller, entry } = await createLiveEndHarness({ ok: true });
+  const realCap = LIMITS.MAX_HLS_BUFFER_BYTES * 2;
+  entry.activeRequestId = 'req-cap';
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED,
+    requestId: 'req-cap',
+    url: entry.item.url,
+    ok: true,
+    liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP,
+    liveCapBytes: realCap
+  });
+  assert.equal(controller.els.statusBanner.textContent, `popup_status_live_truncated_size:${formatBytes(realCap, fakeT)}`);
+});
+
 test('a live recording that lost its playlist shows the unreachable warning (response path)', async () => {
   const { controller, entry } = await createLiveEndHarness({
     ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.FAILED_POLLS

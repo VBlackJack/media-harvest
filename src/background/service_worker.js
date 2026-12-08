@@ -1676,9 +1676,10 @@ function sanitizeLiveEndReason(value) {
 /**
  * Keeps the optional completion notes of an offscreen result: the number of skipped live segments
  * (positive safe integer only), the segment-cap truncation flag (exactly true only) and the duration of
- * the DASH periods left out of the file (finite number above zero only).
+ * the DASH periods left out of the file (finite number above zero only) and the size cap a live
+ * recording actually ran under (positive safe integer only).
  * @param {unknown} result
- * @returns {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }}
+ * @returns {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number, liveCapBytes?: number }}
  */
 function sanitizeCompletionExtras(result) {
   const extras = {};
@@ -1694,6 +1695,9 @@ function sanitizeCompletionExtras(result) {
   if (typeof result.excludedDurationSec === 'number' && Number.isFinite(result.excludedDurationSec) && result.excludedDurationSec > 0) {
     extras.excludedDurationSec = result.excludedDurationSec;
   }
+  if (Number.isSafeInteger(result.liveCapBytes) && result.liveCapBytes > 0) {
+    extras.liveCapBytes = result.liveCapBytes;
+  }
   return extras;
 }
 
@@ -1704,7 +1708,7 @@ function sanitizeCompletionExtras(result) {
  * @param {boolean} ok
  * @param {string} [error='']
  * @param {string} [liveEndReason=''] One of LIVE_RECORD_END_REASONS; omitted from the message when empty.
- * @param {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }} [completionExtras={}] Output of sanitizeCompletionExtras.
+ * @param {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number, liveCapBytes?: number }} [completionExtras={}] Output of sanitizeCompletionExtras.
  */
 function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = '', completionExtras = {}) {
   chrome.runtime.sendMessage({
@@ -1736,7 +1740,7 @@ function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = ''
  *   relatedUrls?: string[],
  *   buildOffscreenMessage: (settings: object) => object
  * }} params
- * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string, liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }>}
+ * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string, liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number, liveCapBytes?: number }>}
  */
 async function executeOffscreenBlobDownload({
   requestId,

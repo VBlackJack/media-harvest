@@ -20,6 +20,9 @@
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SECONDS_PER_MINUTE = 60;
+  const SECONDS_PER_HOUR = 3600;
+  const CLOCK_FIELD_WIDTH = 2;
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -72,6 +75,41 @@
       default:
         return translateFn('x_btn_error');
     }
+  }
+
+  /**
+   * Formats a duration in seconds as m:ss, or h:mm:ss from one hour on.
+   * @param {number} totalSec
+   * @returns {string}
+   */
+  function formatClock(totalSec) {
+    const whole = Math.round(totalSec);
+    const hours = Math.floor(whole / SECONDS_PER_HOUR);
+    const minutes = Math.floor((whole % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE);
+    const seconds = whole % SECONDS_PER_MINUTE;
+    const pad = (n) => String(n).padStart(CLOCK_FIELD_WIDTH, '0');
+    return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${minutes}:${pad(seconds)}`;
+  }
+
+  /**
+   * Builds the note shown with a successful download that is incomplete: a stream saved only in part, or
+   * periods left out for an incompatible encoding. Returns an empty string when the file is complete.
+   * @param {{ segmentsTruncated?: unknown, excludedDurationSec?: unknown } | null | undefined} response
+   * @param {(key: string, subs?: string[]) => string} [translateFn=msg]
+   * @returns {string}
+   */
+  function formatCompletionNote(response, translateFn = msg) {
+    if (!response || typeof response !== 'object') {
+      return '';
+    }
+    if (response.segmentsTruncated === true) {
+      return translateFn('overlay_note_stream_truncated');
+    }
+    const excluded = response.excludedDurationSec;
+    if (typeof excluded === 'number' && Number.isFinite(excluded) && excluded > 0) {
+      return translateFn('popup_status_periods_excluded', [formatClock(excluded)]);
+    }
+    return '';
   }
 
   /**
@@ -286,6 +324,7 @@
   globalThis.__mediaHarvestOverlayCommon = Object.freeze({
     msg,
     formatOverlayError,
+    formatCompletionNote,
     createDownloadIcon,
     createChevronIcon,
     applyOverlayLang,

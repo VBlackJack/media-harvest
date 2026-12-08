@@ -224,12 +224,13 @@ function makeStreamingResponse(chunkSchedule, headers = {}, signal = null) {
 }
 
 test('fetchWithManagedTimeout treats the timeout as an idle timer that resets on every chunk', async () => {
-  // Total transfer (6 x 20 ms = 120 ms) far exceeds timeoutMs, but no single gap does.
-  const chunks = Array.from({ length: 6 }, () => ({ delayMs: 20, bytes: new Uint8Array([1, 2]) }));
+  // Total transfer (6 x 50 ms = 300 ms) far exceeds timeoutMs, but no single gap does
+  // (50 ms gap < 200 ms timeout < 300 ms total). Wide margins keep it stable under load.
+  const chunks = Array.from({ length: 6 }, () => ({ delayMs: 50, bytes: new Uint8Array([1, 2]) }));
   globalThis.fetch = async (_url, { signal }) => makeStreamingResponse(chunks, {}, signal);
   const buf = await fetchWithManagedTimeout('https://example.com/slow_body.bin', {
     responseMode: 'buffer',
-    timeoutMs: 70
+    timeoutMs: 200
   });
   assert.equal(buf.byteLength, 12);
 

@@ -235,3 +235,22 @@ test('colour detector flags literals outside :root and ignores :root and ID sele
   assert.deepEqual(run('a { background: url(#abc123) }'), []);
   assert.deepEqual(run('/* #fff */ a { color: inherit; }'), []);
 });
+
+test('site_overlay.css: only a static host is positioned, and the quality toggle keeps its shadow under focus', () => {
+  const rules = leafRules(sanitize(readFileSync('src/content/site_overlay.css', 'utf8')));
+  const bodyOf = (selector) => rules.filter((r) => r.selector.split(',').map((s) => s.trim()).includes(selector));
+  const decl = (rule, prop) => declarations(rule.body).find((d) => d.prop === prop);
+
+  const host = bodyOf('.mh-site-overlay-host');
+  assert.equal(host.some((r) => decl(r, 'position')), false, 'the host class must not force a position');
+
+  const positioned = bodyOf('.mh-site-overlay-host-positioned');
+  assert.equal(positioned.length, 1);
+  assert.equal(decl(positioned[0], 'position').value, 'relative');
+
+  const toggleFocus = bodyOf('.mh-site-quality-toggle:focus-visible');
+  assert.equal(toggleFocus.length, 1);
+  const shadow = decl(toggleFocus[0], 'box-shadow');
+  assert.ok(shadow && shadow.value.includes('var(--mh-focus-ring-inner)'), 'focus ring kept');
+  assert.ok(/,\s*0\s+2px\s+8px/.test(shadow.value), 'drop shadow kept');
+});

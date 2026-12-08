@@ -248,7 +248,12 @@
             flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
             return;
           }
-          flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          const completionNote = OVERLAY_COMMON.formatCompletionNote(response, msg);
+          if (completionNote) {
+            flashButtonState(btn, labelEl, msg('x_btn_done_partial'), false, completionNote);
+          } else {
+            flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          }
         } catch (err) {
           const errInfo = formatOverlayError(err && err.message ? err.message : '');
           flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);

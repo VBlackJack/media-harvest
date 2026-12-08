@@ -73,7 +73,8 @@ function createSiteHarness({
   rectHeight = 360,
   videoSrc = 'https://cdn.example.com/video.mp4',
   imageCount = 0,
-  sharedContainerTag = 'main'
+  sharedContainerTag = 'main',
+  hostPosition = null
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -270,7 +271,8 @@ function createSiteHarness({
       location: {
         hostname,
         href: `https://${hostname}/watch?v=abc`
-      }
+      },
+      ...(hostPosition === null ? {} : { getComputedStyle: () => ({ position: hostPosition }) })
     },
     document: doc,
     MutationObserver: FakeMutationObserver,
@@ -526,4 +528,74 @@ test('site_overlay debounce has a max wait under continuous mutations', () => {
     clock.advance(100);
   }
   assert.ok(harness.queryCount() > before, 'attachButtons never ran while mutations continued');
+});
+
+function loadOverlayCommon() {
+  const sandbox = { chrome: { i18n: { getMessage: (key, subs) => (Array.isArray(subs) && subs.length ? `${key}:${subs.join(',')}` : key) } } };
+  vm.runInNewContext(OVERLAY_COMMON_CODE, sandbox, { filename: pathToFileURL(path.join(ROOT, 'src/content/overlay_common.js')).href });
+  return sandbox.__mediaHarvestOverlayCommon;
+}
+
+test('overlay_common formatCompletionNote maps truncation first, then excluded duration, else empty', () => {
+  const common = loadOverlayCommon();
+  const note = (response) => common.formatCompletionNote(response, (key, subs) => (subs ? `${key}:${subs.join(',')}` : key));
+  assert.equal(note({ ok: true, segmentsTruncated: true }), 'overlay_note_stream_truncated');
+  assert.equal(note({ ok: true, segmentsTruncated: true, excludedDurationSec: 90 }), 'overlay_note_stream_truncated');
+  assert.equal(note({ ok: true, excludedDurationSec: 90 }), 'popup_status_periods_excluded:1:30');
+  assert.equal(note({ ok: true, excludedDurationSec: 3725 }), 'popup_status_periods_excluded:1:02:05');
+  assert.equal(note({ ok: true, excludedDurationSec: 5.4 }), 'popup_status_periods_excluded:0:05');
+  for (const bad of [0, -3, NaN, Infinity, '90', null, undefined, {}]) {
+    assert.equal(note({ ok: true, excludedDurationSec: bad }), '', String(bad));
+  }
+  for (const bad of [false, 1, 'true', null, undefined]) {
+    assert.equal(note({ ok: true, segmentsTruncated: bad }), '', String(bad));
+  }
+  assert.equal(note({ ok: true }), '');
+  assert.equal(note(null), '');
+  assert.equal(note(undefined), '');
+});
+
+test('site_overlay shows the partial label with the note as tooltip on a truncated or trimmed download', async () => {
+  const click = { type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} };
+  const harness = createSiteHarness({ hostname: 'www.youtube.com' });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+
+  harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: true }));
+  await btn.dispatchEvent(click);
+  assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
+  assert.equal(btn.title, 'overlay_note_stream_truncated');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: true, downloadId: 1, excludedDurationSec: 42 }));
+  await btn.dispatchEvent(click);
+  assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
+  assert.ok(btn.title.startsWith('popup_status_periods_excluded'));
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: false, excludedDurationSec: 0 }));
+  await btn.dispatchEvent(click);
+  assert.equal(btn.children[1].textContent, 'x_btn_done');
+  assert.equal(btn.title, '');
+});
+
+test('site_overlay adds the position class only to a static host and removes both classes on detach', () => {
+  const positioned = ['absolute', 'fixed', 'sticky', 'relative'];
+  for (const position of positioned) {
+    const harness = createSiteHarness({ hostPosition: position });
+    assert.ok(harness.playerHost.classList.contains('mh-site-overlay-host'), position);
+    assert.equal(harness.playerHost.classList.contains('mh-site-overlay-host-positioned'), false, position);
+  }
+
+  const staticHarness = createSiteHarness({ hostPosition: 'static' });
+  assert.ok(staticHarness.playerHost.classList.contains('mh-site-overlay-host'));
+  assert.ok(staticHarness.playerHost.classList.contains('mh-site-overlay-host-positioned'));
+  for (const fn of staticHarness.storageListeners) {
+    fn({ user_settings: { newValue: { enableSocialOverlay: false } } }, 'sync');
+  }
+  assert.equal(staticHarness.playerHost.classList.contains('mh-site-overlay-host'), false);
+  assert.equal(staticHarness.playerHost.classList.contains('mh-site-overlay-host-positioned'), false);
+
+  // getComputedStyle unavailable or throwing: behave as before (the host becomes the positioned ancestor).
+  const unknown = createSiteHarness();
+  assert.ok(unknown.playerHost.classList.contains('mh-site-overlay-host-positioned'));
 });
