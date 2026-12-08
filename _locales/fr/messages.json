@@ -48,7 +48,7 @@
     "description": "Bouton de téléchargement unitaire."
   },
   "popup_action_download_all": {
-    "message": "Télécharger les directs ($COUNT$)",
+    "message": "Télécharger les fichiers directs ($COUNT$)",
     "description": "Bouton pour télécharger tous les éléments directs visibles.",
     "placeholders": {
       "count": {
@@ -152,8 +152,8 @@
     "description": "Erreur si aucun onglet actif n'est disponible."
   },
   "popup_error_restricted_page": {
-    "message": "Chrome bloque les extensions sur les pages internes du navigateur.",
-    "description": "Erreur sur les pages chrome:// ou chrome-extension://."
+    "message": "Le navigateur bloque les extensions sur ses pages internes.",
+    "description": "Erreur sur une page interne du navigateur (chrome://, about: ou pages d'extension)."
   },
   "popup_error_download_failed": {
     "message": "Échec du téléchargement : $REASON$",
@@ -856,8 +856,8 @@
     "description": "Option pour activer ou désactiver le bouton vidéo intégré hors des réseaux sociaux."
   },
   "options_enable_companion_cookies": {
-    "message": "Transmettre les cookies Chrome au compagnon local yt-dlp (pages avec session)",
-    "description": "Option activable par l'utilisateur pour autoriser yt-dlp à lire les cookies Chrome."
+    "message": "Transmettre les cookies du navigateur au compagnon local yt-dlp (pages avec session)",
+    "description": "Option activable par l'utilisateur pour autoriser yt-dlp à lire les cookies du navigateur."
   },
   "popup_status_companion_progress": {
     "message": "Téléchargement compagnon yt-dlp en cours ($PERCENT$ %)...",
@@ -898,16 +898,16 @@
     "description": "Description expliquant le raccourci global par défaut."
   },
   "options_action_configure_shortcuts": {
-    "message": "Configurer dans Chrome",
-    "description": "Bouton pour ouvrir la page des raccourcis d'extensions Chrome."
+    "message": "Configurer dans les paramètres du navigateur",
+    "description": "Bouton pour ouvrir la page des raccourcis d'extensions du navigateur."
   },
   "options_unsaved_changes": {
     "message": "Modifications non enregistrées",
     "description": "Indicateur affiché lorsque les options ont été modifiées mais pas encore enregistrées."
   },
   "popup_action_clear_selection": {
-    "message": "Désélectionner tout",
-    "description": "Bouton pour réinitialiser la sélection de cases à cocher."
+    "message": "Effacer la sélection",
+    "description": "Bouton pour effacer toute la sélection de cases à cocher du popup."
   },
   "popup_badge_aes128": {
     "message": "AES-128",
@@ -1742,5 +1742,157 @@
   "popup_error_clipboard": {
     "message": "Échec de la copie.",
     "description": "Erreur affichée quand la copie dans le presse-papiers échoue."
+  },
+  "popup_error_no_frames": {
+    "message": "Aucune image n'a pu être extraite de ce média.",
+    "description": "Erreur quand un export animé ne trouve aucune image à encoder."
+  },
+  "popup_error_invalid_frame": {
+    "message": "Une image de cette animation est invalide et n'a pas pu être encodée.",
+    "description": "Erreur quand une image extraite d'une animation est invalide ou ne peut pas être encodée (couvre les codes WebP, PNG et tampon d'image brut)."
+  },
+  "popup_error_opus_unavailable": {
+    "message": "L'encodage Opus n'est pas disponible dans ce navigateur. Choisissez un autre format audio.",
+    "description": "Erreur quand le navigateur n'a pas d'encodeur Opus pour un export audio Opus."
+  },
+  "popup_error_opus_failed": {
+    "message": "Impossible d'encoder cet audio en Opus.",
+    "description": "Erreur quand l'encodage Opus échoue ou ne produit aucune trame audio."
+  },
+  "popup_error_webm_audio_codec": {
+    "message": "Ce format audio WebM ne peut pas être fusionné avec la vidéo.",
+    "description": "Erreur quand le codec audio d'un flux WebM n'est pas pris en charge pour la fusion."
+  },
+  "popup_error_empty_fmp4": {
+    "message": "Le flux ne contient aucun fragment multimédia.",
+    "description": "Erreur quand un flux fMP4 a un segment d'initialisation mais aucun fragment multimédia."
+  },
+  "popup_error_invalid_audio": {
+    "message": "Les données audio sont invalides ou n'ont pas pu être décodées.",
+    "description": "Erreur quand les octets audio d'un export audio ne peuvent pas être décodés."
+  },
+  "popup_error_batch_running": {
+    "message": "Un lot est déjà en cours. Attendez sa fin ou arrêtez-le.",
+    "description": "Erreur quand un second lot est lancé alors qu'un autre est encore en cours."
+  },
+  "popup_error_unexpected": {
+    "message": "Erreur inattendue. Veuillez réessayer.",
+    "description": "Raison générique affichée quand un code d'erreur n'est pas reconnu, à la place du code brut."
+  },
+  "popup_error_offscreen_unavailable": {
+    "message": "Le composant qui construit les téléchargements n'a pas pu démarrer. Rechargez l'extension puis réessayez.",
+    "description": "Erreur quand l'environnement hors écran (document offscreen de Chrome ou page d'arrière-plan de Firefox) est injoignable."
+  },
+  "options_error_load_failed": {
+    "message": "Impossible de charger les paramètres.",
+    "description": "Erreur affichée dans les options quand les paramètres enregistrés ne se chargent pas et que les valeurs par défaut sont affichées."
+  },
+  "popup_status_batch_stopped": {
+    "message": "Lot arrêté. Les téléchargements déjà lancés se poursuivent.",
+    "description": "Statut affiché quand l'utilisateur arrête un lot : les téléchargements déjà confiés au navigateur ne sont pas annulés."
+  },
+  "popup_card_select_named": {
+    "message": "Sélectionner pour le téléchargement groupé : $NAME$",
+    "description": "Libellé accessible de la case à cocher d'une carte média, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_lightbox_open_named": {
+    "message": "Agrandir l'aperçu : $NAME$",
+    "description": "Nom accessible du bouton de vignette qui ouvre l'image en grand, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "photo.jpg"
+      }
+    }
+  },
+  "popup_history_status_error_detail": {
+    "message": "Échec : $REASON$",
+    "description": "Statut d'un téléchargement échoué dans l'historique récent, suivi de la raison localisée.",
+    "placeholders": {
+      "reason": {
+        "content": "$1",
+        "example": "Le serveur a répondu HTTP 404."
+      }
+    }
+  },
+  "popup_media_type_image": {
+    "message": "Image",
+    "description": "Libellé du type de média affiché sur une vignette sans aperçu."
+  },
+  "popup_media_type_video": {
+    "message": "Vidéo",
+    "description": "Libellé du type de média affiché sur une vignette sans aperçu."
+  },
+  "popup_media_type_audio": {
+    "message": "Audio",
+    "description": "Libellé du type de média affiché sur une vignette sans aperçu."
+  },
+  "popup_media_type_stream": {
+    "message": "Flux",
+    "description": "Libellé du type de média affiché sur une vignette sans aperçu."
+  },
+  "popup_media_type_subtitle": {
+    "message": "Sous-titre",
+    "description": "Libellé du type de média affiché sur une vignette sans aperçu."
+  },
+  "popup_action_load_more_one": {
+    "message": "Afficher plus ($COUNT$ restant)",
+    "description": "Bouton pour afficher la tranche suivante de cartes médias quand il ne reste qu'un élément.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "1"
+      }
+    }
+  },
+  "popup_action_load_more_other": {
+    "message": "Afficher plus ($COUNT$ restants)",
+    "description": "Bouton pour afficher la tranche suivante de cartes médias quand il en reste plusieurs.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "120"
+      }
+    }
+  },
+  "popup_action_stop_capture_title": {
+    "message": "Arrêter l'enregistrement de l'onglet actif et enregistrer le fichier",
+    "description": "Info-bulle du bouton de capture d'onglet pendant un enregistrement."
+  },
+  "saver_status_milestone": {
+    "message": "Écriture : $PERCENT$ % terminés",
+    "description": "Statut annoncé aux lecteurs d'écran quand l'écriture directe sur disque franchit un palier.",
+    "placeholders": {
+      "percent": {
+        "content": "$1",
+        "example": "50"
+      }
+    }
+  },
+  "popup_status_stream_truncated": {
+    "message": "Le flux a été coupé à la limite de segments ($LIMIT$ segments). Le fichier est incomplet.",
+    "description": "Note affichée quand un flux DASH a été tronqué parce qu'il dépasse le nombre maximal de segments.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "10000"
+      }
+    }
+  },
+  "popup_status_live_segments_skipped": {
+    "message": "Des segments n'ont pas pu être téléchargés et ont été ignorés ($COUNT$). L'enregistrement comporte des coupures.",
+    "description": "Note affichée quand un enregistrement en direct a ignoré des segments qui échouaient en permanence.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
   }
 }
