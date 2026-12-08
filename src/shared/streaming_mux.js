@@ -25,6 +25,13 @@ import {
   looksLikeAdtsAudio,
   transmuxAdtsSegmentsToFmp4Parts
 } from './adts_transmuxer.js';
+import {
+  createTimelineClock,
+  prepareTimelineChunk,
+  readTrackInfo,
+  shiftChunkDecodeTimes,
+  ticksFromBase90k
+} from './fmp4_timeline.js';
 import { transmuxWebmOpusToFmp4Parts } from './mixed_mse_muxer.js';
 import {
   hasAudioTrackInInit,
@@ -44,6 +51,12 @@ const WEBM_AUDIO_MIME_TYPE = 'audio/webm';
 /** First byte of the EBML magic number (0x1A45DFA3) that starts every WebM init segment. */
 const EBML_FIRST_BYTE = 0x1a;
 const DEFAULT_FLUSH_WINDOW_SEGMENTS = 1;
+/** Owners of the shared timeline clock in the dual muxer. */
+const VIDEO_OWNER = 'v';
+const AUDIO_OWNER = 'a';
+/** Track key under which the converted ADTS/Opus audio reports its end to the clock. */
+const CONVERTED_AUDIO_TRACK_ID = 0;
+const DEFAULT_TS_OWNER = 'ts';
 
 /**
  * @param {ArrayBuffer | Uint8Array} buf
@@ -57,37 +70,72 @@ function toUint8(buf) {
  * Wraps a mux.js style Transmuxer so the caller decides when to flush.
  * `push` never flushes on its own (except to close a timeline at a discontinuity); `flush` returns
  * everything emitted since the previous flush.
+ *
+ * mux.js restarts every track at decode time 0 after a discontinuity, so each timeline runs on its
+ * own transmuxer instance and the chunks of a later timeline are shifted (tfdt patched in place) to
+ * start after the end of everything the clock has seen for this owner. Track ids are remapped by
+ * handler type onto the first init, so a PID change at the break keeps the output consistent.
  * @param {new (options: object) => any} TransmuxerCtor
+ * @param {{ clock?: ReturnType<typeof createTimelineClock>, owner?: string | number }} [timeline]
+ *   A caller that runs several transmuxers against one output passes a shared clock and its owner id.
  * @returns {{
  *   push: (buf: ArrayBuffer | Uint8Array, options?: { discontinuity?: boolean }) => void,
- *   flush: (options?: { endTimeline?: boolean }) => { initSegment: Uint8Array | null, fragments: Array<Uint8Array> }
+ *   flush: (options?: { endTimeline?: boolean }) => { initSegment: Uint8Array | null, fragments: Array<Uint8Array> },
+ *   closeTimeline: () => void,
+ *   startTimeline: (base90k: number) => void
  * }}
  */
-export function createIncrementalTsTransmuxer(TransmuxerCtor) {
+export function createIncrementalTsTransmuxer(
+  TransmuxerCtor,
+  { clock = createTimelineClock(), owner = DEFAULT_TS_OWNER } = {}
+) {
   // mux.js builds its pipeline on the first push: flushing or ending a timeline before that throws,
   // so the instance is created lazily and an instance that never received a push is never flushed.
   let transmuxer = null;
-  const initHolder = { initSegment: null };
+  let firstInit = null;
+  let timelineBase90k = 0;
   const chunks = [];
   const ensureTransmuxer = () => {
     if (!transmuxer) {
+      const instance = { init: null };
       transmuxer = new TransmuxerCtor({ keepOriginalTimestamps: false });
       transmuxer.on('data', (segment) => {
-        if (!initHolder.initSegment && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
-          initHolder.initSegment = new Uint8Array(segment.initSegment);
+        if (!instance.init && segment && segment.initSegment && segment.initSegment.byteLength > 0) {
+          instance.init = new Uint8Array(segment.initSegment);
+          firstInit = firstInit || instance.init;
         }
         if (segment && segment.data && segment.data.byteLength > 0) {
-          chunks.push(new Uint8Array(segment.data));
+          chunks.push(prepareTimelineChunk({
+            chunk: new Uint8Array(segment.data),
+            instanceInit: instance.init,
+            firstInit,
+            base90k: timelineBase90k,
+            clock,
+            owner
+          }));
         }
       });
     }
     return transmuxer;
   };
+  const closeTimeline = () => {
+    if (!transmuxer) {
+      return;
+    }
+    if (typeof transmuxer.endTimeline === 'function') {
+      transmuxer.endTimeline();
+    }
+    transmuxer.flush();
+    transmuxer = null;
+  };
+  const startTimeline = (base90k) => {
+    timelineBase90k = base90k;
+  };
   return {
     push(buf, options = {}) {
-      if (options.discontinuity && transmuxer && typeof transmuxer.endTimeline === 'function') {
-        transmuxer.endTimeline();
-        transmuxer.flush();
+      if (options.discontinuity && transmuxer) {
+        closeTimeline();
+        startTimeline(clock.base90k([owner]));
       }
       ensureTransmuxer().push(toUint8(buf));
     },
@@ -98,19 +146,22 @@ export function createIncrementalTsTransmuxer(TransmuxerCtor) {
           transmuxer.endTimeline();
         }
       }
-      return { initSegment: initHolder.initSegment, fragments: chunks.splice(0, chunks.length) };
-    }
+      return { initSegment: firstInit, fragments: chunks.splice(0, chunks.length) };
+    },
+    closeTimeline,
+    startTimeline
   };
 }
 
 /**
- * Builds a per-track TS collector that flushes every `windowSegments` segments, at
- * discontinuities and on the last segment.
+ * Builds a per-track TS collector that flushes every `windowSegments` segments and on the last
+ * segment. The dual muxer closes and restarts its timelines at discontinuities.
  * @param {new (options: object) => any} TransmuxerCtor
  * @param {number} windowSegments
+ * @param {{ clock: ReturnType<typeof createTimelineClock>, owner: string }} timeline
  */
-function createWindowedTsCollector(TransmuxerCtor, windowSegments) {
-  const transmuxer = createIncrementalTsTransmuxer(TransmuxerCtor);
+function createWindowedTsCollector(TransmuxerCtor, windowSegments, timeline) {
+  const transmuxer = createIncrementalTsTransmuxer(TransmuxerCtor, timeline);
   let sinceFlush = 0;
   let ended = false;
   let initSegment = null;
@@ -124,10 +175,15 @@ function createWindowedTsCollector(TransmuxerCtor, windowSegments) {
     get initSegment() {
       return initSegment;
     },
-    pushSegment(buf, isDiscontinuity, isLast) {
-      // A discontinuity closes the previous timeline inside the transmuxer; its output is
-      // returned by the next flush.
-      transmuxer.push(buf, { discontinuity: Boolean(isDiscontinuity) });
+    /** Flushes what is pushed so far without ending the timeline, so the clock sees it. */
+    flushPending() {
+      sinceFlush = 0;
+      return collect(transmuxer.flush());
+    },
+    closeTimeline: () => transmuxer.closeTimeline(),
+    startTimeline: (base90k) => transmuxer.startTimeline(base90k),
+    pushSegment(buf, isLast) {
+      transmuxer.push(buf);
       sinceFlush += 1;
       if (isLast || sinceFlush >= windowSegments) {
         sinceFlush = 0;
@@ -190,8 +246,13 @@ export function createDualFmp4StreamMuxer(options = {}) {
   const hasVideoInit = Boolean(options.videoInit);
   const hasAudioInit = Boolean(options.audioInit);
   const canTransmux = typeof TransmuxerCtor === 'function';
-  const videoCollector = !hasVideoInit && canTransmux ? createWindowedTsCollector(TransmuxerCtor, flushWindow) : null;
-  const audioCollector = !hasAudioInit && canTransmux ? createWindowedTsCollector(TransmuxerCtor, flushWindow) : null;
+  const clock = createTimelineClock();
+  const videoCollector = !hasVideoInit && canTransmux
+    ? createWindowedTsCollector(TransmuxerCtor, flushWindow, { clock, owner: VIDEO_OWNER })
+    : null;
+  const audioCollector = !hasAudioInit && canTransmux
+    ? createWindowedTsCollector(TransmuxerCtor, flushWindow, { clock, owner: AUDIO_OWNER })
+    : null;
   const audioInit = options.audioInit ? toUint8(options.audioInit) : null;
   const audioIsWebmOpus = Boolean(
     hasAudioInit && (audioMimeType === WEBM_AUDIO_MIME_TYPE || (audioInit && audioInit[0] === EBML_FIRST_BYTE))
@@ -202,6 +263,10 @@ export function createDualFmp4StreamMuxer(options = {}) {
   let convertedAudioInit = null;
   let audioDecodeTimeTicks = 0;
   let audioSeqNum = 1;
+  const baseByOrdinal = new Map();
+  let videoBreakCount = 0;
+  let audioBreakCount = 0;
+  let pendingAudioBase90k = 0;
   let mergedTrackId = 0;
   let wroteHeader = false;
   let totalBytesProduced = 0;
@@ -250,8 +315,119 @@ export function createDualFmp4StreamMuxer(options = {}) {
     }
   };
 
+  /**
+   * Records where the converted (ADTS or Opus) audio ends so a later timeline starts after it.
+   */
+  const noteConvertedAudioEnd = () => {
+    const info = readTrackInfo(convertedAudioInit);
+    const [track] = info.values();
+    if (track && track.timescale > 0) {
+      clock.noteEnd(AUDIO_OWNER, CONVERTED_AUDIO_TRACK_ID, audioDecodeTimeTicks, track.timescale);
+    }
+  };
+
+  /**
+   * Applies a shared timeline base to the ADTS/Opus converter once its timescale is known.
+   * @param {number} base90k
+   * @returns {boolean} False when the timescale is not known yet.
+   */
+  const moveConvertedAudioToBase = (base90k) => {
+    const [track] = readTrackInfo(convertedAudioInit).values();
+    if (!track || !(track.timescale > 0)) {
+      return false;
+    }
+    audioDecodeTimeTicks = Math.max(audioDecodeTimeTicks, ticksFromBase90k(base90k, track.timescale));
+    return true;
+  };
+
+  /**
+   * Closes the timelines that break at `index` and restarts them on a shared base. Breaks are paired
+   * by ordinal (the k-th break of the video with the k-th break of the audio), as the whole-file path
+   * does, so the output does not depend on how the two renditions are windowed. The first track to
+   * reach ordinal k fixes the base: the latest end of everything emitted by either track once every
+   * other TS collector has been flushed (without ending its timeline). A track that reaches k later
+   * starts at that base, or at its own end if that is later, so it never goes backward.
+   * @returns {{ v: Array<Uint8Array>, a: Array<Uint8Array> }} Fragments of the extra flushes, which
+   *   precede everything pushed for this index.
+   */
+  const handleTimelineBreaks = (index, videoBytes, audioBytes) => {
+    const extra = { v: [], a: [] };
+    const videoBreak = index > 0 && Boolean(videoBytes) && Boolean(videoCollector) && videoDiscontinuities.has(index);
+    const audioBreak = index > 0 && Boolean(audioBytes) && (!hasAudioInit || audioIsWebmOpus) &&
+      audioDiscontinuities.has(index);
+    if (!videoBreak && !audioBreak) {
+      return extra;
+    }
+    if (videoBreak) {
+      videoCollector.closeTimeline();
+    }
+    if (audioBreak && audioCollector) {
+      audioCollector.closeTimeline();
+    }
+    const baseForOrdinal = (ordinal, owner) => {
+      if (!baseByOrdinal.has(ordinal)) {
+        if (!videoBreak && videoCollector) {
+          extra.v.push(...videoCollector.flushPending());
+        }
+        if (!audioBreak && audioCollector) {
+          extra.a.push(...audioCollector.flushPending());
+        }
+        baseByOrdinal.set(ordinal, clock.base90k([VIDEO_OWNER, AUDIO_OWNER]));
+      }
+      return Math.max(baseByOrdinal.get(ordinal), clock.base90k([owner]));
+    };
+    if (videoBreak) {
+      videoBreakCount += 1;
+      videoCollector.startTimeline(baseForOrdinal(videoBreakCount, VIDEO_OWNER));
+    }
+    if (audioBreak) {
+      audioBreakCount += 1;
+      const base90k = baseForOrdinal(audioBreakCount, AUDIO_OWNER);
+      if (audioCollector) {
+        audioCollector.startTimeline(base90k);
+      }
+      if (audioIsWebmOpus || looksLikeAdtsAudio(audioBytes)) {
+        // ADTS and Opus carry no timestamps: the converter's running decode time is moved to the base,
+        // as soon as its timescale is known when no segment was converted yet.
+        if (!moveConvertedAudioToBase(base90k)) {
+          pendingAudioBase90k = Math.max(pendingAudioBase90k, base90k);
+        }
+      }
+    }
+    return extra;
+  };
+
+  /**
+   * Applies a base that was recorded before the converter knew its timescale to the chunks that were
+   * just converted from decode time `startTicks`, in place.
+   * @param {Array<Uint8Array>} chunks
+   * @param {number} startTicks
+   */
+  const applyPendingAudioBase = (chunks, startTicks) => {
+    if (pendingAudioBase90k <= 0) {
+      return;
+    }
+    const base90k = pendingAudioBase90k;
+    pendingAudioBase90k = 0;
+    const [track] = readTrackInfo(convertedAudioInit).values();
+    if (!track || !(track.timescale > 0)) {
+      return;
+    }
+    const offset = ticksFromBase90k(base90k, track.timescale) - startTicks;
+    if (offset <= 0) {
+      return;
+    }
+    const offsets = new Map([...readTrackInfo(convertedAudioInit).keys()].map((id) => [id, offset]));
+    for (const chunk of chunks) {
+      shiftChunkDecodeTimes(chunk, offsets);
+    }
+    audioDecodeTimeTicks += offset;
+    noteConvertedAudioEnd();
+  };
+
   const convertAudio = (aBuf, index) => {
     if (audioIsWebmOpus && audioInitBytes) {
+      const startTicks = audioDecodeTimeTicks;
       const opusFmp4 = transmuxWebmOpusToFmp4Parts([audioInitBytes, aBuf], {
         baseMediaDecodeTime: audioDecodeTimeTicks,
         startSequenceNumber: audioSeqNum
@@ -261,6 +437,8 @@ export function createDualFmp4StreamMuxer(options = {}) {
       }
       audioDecodeTimeTicks = opusFmp4.nextMediaDecodeTime;
       audioSeqNum = opusFmp4.nextSequenceNumber;
+      noteConvertedAudioEnd();
+      applyPendingAudioBase(opusFmp4.dataChunks, startTicks);
       return opusFmp4.dataChunks;
     }
     if (hasAudioInit) {
@@ -268,6 +446,7 @@ export function createDualFmp4StreamMuxer(options = {}) {
     }
     if (looksLikeAdtsAudio(aBuf)) {
       let adtsParts;
+      const startTicks = audioDecodeTimeTicks;
       try {
         adtsParts = transmuxAdtsSegmentsToFmp4Parts([aBuf], {
           baseMediaDecodeTime: audioDecodeTimeTicks,
@@ -285,14 +464,12 @@ export function createDualFmp4StreamMuxer(options = {}) {
       }
       audioDecodeTimeTicks = adtsParts.nextMediaDecodeTime;
       audioSeqNum = adtsParts.nextSequenceNumber;
+      noteConvertedAudioEnd();
+      applyPendingAudioBase(adtsParts.dataChunks, startTicks);
       return adtsParts.dataChunks;
     }
     if (audioCollector) {
-      const frags = audioCollector.pushSegment(
-        aBuf,
-        index > 0 && audioDiscontinuities.has(index),
-        index === audioSegmentCount - 1
-      );
+      const frags = audioCollector.pushSegment(aBuf, index === audioSegmentCount - 1);
       if (!audioInitBytes && audioCollector.initSegment) {
         convertedAudioInit = audioCollector.initSegment;
       }
@@ -315,22 +492,21 @@ export function createDualFmp4StreamMuxer(options = {}) {
       const out = [];
       let vFrags = [];
       let aFrags = [];
+      const extra = handleTimelineBreaks(index, videoBytes, audioBytes);
+      vFrags = extra.v;
+      aFrags = extra.a;
       if (videoBytes) {
         if (hasVideoInit) {
           vFrags = [toUint8(videoBytes)];
         } else if (videoCollector) {
-          vFrags = videoCollector.pushSegment(
-            videoBytes,
-            index > 0 && videoDiscontinuities.has(index),
-            index === videoSegmentCount - 1
-          );
+          vFrags = [...vFrags, ...videoCollector.pushSegment(videoBytes, index === videoSegmentCount - 1)];
           if (!videoInitBytes && videoCollector.initSegment) {
             videoInitBytes = videoCollector.initSegment;
           }
         }
       }
       if (audioBytes) {
-        aFrags = convertAudio(audioBytes, index);
+        aFrags = [...aFrags, ...convertAudio(audioBytes, index)];
       }
       pendingPairs.push({ vFrags, aFrags });
       settle(out);

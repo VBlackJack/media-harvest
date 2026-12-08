@@ -1,0 +1,431 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Decode-time bookkeeping for fragmented MP4 produced from several MPEG-TS timelines.
+ *
+ * mux.js restarts every track at decode time 0 after an EXT-X-DISCONTINUITY, so a transmux that
+ * simply concatenates the timelines overlaps in time. The helpers here read the tfdt/trun timing of
+ * emitted fragments, remember where every track ended and patch the tfdt of later timelines in place
+ * so the decode times keep increasing across the break. Parsing is tolerant: a box that is missing
+ * or truncated is skipped, never an error.
+ */
+
+import {
+  parseIsoBoxes,
+  readHandlerTypeFromTrak,
+  readTrackIdFromTrak
+} from './fmp4_muxer.js';
+
+/** Clock the MPEG-TS PES timestamps (and the shared timeline base) are expressed on. */
+export const TS_TIMELINE_CLOCK_HZ = 90000;
+export const TFDT_OVERFLOW_ERROR = 'TFDT_OVERFLOW';
+
+const BOX_HEADER_SIZE = 8;
+const FULL_BOX_VERSION_OFFSET = 8;
+const FULL_BOX_FLAGS_OFFSET = 9;
+const FIELD_BYTES = 4;
+const UINT32_MAX = 0xffffffff;
+const FLAGS_BYTE_COUNT = 3;
+const BITS_PER_BYTE = 8;
+const VERSION_ONE = 1;
+
+const MDHD_V0_TIMESCALE_OFFSET = 20;
+const MDHD_V1_TIMESCALE_OFFSET = 28;
+
+const TFHD_TRACK_ID_OFFSET = 12;
+const TFHD_FIRST_OPTIONAL_OFFSET = 16;
+const TFHD_BASE_DATA_OFFSET_FLAG = 0x000001;
+const TFHD_SAMPLE_DESCRIPTION_FLAG = 0x000002;
+const TFHD_DEFAULT_DURATION_FLAG = 0x000008;
+const TFHD_BASE_DATA_OFFSET_BYTES = 8;
+
+const TFDT_V0_MIN_BYTES = 16;
+const TFDT_V1_MIN_BYTES = 20;
+const TFDT_VALUE_OFFSET = 12;
+
+const TRUN_SAMPLE_COUNT_OFFSET = 12;
+const TRUN_FIRST_FIELD_OFFSET = 16;
+const TRUN_MIN_BYTES = 16;
+const TRUN_DATA_OFFSET_FLAG = 0x000001;
+const TRUN_FIRST_SAMPLE_FLAGS_FLAG = 0x000004;
+const TRUN_SAMPLE_DURATION_FLAG = 0x000100;
+const TRUN_SAMPLE_SIZE_FLAG = 0x000200;
+const TRUN_SAMPLE_FLAGS_FLAG = 0x000400;
+const TRUN_SAMPLE_CTS_FLAG = 0x000800;
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {DataView}
+ */
+function viewOf(bytes) {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
+ * @param {DataView} view
+ * @param {{ start: number }} box
+ * @returns {number} The 24-bit flags of a full box.
+ */
+function readFlags(view, box) {
+  let flags = 0;
+  for (let i = 0; i < FLAGS_BYTE_COUNT; i += 1) {
+    flags = (flags << BITS_PER_BYTE) | view.getUint8(box.start + FULL_BOX_FLAGS_OFFSET + i);
+  }
+  return flags;
+}
+
+/**
+ * Calls `visit` for every traf of every top-level moof, with the traf's child boxes.
+ * @param {Uint8Array} chunk
+ * @param {(children: Array<{ type: string, start: number, end: number }>, view: DataView) => void} visit
+ */
+function forEachTraf(chunk, visit) {
+  const view = viewOf(chunk);
+  for (const moof of parseIsoBoxes(chunk)) {
+    if (moof.type !== 'moof') {
+      continue;
+    }
+    for (const traf of parseIsoBoxes(chunk, moof.start + BOX_HEADER_SIZE, moof.end)) {
+      if (traf.type === 'traf') {
+        visit(parseIsoBoxes(chunk, traf.start + BOX_HEADER_SIZE, traf.end), view);
+      }
+    }
+  }
+}
+
+/**
+ * @param {DataView} view
+ * @param {{ start: number, end: number } | undefined} tfhd
+ * @returns {{ trackId: number, defaultDuration: number } | null}
+ */
+function readTfhd(view, tfhd) {
+  if (!tfhd || tfhd.end - tfhd.start < TFHD_FIRST_OPTIONAL_OFFSET) {
+    return null;
+  }
+  const flags = readFlags(view, tfhd);
+  let cursor = tfhd.start + TFHD_FIRST_OPTIONAL_OFFSET;
+  if ((flags & TFHD_BASE_DATA_OFFSET_FLAG) !== 0) {
+    cursor += TFHD_BASE_DATA_OFFSET_BYTES;
+  }
+  if ((flags & TFHD_SAMPLE_DESCRIPTION_FLAG) !== 0) {
+    cursor += FIELD_BYTES;
+  }
+  let defaultDuration = 0;
+  if ((flags & TFHD_DEFAULT_DURATION_FLAG) !== 0 && cursor + FIELD_BYTES <= tfhd.end) {
+    defaultDuration = view.getUint32(cursor);
+  }
+  return { trackId: view.getUint32(tfhd.start + TFHD_TRACK_ID_OFFSET), defaultDuration };
+}
+
+/**
+ * Sums the sample durations of one trun, falling back to the tfhd default duration.
+ * @param {DataView} view
+ * @param {{ start: number, end: number }} trun
+ * @param {number} defaultDuration
+ * @returns {number | null} Null when the trun is truncated.
+ */
+function readTrunDuration(view, trun, defaultDuration) {
+  if (trun.end - trun.start < TRUN_MIN_BYTES) {
+    return null;
+  }
+  const flags = readFlags(view, trun);
+  const sampleCount = view.getUint32(trun.start + TRUN_SAMPLE_COUNT_OFFSET);
+  if ((flags & TRUN_SAMPLE_DURATION_FLAG) === 0) {
+    // A trun without per-sample durations and a tfhd without a default count as 0: the trex default
+    // of the init segment is not consulted (mux.js and the in-house muxers always write durations).
+    return defaultDuration * sampleCount;
+  }
+  let cursor = trun.start + TRUN_FIRST_FIELD_OFFSET;
+  if ((flags & TRUN_DATA_OFFSET_FLAG) !== 0) {
+    cursor += FIELD_BYTES;
+  }
+  if ((flags & TRUN_FIRST_SAMPLE_FLAGS_FLAG) !== 0) {
+    cursor += FIELD_BYTES;
+  }
+  const perSampleFields = 1 +
+    ((flags & TRUN_SAMPLE_SIZE_FLAG) !== 0 ? 1 : 0) +
+    ((flags & TRUN_SAMPLE_FLAGS_FLAG) !== 0 ? 1 : 0) +
+    ((flags & TRUN_SAMPLE_CTS_FLAG) !== 0 ? 1 : 0);
+  const stride = perSampleFields * FIELD_BYTES;
+  if (cursor + (sampleCount * stride) > trun.end) {
+    return null;
+  }
+  let total = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    total += view.getUint32(cursor + (i * stride));
+  }
+  return total;
+}
+
+/**
+ * @param {DataView} view
+ * @param {{ start: number, end: number } | undefined} tfdt
+ * @returns {{ position: number, version: number } | null} Where the base decode time is stored.
+ */
+function locateTfdtValue(view, tfdt) {
+  if (!tfdt || tfdt.end - tfdt.start < TFDT_V0_MIN_BYTES) {
+    return null;
+  }
+  const version = view.getUint8(tfdt.start + FULL_BOX_VERSION_OFFSET);
+  if (version === VERSION_ONE && tfdt.end - tfdt.start < TFDT_V1_MIN_BYTES) {
+    return null;
+  }
+  return { position: tfdt.start + TFDT_VALUE_OFFSET, version };
+}
+
+/**
+ * Reads the media timescale (mdhd) of a track.
+ * @param {Uint8Array} trakBytes
+ * @returns {number} 0 when absent.
+ */
+function readTimescaleFromTrak(trakBytes) {
+  const mdia = parseIsoBoxes(trakBytes, BOX_HEADER_SIZE).find((box) => box.type === 'mdia');
+  if (!mdia) {
+    return 0;
+  }
+  const mdhd = parseIsoBoxes(trakBytes, mdia.start + BOX_HEADER_SIZE, mdia.end).find((box) => box.type === 'mdhd');
+  if (!mdhd) {
+    return 0;
+  }
+  const view = viewOf(mdhd.data);
+  const offset = mdhd.data[FULL_BOX_VERSION_OFFSET] === VERSION_ONE ? MDHD_V1_TIMESCALE_OFFSET : MDHD_V0_TIMESCALE_OFFSET;
+  return offset + FIELD_BYTES <= mdhd.data.byteLength ? view.getUint32(offset) : 0;
+}
+
+const trackInfoCache = new WeakMap();
+
+/**
+ * Reads track id, media handler and timescale of every track of an init segment.
+ * @param {Uint8Array | null | undefined} init
+ * @returns {Map<number, { timescale: number, handler: string }>}
+ */
+export function readTrackInfo(init) {
+  const info = new Map();
+  if (!(init instanceof Uint8Array)) {
+    return info;
+  }
+  const cached = trackInfoCache.get(init);
+  if (cached) {
+    return cached;
+  }
+  for (const moov of parseIsoBoxes(init)) {
+    if (moov.type !== 'moov') {
+      continue;
+    }
+    for (const trak of parseIsoBoxes(init, moov.start + BOX_HEADER_SIZE, moov.end)) {
+      if (trak.type !== 'trak') {
+        continue;
+      }
+      info.set(readTrackIdFromTrak(trak.data), {
+        timescale: readTimescaleFromTrak(trak.data),
+        handler: readHandlerTypeFromTrak(trak.data)
+      });
+    }
+  }
+  trackInfoCache.set(init, info);
+  return info;
+}
+
+/**
+ * Reads the base decode time and total duration of every traf of a media chunk. A traf without a
+ * tfdt or a trun is skipped.
+ * @param {Uint8Array} chunk One or more moof/mdat pairs.
+ * @returns {Array<{ trackId: number, baseDecodeTime: number, duration: number }>}
+ */
+export function readTrafTimings(chunk) {
+  const timings = [];
+  forEachTraf(chunk, (children, view) => {
+    const tfhd = readTfhd(view, children.find((box) => box.type === 'tfhd'));
+    const tfdtLocation = locateTfdtValue(view, children.find((box) => box.type === 'tfdt'));
+    const truns = children.filter((box) => box.type === 'trun');
+    if (!tfhd || !tfdtLocation || truns.length === 0) {
+      return;
+    }
+    let duration = 0;
+    for (const trun of truns) {
+      const trunDuration = readTrunDuration(view, trun, tfhd.defaultDuration);
+      if (trunDuration === null) {
+        return;
+      }
+      duration += trunDuration;
+    }
+    const baseDecodeTime = tfdtLocation.version === VERSION_ONE
+      ? Number(view.getBigUint64(tfdtLocation.position))
+      : view.getUint32(tfdtLocation.position);
+    timings.push({ trackId: tfhd.trackId, baseDecodeTime, duration });
+  });
+  return timings;
+}
+
+/**
+ * Adds a per-track offset (in each track's own timescale ticks) to the tfdt of a chunk, in place.
+ * @param {Uint8Array} chunk
+ * @param {Map<number, number>} offsetByTrackId
+ * @throws {Error} TFDT_OVERFLOW when a version 0 tfdt cannot hold the shifted value.
+ */
+export function shiftChunkDecodeTimes(chunk, offsetByTrackId) {
+  forEachTraf(chunk, (children, view) => {
+    const tfhd = readTfhd(view, children.find((box) => box.type === 'tfhd'));
+    const location = locateTfdtValue(view, children.find((box) => box.type === 'tfdt'));
+    const offset = tfhd ? offsetByTrackId.get(tfhd.trackId) : 0;
+    if (!tfhd || !location || !offset) {
+      return;
+    }
+    if (location.version === VERSION_ONE) {
+      view.setBigUint64(location.position, view.getBigUint64(location.position) + BigInt(offset));
+      return;
+    }
+    const shifted = view.getUint32(location.position) + offset;
+    if (shifted > UINT32_MAX) {
+      throw new Error(TFDT_OVERFLOW_ERROR);
+    }
+    view.setUint32(location.position, shifted);
+  });
+}
+
+/**
+ * Rewrites the tfhd track_ID of every traf of a chunk, in place.
+ * @param {Uint8Array} chunk
+ * @param {Map<number, number>} idMap Old track id to new track id.
+ */
+export function remapChunkTrackIds(chunk, idMap) {
+  forEachTraf(chunk, (children, view) => {
+    const tfhd = children.find((box) => box.type === 'tfhd');
+    if (!tfhd || tfhd.end - tfhd.start < TFHD_FIRST_OPTIONAL_OFFSET) {
+      return;
+    }
+    const newId = idMap.get(view.getUint32(tfhd.start + TFHD_TRACK_ID_OFFSET));
+    if (newId !== undefined) {
+      view.setUint32(tfhd.start + TFHD_TRACK_ID_OFFSET, newId);
+    }
+  });
+}
+
+/**
+ * Converts a time on the 90 kHz MPEG clock to ticks of a track timescale, rounded up so the result
+ * never lands before the end of the previous timeline.
+ * @param {number} base90k
+ * @param {number} timescale
+ * @returns {number}
+ */
+export function ticksFromBase90k(base90k, timescale) {
+  return Math.ceil((base90k * timescale) / TS_TIMELINE_CLOCK_HZ);
+}
+
+/**
+ * Tracks where every track of every owner ended, so a later timeline can start after all of them.
+ * An owner is one transmuxer instance chain (one TS rendition); owners that share a clock are asked
+ * for a common base together.
+ * @returns {{
+ *   observe: (owner: string | number, chunk: Uint8Array, trackInfo: Map<number, { timescale: number }>) => void,
+ *   noteEnd: (owner: string | number, trackId: number, endTicks: number, timescale: number) => void,
+ *   base90k: (owners: Array<string | number>) => number
+ * }}
+ */
+export function createTimelineClock() {
+  const ends = new Map();
+  const noteEnd = (owner, trackId, endTicks, timescale) => {
+    if (!(timescale > 0) || !Number.isFinite(endTicks)) {
+      return;
+    }
+    const key = `${owner}:${trackId}`;
+    const known = ends.get(key);
+    if (!known || (endTicks * TS_TIMELINE_CLOCK_HZ) / timescale > (known.endTicks * TS_TIMELINE_CLOCK_HZ) / known.timescale) {
+      ends.set(key, { owner, endTicks, timescale });
+    }
+  };
+  return {
+    observe(owner, chunk, trackInfo) {
+      for (const timing of readTrafTimings(chunk)) {
+        const info = trackInfo.get(timing.trackId);
+        if (info) {
+          noteEnd(owner, timing.trackId, timing.baseDecodeTime + timing.duration, info.timescale);
+        }
+      }
+    },
+    noteEnd,
+    base90k(owners) {
+      let base = 0;
+      for (const entry of ends.values()) {
+        if (owners.includes(entry.owner)) {
+          base = Math.max(base, Math.ceil((entry.endTicks * TS_TIMELINE_CLOCK_HZ) / entry.timescale));
+        }
+      }
+      return base;
+    }
+  };
+}
+
+/**
+ * Maps the track ids of an instance init to the ids of the first init by handler type.
+ * @param {Map<number, { handler: string }>} instanceInfo
+ * @param {Map<number, { handler: string }>} firstInfo
+ * @returns {Map<number, number>} Only the ids that differ.
+ */
+function buildIdMap(instanceInfo, firstInfo) {
+  const byHandler = new Map();
+  for (const [id, info] of firstInfo) {
+    if (info.handler && !byHandler.has(info.handler)) {
+      byHandler.set(info.handler, id);
+    }
+  }
+  const idMap = new Map();
+  for (const [id, info] of instanceInfo) {
+    const target = byHandler.get(info.handler);
+    if (target !== undefined && target !== id) {
+      idMap.set(id, target);
+    }
+  }
+  return idMap;
+}
+
+/**
+ * Makes one emitted chunk part of the output timeline: remaps its track ids onto the first init,
+ * shifts its decode times by the timeline base and records where its tracks end. With base 0 and
+ * matching ids the chunk is returned untouched.
+ * @param {{
+ *   chunk: Uint8Array,
+ *   instanceInit: Uint8Array | null,
+ *   firstInit: Uint8Array | null,
+ *   base90k: number,
+ *   clock: ReturnType<typeof createTimelineClock>,
+ *   owner: string | number
+ * }} args
+ * @returns {Uint8Array} The same chunk, patched in place.
+ */
+export function prepareTimelineChunk({ chunk, instanceInit, firstInit, base90k, clock, owner }) {
+  const instanceInfo = readTrackInfo(instanceInit);
+  const idMap = instanceInit === firstInit ? new Map() : buildIdMap(instanceInfo, readTrackInfo(firstInit));
+  if (base90k > 0) {
+    const offsets = new Map();
+    for (const [id, info] of instanceInfo) {
+      if (info.timescale > 0) {
+        offsets.set(id, ticksFromBase90k(base90k, info.timescale));
+      }
+    }
+    shiftChunkDecodeTimes(chunk, offsets);
+  }
+  if (idMap.size > 0) {
+    remapChunkTrackIds(chunk, idMap);
+  }
+  const outputInfo = new Map();
+  for (const [id, info] of instanceInfo) {
+    outputInfo.set(idMap.has(id) ? idMap.get(id) : id, info);
+  }
+  clock.observe(owner, chunk, outputInfo);
+  return chunk;
+}

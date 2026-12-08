@@ -105,7 +105,7 @@ import {
   startTabCaptureRecording as runTabCaptureRecording,
   stopTabCaptureSessions as runStopTabCaptureSessions
 } from './tab_capture.js';
-import { transmuxTsSegmentsToMp4Parts } from '../shared/ts_transmuxer.js';
+import { rebaseTimelinesTogether, transmuxTsSegmentsToMp4Parts } from '../shared/ts_transmuxer.js';
 import { buildZipBlobAsync, resolveZipEntryFilename } from '../shared/zip_builder.js';
 
 const activeBlobUrls = new Set();
@@ -497,14 +497,68 @@ function looksLikeWebmBuffer(input) {
 }
 
 /**
+ * Transmuxes packed ADTS segments one timeline at a time (a timeline ends at every discontinuity), so
+ * each timeline restarts at decode time 0 and can be rebased together with the video timelines.
+ * @param {Array<ArrayBuffer | Uint8Array>} audioBuffers
+ * @param {Array<number>} discontinuityIndices
+ * @returns {{
+ *   initSegment: Uint8Array,
+ *   dataChunks: Array<Uint8Array>,
+ *   parts: Array<Uint8Array>,
+ *   timelines: Array<{ start: number, init: Uint8Array | null }>,
+ *   timelineRebased: boolean
+ * }}
+ */
+function transmuxAdtsTimelines(audioBuffers, discontinuityIndices) {
+  const breaks = new Set(discontinuityIndices);
+  const groups = [];
+  audioBuffers.forEach((buffer, i) => {
+    if (i === 0 || breaks.has(i)) {
+      groups.push([]);
+    }
+    groups[groups.length - 1].push(buffer);
+  });
+  let initSegment = null;
+  let startSequenceNumber = 1;
+  const dataChunks = [];
+  const timelines = [];
+  for (const group of groups) {
+    try {
+      const parts = transmuxAdtsSegmentsToFmp4Parts(group, { baseMediaDecodeTime: 0, startSequenceNumber });
+      timelines.push({ start: dataChunks.length, init: parts.initSegment });
+      initSegment = initSegment || parts.initSegment;
+      dataChunks.push(...parts.dataChunks);
+      startSequenceNumber = parts.nextSequenceNumber;
+    } catch (err) {
+      if (!err || err.message !== 'TRANSMUX_EMPTY') {
+        throw err;
+      }
+      // A timeline without a decodable ADTS frame keeps its ordinal but has no chunks.
+      timelines.push({ start: dataChunks.length, init: null });
+    }
+  }
+  if (!initSegment) {
+    throw new Error('TRANSMUX_EMPTY');
+  }
+  return { initSegment, dataChunks, parts: [initSegment, ...dataChunks], timelines, timelineRebased: false };
+}
+
+/**
  * Normalizes separate audio segment buffers (fMP4 init+frags, progressive fMP4, MPEG-TS, or ADTS AAC)
  * into single-track fMP4 `{ initSegment, dataChunks }` ready for muxing.
  * @param {Array<ArrayBuffer | Uint8Array>} audioBuffers
  * @param {boolean} hasInitAudio
  * @param {Array<number>} [audioDiscontinuityIndices=[]]
+ * @param {{ deferTimelineRebase?: boolean }} [options] With `deferTimelineRebase` a result that has
+ *   timelines is returned unshifted; the caller must pass it to `rebaseTimelinesTogether`.
  * @returns {{ initSegment: Uint8Array, dataChunks: Array<Uint8Array> } | null}
  */
-function resolveAudioTransmuxedParts(audioBuffers, hasInitAudio, audioDiscontinuityIndices = []) {
+function resolveAudioTransmuxedParts(
+  audioBuffers,
+  hasInitAudio,
+  audioDiscontinuityIndices = [],
+  { deferTimelineRebase = false } = {}
+) {
   if (!Array.isArray(audioBuffers) || audioBuffers.length === 0) {
     return null;
   }
@@ -528,12 +582,17 @@ function resolveAudioTransmuxedParts(audioBuffers, hasInitAudio, audioDiscontinu
     }
   }
   if (looksLikeAdtsAudio(audioBuffers[0])) {
+    const hasBreaks = audioDiscontinuityIndices.some((i) => i > 0 && i < audioBuffers.length);
+    if (deferTimelineRebase && hasBreaks) {
+      return transmuxAdtsTimelines(audioBuffers, audioDiscontinuityIndices);
+    }
     const adtsParts = transmuxAdtsSegmentsToFmp4Parts(audioBuffers);
     return { initSegment: adtsParts.initSegment, dataChunks: adtsParts.dataChunks };
   }
   try {
     const tsParts = transmuxTsSegmentsToMp4Parts(audioBuffers, undefined, {
-      discontinuityIndices: audioDiscontinuityIndices
+      discontinuityIndices: audioDiscontinuityIndices,
+      deferTimelineRebase
     });
     if (tsParts.initSegment && tsParts.dataChunks.length > 0) {
       return tsParts;
@@ -717,7 +776,12 @@ function tryAssembleTsParts(
   audioDiscontinuityIndices = []
 ) {
   try {
-    const videoTransmuxed = transmuxTsSegmentsToMp4Parts(videoBuffers, undefined, { discontinuityIndices });
+    // The video and the separate audio share one clock: their timelines are rebased together so both
+    // tracks start every timeline after a discontinuity at the same time.
+    const videoTransmuxed = transmuxTsSegmentsToMp4Parts(videoBuffers, undefined, {
+      discontinuityIndices,
+      deferTimelineRebase: true
+    });
     if (
       hasAudioBuffers &&
       videoTransmuxed.initSegment &&
@@ -728,7 +792,8 @@ function tryAssembleTsParts(
         const audioTransmuxed = resolveAudioTransmuxedParts(
           audioBuffers,
           hasInitAudio,
-          audioDiscontinuityIndices
+          audioDiscontinuityIndices,
+          { deferTimelineRebase: true }
         );
         if (
           audioTransmuxed &&
@@ -736,6 +801,7 @@ function tryAssembleTsParts(
           countTracksInInit(audioTransmuxed.initSegment) >= 1 &&
           audioTransmuxed.dataChunks.length > 0
         ) {
+          rebaseTimelinesTogether([videoTransmuxed, audioTransmuxed]);
           return {
             outputParts: mergeFmp4VideoAndAudioParts(
               videoTransmuxed.initSegment,
@@ -752,6 +818,7 @@ function tryAssembleTsParts(
       }
     }
 
+    rebaseTimelinesTogether([videoTransmuxed]);
     return {
       outputParts: videoTransmuxed.parts,
       outputExtension: DEFAULT_FILENAMES.HLS_FMP4_EXT,
@@ -893,7 +960,9 @@ function assembleAudioOnlyParts(audioPlaylist, audioBuffers) {
     try {
       const transmuxed = looksLikeAdtsAudio(audioBuffers[0])
         ? transmuxAdtsSegmentsToFmp4Parts(audioBuffers)
-        : transmuxTsSegmentsToMp4Parts(audioBuffers);
+        : transmuxTsSegmentsToMp4Parts(audioBuffers, undefined, {
+          discontinuityIndices: collectDiscontinuityIndices(audioPlaylist)
+        });
       return {
         outputParts: transmuxed.parts,
         outputExtension: DEFAULT_FILENAMES.AUDIO_M4A_EXT,
