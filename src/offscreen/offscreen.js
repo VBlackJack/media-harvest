@@ -533,7 +533,7 @@ function transmuxAdtsTimelines(audioBuffers, discontinuityIndices) {
       if (!err || err.message !== 'TRANSMUX_EMPTY') {
         throw err;
       }
-      // A timeline without a decodable ADTS frame keeps its ordinal but has no chunks
+      // A timeline without a decodable ADTS frame keeps its ordinal but has no chunks.
       timelines.push({ start: dataChunks.length, init: null });
     }
   }

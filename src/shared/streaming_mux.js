@@ -29,6 +29,7 @@ import {
   createTimelineClock,
   prepareTimelineChunk,
   readTrackInfo,
+  shiftChunkDecodeTimes,
   ticksFromBase90k
 } from './fmp4_timeline.js';
 import { transmuxWebmOpusToFmp4Parts } from './mixed_mse_muxer.js';
@@ -174,6 +175,11 @@ function createWindowedTsCollector(TransmuxerCtor, windowSegments, timeline) {
     get initSegment() {
       return initSegment;
     },
+    /** Flushes what is pushed so far without ending the timeline, so the clock sees it. */
+    flushPending() {
+      sinceFlush = 0;
+      return collect(transmuxer.flush());
+    },
     closeTimeline: () => transmuxer.closeTimeline(),
     startTimeline: (base90k) => transmuxer.startTimeline(base90k),
     pushSegment(buf, isLast) {
@@ -257,6 +263,10 @@ export function createDualFmp4StreamMuxer(options = {}) {
   let convertedAudioInit = null;
   let audioDecodeTimeTicks = 0;
   let audioSeqNum = 1;
+  const baseByOrdinal = new Map();
+  let videoBreakCount = 0;
+  let audioBreakCount = 0;
+  let pendingAudioBase90k = 0;
   let mergedTrackId = 0;
   let wroteHeader = false;
   let totalBytesProduced = 0;
@@ -317,15 +327,36 @@ export function createDualFmp4StreamMuxer(options = {}) {
   };
 
   /**
-   * Closes the timelines that break at `index` and restarts them on a shared base: the latest end
-   * of everything the video and the audio have emitted so far.
+   * Applies a shared timeline base to the ADTS/Opus converter once its timescale is known.
+   * @param {number} base90k
+   * @returns {boolean} False when the timescale is not known yet.
+   */
+  const moveConvertedAudioToBase = (base90k) => {
+    const [track] = readTrackInfo(convertedAudioInit).values();
+    if (!track || !(track.timescale > 0)) {
+      return false;
+    }
+    audioDecodeTimeTicks = Math.max(audioDecodeTimeTicks, ticksFromBase90k(base90k, track.timescale));
+    return true;
+  };
+
+  /**
+   * Closes the timelines that break at `index` and restarts them on a shared base. Breaks are paired
+   * by ordinal (the k-th break of the video with the k-th break of the audio), as the whole-file path
+   * does, so the output does not depend on how the two renditions are windowed. The first track to
+   * reach ordinal k fixes the base: the latest end of everything emitted by either track once every
+   * other TS collector has been flushed (without ending its timeline). A track that reaches k later
+   * starts at that base, or at its own end if that is later, so it never goes backward.
+   * @returns {{ v: Array<Uint8Array>, a: Array<Uint8Array> }} Fragments of the extra flushes, which
+   *   precede everything pushed for this index.
    */
   const handleTimelineBreaks = (index, videoBytes, audioBytes) => {
+    const extra = { v: [], a: [] };
     const videoBreak = index > 0 && Boolean(videoBytes) && Boolean(videoCollector) && videoDiscontinuities.has(index);
     const audioBreak = index > 0 && Boolean(audioBytes) && (!hasAudioInit || audioIsWebmOpus) &&
       audioDiscontinuities.has(index);
     if (!videoBreak && !audioBreak) {
-      return;
+      return extra;
     }
     if (videoBreak) {
       videoCollector.closeTimeline();
@@ -333,25 +364,70 @@ export function createDualFmp4StreamMuxer(options = {}) {
     if (audioBreak && audioCollector) {
       audioCollector.closeTimeline();
     }
-    const base90k = clock.base90k([VIDEO_OWNER, AUDIO_OWNER]);
+    const baseForOrdinal = (ordinal, owner) => {
+      if (!baseByOrdinal.has(ordinal)) {
+        if (!videoBreak && videoCollector) {
+          extra.v.push(...videoCollector.flushPending());
+        }
+        if (!audioBreak && audioCollector) {
+          extra.a.push(...audioCollector.flushPending());
+        }
+        baseByOrdinal.set(ordinal, clock.base90k([VIDEO_OWNER, AUDIO_OWNER]));
+      }
+      return Math.max(baseByOrdinal.get(ordinal), clock.base90k([owner]));
+    };
     if (videoBreak) {
-      videoCollector.startTimeline(base90k);
+      videoBreakCount += 1;
+      videoCollector.startTimeline(baseForOrdinal(videoBreakCount, VIDEO_OWNER));
     }
-    if (audioBreak && audioCollector) {
-      audioCollector.startTimeline(base90k);
-    }
-    if (audioBreak && (audioIsWebmOpus || looksLikeAdtsAudio(audioBytes))) {
-      // ADTS and Opus carry no timestamps: the converter's running decode time is moved to the base.
-      const info = readTrackInfo(convertedAudioInit);
-      const [track] = info.values();
-      if (track && track.timescale > 0) {
-        audioDecodeTimeTicks = Math.max(audioDecodeTimeTicks, ticksFromBase90k(base90k, track.timescale));
+    if (audioBreak) {
+      audioBreakCount += 1;
+      const base90k = baseForOrdinal(audioBreakCount, AUDIO_OWNER);
+      if (audioCollector) {
+        audioCollector.startTimeline(base90k);
+      }
+      if (audioIsWebmOpus || looksLikeAdtsAudio(audioBytes)) {
+        // ADTS and Opus carry no timestamps: the converter's running decode time is moved to the base,
+        // as soon as its timescale is known when no segment was converted yet.
+        if (!moveConvertedAudioToBase(base90k)) {
+          pendingAudioBase90k = Math.max(pendingAudioBase90k, base90k);
+        }
       }
     }
+    return extra;
+  };
+
+  /**
+   * Applies a base that was recorded before the converter knew its timescale to the chunks that were
+   * just converted from decode time `startTicks`, in place.
+   * @param {Array<Uint8Array>} chunks
+   * @param {number} startTicks
+   */
+  const applyPendingAudioBase = (chunks, startTicks) => {
+    if (pendingAudioBase90k <= 0) {
+      return;
+    }
+    const base90k = pendingAudioBase90k;
+    pendingAudioBase90k = 0;
+    const [track] = readTrackInfo(convertedAudioInit).values();
+    if (!track || !(track.timescale > 0)) {
+      return;
+    }
+    const offset = ticksFromBase90k(base90k, track.timescale) - startTicks;
+    if (offset <= 0) {
+      return;
+    }
+    const offsets = new Map([...readTrackInfo(convertedAudioInit).keys()].map((id) => [id, offset]));
+    for (const chunk of chunks) {
+      shiftChunkDecodeTimes(chunk, offsets);
+    }
+    audioDecodeTimeTicks += offset;
+    noteConvertedAudioEnd();
   };
 
   const convertAudio = (aBuf, index) => {
     if (audioIsWebmOpus && audioInitBytes) {
+      const startTicks = audioDecodeTimeTicks;
       const opusFmp4 = transmuxWebmOpusToFmp4Parts([audioInitBytes, aBuf], {
         baseMediaDecodeTime: audioDecodeTimeTicks,
         startSequenceNumber: audioSeqNum
@@ -362,6 +438,7 @@ export function createDualFmp4StreamMuxer(options = {}) {
       audioDecodeTimeTicks = opusFmp4.nextMediaDecodeTime;
       audioSeqNum = opusFmp4.nextSequenceNumber;
       noteConvertedAudioEnd();
+      applyPendingAudioBase(opusFmp4.dataChunks, startTicks);
       return opusFmp4.dataChunks;
     }
     if (hasAudioInit) {
@@ -369,6 +446,7 @@ export function createDualFmp4StreamMuxer(options = {}) {
     }
     if (looksLikeAdtsAudio(aBuf)) {
       let adtsParts;
+      const startTicks = audioDecodeTimeTicks;
       try {
         adtsParts = transmuxAdtsSegmentsToFmp4Parts([aBuf], {
           baseMediaDecodeTime: audioDecodeTimeTicks,
@@ -387,6 +465,7 @@ export function createDualFmp4StreamMuxer(options = {}) {
       audioDecodeTimeTicks = adtsParts.nextMediaDecodeTime;
       audioSeqNum = adtsParts.nextSequenceNumber;
       noteConvertedAudioEnd();
+      applyPendingAudioBase(adtsParts.dataChunks, startTicks);
       return adtsParts.dataChunks;
     }
     if (audioCollector) {
@@ -413,19 +492,21 @@ export function createDualFmp4StreamMuxer(options = {}) {
       const out = [];
       let vFrags = [];
       let aFrags = [];
-      handleTimelineBreaks(index, videoBytes, audioBytes);
+      const extra = handleTimelineBreaks(index, videoBytes, audioBytes);
+      vFrags = extra.v;
+      aFrags = extra.a;
       if (videoBytes) {
         if (hasVideoInit) {
           vFrags = [toUint8(videoBytes)];
         } else if (videoCollector) {
-          vFrags = videoCollector.pushSegment(videoBytes, index === videoSegmentCount - 1);
+          vFrags = [...vFrags, ...videoCollector.pushSegment(videoBytes, index === videoSegmentCount - 1)];
           if (!videoInitBytes && videoCollector.initSegment) {
             videoInitBytes = videoCollector.initSegment;
           }
         }
       }
       if (audioBytes) {
-        aFrags = convertAudio(audioBytes, index);
+        aFrags = [...aFrags, ...convertAudio(audioBytes, index)];
       }
       pendingPairs.push({ vFrags, aFrags });
       settle(out);

@@ -145,6 +145,8 @@ function readTrunDuration(view, trun, defaultDuration) {
   const flags = readFlags(view, trun);
   const sampleCount = view.getUint32(trun.start + TRUN_SAMPLE_COUNT_OFFSET);
   if ((flags & TRUN_SAMPLE_DURATION_FLAG) === 0) {
+    // A trun without per-sample durations and a tfhd without a default count as 0: the trex default
+    // of the init segment is not consulted (mux.js and the in-house muxers always write durations).
     return defaultDuration * sampleCount;
   }
   let cursor = trun.start + TRUN_FIRST_FIELD_OFFSET;
