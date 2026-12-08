@@ -1343,15 +1343,23 @@ function classifyLivePollError(err) {
 
 /**
  * Lists the playlist segments that were not recorded yet, in playlist order.
+ * A segment is flagged as a discontinuity when it carries EXT-X-DISCONTINUITY, or when its
+ * discontinuity sequence is higher than the previous segment's: that catches a tag that slid out of
+ * the playlist window before the recorder fetched the segment it was attached to. The previous
+ * segment is the previous pending one, or the last recorded one (trackState) for the first.
+ * A null sequence (playlist without EXT-X-DISCONTINUITY-SEQUENCE) never flags and resets the
+ * baseline to null, so no break is ever invented.
  * @param {object} playlist
  * @param {Set<string>} seenKeys
- * @returns {Array<{ key: string, discontinuity: boolean, req: object }>}
+ * @param {{ lastDiscontinuitySequence: number | null }} trackState
+ * @returns {Array<{ key: string, discontinuity: boolean, discontinuitySequence: number | null, req: object }>}
  */
-function collectPendingSegments(playlist, seenKeys) {
+function collectPendingSegments(playlist, seenKeys, trackState) {
   const pending = [];
   if (!playlist || !Array.isArray(playlist.segments)) {
     return pending;
   }
+  let baseline = trackState ? trackState.lastDiscontinuitySequence : null;
   for (let i = 0; i < playlist.segments.length; i += 1) {
     const seg = playlist.segments[i];
     const br = seg.byteRange ? `${seg.byteRange.offset}-${seg.byteRange.length}` : '';
@@ -1359,9 +1367,13 @@ function collectPendingSegments(playlist, seenKeys) {
     if (seenKeys.has(key)) {
       continue;
     }
+    const dsn = Number.isFinite(seg.discontinuitySequence) ? seg.discontinuitySequence : null;
+    const slidOutBreak = dsn !== null && Number.isFinite(baseline) && dsn > baseline;
+    baseline = dsn;
     pending.push({
       key,
-      discontinuity: Boolean(seg.discontinuity),
+      discontinuity: Boolean(seg.discontinuity) || slidOutBreak,
+      discontinuitySequence: dsn,
       req: {
         url: seg.url,
         byteRange: seg.byteRange || null,
@@ -1402,13 +1414,16 @@ async function spoolTrackInitSegment(playlist, initState, spool, fetchContext) {
  * its keys as seen, so retained heap stays bounded to one batch and a failed batch is retried.
  * The fetch byte tracker starts from the bytes already spooled, so the memory cap guard applies to
  * the whole recording.
- * @param {Array<{ key: string, discontinuity: boolean, req: object }>} batch
+ * The track state records the discontinuity sequence of each appended segment, so a failed batch
+ * leaves it untouched and the retry flags the same breaks.
+ * @param {Array<{ key: string, discontinuity: boolean, discontinuitySequence: number | null, req: object }>} batch
  * @param {Set<string>} seenKeys
+ * @param {{ lastDiscontinuitySequence: number | null }} trackState
  * @param {object} spool
  * @param {object} fetchContext
  * @returns {Promise<void>}
  */
-async function spoolPendingBatch(batch, seenKeys, spool, fetchContext) {
+async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContext) {
   if (batch.length === 0) {
     return;
   }
@@ -1437,6 +1452,7 @@ async function spoolPendingBatch(batch, seenKeys, spool, fetchContext) {
       }
       await runSpoolStep(() => spool.appendSegment(buffers[i], { discontinuity: batch[i].discontinuity }));
       seenKeys.add(batch[i].key);
+      trackState.lastDiscontinuitySequence = batch[i].discontinuitySequence ?? null;
       buffers[i] = null;
     }
   } finally {
@@ -1481,6 +1497,8 @@ async function recordLiveHlsBlob(payload) {
   const keyCacheByUrl = new Map();
   const seenVideoKeys = new Set();
   const seenAudioKeys = new Set();
+  const videoTrackState = { lastDiscontinuitySequence: null };
+  const audioTrackState = { lastDiscontinuitySequence: null };
   const videoInitState = { initLoaded: false };
   const audioInitState = { initLoaded: false };
   let videoSpool = null;
@@ -1611,8 +1629,8 @@ async function recordLiveHlsBlob(payload) {
           await spoolTrackInitSegment(latestAudioPlaylist, audioInitState, audioSpool, fetchContext);
         }
 
-        const pendingVideo = collectPendingSegments(latestMediaPlaylist, seenVideoKeys);
-        const pendingAudio = audioSpool ? collectPendingSegments(latestAudioPlaylist, seenAudioKeys) : [];
+        const pendingVideo = collectPendingSegments(latestMediaPlaylist, seenVideoKeys, videoTrackState);
+        const pendingAudio = audioSpool ? collectPendingSegments(latestAudioPlaylist, seenAudioKeys, audioTrackState) : [];
         const batchCount = Math.ceil(Math.max(pendingVideo.length, pendingAudio.length) / concurrency);
         for (let batchIndex = 0; batchIndex < batchCount; batchIndex += 1) {
           if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
@@ -1625,10 +1643,10 @@ async function recordLiveHlsBlob(payload) {
           }
           const from = batchIndex * concurrency;
           const to = from + concurrency;
-          await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoSpool, fetchContext);
+          await spoolPendingBatch(pendingVideo.slice(from, to), seenVideoKeys, videoTrackState, videoSpool, fetchContext);
           recordedSegments = videoSpool.getSegmentCount();
           if (audioSpool) {
-            await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioSpool, fetchContext);
+            await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioTrackState, audioSpool, fetchContext);
           }
         }
         notifyProgress(requestId, originalUrl, recordedSegments, 0, {

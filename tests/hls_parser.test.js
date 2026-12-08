@@ -220,3 +220,94 @@ test('parseHlsPlaylist tracks per-segment EXT-X-MAP changes and LL-HLS EXT-X-PAR
   assert.equal(llHls.segments[0].url, 'https://cdn.example.com/hls/part1.m4s');
   assert.equal(llHls.segments[1].isPartial, true);
 });
+
+const DSN_TEST_BASE_URL = 'https://cdn.example.com/hls/dsn.m3u8';
+
+function parseDsnPlaylist(lines) {
+  return parseHlsPlaylist(['#EXTM3U', ...lines].join('\n'), DSN_TEST_BASE_URL);
+}
+
+test('parseHlsPlaylist reads EXT-X-DISCONTINUITY-SEQUENCE and numbers each segment after the tags before it', () => {
+  const playlist = parseDsnPlaylist([
+    '#EXT-X-MEDIA-SEQUENCE:40',
+    '#EXT-X-DISCONTINUITY-SEQUENCE:7',
+    '#EXTINF:4.0,',
+    'a.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:4.0,',
+    'b.ts',
+    '#EXTINF:4.0,',
+    'c.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:4.0,',
+    'd.ts'
+  ]);
+  assert.equal(playlist.hasDiscontinuitySequence, true);
+  assert.equal(playlist.discontinuitySequence, 7);
+  assert.deepEqual(playlist.segments.map((seg) => seg.discontinuitySequence), [7, 8, 8, 9]);
+  assert.deepEqual(playlist.segments.map((seg) => seg.discontinuity), [false, true, false, true]);
+  assert.equal(playlist.discontinuityCount, 2);
+});
+
+test('parseHlsPlaylist gives no per-segment discontinuity sequence when the playlist has no such tag', () => {
+  const playlist = parseDsnPlaylist([
+    '#EXTINF:4.0,',
+    'a.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXTINF:4.0,',
+    'b.ts'
+  ]);
+  assert.equal(playlist.hasDiscontinuitySequence, false);
+  assert.equal(playlist.discontinuitySequence, 0);
+  assert.deepEqual(playlist.segments.map((seg) => seg.discontinuitySequence), [null, null]);
+  assert.equal(playlist.segments[1].discontinuity, true);
+  assert.equal(playlist.discontinuityCount, 1);
+});
+
+test('parseHlsPlaylist ignores an invalid or negative EXT-X-DISCONTINUITY-SEQUENCE value', () => {
+  for (const value of ['-3', 'abc', '']) {
+    const playlist = parseDsnPlaylist([
+      `#EXT-X-DISCONTINUITY-SEQUENCE:${value}`,
+      '#EXTINF:4.0,',
+      'a.ts'
+    ]);
+    assert.equal(playlist.hasDiscontinuitySequence, false, value);
+    assert.equal(playlist.discontinuitySequence, 0, value);
+    assert.equal(playlist.segments[0].discontinuitySequence, null, value);
+  }
+});
+
+test('parseHlsPlaylist does not take EXT-X-DISCONTINUITY-SEQUENCE for a discontinuity tag', () => {
+  const playlist = parseDsnPlaylist([
+    '#EXT-X-DISCONTINUITY-SEQUENCE:3',
+    '#EXTINF:4.0,',
+    'a.ts'
+  ]);
+  assert.equal(playlist.discontinuityCount, 0);
+  assert.equal(playlist.segments[0].discontinuity, false);
+  assert.equal(playlist.segments[0].discontinuitySequence, 3);
+});
+
+test('parseHlsPlaylist numbers LL-HLS parts, and the parent segment after a tagged part', () => {
+  const partsOnly = parseDsnPlaylist([
+    '#EXT-X-DISCONTINUITY-SEQUENCE:2',
+    '#EXT-X-PART:DURATION=1.0,URI="p1.m4s"',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-PART:DURATION=1.0,URI="p2.m4s"'
+  ]);
+  assert.equal(partsOnly.isLowLatency, true);
+  assert.deepEqual(partsOnly.segments.map((seg) => seg.discontinuitySequence), [2, 3]);
+
+  const withParent = parseDsnPlaylist([
+    '#EXT-X-DISCONTINUITY-SEQUENCE:2',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-PART:DURATION=1.0,URI="p1.m4s"',
+    '#EXT-X-PART:DURATION=1.0,URI="p2.m4s"',
+    '#EXTINF:2.0,',
+    'full.m4s'
+  ]);
+  assert.equal(withParent.isLowLatency, false);
+  // The first part consumed the pending tag, but the parent segment still sits after it
+  assert.equal(withParent.segments[0].discontinuity, false);
+  assert.equal(withParent.segments[0].discontinuitySequence, 3);
+});
