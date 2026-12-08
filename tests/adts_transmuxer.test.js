@@ -151,3 +151,24 @@ test('buildSoundFmp4InitSegment writes ISO 14496-12 mvhd and tkhd rate, volume, 
   assert.equal(tk.getUint32(4 + 52, false), 0x00010000, 'matrix d');
   assert.equal(tk.getUint32(4 + 68, false), 0x40000000, 'matrix w');
 });
+
+test('buildSoundFmp4InitSegment writes an ISO 14496-12 8.4.3 hdlr with zero reserved bytes and a Sound name', () => {
+  const HDLR_BOX_SIZE = 0x26;
+  const init = buildSoundFmp4InitSegment({
+    sampleRate: 44100,
+    defaultSampleDuration: 1024,
+    sampleEntryBox: new Uint8Array([0, 0, 0, 8, 0x6d, 0x70, 0x34, 0x61])
+  });
+  const mdia = findBoxPayload(init, ['moov', 'trak', 'mdia']);
+  const hdlrBox = parseIsoBoxes(mdia).find((b) => b.type === 'hdlr');
+  assert.ok(hdlrBox, 'missing hdlr');
+  const box = mdia.subarray(hdlrBox.start, hdlrBox.end);
+  assert.equal(box.byteLength, HDLR_BOX_SIZE, 'hdlr box size');
+  const view = new DataView(box.buffer, box.byteOffset, box.byteLength);
+  assert.equal(view.getUint32(0, false), HDLR_BOX_SIZE, 'size field');
+  // Box layout: size(4) type(4) version/flags(4) pre_defined(4) handler_type(4) reserved(12) name
+  assert.equal(view.getUint32(12, false), 0, 'pre_defined');
+  assert.equal(String.fromCharCode(...box.subarray(16, 20)), 'soun', 'handler_type');
+  assert.deepEqual([...box.subarray(20, 32)], new Array(12).fill(0), 'reserved is zero');
+  assert.deepEqual([...box.subarray(32)], [...Buffer.from('Sound\0', 'latin1')], 'name is Sound\\0');
+});
