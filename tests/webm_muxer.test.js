@@ -21,6 +21,7 @@ import {
   countTracksInWebmInit,
   mergeWebmVideoAndAudioParts,
   parseEbmlElements,
+  rewriteAudioClusterForMux,
   splitWebmInitAndClusters
 } from '../src/shared/webm_muxer.js';
 
@@ -261,4 +262,152 @@ test('parseEbmlElements still rejects non-container elements that run past the b
   const block = makeSimpleBlock(1, 0x01);
   const cut = block.subarray(0, block.byteLength - 1);
   assert.equal(parseEbmlElements(cut).length, 0);
+});
+
+const CLUSTER_ID = 0x1f43b675;
+const SIMPLE_BLOCK_ID = 0xa3;
+const CLUSTER_TIMESTAMP_ID = 0xe7;
+const VOID_ID = 0xec;
+const AUDIO_TARGET_TRACK = 2;
+
+function readClusters(bytes) {
+  return parseEbmlElements(bytes).map((el) => {
+    const children = parseEbmlElements(bytes, el.dataStart, el.end);
+    const ts = children.find((c) => c.id === CLUSTER_TIMESTAMP_ID);
+    return {
+      id: el.id,
+      timestamp: ts ? [...ts.data].reduce((acc, b) => acc * 256 + b, 0) : null,
+      blocks: children.filter((c) => c.id === SIMPLE_BLOCK_ID).map((c) => c.data)
+    };
+  });
+}
+
+test('rewriteAudioClusterForMux rewrites every Cluster of a multi-cluster audio segment in order', () => {
+  const segment = Buffer.concat([
+    makeCluster(0, [makeSimpleBlock(1, 0x01), makeSimpleBlock(1, 0x02)]),
+    makeCluster(1000, [makeSimpleBlock(1, 0x03)]),
+    makeCluster(2000, [makeSimpleBlock(1, 0x04)])
+  ]);
+  const out = readClusters(rewriteAudioClusterForMux(segment, AUDIO_TARGET_TRACK, 1000000, 1000000));
+  assert.equal(out.length, 3);
+  assert.deepEqual(out.map((c) => c.timestamp), [0, 1000, 2000]);
+  assert.deepEqual(out.map((c) => c.blocks.length), [2, 1, 1]);
+  assert.deepEqual(out.map((c) => c.blocks.map((b) => b[b.length - 1])), [[1, 2], [3], [4]]);
+  for (const cluster of out) {
+    assert.equal(cluster.id, CLUSTER_ID);
+    for (const block of cluster.blocks) {
+      assert.equal(block[0], 0x80 | AUDIO_TARGET_TRACK);
+    }
+  }
+});
+
+test('rewriteAudioClusterForMux rescales the timestamp of every Cluster when scales differ', () => {
+  const segment = Buffer.concat([
+    makeCluster(10, [makeSimpleBlock(1, 0x01)]),
+    makeCluster(20, [makeSimpleBlock(1, 0x02)])
+  ]);
+  const out = readClusters(rewriteAudioClusterForMux(segment, AUDIO_TARGET_TRACK, 2000000, 1000000));
+  assert.deepEqual(out.map((c) => c.timestamp), [20, 40]);
+});
+
+test('rewriteAudioClusterForMux keeps single-cluster behaviour and drops non-Cluster elements', () => {
+  const single = makeCluster(5, [makeSimpleBlock(1, 0x09)]);
+  const out = readClusters(rewriteAudioClusterForMux(single, AUDIO_TARGET_TRACK, 1000000, 1000000));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+  const withVoid = Buffer.concat([buildEbmlElement(VOID_ID, [new Uint8Array(4)]), single]);
+  const voidOut = readClusters(rewriteAudioClusterForMux(withVoid, AUDIO_TARGET_TRACK, 1000000, 1000000));
+  assert.equal(voidOut.length, 1);
+  assert.equal(voidOut[0].id, CLUSTER_ID);
+  assert.equal(voidOut[0].blocks.length, 1);
+  assert.equal(voidOut[0].blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+});
+
+test('rewriteAudioClusterForMux returns an empty array for empty, unparsable or Cluster-less input', () => {
+  const garbage = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x00]);
+  const clusterLess = buildEbmlElement(VOID_ID, [new Uint8Array(4)]);
+  for (const input of [new Uint8Array(0), garbage, clusterLess]) {
+    assert.equal(rewriteAudioClusterForMux(input, AUDIO_TARGET_TRACK, 1, 1).byteLength, 0);
+  }
+});
+
+test('rewriteAudioClusterForMux rewrites Clusters of a self-initializing audio segment', () => {
+  const stream = makeWebmStream({
+    trackType: 2,
+    clusters: [
+      makeCluster(0, [makeSimpleBlock(1, 0x01)]),
+      makeCluster(1000, [makeSimpleBlock(1, 0x02)])
+    ]
+  });
+  const out = rewriteAudioClusterForMux(stream, AUDIO_TARGET_TRACK, 1000000, 1000000);
+  const clusters = readClusters(out);
+  assert.equal(clusters.length, 2);
+  for (const cluster of clusters) {
+    assert.equal(cluster.id, CLUSTER_ID);
+    assert.equal(cluster.blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+  }
+});
+
+const UNKNOWN_SIZE_VINT = Buffer.from([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+const CUES_ID = 0x1c53bb6b;
+const SEGMENT_ID = 0x18538067;
+const UNKNOWN_SIZE_BULK_CLUSTERS = 20000;
+
+function unknownSizeElement(id, children) {
+  const idBytes = buildEbmlElement(id, []).subarray(0, id > 0xffffff ? 4 : id > 0xffff ? 3 : id > 0xff ? 2 : 1);
+  return Buffer.concat([idBytes, UNKNOWN_SIZE_VINT, ...children]);
+}
+
+function unknownSizeCluster(timestamp, payload) {
+  return unknownSizeElement(CLUSTER_ID, [
+    buildEbmlElement(CLUSTER_TIMESTAMP_ID, [uintBytes(timestamp)]),
+    makeSimpleBlock(1, payload)
+  ]);
+}
+
+test('rewriteAudioClusterForMux splits consecutive unknown-size Clusters into known-size Clusters', () => {
+  const segment = Buffer.concat([unknownSizeCluster(0, 0x01), unknownSizeCluster(1000, 0x02)]);
+  const out = readClusters(rewriteAudioClusterForMux(segment, AUDIO_TARGET_TRACK, 1000000, 1000000));
+  assert.equal(out.length, 2);
+  assert.deepEqual(out.map((c) => c.timestamp), [0, 1000]);
+  for (const cluster of out) {
+    assert.equal(cluster.blocks.length, 1);
+    assert.equal(cluster.blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+  }
+});
+
+test('rewriteAudioClusterForMux ends an unknown-size Cluster at a following Cues element', () => {
+  const cues = buildEbmlElement(CUES_ID, [new Uint8Array(3)]);
+  const segment = Buffer.concat([
+    unknownSizeCluster(0, 0x01),
+    cues,
+    makeCluster(1000, [makeSimpleBlock(1, 0x02)])
+  ]);
+  const bytes = rewriteAudioClusterForMux(segment, AUDIO_TARGET_TRACK, 1000000, 1000000);
+  const out = readClusters(bytes);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out.map((c) => c.timestamp), [0, 1000]);
+  for (const cluster of out) {
+    assert.equal(cluster.id, CLUSTER_ID);
+    assert.equal(cluster.blocks.length, 1);
+    assert.equal(cluster.blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+  }
+  const firstChildren = parseEbmlElements(bytes, parseEbmlElements(bytes)[0].dataStart, parseEbmlElements(bytes)[0].end);
+  assert.ok(firstChildren.every((c) => c.id !== CUES_ID));
+});
+
+test('rewriteAudioClusterForMux handles many consecutive unknown-size Clusters without overflowing the stack', () => {
+  const minimal = unknownSizeElement(CLUSTER_ID, [makeSimpleBlock(1, 0x01)]);
+  const segment = Buffer.concat(Array.from({ length: UNKNOWN_SIZE_BULK_CLUSTERS }, () => minimal));
+  const out = rewriteAudioClusterForMux(segment, AUDIO_TARGET_TRACK, 1000000, 1000000);
+  assert.equal(parseEbmlElements(out).length, UNKNOWN_SIZE_BULK_CLUSTERS);
+});
+
+test('rewriteAudioClusterForMux handles an unknown-size Segment holding unknown-size Clusters', () => {
+  const stream = unknownSizeElement(SEGMENT_ID, [unknownSizeCluster(0, 0x01), unknownSizeCluster(1000, 0x02)]);
+  const out = readClusters(rewriteAudioClusterForMux(stream, AUDIO_TARGET_TRACK, 1000000, 1000000));
+  assert.equal(out.length, 2);
+  for (const cluster of out) {
+    assert.equal(cluster.blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
+  }
 });

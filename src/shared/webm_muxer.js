@@ -26,6 +26,15 @@ const ID_CLUSTER_TIMESTAMP = 0xe7;
 const ID_BLOCK_GROUP = 0xa0;
 const ID_BLOCK = 0xa1;
 const ID_SIMPLE_BLOCK = 0xa3;
+const ID_CUES = 0x1c53bb6b;
+const ID_TAGS = 0x1254c367;
+const ID_SEEK_HEAD = 0x114d9b74;
+const ID_CHAPTERS = 0x1043a770;
+const ID_ATTACHMENTS = 0x1941a469;
+// Level-1 Segment children: an unknown-size Cluster ends at the first one of them.
+const LEVEL1_SEGMENT_IDS = new Set([
+  ID_CLUSTER, ID_CUES, ID_TAGS, ID_SEEK_HEAD, ID_CHAPTERS, ID_ATTACHMENTS, ID_INFO, ID_TRACKS
+]);
 
 const TRUNCATION_TOLERANT_IDS = new Set([ID_SEGMENT, ID_CLUSTER]);
 const DEFAULT_TIMESTAMP_SCALE = 1000000;
@@ -547,7 +556,58 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
 }
 
 /**
- * Rewrites a WebM audio cluster for streaming insertion against a merged target TrackNumber.
+ * Flattens a Cluster element into known-size Cluster byte arrays. An unknown-size Cluster stretches
+ * to the end of the buffer in parseEbmlElements, so per Matroska it ends at the first level-1
+ * element: a nested Cluster starts the next output Cluster, any other level-1 element is dropped
+ * (an unknown-size one is skipped up to the next Cluster). Iterative: consecutive unknown-size
+ * Clusters must not grow the call stack.
+ * @param {Uint8Array} bytes
+ * @param {{ dataStart: number, end: number }} clusterEl
+ * @param {Array<Uint8Array>} out
+ */
+function collectKnownSizeClusters(bytes, clusterEl, out) {
+  let pending = [];
+  const flush = () => {
+    if (pending.length > 0) {
+      out.push(buildEbmlElement(ID_CLUSTER, pending));
+      pending = [];
+    }
+  };
+  const ranges = [{ start: clusterEl.dataStart, end: clusterEl.end }];
+  while (ranges.length > 0) {
+    const range = ranges.pop();
+    for (const child of parseEbmlElements(bytes, range.start, range.end)) {
+      if (!LEVEL1_SEGMENT_IDS.has(child.id)) {
+        pending.push(bytes.subarray(child.start, child.end));
+        continue;
+      }
+      flush();
+      if (child.id === ID_CLUSTER) {
+        if (child.end < range.end) {
+          ranges.push({ start: child.end, end: range.end });
+        }
+        ranges.push({ start: child.dataStart, end: child.end });
+        break;
+      }
+      if (child.unknownSize) {
+        const nextCluster = parseEbmlElements(bytes, child.dataStart, child.end)
+          .find((el) => el.id === ID_CLUSTER);
+        if (nextCluster) {
+          ranges.push({ start: nextCluster.start, end: range.end });
+        }
+        break;
+      }
+    }
+  }
+  flush();
+}
+
+/**
+ * Rewrites every Cluster of a WebM audio segment for streaming insertion against a merged target
+ * TrackNumber, keeping their order. Clusters are read at top level, or inside a Segment when the
+ * input is a self-initializing WebM. Non-Cluster elements (Cues, Void...) are dropped, as
+ * splitWebmInitAndClusters does. Input without any Cluster yields an empty array, so no stray
+ * EBML header or Segment reaches the merged stream.
  * @param {ArrayBuffer | Uint8Array} clusterInput
  * @param {number} targetTrackNumber
  * @param {number} srcScale
@@ -555,7 +615,27 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
  * @returns {Uint8Array}
  */
 export function rewriteAudioClusterForMux(clusterInput, targetTrackNumber, srcScale, dstScale) {
-  return rewriteAudioCluster(toUint8(clusterInput), targetTrackNumber, srcScale, dstScale).bytes;
+  const bytes = toUint8(clusterInput);
+  const topElements = parseEbmlElements(bytes);
+  let clusterElements = topElements.filter((el) => el.id === ID_CLUSTER);
+  if (clusterElements.length === 0) {
+    const segmentEl = topElements.find((el) => el.id === ID_SEGMENT);
+    if (segmentEl) {
+      clusterElements = parseEbmlElements(bytes, segmentEl.dataStart, segmentEl.end)
+        .filter((el) => el.id === ID_CLUSTER);
+    }
+  }
+  const clusters = [];
+  for (const el of clusterElements) {
+    collectKnownSizeClusters(bytes, el, clusters);
+  }
+  if (clusters.length === 0) {
+    return new Uint8Array(0);
+  }
+  const rewritten = clusters.map((cluster) =>
+    rewriteAudioCluster(cluster, targetTrackNumber, srcScale, dstScale).bytes
+  );
+  return rewritten.length === 1 ? rewritten[0] : concatUint8Parts(rewritten);
 }
 
 function trimLeadingWebmClusters(clusters, targetScaledTs, scale) {
