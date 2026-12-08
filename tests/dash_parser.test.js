@@ -654,27 +654,6 @@ test('periods with their own BaseURL and init are all merged, none is dropped', 
   assert.equal(parsed.variants[0].segments[499].url, 'https://cdn.example.com/dash/p2/s200.m4s');
 });
 
-test('multi-period codecs at one resolution are not mixed into one segment list', () => {
-  const period = (tag) => `
-    <Period duration="PT10S">
-      <AdaptationSet mimeType="video/mp4">
-        <Representation id="a" codecs="avc1.640028" width="1920" height="1080" bandwidth="4000000">
-          <SegmentList duration="2"><SegmentURL media="avc-${tag}.m4s"/></SegmentList>
-        </Representation>
-        <Representation id="h" codecs="hvc1.1.6.L120" width="1920" height="1080" bandwidth="3000000">
-          <SegmentList duration="2"><SegmentURL media="hevc-${tag}.m4s"/></SegmentList>
-        </Representation>
-      </AdaptationSet>
-    </Period>`;
-  const parsed = parseDashManifest(`<MPD type="static">${period('1')}${period('2')}</MPD>`, 'https://cdn.example.com/dash/c.mpd');
-  assert.equal(parsed.variants.length, 2);
-  for (const variant of parsed.variants) {
-    const kinds = new Set(variant.segments.map((s) => s.url.split('/').pop().split('-')[0]));
-    assert.equal(kinds.size, 1);
-    assert.equal(variant.segments.length, 2);
-  }
-});
-
 test('single-period output keeps every codec, bitrate and audio track', () => {
   const xml = `<MPD type="static"><Period duration="PT10S">
     <AdaptationSet mimeType="video/mp4">

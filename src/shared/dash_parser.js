@@ -769,9 +769,6 @@ function preferMp4Entries(entries, preferredMime) {
     : entries;
 }
 
-/** Codecs string of each collected track, used so Periods with different codecs are never merged. */
-const codecsByTrack = new WeakMap();
-
 /**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
@@ -806,7 +803,6 @@ function collectAdaptationTracks(adaptation, ctx, out) {
     const height = Number.parseInt(rep.attrs.height || adaptation.attrs.height, 10) || 0;
     const bandwidth = Number.parseInt(rep.attrs.bandwidth, 10) || 0;
     const repId = rep.attrs.id || `${width}x${height}_${bandwidth}`;
-    const codecs = (rep.attrs.codecs || adaptation.attrs.codecs || '').toLowerCase();
 
     if (isAudio) {
       const track = {
@@ -820,7 +816,6 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         segments: built.segments,
         isProgressive: built.isProgressive
       };
-      codecsByTrack.set(track, codecs);
       out.audioTracks.push(track);
     } else {
       const track = {
@@ -837,7 +832,6 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         isProgressive: built.isProgressive,
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
       };
-      codecsByTrack.set(track, codecs);
       out.variants.push(track);
     }
   }
@@ -918,7 +912,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         );
       }
       for (const v of periodOut.variants) {
-        const key = `${v.mimeType}|${v.width}x${v.height}|${codecsByTrack.get(v)}`;
+        const key = `${v.mimeType}|${v.width}x${v.height}`;
         const existing = mergedVideoByKey.get(key);
         if (existing) {
           existing.segments.push(...v.segments);
@@ -928,7 +922,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         }
       }
       for (const a of periodOut.audioTracks) {
-        const key = `${a.mimeType}|${a.language || ''}|${codecsByTrack.get(a)}`;
+        const key = `${a.mimeType}|${a.language || ''}`;
         const existing = mergedAudioByKey.get(key);
         if (existing) {
           existing.segments.push(...a.segments);
