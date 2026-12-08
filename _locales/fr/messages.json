@@ -1771,6 +1771,10 @@
     "message": "Le composant qui construit les téléchargements n'a pas pu démarrer. Rechargez l'extension puis réessayez.",
     "description": "Erreur quand l'environnement hors écran (document offscreen de Chrome ou page d'arrière-plan de Firefox) est injoignable."
   },
+  "popup_error_mixed_period_inits": {
+    "message": "Ce flux mélange des parties dont l'encodage est incompatible (par exemple des publicités insérées), ce qui empêche l'enregistrement direct sur le disque. Utilisez le téléchargement standard, qui conserve le contenu principal.",
+    "description": "Erreur quand l'enregistreur de flux refuse un flux DASH dont les périodes utilisent des segments d'initialisation différents ; le téléchargement standard écarte les périodes incompatibles."
+  },
   "options_error_load_failed": {
     "message": "Impossible de charger les paramètres.",
     "description": "Erreur affichée dans les options quand les paramètres enregistrés ne se chargent pas et que les valeurs par défaut sont affichées."
@@ -1870,6 +1874,16 @@
       "limit": {
         "content": "$1",
         "example": "10000"
+      }
+    }
+  },
+  "popup_status_periods_excluded": {
+    "message": "Des parties du flux dont l'encodage est incompatible ont été exclues ($DURATION$). Le fichier ne contient que le contenu principal.",
+    "description": "Note affichée quand un téléchargement DASH multi-périodes a écarté les périodes dont le segment d'initialisation diffère de la première (par exemple des publicités insérées), avec la durée totale exclue.",
+    "placeholders": {
+      "duration": {
+        "content": "$1",
+        "example": "0:30"
       }
     }
   },

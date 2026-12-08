@@ -84,6 +84,7 @@ import {
   attachSaverTabDnrRule,
   detachDownloadDnrRule,
   detachSaverTabDnrRule,
+  extendRefererRuleDomains,
   pruneOrphanedSessionDnrRules,
   removeTemporaryRefererRule,
   withTemporaryRefererRule
@@ -145,6 +146,8 @@ const activeBuilds = new Map();
 let offscreenLifecycleQueue = Promise.resolve();
 let activeOffscreenBuilds = 0;
 const downloadKeepAliveReleases = new Map();
+/** Job requestId -> id of its per-download Referer rule, for the lifetime of that rule (lost on a worker restart). */
+const refererRuleIdsByRequest = new Map();
 /**
  * Blob URLs of in-flight downloads, by download id. Mirrors the session-storage mapping so cleanup
  * still works when that best-effort write failed (full quota); lost on a worker restart.
@@ -167,6 +170,7 @@ const offscreenTransport = createOffscreenTransport({
       handleDownloadProgressMessage(message);
     }
   },
+  onExtendRefererScope: (message, sender) => handleExtendRefererScope(message, sender),
   keepAliveIntervalMs: LIMITS.EVENT_PAGE_KEEPALIVE_INTERVAL_MS
 });
 offscreenTransport.registerBridgeListener();
@@ -201,6 +205,50 @@ function isExtensionSender(sender) {
     return sender.url.startsWith(extOrigin);
   }
   return true;
+}
+
+/**
+ * Returns true only for the extension's own offscreen document (Chrome) or background page running
+ * the offscreen logic in-process (Firefox). Stricter than isExtensionSender: other extension pages,
+ * content scripts and web pages are refused.
+ * @param {chrome.runtime.MessageSender | undefined} sender
+ * @returns {boolean}
+ */
+function isOwnOffscreenSender(sender) {
+  if (!sender || typeof sender !== 'object' || sender.tab || typeof sender.url !== 'string') {
+    return false;
+  }
+  if (!isExtensionSender(sender) || !chrome.runtime || typeof chrome.runtime.getURL !== 'function') {
+    return false;
+  }
+  const allowedUrls = [OFFSCREEN_DOCUMENT_PATH, FIREFOX_BACKGROUND_PAGE_PATH].map((path) => chrome.runtime.getURL(path));
+  return allowedUrls.some((allowed) => sender.url === allowed || sender.url.startsWith(`${allowed}?`) || sender.url.startsWith(`${allowed}#`));
+}
+
+/**
+ * Handles an offscreen request to extend the Referer rule of a running job with hosts that only
+ * appeared once its playlist was parsed. Never throws: any refusal or failure is { ok: false }.
+ * @param {any} message
+ * @param {chrome.runtime.MessageSender | undefined} sender
+ * @returns {Promise<{ ok: boolean, added?: number }>}
+ */
+async function handleExtendRefererScope(message, sender) {
+  try {
+    if (!isOwnOffscreenSender(sender) || !message || typeof message.requestId !== 'string') {
+      return { ok: false };
+    }
+    const ruleId = refererRuleIdsByRequest.get(message.requestId);
+    if (typeof ruleId !== 'number' || !Array.isArray(message.urls)) {
+      return { ok: false };
+    }
+    const urls = message.urls
+      .slice(0, LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS)
+      .filter((url) => typeof url === 'string' && url.length > 0 && url.length <= LIMITS.MAX_CAPTURED_URL_CHARS);
+    const added = await extendRefererRuleDomains(ruleId, urls);
+    return { ok: true, added };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
@@ -1627,9 +1675,10 @@ function sanitizeLiveEndReason(value) {
 
 /**
  * Keeps the optional completion notes of an offscreen result: the number of skipped live segments
- * (positive safe integer only) and the segment-cap truncation flag (exactly true only).
+ * (positive safe integer only), the segment-cap truncation flag (exactly true only) and the duration of
+ * the DASH periods left out of the file (finite number above zero only).
  * @param {unknown} result
- * @returns {{ liveSkippedSegments?: number, segmentsTruncated?: boolean }}
+ * @returns {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }}
  */
 function sanitizeCompletionExtras(result) {
   const extras = {};
@@ -1642,6 +1691,9 @@ function sanitizeCompletionExtras(result) {
   if (result.segmentsTruncated === true) {
     extras.segmentsTruncated = true;
   }
+  if (typeof result.excludedDurationSec === 'number' && Number.isFinite(result.excludedDurationSec) && result.excludedDurationSec > 0) {
+    extras.excludedDurationSec = result.excludedDurationSec;
+  }
   return extras;
 }
 
@@ -1652,7 +1704,7 @@ function sanitizeCompletionExtras(result) {
  * @param {boolean} ok
  * @param {string} [error='']
  * @param {string} [liveEndReason=''] One of LIVE_RECORD_END_REASONS; omitted from the message when empty.
- * @param {{ liveSkippedSegments?: number, segmentsTruncated?: boolean }} [completionExtras={}] Output of sanitizeCompletionExtras.
+ * @param {{ liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }} [completionExtras={}] Output of sanitizeCompletionExtras.
  */
 function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = '', completionExtras = {}) {
   chrome.runtime.sendMessage({
@@ -1684,7 +1736,7 @@ function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = ''
  *   relatedUrls?: string[],
  *   buildOffscreenMessage: (settings: object) => object
  * }} params
- * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string, liveSkippedSegments?: number, segmentsTruncated?: boolean }>}
+ * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string, liveSkippedSegments?: number, segmentsTruncated?: boolean, excludedDurationSec?: number }>}
  */
 async function executeOffscreenBlobDownload({
   requestId,
@@ -1737,7 +1789,13 @@ async function executeOffscreenBlobDownload({
       : () => offscreenTransport.send(buildOffscreenMessage(settings));
     const result = await withTemporaryRefererRule(targetUrl, referer, executeBuild, {
       extensionInitiatorOnly: true,
-      relatedUrls
+      relatedUrls,
+      onRuleCreated: (ruleId) => {
+        refererRuleIdsByRequest.set(requestId, ruleId);
+      },
+      onRuleRemoved: () => {
+        refererRuleIdsByRequest.delete(requestId);
+      }
     });
 
     if (buildState.cancelled) {
@@ -2975,6 +3033,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!fromExtension && !CONTENT_SCRIPT_ALLOWED_MESSAGES.has(message.type)) {
     sendResponse({ ok: false, error: 'FORBIDDEN_SENDER' });
     return false;
+  }
+
+  if (message.type === MESSAGE_TYPES.OFFSCREEN_EXTEND_REFERER_SCOPE) {
+    handleExtendRefererScope(message, sender).then(sendResponse);
+    return true;
   }
 
   if (message.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && message.requestId) {

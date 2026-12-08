@@ -261,6 +261,12 @@ export const LIMITS = Object.freeze({
   MAX_INSPECTED_STREAMS: 32,
   /** Related URLs (variants, audio, init and segment samples) remembered per inspected stream. */
   MAX_INSPECTED_STREAM_RELATED_URLS: 64,
+  /** How long the offscreen document waits for the Referer rule scope extension acknowledgement before it proceeds. */
+  REFERER_SCOPE_EXTEND_TIMEOUT_MS: 2000,
+  /** Upper bound on the segment, init and key URLs sent in one Referer scope extension request. */
+  MAX_REFERER_SCOPE_EXTEND_URLS: 64,
+  /** Upper bound on the distinct period init segments fetched to compare their signatures in one DASH download. */
+  MAX_DASH_PERIOD_INIT_FETCHES: 16,
   OFFSCREEN_QUERY_TIMEOUT_MS: 1500,
   /** Event page keep-alive ping period; Firefox idles an event page after 30 s without extension API activity. */
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
@@ -451,6 +457,7 @@ export const MESSAGE_TYPES = Object.freeze({
   OFFSCREEN_CANCEL_BUILD: 'OFFSCREEN_CANCEL_BUILD',
   OFFSCREEN_REVOKE_BLOB: 'OFFSCREEN_REVOKE_BLOB',
   OFFSCREEN_GET_ACTIVE_BUILDS: 'OFFSCREEN_GET_ACTIVE_BUILDS',
+  OFFSCREEN_EXTEND_REFERER_SCOPE: 'OFFSCREEN_EXTEND_REFERER_SCOPE',
   DOWNLOAD_PROGRESS: 'DOWNLOAD_PROGRESS',
   DOWNLOAD_FINISHED: 'DOWNLOAD_FINISHED',
   GET_ACTIVE_BUILDS: 'GET_ACTIVE_BUILDS',

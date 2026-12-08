@@ -771,3 +771,185 @@ test('a duration-based template above the cap is flagged truncated (S-08)', () =
   assert.equal(variant.segments.length, cap);
   assert.equal(variant.segmentsTruncated, true);
 });
+
+// S-03: period provenance. The merge key is untouched; each merged segment names its Period and the
+// variant lists the init segment every contributing Period declared.
+
+function stripPeriodFields(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripPeriodFields);
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, inner] of Object.entries(value)) {
+      if (key !== 'periodIndex' && key !== 'periodInits') {
+        out[key] = stripPeriodFields(inner);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function periodTracks(parsed) {
+  return [...parsed.variants, ...parsed.audioTracks];
+}
+
+test('single-period output equals its golden snapshot once periodIndex and periodInits are removed', () => {
+  const xml = `<MPD type="static"><Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v" codecs="avc1.4d401e" width="1280" height="720" bandwidth="2000000">
+        <SegmentList duration="2"><Initialization sourceURL="init.mp4" range="0-99"/>
+          <SegmentURL media="a.m4s"/><SegmentURL media="b.m4s"/></SegmentList></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en">
+      <Representation id="a1" bandwidth="128000">
+        <SegmentTemplate timescale="1" duration="2" media="a-$Number$.m4s" initialization="ai.mp4"/></Representation>
+    </AdaptationSet>
+  </Period></MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/g.mpd');
+  assert.deepEqual(stripPeriodFields(parsed), {
+    format: 'dash',
+    isMaster: true,
+    isDynamic: false,
+    encrypted: false,
+    encryptionMethod: 'NONE',
+    variants: [{
+      id: 'v',
+      bandwidth: 2000000,
+      width: 1280,
+      height: 720,
+      resolution: '1280x720',
+      mimeType: 'video/mp4',
+      audioGroup: 'dash-audio',
+      url: 'https://cdn.example.com/dash/g.mpd#dash-video-v',
+      initSegmentUrl: 'https://cdn.example.com/dash/init.mp4',
+      initSegmentByteRange: { offset: 0, length: 100 },
+      segments: [
+        { url: 'https://cdn.example.com/dash/a.m4s', duration: 2, byteRange: null },
+        { url: 'https://cdn.example.com/dash/b.m4s', duration: 2, byteRange: null }
+      ],
+      isProgressive: false
+    }],
+    audioTracks: [{
+      groupId: 'dash-audio',
+      name: 'en',
+      language: 'en',
+      mimeType: 'audio/mp4',
+      bandwidth: 128000,
+      url: 'https://cdn.example.com/dash/g.mpd#dash-audio-a1',
+      initSegmentUrl: 'https://cdn.example.com/dash/ai.mp4',
+      segments: [
+        { url: 'https://cdn.example.com/dash/a-1.m4s', duration: 2, byteRange: null },
+        { url: 'https://cdn.example.com/dash/a-2.m4s', duration: 2, byteRange: null }
+      ],
+      isProgressive: false
+    }],
+    initSegmentUrl: null,
+    segments: [],
+    totalDurationSec: 4,
+    outputExtension: parsed.outputExtension
+  });
+});
+
+test('a single-period manifest has one periodInits entry and period 0 on every segment', () => {
+  const xml = `<MPD type="static"><Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v" width="1280" height="720" bandwidth="2000000">
+        <SegmentList duration="2"><Initialization sourceURL="init.mp4" range="0-99"/>
+          <SegmentURL media="a.m4s"/><SegmentURL media="b.m4s"/></SegmentList></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en">
+      <Representation id="a1" bandwidth="128000">
+        <SegmentTemplate timescale="1" duration="2" media="a-$Number$.m4s" initialization="ai.mp4"/></Representation>
+    </AdaptationSet>
+  </Period></MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/g.mpd');
+  assert.deepEqual(parsed.variants[0].periodInits, [{
+    periodIndex: 0,
+    initSegmentUrl: 'https://cdn.example.com/dash/init.mp4',
+    initSegmentByteRange: { offset: 0, length: 100 }
+  }]);
+  assert.deepEqual(parsed.audioTracks[0].periodInits, [{
+    periodIndex: 0,
+    initSegmentUrl: 'https://cdn.example.com/dash/ai.mp4',
+    initSegmentByteRange: null
+  }]);
+  for (const track of periodTracks(parsed)) {
+    assert.ok(track.segments.every((segment) => segment.periodIndex === 0));
+  }
+});
+
+test('multi-period merge records each period init and the period of every segment', () => {
+  const xml = adPeriodMpd([
+    { duration: 'PT10S', init: 'main-init.mp4', media: 'm1.m4s' },
+    { duration: 'PT10S', init: 'ad-init.mp4', media: 'ad1.m4s' },
+    { duration: 'PT10S', init: 'main-init.mp4', media: 'm2.m4s' }
+  ]);
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/ads.mpd');
+  assert.equal(parsed.variants.length, 1);
+  const [variant] = parsed.variants;
+  // The merge keeps the first period's init as the variant init, exactly as before.
+  assert.equal(variant.initSegmentUrl, 'https://cdn.example.com/dash/main-init.mp4');
+  assert.deepEqual(variant.segments.map((s) => [s.url.split('/').pop(), s.periodIndex]), [
+    ['m1.m4s', 0],
+    ['ad1.m4s', 1],
+    ['m2.m4s', 2]
+  ]);
+  assert.deepEqual(variant.periodInits, [
+    { periodIndex: 0, initSegmentUrl: 'https://cdn.example.com/dash/main-init.mp4', initSegmentByteRange: null },
+    { periodIndex: 1, initSegmentUrl: 'https://cdn.example.com/dash/ad-init.mp4', initSegmentByteRange: null },
+    { periodIndex: 2, initSegmentUrl: 'https://cdn.example.com/dash/main-init.mp4', initSegmentByteRange: null }
+  ]);
+});
+
+test('a period that only contributes to some tracks appears only in those periodInits', () => {
+  const period = (index, withAudio) => `<Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" width="640" height="360" bandwidth="1000">
+      <SegmentList duration="2"><Initialization sourceURL="v${index}.mp4"/><SegmentURL media="v${index}.m4s"/></SegmentList>
+    </Representation></AdaptationSet>
+    ${withAudio ? `<AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000">
+      <SegmentList duration="2"><Initialization sourceURL="a${index}.mp4"/><SegmentURL media="a${index}.m4s"/></SegmentList>
+    </Representation></AdaptationSet>` : ''}
+  </Period>`;
+  const xml = `<MPD type="static">${period(0, false)}${period(1, true)}${period(2, true)}</MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/partial.mpd');
+  assert.deepEqual(parsed.variants[0].periodInits.map((entry) => entry.periodIndex), [0, 1, 2]);
+  assert.deepEqual(parsed.audioTracks[0].periodInits.map((entry) => entry.periodIndex), [1, 2]);
+  assert.deepEqual(parsed.audioTracks[0].segments.map((s) => s.periodIndex), [1, 2]);
+});
+
+test('the period fields never change the rest of the parsed output', () => {
+  const periodList = (media) => `<Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+    <Representation id="v" width="640" height="360" bandwidth="1000"><SegmentList duration="2">
+    <Initialization sourceURL="init.mp4"/><SegmentURL media="${media}"/></SegmentList></Representation></AdaptationSet></Period>`;
+  const fixtures = [
+    adPeriodMpd([{ duration: 'PT10S', init: 'i.mp4', media: 'a.m4s' }]),
+    adPeriodMpd([
+      { duration: 'PT10S', init: 'i.mp4', media: 'a.m4s' },
+      { duration: 'PT10S', init: 'j.mp4', media: 'b.m4s' }
+    ]),
+    `<MPD type="static">${periodList('x.m4s')}${periodList('y.m4s')}</MPD>`,
+    singleVideoMpd('<SegmentTemplate timescale="1" duration="2" media="s-$Number$.m4s" initialization="i.mp4"/>'),
+    singleVideoMpd('<SegmentBase indexRange="0-9"><Initialization range="0-5"/></SegmentBase><BaseURL>v.mp4</BaseURL>')
+  ];
+  for (const xml of fixtures) {
+    const parsed = parseDashManifest(xml, DASH_TEST_BASE_URL);
+    const stripped = stripPeriodFields(parsed);
+    assert.equal(JSON.stringify(stripped).includes('periodIndex'), false);
+    assert.equal(JSON.stringify(stripped).includes('periodInits'), false);
+    for (const track of periodTracks(parsed)) {
+      assert.ok(Array.isArray(track.periodInits) && track.periodInits.length >= 1);
+      assert.ok(track.segments.every((segment) => Number.isInteger(segment.periodIndex)));
+      assert.ok(track.periodInits.every((entry) => 'initSegmentUrl' in entry && 'initSegmentByteRange' in entry));
+    }
+    // Every merged segment keeps exactly its previous fields plus periodIndex.
+    for (const track of periodTracks(parsed)) {
+      for (const segment of track.segments) {
+        const { periodIndex, ...rest } = segment;
+        assert.ok(Number.isInteger(periodIndex));
+        assert.deepEqual(Object.keys(rest).sort(), Object.keys(stripPeriodFields(segment)).sort());
+      }
+    }
+  }
+});

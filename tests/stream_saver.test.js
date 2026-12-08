@@ -1233,3 +1233,244 @@ test('U-N4: the saver page keeps the frequently rewritten status out of the live
   assert.ok(!statusTag.includes('aria-live'));
   assert.match(html, /id="statusAnnouncer"[^>]*aria-live="polite"/);
 });
+
+const PERIODS_MPD_URL = 'https://cdn.example.com/dash/periods.mpd';
+
+function buildTwoPeriodMpd(secondVideoInit, secondAudioInit = null, mpdType = 'static') {
+  const period = (name, videoInit, audioInit) => `<Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" width="640" height="360" bandwidth="1000">
+      <SegmentList duration="4"><Initialization sourceURL="${videoInit}"/><SegmentURL media="v-${name}.m4s"/></SegmentList>
+    </Representation></AdaptationSet>
+    ${audioInit ? `<AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000">
+      <SegmentList duration="4"><Initialization sourceURL="${audioInit}"/><SegmentURL media="a-${name}.m4s"/></SegmentList>
+    </Representation></AdaptationSet>` : ''}
+  </Period>`;
+  return `<MPD type="${mpdType}">${period('p1', 'v-init-a.mp4', secondAudioInit && 'a-init-a.mp4')}${period('p2', secondVideoInit, secondAudioInit)}</MPD>`;
+}
+
+const PERIODS_ORIGIN = 'https://cdn.example.com/dash/';
+
+/** fMP4 init whose trak carries the fields the init signature is built from (handler, timescale, stsd). */
+function makeSignedInit(handler, codecTag, timescale = 90000) {
+  const fullBox = (size) => new Uint8Array(4 + size);
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x6d])]);
+  const mdhdPayload = fullBox(20);
+  new DataView(mdhdPayload.buffer).setUint32(12, timescale, false);
+  const hdlrPayload = new Uint8Array(25);
+  hdlrPayload.set(Uint8Array.from(handler, (ch) => ch.charCodeAt(0)), 8);
+  const stsdPayload = new Uint8Array(8 + codecTag.length);
+  new DataView(stsdPayload.buffer).setUint32(4, 1, false);
+  stsdPayload.set(Uint8Array.from(codecTag, (ch) => ch.charCodeAt(0)), 8);
+  const mdia = buildIsoBox('mdia', [
+    buildIsoBox('mdhd', [mdhdPayload]),
+    buildIsoBox('hdlr', [hdlrPayload]),
+    buildIsoBox('minf', [buildIsoBox('stbl', [buildIsoBox('stsd', [stsdPayload])])])
+  ]);
+  const tkhdPayload = fullBox(80);
+  new DataView(tkhdPayload.buffer).setUint32(12, 1, false);
+  const trexPayload = fullBox(20);
+  new DataView(trexPayload.buffer).setUint32(4, 1, false);
+  const moov = buildIsoBox('moov', [
+    buildIsoBox('mvhd', [fullBox(96)]),
+    buildIsoBox('trak', [buildIsoBox('tkhd', [tkhdPayload]), mdia]),
+    buildIsoBox('mvex', [buildIsoBox('trex', [trexPayload])])
+  ]);
+  const out = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  out.set(ftyp, 0);
+  out.set(moov, ftyp.byteLength);
+  return out;
+}
+
+/** files maps a file name under PERIODS_ORIGIN to its bytes (default two bytes); failing lists names answering 404. */
+function createPeriodsFetch(mpd, files = new Map(), failing = new Set()) {
+  const fetched = [];
+  const fetchFn = async (url) => {
+    fetched.push(url);
+    if (url === PERIODS_MPD_URL) {
+      return { ok: true, status: 200, text: async () => mpd };
+    }
+    const name = String(url).slice(PERIODS_ORIGIN.length);
+    if (failing.has(name)) {
+      return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    const bytes = files.get(name) || new Uint8Array([1, 2]);
+    return { ok: true, status: 200, arrayBuffer: async () => bytes.slice().buffer };
+  };
+  return { fetchFn, fetched };
+}
+
+function periodInitFiles(videoB = makeSignedInit('vide', 'hev1-b'), audioB = makeSignedInit('soun', 'mp4a-b')) {
+  return new Map([
+    ['v-init-a.mp4', makeSignedInit('vide', 'avc1-a')],
+    ['v-init-b.mp4', videoB],
+    ['a-init-a.mp4', makeSignedInit('soun', 'mp4a-a')],
+    ['a-init-b.mp4', audioB]
+  ]);
+}
+
+function writtenBytes(writable) {
+  const total = writable.chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of writable.chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+test('streamPlaylistToWritable refuses a DASH video whose periods use really different inits before writing anything', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn, fetched } = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4'), periodInitFiles());
+  await assert.rejects(
+    streamPlaylistToWritable(
+      { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true },
+      writable,
+      { fetchFn }
+    ),
+    /MIXED_PERIOD_INITS/
+  );
+  assert.equal(writable.chunks.length, 0);
+  assert.deepEqual(fetched, [PERIODS_MPD_URL, `${PERIODS_ORIGIN}v-init-a.mp4`, `${PERIODS_ORIGIN}v-init-b.mp4`]);
+});
+
+test('streamPlaylistToWritable refuses a DASH audio track whose periods use different inits', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn, fetched } = createPeriodsFetch(buildTwoPeriodMpd('v-init-a.mp4', 'a-init-b.mp4'), periodInitFiles());
+  await assert.rejects(
+    streamPlaylistToWritable(
+      {
+        url: PERIODS_MPD_URL,
+        playlistUrl: PERIODS_MPD_URL,
+        audioUrl: `${PERIODS_MPD_URL}#dash-audio-a`,
+        isStream: true
+      },
+      writable,
+      { fetchFn }
+    ),
+    /MIXED_PERIOD_INITS/
+  );
+  assert.equal(writable.chunks.length, 0);
+  assert.equal(fetched.some((url) => /\.m4s$/.test(url)), false, 'no segment is fetched before the refusal');
+});
+
+test('streamPlaylistToWritable streams periods with different init URLs but identical init bytes, like a shared init', async () => {
+  const shared = createMemoryWritable();
+  const sharedFetch = createPeriodsFetch(buildTwoPeriodMpd('v-init-a.mp4'), periodInitFiles());
+  await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, shared, { fetchFn: sharedFetch.fetchFn });
+  const copies = createMemoryWritable();
+  const files = periodInitFiles(makeSignedInit('vide', 'avc1-a'));
+  const copyFetch = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4'), files);
+  const total = await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, copies, { fetchFn: copyFetch.fetchFn });
+  assert.ok(total > 0);
+  assert.deepEqual(writtenBytes(copies), writtenBytes(shared));
+});
+
+test('streamPlaylistToWritable does not refuse when an init needed for the comparison cannot be fetched', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4'), periodInitFiles(), new Set(['v-init-b.mp4']));
+  let failure = null;
+  try {
+    await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, writable, { fetchFn });
+  } catch (err) {
+    failure = err;
+  }
+  assert.ok(!failure || !/MIXED_PERIOD_INITS/.test(failure.message));
+});
+
+test('streamPlaylistToWritable does not refuse inits whose signature is unknown', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4'));
+  const total = await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, writable, { fetchFn });
+  assert.ok(total > 0);
+});
+
+test('streamPlaylistToWritable does not refuse a live multi-period DASH whose periods use different inits', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4', null, 'dynamic'));
+  let failure = null;
+  try {
+    await streamPlaylistToWritable(
+      { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true },
+      writable,
+      { fetchFn }
+    );
+  } catch (err) {
+    failure = err;
+  }
+  assert.ok(!failure || !/MIXED_PERIOD_INITS/.test(failure.message), 'live DASH is out of scope of the refusal');
+});
+
+test('streamPlaylistToWritable does not refuse a track with two different inits declared by one period (ambiguous)', async () => {
+  const writable = createMemoryWritable();
+  const mpd = `<MPD type="static">
+    <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="v" width="640" height="360" bandwidth="1000"><SegmentList duration="4"><Initialization sourceURL="v-init-a.mp4"/><SegmentURL media="v-p1.m4s"/></SegmentList></Representation>
+      <Representation id="w" width="640" height="360" bandwidth="900"><SegmentList duration="4"><Initialization sourceURL="v-init-b.mp4"/><SegmentURL media="w-p1.m4s"/></SegmentList></Representation>
+    </AdaptationSet></Period>
+    <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="v" width="640" height="360" bandwidth="1000"><SegmentList duration="4"><Initialization sourceURL="v-init-a.mp4"/><SegmentURL media="v-p2.m4s"/></SegmentList></Representation>
+    </AdaptationSet></Period></MPD>`;
+  const { fetchFn } = createPeriodsFetch(mpd);
+  const total = await streamPlaylistToWritable(
+    { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true },
+    writable,
+    { fetchFn }
+  );
+  assert.ok(total > 0);
+});
+
+test('streamPlaylistToWritable streams a multi-period DASH video whose periods share one init', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn, fetched } = createPeriodsFetch(buildTwoPeriodMpd('v-init-a.mp4'));
+  const total = await streamPlaylistToWritable(
+    { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true },
+    writable,
+    { fetchFn }
+  );
+  assert.ok(total > 0);
+  assert.ok(fetched.includes('https://cdn.example.com/dash/v-p1.m4s'));
+  assert.ok(fetched.includes('https://cdn.example.com/dash/v-p2.m4s'));
+});
+
+test('the saver controller aborts the writable and reports the mixed period reason when the stream is refused', async () => {
+  const messages = (key, subs = []) => `${key}|${subs.join(',')}`;
+  const elements = new Map();
+  const doc = {
+    documentElement: {},
+    getElementById(id) {
+      if (!elements.has(id)) {
+        elements.set(id, { classList: { toggle() {}, add() {}, remove() {} }, style: {}, setAttribute() {}, addEventListener() {} });
+      }
+      return elements.get(id);
+    }
+  };
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildTwoPeriodMpd('v-init-b.mp4'), periodInitFiles());
+  const controller = createStreamSaverController({
+    documentRef: doc,
+    windowRef: {
+      location: { search: '?jobId=1' },
+      showSaveFilePicker: async () => ({ createWritable: async () => writable })
+    },
+    chromeApi: {
+      storage: {
+        session: {
+          get: async () => ({
+            [`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}1`]: { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }
+          })
+        }
+      }
+    },
+    translateFn: messages,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    fetchFn
+  });
+  await controller.init();
+  await controller.handleStartClick();
+  assert.equal(writable.aborted, true);
+  assert.equal(writable.closed, false);
+  assert.equal(writable.chunks.length, 0);
+  assert.equal(doc.getElementById('statusText').textContent, 'saver_error_failed|popup_error_mixed_period_inits|');
+});

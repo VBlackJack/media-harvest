@@ -22,7 +22,13 @@ import { LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES } from '../src/config/co
 import { CANCEL_REASON } from '../src/shared/fetch_utils.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
-import { buildIsoBox, countTracksInInit, hasAudioTrackInInit, parseIsoBoxes } from '../src/shared/fmp4_muxer.js';
+import {
+  buildIsoBox,
+  countTracksInInit,
+  hasAudioTrackInInit,
+  mergeFmp4VideoAndAudioParts,
+  parseIsoBoxes
+} from '../src/shared/fmp4_muxer.js';
 import {
   buildEbmlElement,
   countTracksInWebmInit,
@@ -5840,6 +5846,808 @@ test('an audio-only stream export is refused before decodeAudioData when the pla
     assert.equal(decodeCalls, 0);
   } finally {
     globalThis.AudioContext = prevAudioCtx;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// DASH periods with incompatible init segments (S-03) and Referer scope extension (B-N4)
+// ---------------------------------------------------------------------------------------------
+
+const PERIOD_TEST_ORIGIN = 'https://cdn.example.com/dash/';
+const PERIOD_TEST_SEGMENT_SEC = 4;
+const MDHD_TIMESCALE_OFFSET = 12;
+const MDHD_BODY_BYTES = 20;
+const HDLR_HANDLER_OFFSET = 8;
+const HDLR_PAYLOAD_BYTES = 25;
+
+/** fMP4 init whose trak carries the fields the init signature is built from. */
+function makeSignedFmp4Init(trackId, handler, codecTag, timescale = 90000) {
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x6d])]);
+  const mvhdPayload = makeFullBoxPayload(0, 96);
+  new DataView(mvhdPayload.buffer).setUint32(96, trackId + 1, false);
+  const tkhdPayload = makeFullBoxPayload(0, 80);
+  new DataView(tkhdPayload.buffer).setUint32(12, trackId, false);
+  const trexPayload = makeFullBoxPayload(0, 20);
+  new DataView(trexPayload.buffer).setUint32(4, trackId, false);
+  const mdhdPayload = makeFullBoxPayload(0, MDHD_BODY_BYTES);
+  new DataView(mdhdPayload.buffer).setUint32(MDHD_TIMESCALE_OFFSET, timescale, false);
+  const hdlrPayload = new Uint8Array(HDLR_PAYLOAD_BYTES);
+  hdlrPayload.set(Uint8Array.from(handler, (ch) => ch.charCodeAt(0)), HDLR_HANDLER_OFFSET);
+  const stsdPayload = new Uint8Array(8 + codecTag.length);
+  new DataView(stsdPayload.buffer).setUint32(4, 1, false);
+  stsdPayload.set(Uint8Array.from(codecTag, (ch) => ch.charCodeAt(0)), 8);
+  const mdia = buildIsoBox('mdia', [
+    buildIsoBox('mdhd', [mdhdPayload]),
+    buildIsoBox('hdlr', [hdlrPayload]),
+    buildIsoBox('minf', [buildIsoBox('stbl', [buildIsoBox('stsd', [stsdPayload])])])
+  ]);
+  const moov = buildIsoBox('moov', [
+    buildIsoBox('mvhd', [mvhdPayload]),
+    buildIsoBox('trak', [buildIsoBox('tkhd', [tkhdPayload]), mdia]),
+    buildIsoBox('mvex', [buildIsoBox('trex', [trexPayload])])
+  ]);
+  const out = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  out.set(ftyp, 0);
+  out.set(moov, ftyp.byteLength);
+  return out;
+}
+
+/**
+ * Builds a static multi-period MPD. Each period entry: { name, videoInit, audioInit? } where the
+ * init names are file names under PERIOD_TEST_ORIGIN.
+ */
+function buildPeriodsMpd(periods) {
+  const durationOf = (period) => period.durationSec || PERIOD_TEST_SEGMENT_SEC;
+  const segListTiming = (period) => `timescale="${period.segTimescale || 1}" duration="${durationOf(period) * (period.segTimescale || 1)}"`;
+  const body = periods.map((period) => `
+    <Period duration="PT${durationOf(period)}S">
+      ${period.videoInit ? `<AdaptationSet mimeType="video/mp4"><Representation id="v" width="1280" height="720" bandwidth="1500000">
+        <SegmentList${period.noSegDuration ? '' : ` ${segListTiming(period)}`}>${period.videoInit === 'none' ? '' : `<Initialization sourceURL="${period.videoInit}"${period.videoInitRange ? ` range="${period.videoInitRange}"` : ''}/>`}<SegmentURL media="v-${period.name}.m4s"/></SegmentList>
+      </Representation>${period.extraVideoInit ? `<Representation id="w" width="1280" height="720" bandwidth="900000">
+        <SegmentList ${segListTiming(period)}><Initialization sourceURL="${period.extraVideoInit}"/><SegmentURL media="w-${period.name}.m4s"/></SegmentList>
+      </Representation>` : ''}</AdaptationSet>` : ''}
+      ${period.audioInit ? `<AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="128000">
+        <SegmentList ${segListTiming(period)}><Initialization sourceURL="${period.audioInit}"/><SegmentURL media="a-${period.name}.m4s"/></SegmentList>
+      </Representation></AdaptationSet>` : ''}
+    </Period>`).join('');
+  const totalSec = periods.reduce((sum, period) => sum + durationOf(period), 0);
+  return `<MPD type="static" mediaPresentationDuration="PT${totalSec}S">${body}</MPD>`;
+}
+
+/** Installs a fetch stub serving an MPD and binary fixtures; records every URL (file name only). */
+function installPeriodsFetch(mpdXml, fixtures, failing = new Set()) {
+  const log = [];
+  globalThis.fetch = async (url) => {
+    const name = String(url).slice(PERIOD_TEST_ORIGIN.length);
+    log.push(name);
+    if (name === 'vod.mpd') {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpdXml };
+    }
+    if (failing.has(name)) {
+      return { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    const bytes = fixtures.get(name);
+    assert.ok(bytes, `Unexpected URL fetched: ${name}`);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.slice().buffer
+    };
+  };
+  return log;
+}
+
+function dispatchPeriodsBuild(requestId, extra = {}) {
+  return dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId,
+    playlistUrl: `${PERIOD_TEST_ORIGIN}vod.mpd#dash-video-v`,
+    originalUrl: `${PERIOD_TEST_ORIGIN}vod.mpd`,
+    audioUrl: `${PERIOD_TEST_ORIGIN}vod.mpd#dash-audio-a`,
+    concurrency: 2,
+    ...extra
+  });
+}
+
+async function periodBlobBytes(resp) {
+  return new Uint8Array(await createdBlobs.get(resp.blobUrl).arrayBuffer());
+}
+
+function concatParts(parts) {
+  const chunks = parts.map((part) => (part instanceof Uint8Array ? part : new Uint8Array(part)));
+  const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function periodFixtures() {
+  return new Map([
+    ['v-main-init.mp4', makeSignedFmp4Init(1, 'vide', 'avc1-main')],
+    ['v-ad-init.mp4', makeSignedFmp4Init(1, 'vide', 'hev1-ad')],
+    ['a-main-init.mp4', makeSignedFmp4Init(1, 'soun', 'mp4a-main', 48000)],
+    ['a-ad-init.mp4', makeSignedFmp4Init(1, 'soun', 'mp4a-ad', 44100)],
+    ['v-m1.m4s', makeMediaChunk(1, 0x11)],
+    ['v-ad.m4s', makeMediaChunk(1, 0x22)],
+    ['v-m2.m4s', makeMediaChunk(1, 0x33)],
+    ['a-m1.m4s', makeMediaChunk(1, 0x44)],
+    ['a-ad.m4s', makeMediaChunk(1, 0x55)],
+    ['a-m2.m4s', makeMediaChunk(1, 0x66)]
+  ]);
+}
+
+const MAIN_AD_MAIN_PERIODS = [
+  { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+  { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4' },
+  { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+];
+
+test('DASH build drops the periods whose init is incompatible with the first one and reports their duration', async () => {
+  const fixtures = periodFixtures();
+  const log = installPeriodsFetch(buildPeriodsMpd(MAIN_AD_MAIN_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-drop');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, PERIOD_TEST_SEGMENT_SEC);
+  for (const dropped of ['v-ad.m4s', 'a-ad.m4s']) {
+    assert.equal(log.includes(dropped), false, `${dropped} must not be fetched`);
+  }
+  // Each init needed for the decision is fetched exactly once, the kept init included. The audio init
+  // of a period already dropped on the primary (video) track is not needed and is not fetched.
+  for (const init of ['v-main-init.mp4', 'v-ad-init.mp4', 'a-main-init.mp4']) {
+    assert.equal(log.filter((name) => name === init).length, 1, `${init} fetched once`);
+  }
+  assert.equal(log.includes('a-ad-init.mp4'), false);
+  const expected = concatParts(mergeFmp4VideoAndAudioParts(
+    fixtures.get('v-main-init.mp4'),
+    [fixtures.get('v-m1.m4s'), fixtures.get('v-m2.m4s')],
+    fixtures.get('a-main-init.mp4'),
+    [fixtures.get('a-m1.m4s'), fixtures.get('a-m2.m4s')]
+  ));
+  assert.deepEqual(await periodBlobBytes(resp), expected);
+});
+
+test('DASH build with a single distinct init does no extra fetch and stays byte-identical', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-single-init');
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.deepEqual(
+    log.filter((name) => name.endsWith('init.mp4')).sort(),
+    ['a-main-init.mp4', 'v-main-init.mp4']
+  );
+  const expected = concatParts(mergeFmp4VideoAndAudioParts(
+    fixtures.get('v-main-init.mp4'),
+    [fixtures.get('v-m1.m4s'), fixtures.get('v-m2.m4s')],
+    fixtures.get('a-main-init.mp4'),
+    [fixtures.get('a-m1.m4s'), fixtures.get('a-m2.m4s')]
+  ));
+  assert.deepEqual(await periodBlobBytes(resp), expected);
+});
+
+// Rule changed by the principle "drop periods only when the evidence is complete": an init fetch that
+// fails used to mark its period incompatible; it now leaves the plan unfiltered (every period merged).
+test('DASH build with an init that cannot be fetched leaves the plan unfiltered and still succeeds', async () => {
+  const fixtures = periodFixtures();
+  const log = installPeriodsFetch(buildPeriodsMpd(MAIN_AD_MAIN_PERIODS), fixtures, new Set(['v-ad-init.mp4']));
+  const resp = await dispatchPeriodsBuild('periods-init-fails');
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  for (const name of ['v-m1.m4s', 'v-ad.m4s', 'v-m2.m4s', 'a-m1.m4s', 'a-ad.m4s', 'a-m2.m4s']) {
+    assert.equal(log.includes(name), true, `${name} fetched`);
+  }
+  const expected = concatParts(mergeFmp4VideoAndAudioParts(
+    fixtures.get('v-main-init.mp4'),
+    [fixtures.get('v-m1.m4s'), fixtures.get('v-ad.m4s'), fixtures.get('v-m2.m4s')],
+    fixtures.get('a-main-init.mp4'),
+    [fixtures.get('a-m1.m4s'), fixtures.get('a-ad.m4s'), fixtures.get('a-m2.m4s')]
+  ));
+  assert.deepEqual(await periodBlobBytes(resp), expected);
+});
+
+function expectedPeriodOutput(fixtures, videoInit, videoChunks, audioInit, audioChunks) {
+  return concatParts(mergeFmp4VideoAndAudioParts(
+    fixtures.get(videoInit),
+    videoChunks.map((name) => fixtures.get(name)),
+    fixtures.get(audioInit),
+    audioChunks.map((name) => fixtures.get(name))
+  ));
+}
+
+test('DASH build keeps the programme when a short ad comes first and starts the output with the programme init', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4', durationSec: 2 },
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-ad-first');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, 2);
+  assert.equal(log.includes('v-ad.m4s'), false);
+  assert.equal(log.includes('a-ad.m4s'), false);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(fixtures, 'v-main-init.mp4', ['v-m1.m4s', 'v-m2.m4s'], 'a-main-init.mp4', ['a-m1.m4s', 'a-m2.m4s'])
+  );
+});
+
+test('DASH build keeps the programme when the ad comes last', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4', durationSec: 3 }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-ad-last');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, 3);
+  assert.equal(log.includes('v-ad.m4s'), false);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(fixtures, 'v-main-init.mp4', ['v-m1.m4s', 'v-m2.m4s'], 'a-main-init.mp4', ['a-m1.m4s', 'a-m2.m4s'])
+  );
+});
+
+test('DASH build with two incompatible groups of equal duration keeps the group that appears first', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4' },
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-tie');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, PERIOD_TEST_SEGMENT_SEC);
+  assert.equal(log.includes('v-m1.m4s'), false);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(fixtures, 'v-ad-init.mp4', ['v-ad.m4s'], 'a-ad-init.mp4', ['a-ad.m4s'])
+  );
+});
+
+test('DASH build does not report an excluded duration under one second', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4', durationSec: 0.5, segTimescale: 2 },
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-sub-second');
+  assert.equal(resp.ok, true);
+  assert.equal(log.includes('v-ad.m4s'), false, 'the period is still dropped');
+  assert.equal('excludedDurationSec' in resp, false);
+});
+
+test('DASH build skips the filter when one period declares two inits for the same track', async () => {
+  const fixtures = periodFixtures();
+  fixtures.set('w-m1.m4s', makeMediaChunk(1, 0x77));
+  fixtures.set('v-extra-init.mp4', makeSignedFmp4Init(1, 'vide', 'hev1-extra'));
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', extraVideoInit: 'v-extra-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-two-inits', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.equal(log.includes('v-extra-init.mp4'), false, 'no init is fetched to compare');
+  assert.equal(log.includes('v-m1.m4s') && log.includes('v-m2.m4s'), true);
+});
+
+test('DASH build skips the filter when a period declares no init', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-ad-init.mp4' },
+    { name: 'm2', videoInit: 'none' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-null-init', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.equal(log.includes('v-ad-init.mp4'), false, 'no init is fetched to compare');
+  for (const name of ['v-m1.m4s', 'v-ad.m4s', 'v-m2.m4s']) {
+    assert.equal(log.includes(name), true, `${name} fetched`);
+  }
+});
+
+test('DASH build leaves the plan unfiltered when the audio track declares fewer periods than the video track', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-audio-fewer');
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.equal(log.includes('v-m1.m4s') && log.includes('v-ad.m4s') && log.includes('a-ad.m4s'), true);
+  assert.equal(log.includes('v-ad-init.mp4'), false, 'no init is fetched to compare');
+});
+
+test('DASH build leaves the plan unfiltered when the audio track declares a period the video track does not have', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', audioInit: 'a-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-audio-more');
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.equal(log.includes('a-m1.m4s') && log.includes('a-ad.m4s') && log.includes('v-ad.m4s'), true);
+  assert.equal(log.includes('a-ad-init.mp4') && log.includes('a-main-init.mp4'), false);
+});
+
+test('DASH build whose primary init cannot be fetched fails with the fetch error, never MIXED_PERIOD_INITS', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-ad-init.mp4', audioInit: 'a-ad-init.mp4' }
+  ];
+  installPeriodsFetch(buildPeriodsMpd(periods), fixtures, new Set(['v-main-init.mp4']));
+  const resp = await dispatchPeriodsBuild('periods-primary-init-fails');
+  assert.equal(resp.ok, false);
+  assert.notEqual(resp.error, 'MIXED_PERIOD_INITS');
+});
+
+test('DASH build keeps every period when a segment of the primary track has an unknown duration', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', noSegDuration: true },
+    { name: 'm2', videoInit: 'v-main-init.mp4', noSegDuration: true },
+    { name: 'ad', videoInit: 'v-ad-init.mp4', durationSec: 4 }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-unknown-duration', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal('excludedDurationSec' in resp, false);
+  for (const name of ['v-m1.m4s', 'v-m2.m4s', 'v-ad.m4s']) {
+    assert.equal(log.includes(name), true, `${name} fetched`);
+  }
+  assert.equal(log.includes('v-ad-init.mp4'), false, 'no init is fetched to compare');
+});
+
+test('DASH build keeps the programme and drops two ad periods that share one init', async () => {
+  const fixtures = periodFixtures();
+  fixtures.set('v-ad2.m4s', makeMediaChunk(1, 0x23));
+  const periods = [
+    { name: 'ad', videoInit: 'v-ad-init.mp4', durationSec: 2 },
+    { name: 'm1', videoInit: 'v-main-init.mp4', durationSec: 6 },
+    { name: 'ad2', videoInit: 'v-ad-init.mp4', durationSec: 2 }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-two-ads', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, 4);
+  assert.equal(log.includes('v-ad.m4s') || log.includes('v-ad2.m4s'), false);
+  assert.equal(log.includes('v-m1.m4s'), true);
+  assert.equal(log.filter((name) => name === 'v-ad-init.mp4').length, 1, 'the shared ad init is fetched once');
+  const out = await periodBlobBytes(resp);
+  assert.deepEqual(out.slice(0, fixtures.get('v-main-init.mp4').byteLength), fixtures.get('v-main-init.mp4'));
+});
+
+/**
+ * Installs a fetch stub for byte-range tests. rangeAware true answers a Range request with 206 and the
+ * slice; false ignores Range and answers 200 with the whole file. declaredLengths maps a file name to a
+ * Content-Length to announce instead of the real size. Records "name" or "name@Range" per request.
+ */
+function installRangeFetch(mpdXml, files, { rangeAware, declaredLengths = {}, failing = new Set() }) {
+  const log = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const name = String(url).slice(PERIOD_TEST_ORIGIN.length);
+    const range = init.headers && init.headers.Range ? init.headers.Range : '';
+    log.push(range ? `${name}@${range}` : name);
+    if (name === 'vod.mpd') {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpdXml };
+    }
+    if (failing.has(name)) {
+      return { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    const bytes = files.get(name);
+    assert.ok(bytes, `Unexpected URL fetched: ${name}`);
+    let body = bytes;
+    let status = 200;
+    const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (rangeAware && match) {
+      body = bytes.slice(Number(match[1]), Number(match[2]) + 1);
+      status = 206;
+    }
+    const declared = !(rangeAware && match) && declaredLengths[name] ? declaredLengths[name] : body.byteLength;
+    return {
+      ok: true,
+      status,
+      headers: new Headers({ 'content-length': String(declared) }),
+      arrayBuffer: async () => body.slice().buffer
+    };
+  };
+  return log;
+}
+
+test('DASH build reuses a prefetched byte-range init by URL and range and fetches it once', async () => {
+  const fixtures = periodFixtures();
+  const mainInit = fixtures.get('v-main-init.mp4');
+  const adInit = fixtures.get('v-ad-init.mp4');
+  const all = new Uint8Array(mainInit.byteLength + adInit.byteLength);
+  all.set(mainInit, 0);
+  all.set(adInit, mainInit.byteLength);
+  fixtures.set('v-all.mp4', all);
+  const mainRange = `0-${mainInit.byteLength - 1}`;
+  const adRange = `${mainInit.byteLength}-${all.byteLength - 1}`;
+  const periods = [
+    { name: 'm1', videoInit: 'v-all.mp4', videoInitRange: mainRange, durationSec: 6 },
+    { name: 'ad', videoInit: 'v-all.mp4', videoInitRange: adRange, durationSec: 2 },
+    { name: 'm2', videoInit: 'v-all.mp4', videoInitRange: mainRange, durationSec: 6 }
+  ];
+  const log = installRangeFetch(buildPeriodsMpd(periods), fixtures, { rangeAware: true });
+  const resp = await dispatchPeriodsBuild('periods-range-init', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, 2);
+  assert.equal(log.filter((name) => name === `v-all.mp4@bytes=${mainRange}`).length, 1, 'main init fetched once');
+  assert.equal(log.filter((name) => name === `v-all.mp4@bytes=${adRange}`).length, 1, 'ad init fetched once');
+  assert.equal(log.includes('v-ad.m4s'), false);
+  const out = await periodBlobBytes(resp);
+  assert.deepEqual(out.slice(0, mainInit.byteLength), mainInit);
+});
+
+const RANGE_CAP_FILE_BYTES = 100 * 1024 * 1024;
+const RANGE_CAP_DECLARED_BYTES = 450 * 1024 * 1024;
+
+function buildRangeCapFixtures(fixtures) {
+  const init = fixtures.get('v-main-init.mp4');
+  const file = new Uint8Array(RANGE_CAP_FILE_BYTES);
+  file.set(init, 0);
+  fixtures.set('v-all.mp4', file);
+  return `0-${init.byteLength - 1}`;
+}
+
+test('size cap: a byte-range init on a server that ignores Range stays charged on a doubt path', async () => {
+  const fixtures = periodFixtures();
+  const range = buildRangeCapFixtures(fixtures);
+  const periods = [
+    { name: 'm1', videoInit: 'v-all.mp4', videoInitRange: range },
+    { name: 'ad', videoInit: 'v-ad-init.mp4' }
+  ];
+  // The second init cannot be fetched: doubt, so every period is merged and v-ad.m4s is fetched.
+  installRangeFetch(buildPeriodsMpd(periods), fixtures, {
+    rangeAware: false,
+    declaredLengths: { 'v-ad.m4s': RANGE_CAP_DECLARED_BYTES },
+    failing: new Set(['v-ad-init.mp4'])
+  });
+  const resp = await dispatchPeriodsBuild('periods-cap-doubt', { audioUrl: '', concurrency: 1 });
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'STREAM_TOO_LARGE');
+});
+
+test('size cap: a single-init byte-range manifest is charged the whole body once (no filter involved)', async () => {
+  const fixtures = periodFixtures();
+  const range = buildRangeCapFixtures(fixtures);
+  const periods = [
+    { name: 'm1', videoInit: 'v-all.mp4', videoInitRange: range },
+    { name: 'm2', videoInit: 'v-all.mp4', videoInitRange: range }
+  ];
+  installRangeFetch(buildPeriodsMpd(periods), fixtures, {
+    rangeAware: false,
+    declaredLengths: { 'v-m2.m4s': RANGE_CAP_DECLARED_BYTES }
+  });
+  const resp = await dispatchPeriodsBuild('periods-cap-single', { audioUrl: '', concurrency: 1 });
+  assert.equal(resp.ok, false);
+  assert.equal(resp.error, 'STREAM_TOO_LARGE');
+});
+
+test('DASH build keeps video and audio on the same period set when only the audio init differs', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'ad', videoInit: 'v-main-init.mp4', audioInit: 'a-ad-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-audio-differs');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, PERIOD_TEST_SEGMENT_SEC);
+  assert.equal(log.includes('v-ad.m4s'), false, 'the video of a period dropped for its audio is dropped too');
+  assert.equal(log.includes('a-ad.m4s'), false);
+  assert.ok(log.includes('v-m1.m4s') && log.includes('v-m2.m4s'));
+});
+
+test('DASH audio-only build filters on the audio track and reports the audio duration', async () => {
+  const fixtures = periodFixtures();
+  const log = installPeriodsFetch(buildPeriodsMpd(MAIN_AD_MAIN_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-audio-only', { audioOnly: true });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.excludedDurationSec, PERIOD_TEST_SEGMENT_SEC);
+  assert.equal(log.includes('a-ad.m4s'), false);
+  assert.equal(log.includes('v-m1.m4s'), false);
+});
+
+// Rule changed: more distinct inits than MAX_DASH_PERIOD_INIT_FETCHES used to drop the periods beyond
+// the cap; it now means no filtering at all (every period merged, no init fetched to compare).
+test('DASH build with more distinct inits than MAX_DASH_PERIOD_INIT_FETCHES leaves the plan unfiltered', async () => {
+  const total = LIMITS.MAX_DASH_PERIOD_INIT_FETCHES + 2;
+  const fixtures = new Map();
+  const periods = [];
+  for (let i = 0; i < total; i += 1) {
+    fixtures.set(`v-init-${i}.mp4`, makeSignedFmp4Init(1, 'vide', 'avc1-main'));
+    fixtures.set(`v-p${i}.m4s`, makeMediaChunk(1, 0x10 + i));
+    periods.push({ name: `p${i}`, videoInit: `v-init-${i}.mp4` });
+  }
+  const log = installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-cap', { audioUrl: '' });
+  assert.equal(resp.ok, true);
+  assert.equal(log.filter((name) => /^v-init-/.test(name)).length, 1, 'only the init of the build is fetched');
+  assert.equal('excludedDurationSec' in resp, false);
+  assert.equal(log.filter((name) => /^v-p\d+\.m4s$/.test(name)).length, total);
+});
+
+function installRefererRequester(handler) {
+  const calls = [];
+  offscreenModule.setRefererScopeRequester(async (requestId, urls) => {
+    calls.push({ requestId, urls: [...urls], fetchesBefore: null });
+    return handler ? handler(requestId, urls, calls.length) : { ok: true, added: urls.length };
+  });
+  return calls;
+}
+
+function hostsOf(urls) {
+  return urls.map((url) => new URL(url).host).sort();
+}
+
+test('offscreen asks for Referer scope once per distinct host before the first segment or init fetch', async () => {
+  const hlsText = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXT-X-MAP:URI="https://init.example.net/init.mp4"',
+    '#EXTINF:2.0,',
+    'https://edge-a.example.org/s1.m4s',
+    '#EXTINF:2.0,',
+    'https://edge-a.example.org/s2.m4s',
+    '#EXTINF:2.0,',
+    'https://edge-b.example.org/s3.m4s',
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const init = makeFmp4Init(1);
+  const seg = makeMediaChunk(1, 0x01);
+  const log = [];
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    log.push(target);
+    if (target.endsWith('media.m3u8')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => hlsText };
+    }
+    const bytes = target.endsWith('init.mp4') ? init : seg;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.slice().buffer
+    };
+  };
+  const calls = [];
+  offscreenModule.setRefererScopeRequester(async (requestId, urls) => {
+    calls.push({ requestId, urls: [...urls], fetchLogLength: log.length });
+    return { ok: true, added: urls.length };
+  });
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'referer-hls',
+      playlistUrl: 'https://cdn.example.com/hls/media.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/media.m3u8'
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].requestId, 'referer-hls');
+    assert.deepEqual(hostsOf(calls[0].urls), ['edge-a.example.org', 'edge-b.example.org', 'init.example.net']);
+    assert.equal(calls[0].fetchLogLength, 1, 'only the playlist was fetched before the request');
+  } finally {
+    offscreenModule.setRefererScopeRequester(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('offscreen includes the key host and the period init hosts, and caps the list', async () => {
+  const keyPlaylist = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.net/k.bin"',
+    '#EXTINF:2.0,',
+    'seg1.ts',
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('keyed.m3u8')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => keyPlaylist };
+    }
+    return { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  const calls = installRefererRequester();
+  try {
+    await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'referer-key',
+      playlistUrl: 'https://cdn.example.com/hls/keyed.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/keyed.m3u8'
+    });
+    assert.deepEqual(hostsOf(calls[0].urls), ['cdn.example.com', 'keys.example.net']);
+
+    const total = LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS + 10;
+    const manyHosts = ['#EXTM3U', '#EXT-X-TARGETDURATION:2'];
+    for (let i = 0; i < total; i += 1) {
+      manyHosts.push('#EXTINF:2.0,', `https://host-${i}.example.org/s.ts`);
+    }
+    manyHosts.push('#EXT-X-ENDLIST');
+    globalThis.fetch = async (url) => (
+      String(url).endsWith('many.m3u8')
+        ? { ok: true, status: 200, headers: new Headers(), text: async () => manyHosts.join('\n') }
+        : { ok: false, status: 404, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) }
+    );
+    await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'referer-many',
+      playlistUrl: 'https://cdn.example.com/hls/many.m3u8',
+      originalUrl: 'https://cdn.example.com/hls/many.m3u8'
+    });
+    assert.equal(calls[1].urls.length, LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS);
+  } finally {
+    offscreenModule.setRefererScopeRequester(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('offscreen requests the Referer scope for the period init hosts of a DASH build before fetching them', async () => {
+  const fixtures = periodFixtures();
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4' },
+    { name: 'ad', videoInit: 'https://ads.example.net/v-ad-init.mp4' }
+  ];
+  const log = [];
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    log.push(target);
+    if (target.endsWith('vod.mpd')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => buildPeriodsMpd(periods) };
+    }
+    const name = target.slice(target.lastIndexOf('/') + 1);
+    const bytes = fixtures.get(name) || makeMediaChunk(1, 0x01);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.slice().buffer
+    };
+  };
+  const calls = [];
+  offscreenModule.setRefererScopeRequester(async (requestId, urls) => {
+    calls.push({ urls: [...urls], fetchLogLength: log.length });
+    return { ok: true, added: urls.length };
+  });
+  try {
+    const resp = await dispatchPeriodsBuild('referer-dash', { audioUrl: '' });
+    assert.equal(resp.ok, true);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(hostsOf(calls[0].urls), ['ads.example.net', 'cdn.example.com']);
+    assert.equal(calls[0].fetchLogLength, 1);
+  } finally {
+    offscreenModule.setRefererScopeRequester(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('offscreen ignores a failed Referer scope request and proceeds', async () => {
+  const fixtures = periodFixtures();
+  installPeriodsFetch(buildPeriodsMpd([{ name: 'm1', videoInit: 'v-main-init.mp4' }]), fixtures);
+  installRefererRequester(() => ({ ok: false }));
+  try {
+    const resp = await dispatchPeriodsBuild('referer-fail', { audioUrl: '' });
+    assert.equal(resp.ok, true);
+  } finally {
+    offscreenModule.setRefererScopeRequester(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('a build cancelled while the Referer scope request is pending never starts fetching segments', async () => {
+  const fixtures = periodFixtures();
+  const log = installPeriodsFetch(buildPeriodsMpd([{ name: 'm1', videoInit: 'v-main-init.mp4' }]), fixtures);
+  let releaseRequest;
+  const requestHeld = new Promise((resolve) => {
+    releaseRequest = resolve;
+  });
+  let requested = false;
+  offscreenModule.setRefererScopeRequester(async () => {
+    requested = true;
+    await requestHeld;
+    return { ok: true, added: 1 };
+  });
+  try {
+    const pendingBuild = dispatchPeriodsBuild('referer-cancel', { audioUrl: '' });
+    for (let i = 0; i < 50 && !requested; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(requested, true);
+    await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+      requestId: 'referer-cancel'
+    });
+    const result = await pendingBuild;
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'DOWNLOAD_CANCELLED');
+    releaseRequest();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(log, ['vod.mpd'], 'nothing but the manifest was fetched');
+  } finally {
+    releaseRequest();
+    offscreenModule.setRefererScopeRequester(null);
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('live recording asks for Referer scope again only when a poll reveals a new host', async () => {
+  const vInit = makeFmp4Init(1);
+  const seg = makeMediaChunk(1, 0x11);
+  let playlistPolls = 0;
+  const prevSendMessage = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && msg.isLiveRecord && msg.done >= 3 && msg.total === 0) {
+      queueMicrotask(() => {
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+          requestId: 'live-referer'
+        });
+      });
+    }
+    return { ok: true };
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith('live.m3u8')) {
+      playlistPolls += 1;
+      const lines = playlistPolls === 1
+        ? ['#EXT-X-MEDIA-SEQUENCE:10', '#EXT-X-MAP:URI="live_init.mp4"', '#EXTINF:2.0,', 'live_seg1.m4s', '#EXTINF:2.0,', 'live_seg2.m4s']
+        : ['#EXT-X-MEDIA-SEQUENCE:11', '#EXT-X-MAP:URI="live_init.mp4"', '#EXTINF:2.0,', 'live_seg2.m4s', '#EXTINF:2.0,', 'https://edge2.example.net/live/live_seg3.m4s'];
+      const body = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', ...lines].join('\n');
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => body };
+    }
+    const bytes = target.endsWith('live_init.mp4') ? vInit : seg;
+    return { ok: true, status: 200, headers: { get: () => String(bytes.byteLength) }, arrayBuffer: async () => bytes.slice().buffer };
+  };
+  const calls = installRefererRequester();
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE,
+      requestId: 'live-referer',
+      playlistUrl: 'https://cdn.example.com/live/live.m3u8',
+      originalUrl: 'https://cdn.example.com/live/live.m3u8',
+      pollIntervalMs: 10
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(playlistPolls, 2);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(hostsOf(calls[0].urls), ['cdn.example.com']);
+    assert.deepEqual(hostsOf(calls[1].urls), ['edge2.example.net']);
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSendMessage;
+    offscreenModule.setRefererScopeRequester(null);
     globalThis.fetch = prevFetch;
   }
 });

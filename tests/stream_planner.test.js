@@ -166,3 +166,26 @@ test('resolveStreamPlan keeps segmentsTruncated on the selected DASH variant', a
   assert.equal(plan.mediaPlaylist.segments.length, cap);
   assert.equal(plan.mediaPlaylist.segmentsTruncated, true);
 });
+
+test('resolveStreamPlan hands periodInits and per-segment periodIndex to the planned DASH tracks untouched', async () => {
+  const period = (init, media) => `<Period duration="PT2S">
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" width="640" height="360" bandwidth="1000">
+      <SegmentList duration="2"><Initialization sourceURL="${init}"/><SegmentURL media="${media}"/></SegmentList>
+    </Representation></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000">
+      <SegmentList duration="2"><Initialization sourceURL="a-${init}"/><SegmentURL media="a-${media}"/></SegmentList>
+    </Representation></AdaptationSet>
+  </Period>`;
+  const mpd = `<MPD type="static">${period('main.mp4', 'm.m4s')}${period('ad.mp4', 'ad.m4s')}</MPD>`;
+  const plan = await resolveStreamPlan({
+    masterOrMediaUrl: 'https://cdn.example.com/vod/ads.mpd',
+    fetchText: async () => mpd
+  });
+  assert.deepEqual(plan.mediaPlaylist.periodInits, [
+    { periodIndex: 0, initSegmentUrl: 'https://cdn.example.com/vod/main.mp4', initSegmentByteRange: null },
+    { periodIndex: 1, initSegmentUrl: 'https://cdn.example.com/vod/ad.mp4', initSegmentByteRange: null }
+  ]);
+  assert.deepEqual(plan.mediaPlaylist.segments.map((s) => s.periodIndex), [0, 1]);
+  assert.deepEqual(plan.audioPlaylist.periodInits.map((entry) => entry.periodIndex), [0, 1]);
+  assert.deepEqual(plan.audioPlaylist.segments.map((s) => s.periodIndex), [0, 1]);
+});

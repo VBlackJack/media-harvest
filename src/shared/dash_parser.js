@@ -838,7 +838,7 @@ function preferMp4Entries(entries, preferredMime) {
 /**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
- * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null }} ctx
+ * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number }} ctx
  * @param {{ variants: Array<object>, audioTracks: Array<object>, markProtection: (node: object) => void }} out
  */
 function collectAdaptationTracks(adaptation, ctx, out) {
@@ -864,6 +864,14 @@ function collectAdaptationTracks(adaptation, ctx, out) {
     if (built.segments.length === 0) {
       continue;
     }
+    // Provenance for S-03: the Period of every segment and the init segment that Period declared.
+    const periodIndex = ctx.periodIndex || 0;
+    const segments = built.segments.map((segment) => ({ ...segment, periodIndex }));
+    const periodInits = [{
+      periodIndex,
+      initSegmentUrl: built.initSegmentUrl,
+      initSegmentByteRange: built.initSegmentByteRange || null
+    }];
 
     const width = Number.parseInt(rep.attrs.width || adaptation.attrs.width, 10) || 0;
     const height = Number.parseInt(rep.attrs.height || adaptation.attrs.height, 10) || 0;
@@ -880,7 +888,8 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         url: `${ctx.baseUrl}#dash-audio-${repId}`,
         initSegmentUrl: built.initSegmentUrl,
         ...(built.initSegmentByteRange ? { initSegmentByteRange: built.initSegmentByteRange } : {}),
-        segments: built.segments,
+        segments,
+        periodInits,
         isProgressive: built.isProgressive,
         ...(built.segmentsTruncated ? { segmentsTruncated: true } : {})
       };
@@ -897,7 +906,8 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         url: `${ctx.baseUrl}#dash-video-${repId}`,
         initSegmentUrl: built.initSegmentUrl,
         ...(built.initSegmentByteRange ? { initSegmentByteRange: built.initSegmentByteRange } : {}),
-        segments: built.segments,
+        segments,
+        periodInits,
         isProgressive: built.isProgressive,
         ...(built.segmentsTruncated ? { segmentsTruncated: true } : {}),
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
@@ -961,7 +971,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex },
           { variants, audioTracks, markProtection }
         );
       }
@@ -980,7 +990,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex },
           periodOut
         );
       }
@@ -989,12 +999,13 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         const existing = mergedVideoByKey.get(key);
         if (existing) {
           existing.segments.push(...v.segments);
+          existing.periodInits.push(...v.periodInits);
           existing.isProgressive = false;
           if (v.segmentsTruncated) {
             existing.segmentsTruncated = true;
           }
         } else {
-          mergedVideoByKey.set(key, { ...v, segments: [...v.segments] });
+          mergedVideoByKey.set(key, { ...v, segments: [...v.segments], periodInits: [...v.periodInits] });
         }
       }
       for (const a of periodOut.audioTracks) {
@@ -1002,12 +1013,13 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
         const existing = mergedAudioByKey.get(key);
         if (existing) {
           existing.segments.push(...a.segments);
+          existing.periodInits.push(...a.periodInits);
           existing.isProgressive = false;
           if (a.segmentsTruncated) {
             existing.segmentsTruncated = true;
           }
         } else {
-          mergedAudioByKey.set(key, { ...a, segments: [...a.segments] });
+          mergedAudioByKey.set(key, { ...a, segments: [...a.segments], periodInits: [...a.periodInits] });
         }
       }
     }

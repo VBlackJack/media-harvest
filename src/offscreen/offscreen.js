@@ -31,6 +31,8 @@ import {
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { parseDashManifest } from '../shared/dash_parser.js';
+import { computeInitSignature, sameInitSignature } from '../shared/fmp4_init_signature.js';
+import { requestRefererScopeExtension } from '../background/offscreen_transport.js';
 import {
   decodeBase64DataUri,
   decodeBase64ToBytes,
@@ -121,6 +123,8 @@ const EBML_ID_DOC_TYPE = 0x4282;
 const EBML_ID_TRACK_TYPE = 0x83;
 const EBML_DOC_TYPE_MATROSKA = 'matroska';
 const EBML_TRACK_TYPE_AUDIO = 2;
+// An excluded duration is reported to the user as m:ss, so anything under a second would read 0:00.
+const MIN_REPORTED_EXCLUDED_DURATION_SEC = 1;
 const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
@@ -164,6 +168,17 @@ const preparedPackEntries = new Map();
 
 let localMessageSink = null;
 let runtimeInitPromise = null;
+/** Asks the background to extend the Referer rule of a job; replaceable by tests. */
+let refererScopeRequester = requestRefererScopeExtension;
+
+/**
+ * Replaces (or restores, with a non-function) the function that asks the background to extend the
+ * Referer scope of a running job. It must resolve and never reject. Test seam.
+ * @param {((requestId: string, urls: string[]) => Promise<{ ok: boolean, added?: number }>) | null | undefined} fn
+ */
+export function setRefererScopeRequester(fn) {
+  refererScopeRequester = typeof fn === 'function' ? fn : requestRefererScopeExtension;
+}
 
 /**
  * Sets (or clears) a local sink that also receives offscreen-to-background
@@ -431,7 +446,8 @@ function buildSegmentRequests(playlist) {
       url: playlist.initSegmentUrl,
       byteRange: playlist.initSegmentByteRange || null,
       key: null,
-      sequenceNumber: 0
+      sequenceNumber: 0,
+      isInit: true
     });
   }
   for (let i = 0; i < playlist.segments.length; i += 1) {
@@ -444,6 +460,344 @@ function buildSegmentRequests(playlist) {
     });
   }
   return requests;
+}
+
+/**
+ * Throws the error that ends a build whose signal was aborted (user cancel or size cap).
+ * @param {AbortSignal} signal
+ * @returns {void}
+ */
+function throwIfBuildAborted(signal) {
+  if (signal.aborted) {
+    throw new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : CANCEL_REASON);
+  }
+}
+
+/**
+ * Describes the init segments a DASH track declared per period (merge order).
+ * @param {{ periodInits?: Array<{ periodIndex?: number, initSegmentUrl?: string | null, initSegmentByteRange?: object | null }> } | null} playlist
+ * @returns {{
+ *   entries: Array<{ periodIndex: number, init: { key: string, url: string, byteRange: object | null } }>,
+ *   distinct: Array<{ key: string, url: string, byteRange: object | null }>,
+ *   hasNullInit: boolean,
+ *   hasDuplicatePeriod: boolean,
+ *   hasInvalidPeriod: boolean
+ * }}
+ */
+function listDistinctPeriodInits(playlist) {
+  const info = { entries: [], distinct: [], hasNullInit: false, hasDuplicatePeriod: false, hasInvalidPeriod: false };
+  if (!playlist || !Array.isArray(playlist.periodInits)) {
+    return info;
+  }
+  const distinct = new Map();
+  const seenPeriods = new Set();
+  for (const entry of playlist.periodInits) {
+    if (!entry || !entry.initSegmentUrl) {
+      info.hasNullInit = true;
+      continue;
+    }
+    if (!Number.isInteger(entry.periodIndex)) {
+      info.hasInvalidPeriod = true;
+      continue;
+    }
+    if (seenPeriods.has(entry.periodIndex)) {
+      info.hasDuplicatePeriod = true;
+    }
+    seenPeriods.add(entry.periodIndex);
+    const byteRange = entry.initSegmentByteRange || null;
+    const key = buildSegmentKey({ url: entry.initSegmentUrl, byteRange });
+    const init = { key, url: entry.initSegmentUrl, byteRange };
+    if (!distinct.has(key)) {
+      distinct.set(key, init);
+    }
+    info.entries.push({ periodIndex: entry.periodIndex, init });
+  }
+  info.distinct = [...distinct.values()];
+  return info;
+}
+
+/**
+ * Drops the periods of a multi-period DASH stream that cannot share one init segment with the main
+ * content, so the single init written to the file matches every kept segment.
+ *
+ * The decision is taken on the primary track (video, or audio when there is no video): its periods are
+ * grouped by init compatibility (signature of the fetched init) and the group with the largest total
+ * segment duration is kept (ties keep the group that appears first, so a short pre-roll ad never wins
+ * over the programme). A kept period is also dropped when the other track's init for it is incompatible
+ * with the other track's init of the kept group's first period. The returned tracks carry the init of
+ * the kept group's first period, and prefetchedInits holds only those inits (every other fetched init
+ * buffer is released).
+ *
+ * Periods are dropped only when the evidence is complete and unambiguous. Any doubt leaves both tracks
+ * untouched (all periods merged, the behaviour before period filtering) and returns no prefetched init:
+ * an init without URL, several inits for one period of a track, more distinct inits than
+ * LIMITS.MAX_DASH_PERIOD_INIT_FETCHES, a failed init fetch (cancellation and STREAM_TOO_LARGE still
+ * propagate), a segment that cannot be tied to a period, a segment of the primary track with an
+ * unknown duration, or the two tracks declaring different sets of periods. A filter cannot leave a
+ * track without segments: the kept group has a segment on the primary track and the reference period
+ * is never dropped. Playlists with a single distinct init come back untouched without any fetch.
+ * @param {{
+ *   mediaPlaylist: object,
+ *   audioPlaylist: object | null,
+ *   audioOnly: boolean,
+ *   signal: AbortSignal,
+ *   fetchInit: (init: { url: string, byteRange: object | null }) => Promise<ArrayBuffer>
+ * }} args
+ * @returns {Promise<{
+ *   mediaPlaylist: object,
+ *   audioPlaylist: object | null,
+ *   excludedDurationSec: number,
+ *   prefetchedInits: Map<string, ArrayBuffer>
+ * }>}
+ */
+async function dropIncompatibleDashPeriods({ mediaPlaylist, audioPlaylist, audioOnly, signal, fetchInit }) {
+  const unchanged = () => ({ mediaPlaylist, audioPlaylist, excludedDurationSec: 0, prefetchedInits: new Map() });
+  const hasSeparateAudio = Boolean(
+    audioPlaylist && Array.isArray(audioPlaylist.segments) && audioPlaylist.segments.length > 0
+  );
+  const tracks = [];
+  if (!(audioOnly && hasSeparateAudio)) {
+    tracks.push(mediaPlaylist);
+  }
+  if (hasSeparateAudio) {
+    tracks.push(audioPlaylist);
+  }
+  const infos = tracks.map((track) => listDistinctPeriodInits(track));
+  if (!infos.some((info) => info.distinct.length > 1)) {
+    return unchanged();
+  }
+  const primaryIndex = tracks.findIndex((track) => Array.isArray(track.segments) && track.segments.length > 0);
+  if (primaryIndex < 0 || infos[primaryIndex].entries.length === 0) {
+    return unchanged();
+  }
+  for (let t = 0; t < tracks.length; t += 1) {
+    const info = infos[t];
+    if (
+      info.hasNullInit
+      || info.hasDuplicatePeriod
+      || info.hasInvalidPeriod
+      || info.distinct.length > LIMITS.MAX_DASH_PERIOD_INIT_FETCHES
+    ) {
+      return unchanged();
+    }
+    // Every segment of a track that declares periods must belong to one of them.
+    const declared = new Set(info.entries.map((entry) => entry.periodIndex));
+    if (info.entries.length > 0 && !tracks[t].segments.every((seg) => declared.has(seg.periodIndex))) {
+      return unchanged();
+    }
+  }
+  // Durations decide which group is the programme: one unknown duration makes the sums meaningless.
+  if (!tracks[primaryIndex].segments.every((seg) => Number.isFinite(seg.duration) && seg.duration > 0)) {
+    return unchanged();
+  }
+  // A period declared by one track only was never compared on the other: the build is left as it is.
+  const primaryPeriods = new Set(infos[primaryIndex].entries.map((entry) => entry.periodIndex));
+  for (let t = 0; t < tracks.length; t += 1) {
+    if (t === primaryIndex || tracks[t].segments.length === 0 || infos[t].entries.length === 0) {
+      continue;
+    }
+    const otherPeriods = new Set(infos[t].entries.map((entry) => entry.periodIndex));
+    if (otherPeriods.size !== primaryPeriods.size || [...otherPeriods].some((p) => !primaryPeriods.has(p))) {
+      return unchanged();
+    }
+  }
+
+  const fetched = new Map();
+  const loadInit = async (init) => {
+    if (fetched.has(init.key)) {
+      return fetched.get(init.key);
+    }
+    let entry;
+    try {
+      const bytes = await fetchInit(init);
+      entry = { bytes, signature: computeInitSignature(bytes) };
+    } catch (err) {
+      if (signal.aborted || (err && err.message === 'STREAM_TOO_LARGE')) {
+        throw err;
+      }
+      entry = null;
+    }
+    fetched.set(init.key, entry);
+    return entry;
+  };
+  const compatible = (a, b) => a.init.key === b.init.key
+    || sameInitSignature(a.loaded.signature, b.loaded.signature, a.loaded.bytes, b.loaded.bytes);
+
+  try {
+    // Group the periods of the primary track by init compatibility, in document order.
+    const primary = tracks[primaryIndex];
+    const groups = [];
+    const groupByPeriod = new Map();
+    const orderedEntries = [...infos[primaryIndex].entries].sort((a, b) => a.periodIndex - b.periodIndex);
+    for (const entry of orderedEntries) {
+      const loaded = await loadInit(entry.init);
+      if (!loaded) {
+        return unchanged();
+      }
+      const candidate = { init: entry.init, loaded };
+      let group = groups.find((existing) => compatible(existing, candidate));
+      if (!group) {
+        group = { ...candidate, periods: new Set(), durationSec: 0, firstPeriod: entry.periodIndex };
+        groups.push(group);
+      }
+      group.periods.add(entry.periodIndex);
+      groupByPeriod.set(entry.periodIndex, group);
+    }
+    for (const seg of primary.segments) {
+      groupByPeriod.get(seg.periodIndex).durationSec += seg.duration;
+    }
+    let kept = groups[0];
+    for (const group of groups) {
+      if (group.durationSec > kept.durationSec) {
+        kept = group;
+      }
+    }
+
+    const dropped = new Set(orderedEntries.map((entry) => entry.periodIndex).filter((p) => !kept.periods.has(p)));
+    const references = tracks.map(() => null);
+    references[primaryIndex] = kept;
+    for (let t = 0; t < tracks.length; t += 1) {
+      if (t === primaryIndex || tracks[t].segments.length === 0 || infos[t].entries.length === 0) {
+        continue;
+      }
+      // Both tracks declare the same periods, so the reference period has an init on this track too.
+      const referenceEntry = infos[t].entries.find((entry) => entry.periodIndex === kept.firstPeriod);
+      const referenceLoaded = await loadInit(referenceEntry.init);
+      if (!referenceLoaded) {
+        return unchanged();
+      }
+      const reference = { init: referenceEntry.init, loaded: referenceLoaded };
+      for (const entry of infos[t].entries) {
+        if (dropped.has(entry.periodIndex)) {
+          continue;
+        }
+        const loaded = await loadInit(entry.init);
+        if (!loaded) {
+          return unchanged();
+        }
+        if (!compatible(reference, { init: entry.init, loaded })) {
+          dropped.add(entry.periodIndex);
+        }
+      }
+      references[t] = reference;
+    }
+
+    const isDropped = (seg) => Number.isInteger(seg.periodIndex) && dropped.has(seg.periodIndex);
+    const rebuild = (track) => {
+      const t = tracks.indexOf(track);
+      const reference = t >= 0 ? references[t] : null;
+      return {
+        ...track,
+        segments: track.segments.filter((seg) => !isDropped(seg)),
+        ...(reference
+          ? { initSegmentUrl: reference.init.url, initSegmentByteRange: reference.init.byteRange }
+          : {})
+      };
+    };
+    const prefetchedInits = new Map();
+    for (const reference of references) {
+      if (reference) {
+        prefetchedInits.set(reference.init.key, reference.loaded.bytes);
+      }
+    }
+    const excludedDurationSec = primary.segments
+      .filter(isDropped)
+      .reduce((sum, seg) => sum + seg.duration, 0);
+    if (dropped.size === 0) {
+      return { mediaPlaylist, audioPlaylist, excludedDurationSec: 0, prefetchedInits };
+    }
+    return {
+      mediaPlaylist: tracks.includes(mediaPlaylist) ? rebuild(mediaPlaylist) : mediaPlaylist,
+      audioPlaylist: hasSeparateAudio ? rebuild(audioPlaylist) : audioPlaylist,
+      excludedDurationSec,
+      prefetchedInits
+    };
+  } finally {
+    // Only the inits handed to the main fetch survive; every other buffer is released here.
+    fetched.clear();
+  }
+}
+
+/**
+ * Collects one URL per host not yet sent among the init, period init, segment and key URLs of playlists.
+ * Hosts are recorded in sentHosts as they are picked, up to LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS per call.
+ * @param {Array<object | null | undefined>} playlists
+ * @param {Set<string>} sentHosts
+ * @returns {string[]}
+ */
+function collectRefererScopeUrls(playlists, sentHosts) {
+  const urls = [];
+  const consider = (url) => {
+    if (urls.length >= LIMITS.MAX_REFERER_SCOPE_EXTEND_URLS || typeof url !== 'string' || !isHttpUrl(url)) {
+      return;
+    }
+    let host;
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      return;
+    }
+    if (host && !sentHosts.has(host)) {
+      // Marked as sent before the acknowledgement: a host whose request timed out is deliberately not
+      // retried (the download proceeds as it did before the scope could be extended).
+      sentHosts.add(host);
+      urls.push(url);
+    }
+  };
+  for (const playlist of playlists) {
+    if (!playlist) {
+      continue;
+    }
+    consider(playlist.initSegmentUrl);
+    if (Array.isArray(playlist.periodInits)) {
+      for (const entry of playlist.periodInits) {
+        consider(entry && entry.initSegmentUrl);
+      }
+    }
+    for (const seg of Array.isArray(playlist.segments) ? playlist.segments : []) {
+      consider(seg.url);
+      consider(seg.key && seg.key.keyUrl);
+    }
+  }
+  return urls;
+}
+
+/**
+ * Asks the background to add the hosts of a planned download to the Referer rule of the job. Sends
+ * nothing (and waits for nothing) when the job has no request id or every host was already sent. The
+ * answer is ignored; a cancel while the request is pending ends the build at once.
+ * @param {string | undefined} requestId
+ * @param {Array<object | null | undefined>} playlists
+ * @param {Set<string>} sentHosts Hosts already sent for this job; updated in place.
+ * @param {AbortSignal} signal
+ * @returns {Promise<void>}
+ */
+async function extendRefererScope(requestId, playlists, sentHosts, signal) {
+  if (typeof requestId !== 'string' || requestId === '') {
+    return;
+  }
+  const urls = collectRefererScopeUrls(playlists, sentHosts);
+  if (urls.length === 0) {
+    return;
+  }
+  throwIfBuildAborted(signal);
+  let onAbort;
+  const aborted = new Promise((resolve) => {
+    onAbort = resolve;
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    let pending;
+    try {
+      pending = Promise.resolve(refererScopeRequester(requestId, urls)).catch(() => null);
+    } catch {
+      pending = Promise.resolve(null);
+    }
+    await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+  throwIfBuildAborted(signal);
 }
 
 /**
@@ -1121,7 +1475,7 @@ async function buildStreamBlob(payload) {
           { variantTarget: payload.variantTarget, skipAudio }
         );
     let mediaPlaylist = resolvedPlan.mediaPlaylist;
-    const audioPlaylist = skipAudio ? null : resolvedPlan.audioPlaylist;
+    let audioPlaylist = skipAudio ? null : resolvedPlan.audioPlaylist;
     let startOffsetSec = 0;
     if (payload.segmentWindow) {
       const narrowed = narrowTsPlaylistToWindow(
@@ -1139,10 +1493,49 @@ async function buildStreamBlob(payload) {
       throw new Error('EMPTY_PLAYLIST');
     }
 
+    // The Referer rule must cover every host before the first fetch below, period inits included.
+    await extendRefererScope(
+      requestId,
+      [audioOnly && hasSeparateAudio ? null : mediaPlaylist, hasSeparateAudio ? audioPlaylist : null],
+      new Set(),
+      buildController.signal
+    );
+
+    // Periods whose init differs from the first one cannot share the file: the plan is cut before the
+    // requests are built (the segment window only narrows MPEG-TS playlists, which have no periods).
+    // Inits are fetched against a scratch tracker seeded with the current total, so the size cap and the
+    // abort signal still apply. The real tracker then takes the scratch total: a body that stays in
+    // use (a cached full 200 answer, or a prefetched init) is charged as without the filter, and a
+    // later slice of a cached body costs nothing. The inits of dropped periods stay counted (the
+    // conservative form: the cap may over-count them, it never under-counts).
+    const initScratchTracker = { bytes: byteTracker.bytes };
+    const periodFilter = await dropIncompatibleDashPeriods({
+      mediaPlaylist,
+      audioPlaylist,
+      audioOnly,
+      signal: buildController.signal,
+      fetchInit: (init) => fetchSegmentBuffer(
+        init.url,
+        init.byteRange,
+        buildController.signal,
+        fullBodyCache,
+        initScratchTracker
+      )
+    });
+    byteTracker.bytes = initScratchTracker.bytes;
+    mediaPlaylist = periodFilter.mediaPlaylist;
+    audioPlaylist = periodFilter.audioPlaylist;
+
     const extractFromMuxed = audioOnly && !hasSeparateAudio;
     const videoRequests = audioOnly && hasSeparateAudio ? [] : buildSegmentRequests(mediaPlaylist);
     const shouldFetchAudio = Boolean(hasSeparateAudio);
     const audioRequests = shouldFetchAudio ? buildSegmentRequests(audioPlaylist) : [];
+    for (const req of [...videoRequests, ...audioRequests]) {
+      if (req.isInit) {
+        // An init already fetched to compare periods is reused instead of fetched again.
+        req.prefetched = periodFilter.prefetchedInits.get(buildSegmentKey(req)) || null;
+      }
+    }
 
     let completed = 0;
     const total = videoRequests.length + audioRequests.length;
@@ -1150,13 +1543,14 @@ async function buildStreamBlob(payload) {
 
     const fetchTracked = async (req) => {
       try {
-        const rawBuf = await fetchSegmentBuffer(
+        const rawBuf = req.prefetched || await fetchSegmentBuffer(
           req.url,
           req.byteRange,
           buildController.signal,
           fullBodyCache,
           byteTracker
         );
+        req.prefetched = null;
         const buf = await maybeDecryptSegment(
           rawBuf,
           req,
@@ -1235,6 +1629,9 @@ async function buildStreamBlob(payload) {
       ...(payload.segmentWindow ? { startOffsetSec } : {}),
       ...(resolvedPlan.mediaPlaylist && resolvedPlan.mediaPlaylist.segmentsTruncated === true
         ? { segmentsTruncated: true }
+        : {}),
+      ...(periodFilter.excludedDurationSec >= MIN_REPORTED_EXCLUDED_DURATION_SEC
+        ? { excludedDurationSec: periodFilter.excludedDurationSec }
         : {})
     };
   } finally {
@@ -1604,6 +2001,8 @@ async function recordLiveHlsBlob(payload) {
   const keyCacheByUrl = new Map();
   const seenVideoKeys = new Set();
   const seenAudioKeys = new Set();
+  /** Hosts already sent to the background for the Referer rule of this recording. */
+  const refererHostsSent = new Set();
   const videoTrackState = { lastDiscontinuitySequence: null };
   const audioTrackState = { lastDiscontinuitySequence: null };
   const videoInitState = { initLoaded: false };
@@ -1753,6 +2152,12 @@ async function recordLiveHlsBlob(payload) {
             alignTrackStartSequences(latestMediaPlaylist, latestAudioPlaylist, seenVideoKeys, seenAudioKeys);
           }
         }
+        await extendRefererScope(
+          requestId,
+          [latestMediaPlaylist, audioSpool ? latestAudioPlaylist : null],
+          refererHostsSent,
+          buildController.signal
+        );
         await spoolTrackInitSegment(latestMediaPlaylist, videoInitState, videoSpool, fetchContext);
         if (audioSpool) {
           await spoolTrackInitSegment(latestAudioPlaylist, audioInitState, audioSpool, fetchContext);

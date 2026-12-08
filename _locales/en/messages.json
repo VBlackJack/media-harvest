@@ -1771,6 +1771,10 @@
     "message": "The component that builds downloads could not be started. Reload the extension and try again.",
     "description": "Error when the offscreen runtime (Chrome offscreen document or Firefox background page) cannot be reached."
   },
+  "popup_error_mixed_period_inits": {
+    "message": "This stream mixes parts with incompatible encoding (for example inserted ads), which cannot be saved directly to disk. Use the standard download, which keeps the main content.",
+    "description": "Error when the Stream Saver refuses a DASH stream whose periods use different init segments; the standard download path drops the incompatible periods."
+  },
   "options_error_load_failed": {
     "message": "Could not load settings.",
     "description": "Error shown in options when the saved settings cannot be loaded and defaults are displayed."
@@ -1870,6 +1874,16 @@
       "limit": {
         "content": "$1",
         "example": "10000"
+      }
+    }
+  },
+  "popup_status_periods_excluded": {
+    "message": "Parts of the stream that use incompatible encoding were left out ($DURATION$). The file contains the main content only.",
+    "description": "Note shown when a multi-period DASH download dropped the periods whose init segment differs from the first period (for example inserted ads), with the total duration left out.",
+    "placeholders": {
+      "duration": {
+        "content": "$1",
+        "example": "0:30"
       }
     }
   },

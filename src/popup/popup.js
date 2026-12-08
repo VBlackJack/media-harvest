@@ -279,11 +279,12 @@ export function createPopupController(deps = {}) {
    * a caveat (cut at the segment cap, ended early by the size cap or an unreachable playlist,
    * or missing some segments) still saved a file, so it is shown as a warning rather than an
    * error. Only the most severe note is shown: truncated, then end reason, then skipped
-   * segments. Unknown or absent notes keep the plain success message.
-   * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number }} [result]
+   * segments, then excluded stream periods (content left out on purpose, the file is otherwise
+   * complete). Unknown or absent notes keep the plain success message.
+   * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number }} [result]
    */
   function showDownloadSuccessStatus(result = {}) {
-    const { liveEndReason, segmentsTruncated, liveSkippedSegments } = result || {};
+    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec } = result || {};
     if (segmentsTruncated === true) {
       setStatusBanner(
         translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]),
@@ -307,6 +308,14 @@ export function createPopupController(deps = {}) {
     if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
       setStatusBanner(
         translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]),
+        false,
+        { warning: true }
+      );
+      return;
+    }
+    if (typeof excludedDurationSec === 'number' && Number.isFinite(excludedDurationSec) && excludedDurationSec > 0) {
+      setStatusBanner(
+        translateFn('popup_status_periods_excluded', [formatDuration(excludedDurationSec) || '0:00']),
         false,
         { warning: true }
       );

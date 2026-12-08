@@ -34,6 +34,7 @@ import {
   createDualWebmStreamMuxer,
   createIncrementalTsTransmuxer
 } from '../shared/streaming_mux.js';
+import { computeInitSignature, sameInitSignature } from '../shared/fmp4_init_signature.js';
 import { resolveStreamPlan } from '../shared/stream_planner.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
@@ -906,6 +907,59 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
   }
 }
 
+/**
+ * Tells whether the periods of a static DASH track use init segments that are really incompatible. One
+ * output file can carry a single init, so such a track cannot be streamed to disk as is. Each distinct
+ * init (URL plus byte range) is fetched once, at most LIMITS.MAX_DASH_PERIOD_INIT_FETCHES, and compared
+ * with the first one by signature: different URLs with identical content (common with ad insertion) are
+ * compatible. Any doubt answers false (no refusal): an init without URL, a period declaring several
+ * inits, too many distinct inits, a failed fetch (an abort still propagates), or an init whose
+ * signature cannot be read.
+ * @param {{ periodInits?: Array<{ periodIndex?: number, initSegmentUrl?: string | null, initSegmentByteRange?: { offset: number, length: number } | null }> } | null} playlist
+ * @param {(init: { url: string, byteRange: { offset: number, length: number } | null }) => Promise<ArrayBuffer>} fetchInit
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<boolean>}
+ */
+async function hasIncompatiblePeriodInits(playlist, fetchInit, signal) {
+  if (!playlist || !Array.isArray(playlist.periodInits)) {
+    return false;
+  }
+  const distinct = new Map();
+  const periods = new Set();
+  for (const entry of playlist.periodInits) {
+    if (!entry || !entry.initSegmentUrl || !Number.isInteger(entry.periodIndex) || periods.has(entry.periodIndex)) {
+      return false;
+    }
+    periods.add(entry.periodIndex);
+    const range = entry.initSegmentByteRange || null;
+    const key = `${entry.initSegmentUrl}#${range ? `${range.offset}-${range.length}` : ''}`;
+    if (!distinct.has(key)) {
+      distinct.set(key, { url: entry.initSegmentUrl, byteRange: range });
+    }
+  }
+  if (distinct.size < 2 || distinct.size > LIMITS.MAX_DASH_PERIOD_INIT_FETCHES) {
+    return false;
+  }
+  const loaded = [];
+  for (const init of distinct.values()) {
+    try {
+      const bytes = new Uint8Array(await fetchInit(init));
+      loaded.push({ bytes, signature: computeInitSignature(bytes) });
+    } catch (err) {
+      if (signal && signal.aborted) {
+        throw err;
+      }
+      return false;
+    }
+  }
+  const first = loaded[0];
+  return loaded.slice(1).some((other) => (
+    Boolean(first.signature)
+    && Boolean(other.signature)
+    && !sameInitSignature(first.signature, other.signature, first.bytes, other.bytes)
+  ));
+}
+
 async function runPlaylistStream(job, writable, options, keyCache) {
   const fetchFn = options.fetchFn || fetch;
   const signal = options.signal;
@@ -954,6 +1008,23 @@ async function runPlaylistStream(job, writable, options, keyCache) {
 
   if (mediaPlaylist.drmEncrypted || (mediaPlaylist.encrypted && !mediaPlaylist.decryptableAes128)) {
     throw new Error('DRM_PROTECTED');
+  }
+
+  // The stream is written once and cannot be re-planned: periods with another init would corrupt the file.
+  // A dynamic (live) manifest is out of scope of period handling: the refusal would be false for it.
+  if (!mediaPlaylist.isDynamic) {
+    const fetchInit = (init) => fetchAndDecryptSegment(
+      { url: init.url, byteRange: init.byteRange, key: null },
+      signal,
+      fetchFn,
+      keyCache
+    );
+    if (
+      (await hasIncompatiblePeriodInits(mediaPlaylist, fetchInit, signal))
+      || (await hasIncompatiblePeriodInits(audioPlaylist, fetchInit, signal))
+    ) {
+      throw new Error('MIXED_PERIOD_INITS');
+    }
   }
 
   // Whole-file WebM video + WebM audio is muxed by the dual WebM path below (each file is split into init + clusters).

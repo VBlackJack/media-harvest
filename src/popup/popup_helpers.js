@@ -61,6 +61,7 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   DOWNLOAD_FAILED: 'popup_error_generic_download',
   OFFSCREEN_UNAVAILABLE: 'popup_error_offscreen_unavailable',
   DRM_PROTECTED: 'popup_error_encrypted_stream',
+  MIXED_PERIOD_INITS: 'popup_error_mixed_period_inits',
   HLS_EMPTY: 'popup_error_empty_playlist',
   STREAM_ERROR: 'popup_error_stream_failed',
   PICKER_FAILED: 'saver_error_picker_failed',
