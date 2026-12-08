@@ -39,9 +39,10 @@ import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 import { clampInteger } from '../shared/settings.js';
+import { toErrorCode } from '../shared/error_codes.js';
 
 const RETRYABLE_HTTP_STATUS = new Set(RETRYABLE_HTTP_STATUSES);
-const ERROR_CODE_PATTERN = /^[A-Z0-9_ ]+$/;
+const STREAM_ERROR_FALLBACK = 'STREAM_ERROR';
 
 async function waitRetryBackoff(attempt, signal) {
   const baseMs = LIMITS.SEGMENT_RETRY_DELAY_MS;
@@ -123,8 +124,8 @@ function abortable(promise, signal) {
  * @returns {Promise<any>} The consume result, or the Response when no consume callback is given.
  */
 async function fetchWithRetry(fetchFn, url, options = {}, consume = null) {
-  const maxRetries = LIMITS.SEGMENT_FETCH_RETRIES || 2;
-  const timeoutMs = LIMITS.FETCH_TIMEOUT_MS || 20000;
+  const maxRetries = LIMITS.SEGMENT_FETCH_RETRIES;
+  const timeoutMs = LIMITS.FETCH_TIMEOUT_MS;
   let lastError = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (options.signal && options.signal.aborted) {
@@ -303,6 +304,128 @@ async function readResponseBytes(response, opts) {
   return concatChunks(chunks, kept);
 }
 
+/**
+ * Creates the per-job store of full bodies fetched from servers that ignore Range.
+ * `entries` maps a URL to `{ promise }` resolving to the full body, or null when it is not cacheable;
+ * `bytes` is the total currently held, never above the cap.
+ * `rangedUses` counts the byte-range requests per URL: a body is only worth buffering when it is requested at least twice.
+ * @returns {{ entries: Map<string, { promise: Promise<Uint8Array | null> }>, bytes: number, released: boolean, rangedUses: Map<string, number> }}
+ */
+function createFullBodyCache() {
+  return { entries: new Map(), bytes: 0, released: false, rangedUses: new Map() };
+}
+
+/**
+ * The byte cap of a cache: `maxBytes` when the store sets one (tests), else the global limit.
+ * @param {{ maxBytes?: number }} cache
+ * @returns {number}
+ */
+function fullBodyCacheCap(cache) {
+  return Number.isFinite(cache.maxBytes) ? cache.maxBytes : LIMITS.SAVER_FULL_BODY_CACHE_MAX_BYTES;
+}
+
+/**
+ * Counts the byte-range segment requests of the given playlists per URL.
+ * @param {{ rangedUses: Map<string, number> }} cache
+ * @param {Array<object | null>} playlists
+ */
+function registerRangedUses(cache, playlists) {
+  for (const playlist of playlists) {
+    for (const seg of (playlist && playlist.segments) || []) {
+      if (seg && seg.url && normalizeByteRange(seg.byteRange)) {
+        cache.rangedUses.set(seg.url, (cache.rangedUses.get(seg.url) || 0) + 1);
+      }
+    }
+  }
+}
+
+function releaseFullBodyCache(cache) {
+  cache.released = true;
+  cache.entries.clear();
+  cache.bytes = 0;
+}
+
+// The cache of a job is found through its key cache, which every segment fetch already receives.
+const fullBodyCaches = new WeakMap();
+
+function parseContentLength(response) {
+  const raw = response.headers && typeof response.headers.get === 'function'
+    ? response.headers.get('content-length')
+    : null;
+  const value = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : NaN;
+}
+
+/**
+ * Reads a 200 answer to a ranged request: returns the requested window and, when the whole body
+ * fits the remaining cache budget, the full body too (so later segments of the same URL can reuse it).
+ * Past the budget it behaves like a plain windowed read and stops as soon as the window is complete.
+ * @param {Response} response
+ * @param {{ offset: number, length: number }} range
+ * @param {{ maxBytes: number, budgetBytes: number, touch: Function, ctl: { signal?: AbortSignal } }} opts
+ * @returns {Promise<{ window: Uint8Array, full: Uint8Array | null }>}
+ */
+async function readIgnoredRangeBody(response, range, opts) {
+  const { maxBytes, budgetBytes, touch, ctl } = opts;
+  const declaredLength = parseContentLength(response);
+  let cacheable = !(declaredLength > budgetBytes);
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const whole = new Uint8Array(await abortable(response.arrayBuffer(), ctl.signal));
+    const window = whole.subarray(range.offset, range.offset + range.length);
+    if (window.byteLength > maxBytes) {
+      throw createFatalError('STREAM_TOO_LARGE');
+    }
+    return { window, full: cacheable && whole.byteLength <= budgetBytes ? whole : null };
+  }
+  const reader = response.body.getReader();
+  const windowChunks = [];
+  let fullChunks = cacheable ? [] : null;
+  let seen = 0;
+  let windowKept = 0;
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await abortable(reader.read(), ctl.signal);
+      touch();
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const start = Math.max(0, range.offset - seen);
+      if (windowKept < range.length && start < value.byteLength) {
+        const slice = value.subarray(start, start + Math.min(value.byteLength - start, range.length - windowKept));
+        windowKept += slice.byteLength;
+        if (windowKept > maxBytes) {
+          throw createFatalError('STREAM_TOO_LARGE');
+        }
+        windowChunks.push(slice);
+      }
+      seen += value.byteLength;
+      if (fullChunks) {
+        if (seen > budgetBytes) {
+          fullChunks = null;
+        } else {
+          fullChunks.push(value);
+        }
+      }
+      if (!fullChunks && windowKept >= range.length) {
+        break;
+      }
+    }
+  } finally {
+    if (!finished) {
+      await Promise.resolve(reader.cancel()).catch(() => {});
+    }
+  }
+  return {
+    window: concatChunks(windowChunks, windowKept),
+    full: fullChunks && finished ? concatChunks(fullChunks, seen) : null
+  };
+}
+
 async function readResponseText(response, maxBytes, touch, ctl) {
   if (!response.body || typeof response.body.getReader !== 'function') {
     const text = await abortable(response.text(), ctl.signal);
@@ -326,17 +449,82 @@ async function readResponseText(response, maxBytes, touch, ctl) {
 async function fetchAndDecryptSegment(req, signal, fetchFn, keyCache) {
   const range = normalizeByteRange(req.byteRange);
   const headers = range ? { Range: formatRangeHeader(range) } : undefined;
-  const rawBytes = await fetchWithRetry(fetchFn, req.url, { headers, signal }, async (response, touch, ctl) => {
-    // A 200 answer to a ranged request means the server ignored Range: slice the window out of the stream.
-    const sliceFromFullBody = Boolean(range) && response.status !== 206;
-    return readResponseBytes(response, {
-      maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
-      skipBytes: sliceFromFullBody ? range.offset : 0,
-      takeBytes: sliceFromFullBody ? range.length : Infinity,
-      touch,
-      ctl
-    });
-  });
+  const bodyCache = range ? fullBodyCaches.get(keyCache) : null;
+  let rawBytes = null;
+
+  // A URL whose server ignored Range is fetched once: later segments slice the cached full body.
+  let pending = null;
+  if (bodyCache && !bodyCache.released) {
+    const existing = bodyCache.entries.get(req.url);
+    if (existing) {
+      let full = null;
+      try {
+        full = await abortable(existing.promise, signal);
+      } catch (err) {
+        if (signal && signal.aborted) {
+          throw new Error(CANCEL_REASON);
+        }
+        throw err;
+      }
+      if (full) {
+        rawBytes = full.subarray(range.offset, range.offset + range.length);
+        if (rawBytes.byteLength > LIMITS.MAX_HLS_BUFFER_BYTES) {
+          throw createFatalError('STREAM_TOO_LARGE');
+        }
+      }
+    } else if ((bodyCache.rangedUses.get(req.url) || 0) >= LIMITS.SAVER_FULL_BODY_CACHE_MIN_RANGED_USES) {
+      let settle = () => {};
+      const promise = new Promise((resolve) => { settle = resolve; });
+      pending = { settle };
+      bodyCache.entries.set(req.url, { promise });
+    }
+  }
+
+  if (!rawBytes) {
+    try {
+      rawBytes = await fetchWithRetry(fetchFn, req.url, { headers, signal }, async (response, touch, ctl) => {
+        // A 200 answer to a ranged request means the server ignored Range: slice the window out of the stream.
+        const sliceFromFullBody = Boolean(range) && response.status !== 206;
+        if (!sliceFromFullBody) {
+          if (pending) {
+            pending.settle(null);
+          }
+          return readResponseBytes(response, {
+            maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
+            touch,
+            ctl
+          });
+        }
+        if (!pending) {
+          return readResponseBytes(response, {
+            maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
+            skipBytes: range.offset,
+            takeBytes: range.length,
+            touch,
+            ctl
+          });
+        }
+        const { window, full } = await readIgnoredRangeBody(response, range, {
+          maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
+          budgetBytes: Math.max(0, fullBodyCacheCap(bodyCache) - bodyCache.bytes),
+          touch,
+          ctl
+        });
+        // Concurrent URLs each start with the whole budget: re-check against what is held now.
+        if (full && !bodyCache.released && bodyCache.bytes + full.byteLength <= fullBodyCacheCap(bodyCache)) {
+          bodyCache.bytes += full.byteLength;
+          pending.settle(full);
+        } else {
+          pending.settle(null);
+        }
+        return window;
+      });
+    } finally {
+      if (pending) {
+        pending.settle(null);
+      }
+    }
+  }
   const rawBuf = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
   const keyUri = req.key && (req.key.keyUrl || req.key.uri);
   if (!keyUri) {
@@ -699,10 +887,26 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
  * Processes segment batches in bounded sliding windows and immediately flushes ordered chunks.
  * @param {object} job
  * @param {FileSystemWritableFileStream} writable
- * @param {{ fetchFn?: Function, signal?: AbortSignal, onProgress?: Function }} [options={}]
+ * @param {{ fetchFn?: Function, signal?: AbortSignal, onProgress?: Function, bodyCache?: object }} [options={}]
+ *   `bodyCache` is an optional store for full bodies of servers that ignore Range (inspectable in tests);
+ *   it is always emptied when the job ends or is cancelled.
  * @returns {Promise<number>}
  */
 export async function streamPlaylistToWritable(job, writable, options = {}) {
+  const keyCache = new Map();
+  const bodyCache = options.bodyCache || createFullBodyCache();
+  if (!(bodyCache.rangedUses instanceof Map)) {
+    bodyCache.rangedUses = new Map();
+  }
+  fullBodyCaches.set(keyCache, bodyCache);
+  try {
+    return await runPlaylistStream(job, writable, options, keyCache);
+  } finally {
+    releaseFullBodyCache(bodyCache);
+  }
+}
+
+async function runPlaylistStream(job, writable, options, keyCache) {
   const fetchFn = options.fetchFn || fetch;
   const signal = options.signal;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
@@ -746,6 +950,8 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
     audioPlaylist = null;
   }
 
+  registerRangedUses(fullBodyCaches.get(keyCache), [mediaPlaylist, audioPlaylist]);
+
   if (mediaPlaylist.drmEncrypted || (mediaPlaylist.encrypted && !mediaPlaylist.decryptableAes128)) {
     throw new Error('DRM_PROTECTED');
   }
@@ -776,7 +982,6 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
     LIMITS.MIN_HLS_CONCURRENCY,
     LIMITS.MAX_HLS_CONCURRENCY
   );
-  const keyCache = new Map();
   const TransmuxerCtor = options.TransmuxerCtor
     || (globalThis.muxjs && globalThis.muxjs.Transmuxer);
 
@@ -895,16 +1100,6 @@ export async function streamPlaylistToWritable(job, writable, options = {}) {
 }
 
 /**
- * Reduces a thrown error to a machine error code; free-form (browser-localized) messages become STREAM_ERROR.
- * @param {any} err
- * @returns {string}
- */
-function toErrorCode(err) {
-  const message = err && typeof err.message === 'string' ? err.message : '';
-  return ERROR_CODE_PATTERN.test(message) ? message : 'STREAM_ERROR';
-}
-
-/**
  * Controller managing the direct-to-disk streaming page UI and File System Access workflow.
  * @param {object} [deps={}]
  * @returns {object}
@@ -924,24 +1119,53 @@ export function createStreamSaverController(deps = {}) {
     cancelBtn: doc.getElementById('cancelBtn'),
     progressTrack: doc.getElementById('progressTrack'),
     progressBar: doc.getElementById('progressBar'),
-    statusText: doc.getElementById('statusText')
+    statusText: doc.getElementById('statusText'),
+    statusAnnouncer: doc.getElementById('statusAnnouncer')
   };
 
   let activeJob = null;
   let activeAbortController = null;
+  let announcedBucket = -1;
+  let cancelHadFocus = false;
 
   /**
-   * Updates status line text and visual tone.
+   * Updates status line text and visual tone. The visible line is not a live region: what screen
+   * readers hear goes through the separate announcer, so per-segment ticks stay silent.
    * @param {string} message
    * @param {'neutral' | 'error' | 'done'} [tone='neutral']
+   * @param {{ announce?: boolean }} [options={}] announce=false updates the visible text only.
    */
-  function setStatus(message, tone = 'neutral') {
-    if (!els.statusText) {
+  function setStatus(message, tone = 'neutral', options = {}) {
+    if (els.statusText) {
+      els.statusText.textContent = message;
+      els.statusText.classList.toggle('is-error', tone === 'error');
+      els.statusText.classList.toggle('is-done', tone === 'done');
+    }
+    if (options.announce !== false && els.statusAnnouncer) {
+      els.statusAnnouncer.textContent = message;
+    }
+  }
+
+  /**
+   * Announces progress only when it enters a new milestone bucket
+   * (every LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT percent, 0 percent excluded).
+   * @param {number} done
+   * @param {number} total
+   */
+  function announceProgress(done, total) {
+    if (!els.statusAnnouncer || !(total > 0)) {
       return;
     }
-    els.statusText.textContent = message;
-    els.statusText.classList.toggle('is-error', tone === 'error');
-    els.statusText.classList.toggle('is-done', tone === 'done');
+    const percent = Math.max(0, Math.min(100, (done / total) * 100));
+    const bucket = Math.floor(percent / LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT);
+    if (bucket < 1 || bucket <= announcedBucket) {
+      return;
+    }
+    announcedBucket = bucket;
+    els.statusAnnouncer.textContent = translateFn(
+      'saver_status_milestone',
+      [String(bucket * LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT)]
+    );
   }
 
   /**
@@ -1009,6 +1233,8 @@ export function createStreamSaverController(deps = {}) {
     }
 
     activeAbortController = new AbortController();
+    announcedBucket = -1;
+    cancelHadFocus = false;
     if (els.startBtn) {
       els.startBtn.disabled = true;
     }
@@ -1030,7 +1256,8 @@ export function createStreamSaverController(deps = {}) {
           setStatus(translateFn(
             transmuxing ? 'saver_status_transmuxing' : 'saver_status_streaming',
             [String(done), String(total), formatBytes(bytes)]
-          ));
+          ), 'neutral', { announce: false });
+          announceProgress(done, total);
         }
       });
       await writable.close();
@@ -1044,7 +1271,7 @@ export function createStreamSaverController(deps = {}) {
       if (err && (err.name === 'AbortError' || err.message === CANCEL_REASON)) {
         setStatus(translateFn('saver_status_cancelled'));
       } else {
-        setStatus(translateFn('saver_error_failed', [describeErrorReason(toErrorCode(err), translateFn)]), 'error');
+        setStatus(translateFn('saver_error_failed', [describeErrorReason(toErrorCode(err, STREAM_ERROR_FALLBACK), translateFn)]), 'error');
       }
     } finally {
       activeAbortController = null;
@@ -1052,8 +1279,17 @@ export function createStreamSaverController(deps = {}) {
         els.startBtn.disabled = false;
       }
       if (els.cancelBtn) {
+        // Hiding the focused Cancel button would drop keyboard focus to the page: hand it to Start first.
+        if (
+          (cancelHadFocus || doc.activeElement === els.cancelBtn)
+          && els.startBtn
+          && typeof els.startBtn.focus === 'function'
+        ) {
+          els.startBtn.focus();
+        }
         els.cancelBtn.classList.add('hidden');
       }
+      cancelHadFocus = false;
     }
   }
 
@@ -1061,6 +1297,7 @@ export function createStreamSaverController(deps = {}) {
    * Aborts an active disk streaming transfer.
    */
   function handleCancelClick() {
+    cancelHadFocus = Boolean(els.cancelBtn) && doc.activeElement === els.cancelBtn;
     if (activeAbortController) {
       activeAbortController.abort();
     }

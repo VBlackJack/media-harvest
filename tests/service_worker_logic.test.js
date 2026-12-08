@@ -2130,6 +2130,8 @@ test('service_worker passes the DOM scan limits from constants to the injected s
   const scanInjection = scriptInjections.find((entry) => Array.isArray(entry.args));
   assert.ok(scanInjection);
   assert.equal(scanInjection.args[0].maxCssBgElements, LIMITS.MAX_CSS_BG_ELEMENTS);
+  assert.equal(scanInjection.args[0].maxScanCanvases, LIMITS.MAX_SCAN_CANVASES);
+  assert.equal(scanInjection.args[0].maxScanCanvasPixels, LIMITS.MAX_SCAN_CANVAS_PIXELS);
   assert.equal(scanInjection.args[0].maxShadowScanRoots, LIMITS.MAX_SHADOW_SCAN_ROOTS);
 });
 
@@ -3628,6 +3630,128 @@ test('service_worker drops an unknown or mistyped liveEndReason', async () => {
     assert.equal(resp.ok, true);
     assert.equal('liveEndReason' in resp, false);
     assert.equal('liveEndReason' in finished, false);
+  }
+});
+
+/**
+ * Runs a stream download whose offscreen build returns extra completion fields.
+ * @param {object} extra
+ * @param {string} tag
+ * @returns {Promise<{ resp: object, finished: object }>}
+ */
+async function recordLiveWithExtras(extra, tag) {
+  offscreenResponder = async () => ({
+    ok: true,
+    blobUrl: 'blob:chrome-extension://id/1',
+    outputExtension: 'ts',
+    ...extra
+  });
+  runtimeBroadcasts.length = 0;
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: `https://cdn.example.com/live/extras_${tag}.m3u8`,
+      isStream: true,
+      recordLive: true,
+      filename: 'live.ts',
+      requestId: `req-extras-${tag}`
+    }
+  });
+  const finished = runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_FINISHED).pop();
+  return { resp, finished };
+}
+
+test('service_worker forwards liveSkippedSegments and segmentsTruncated when valid', async () => {
+  const { resp, finished } = await recordLiveWithExtras({ liveSkippedSegments: 3, segmentsTruncated: true }, 'valid');
+  assert.equal(resp.ok, true);
+  assert.equal(resp.liveSkippedSegments, 3);
+  assert.equal(resp.segmentsTruncated, true);
+  assert.equal(finished.liveSkippedSegments, 3);
+  assert.equal(finished.segmentsTruncated, true);
+});
+
+test('service_worker omits invalid liveSkippedSegments and segmentsTruncated', async () => {
+  const invalid = [
+    { liveSkippedSegments: 0, segmentsTruncated: false },
+    { liveSkippedSegments: -2, segmentsTruncated: 'true' },
+    { liveSkippedSegments: 1.5, segmentsTruncated: 1 },
+    { liveSkippedSegments: '4', segmentsTruncated: null },
+    { liveSkippedSegments: Number.MAX_SAFE_INTEGER + 2 },
+    {}
+  ];
+  for (const [index, extra] of invalid.entries()) {
+    const { resp, finished } = await recordLiveWithExtras(extra, `bad${index}`);
+    assert.equal(resp.ok, true);
+    for (const message of [resp, finished]) {
+      assert.equal('liveSkippedSegments' in message, false);
+      assert.equal('segmentsTruncated' in message, false);
+    }
+  }
+});
+
+test('service_worker skips download history for an incognito sender tab', async () => {
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+  const extUrl = globalThis.chrome.runtime.getURL('popup/popup.html');
+  const resp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/priv/clip.mp4', filename: 'private-clip', requestId: 'req-incog-sender' }
+    },
+    { tab: { id: 31, incognito: true }, url: extUrl }
+  );
+  assert.equal(resp.ok, true);
+  const hist = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  assert.equal(hist.history.length, 0);
+});
+
+test('service_worker skips download history when chrome.tabs.get reports an incognito tab', async () => {
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+  const originalGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (tabId) => ({ id: tabId, incognito: tabId === 77 });
+  try {
+    const priv = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/priv/a.mp4', filename: 'a', requestId: 'req-incog-id', tabId: 77 }
+    });
+    assert.equal(priv.ok, true);
+    let hist = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+    assert.equal(hist.history.length, 0);
+    const normal = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/pub/b.mp4', filename: 'b', requestId: 'req-normal-id', tabId: 78 }
+    });
+    assert.equal(normal.ok, true);
+    hist = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+    assert.equal(hist.history.length, 1);
+  } finally {
+    if (originalGet === undefined) {
+      delete globalThis.chrome.tabs.get;
+    } else {
+      globalThis.chrome.tabs.get = originalGet;
+    }
+  }
+});
+
+test('service_worker still records history when the originating tab cannot be determined', async () => {
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+  const originalGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async () => {
+    throw new Error('No tab with id');
+  };
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/pub/c.mp4', filename: 'c', requestId: 'req-unknown-tab', tabId: 5 }
+    });
+    assert.equal(resp.ok, true);
+    const hist = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+    assert.equal(hist.history.length, 1);
+  } finally {
+    if (originalGet === undefined) {
+      delete globalThis.chrome.tabs.get;
+    } else {
+      globalThis.chrome.tabs.get = originalGet;
+    }
   }
 });
 

@@ -265,7 +265,9 @@ function formatTemplateDate(context) {
  * @returns {string}
  */
 export function applyFilenameTemplate(template, context) {
-  const stem = (context && context.stem) || DEFAULT_FILENAMES.BASE;
+  const rawStem = (context && context.stem) || DEFAULT_FILENAMES.BASE;
+  // The title must never add folder levels: only the template itself may.
+  const stem = String(rawStem).replace(/[/\\]/g, '_');
   if (template === FILENAME_TEMPLATES.HOST_STEM || template === FILENAME_TEMPLATES.HOST_FOLDER) {
     const host = extractTemplateHost(context);
     if (!host) {

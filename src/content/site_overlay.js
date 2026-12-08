@@ -32,6 +32,8 @@
     GENERIC_MIN_VIDEO_WIDTH_PX: 220,
     GENERIC_MIN_VIDEO_HEIGHT_PX: 140,
     DEBOUNCE_MS: 300,
+    // Upper bound on how long continuous DOM mutations may postpone attachButtons.
+    DEBOUNCE_MAX_WAIT_MS: 2000,
     RESET_DELAY_MS: 2500,
     ICON_SIZE_PX: 14,
     BEST_QUALITY: 'best',
@@ -548,9 +550,26 @@
   }
 
   let debounceTimer = null;
+  let maxWaitTimer = null;
+
+  function cancelPendingAttach() {
+    clearTimeout(debounceTimer);
+    clearTimeout(maxWaitTimer);
+    debounceTimer = null;
+    maxWaitTimer = null;
+  }
+
+  function runPendingAttach() {
+    cancelPendingAttach();
+    attachButtons();
+  }
+
   const observer = new MutationObserver(() => {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(attachButtons, SITE_OVERLAY_CONFIG.DEBOUNCE_MS);
+    debounceTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MS);
+    if (maxWaitTimer === null) {
+      maxWaitTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MAX_WAIT_MS);
+    }
   });
 
   function enableOverlay() {
@@ -563,7 +582,7 @@
 
   function disableOverlay() {
     isEnabled = false;
-    clearTimeout(debounceTimer);
+    cancelPendingAttach();
     observer.disconnect();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();

@@ -24,6 +24,7 @@ import {
   DEFAULT_FILENAMES,
   DOM_SCANNER_SCRIPT_PATH,
   DOWNLOAD_CATEGORIES,
+  GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
   LIMITS,
@@ -117,13 +118,27 @@ import {
 const VALID_DOWNLOAD_CATEGORIES = new Set(Object.values(DOWNLOAD_CATEGORIES));
 const FILENAME_ERROR_PATTERN = /invalid filename|filename/i;
 const AUDIO_MIME_PREFIX = 'audio/';
-/** Shape of generated animated export request ids: prefix, timestamp, short base-36 random suffix. */
-const ANIMATED_REQUEST_ID = Object.freeze({
-  PREFIX: 'anim_',
-  RANDOM_RADIX: 36,
-  RANDOM_START: 2,
-  RANDOM_END: 8
+const ANIMATED_REQUEST_ID_PREFIX = 'anim_';
+const REQUEST_ID_PREFIXES = Object.freeze({
+  SUBTITLE: 'sub_',
+  CAPTURE: 'cap_',
+  PACK: 'pack_',
+  ZIP: 'zip_',
+  SAVER_JOB: 'saver_',
+  DOWNLOAD: 'dl_'
 });
+
+/**
+ * Builds a generated id: prefix, timestamp, then a short base-36 random suffix.
+ * @param {string} prefix
+ * @returns {string}
+ */
+function generateRequestId(prefix) {
+  const randomSuffix = Math.random()
+    .toString(GENERATED_REQUEST_ID.RANDOM_RADIX)
+    .slice(GENERATED_REQUEST_ID.RANDOM_START, GENERATED_REQUEST_ID.RANDOM_END);
+  return `${prefix}${Date.now()}_${randomSuffix}`;
+}
 
 const tabWriteQueues = new Map();
 const activeBuilds = new Map();
@@ -1000,6 +1015,9 @@ async function scanTabDom(tabId, tabUrl, settings) {
       directExtensions: [...VIDEO_EXTENSIONS, ...IMAGE_EXTENSIONS, ...AUDIO_EXTENSIONS],
       subtitleExtensions: SUBTITLE_EXTENSIONS,
       maxJsonLdNodes: LIMITS.MAX_JSON_LD_NODES,
+      maxScanCanvases: LIMITS.MAX_SCAN_CANVASES,
+      maxScanCanvasPixels: LIMITS.MAX_SCAN_CANVAS_PIXELS,
+      maxScanCanvasAttempts: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS,
       maxSvgItems: LIMITS.MAX_SVG_ITEMS,
       minSvgDimensionPx: LIMITS.MIN_SVG_DIMENSION_PX,
       minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH,
@@ -1608,21 +1626,43 @@ function sanitizeLiveEndReason(value) {
 }
 
 /**
+ * Keeps the optional completion notes of an offscreen result: the number of skipped live segments
+ * (positive safe integer only) and the segment-cap truncation flag (exactly true only).
+ * @param {unknown} result
+ * @returns {{ liveSkippedSegments?: number, segmentsTruncated?: boolean }}
+ */
+function sanitizeCompletionExtras(result) {
+  const extras = {};
+  if (!result || typeof result !== 'object') {
+    return extras;
+  }
+  if (Number.isSafeInteger(result.liveSkippedSegments) && result.liveSkippedSegments > 0) {
+    extras.liveSkippedSegments = result.liveSkippedSegments;
+  }
+  if (result.segmentsTruncated === true) {
+    extras.segmentsTruncated = true;
+  }
+  return extras;
+}
+
+/**
  * Broadcasts stream download completion or failure to open extension UI listeners.
  * @param {string} requestId
  * @param {string} url
  * @param {boolean} ok
  * @param {string} [error='']
  * @param {string} [liveEndReason=''] One of LIVE_RECORD_END_REASONS; omitted from the message when empty.
+ * @param {{ liveSkippedSegments?: number, segmentsTruncated?: boolean }} [completionExtras={}] Output of sanitizeCompletionExtras.
  */
-function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = '') {
+function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = '', completionExtras = {}) {
   chrome.runtime.sendMessage({
     type: MESSAGE_TYPES.DOWNLOAD_FINISHED,
     requestId,
     url,
     ok,
     error,
-    ...(liveEndReason ? { liveEndReason } : {})
+    ...(liveEndReason ? { liveEndReason } : {}),
+    ...completionExtras
   }).catch(() => {
     // Popup may be closed
   });
@@ -1644,7 +1684,7 @@ function notifyStreamFinished(requestId, url, ok, error = '', liveEndReason = ''
  *   relatedUrls?: string[],
  *   buildOffscreenMessage: (settings: object) => object
  * }} params
- * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string }>}
+ * @returns {Promise<{ downloadId: number, requestId: string, liveEndReason?: string, liveSkippedSegments?: number, segmentsTruncated?: boolean }>}
  */
 async function executeOffscreenBlobDownload({
   requestId,
@@ -1760,8 +1800,14 @@ async function executeOffscreenBlobDownload({
       await cleanupDownloadBlob(downloadId, blobUrl);
     }
     const liveEndReason = sanitizeLiveEndReason(result.liveEndReason);
-    notifyStreamFinished(requestId, targetUrl, true, '', liveEndReason);
-    return liveEndReason ? { downloadId, requestId, liveEndReason } : { downloadId, requestId };
+    const completionExtras = sanitizeCompletionExtras(result);
+    notifyStreamFinished(requestId, targetUrl, true, '', liveEndReason, completionExtras);
+    return {
+      downloadId,
+      requestId,
+      ...(liveEndReason ? { liveEndReason } : {}),
+      ...completionExtras
+    };
   } catch (err) {
     if (typeof buildState.downloadId === 'number' && chrome.storage && chrome.storage.session) {
       await chrome.storage.session.remove(downloadBlobKey(buildState.downloadId)).catch(() => {});
@@ -1924,7 +1970,7 @@ async function handleDownloadHlsSubtitle(payload) {
   const rawStem = resolveDownloadStem(payload.filename, payload.subtitleUrl);
   const requestId = typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
-    : `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    : generateRequestId(REQUEST_ID_PREFIXES.SUBTITLE);
 
   return executeOffscreenBlobDownload({
     requestId,
@@ -2200,7 +2246,7 @@ async function handleStartTabCapture(payload) {
 
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
-    : `cap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    : generateRequestId(REQUEST_ID_PREFIXES.CAPTURE);
   const rawTitle = (payload && typeof payload.title === 'string' && payload.title.trim()) || deriveFilenameStem(tabUrl, '');
   const settings = await loadSettings().catch(() => ({}));
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
@@ -2239,10 +2285,7 @@ function resolveAnimatedRequestId(payload) {
   if (typeof payload.requestId === 'string' && payload.requestId) {
     return payload.requestId;
   }
-  const randomSuffix = Math.random()
-    .toString(ANIMATED_REQUEST_ID.RANDOM_RADIX)
-    .slice(ANIMATED_REQUEST_ID.RANDOM_START, ANIMATED_REQUEST_ID.RANDOM_END);
-  return `${ANIMATED_REQUEST_ID.PREFIX}${Date.now()}_${randomSuffix}`;
+  return generateRequestId(ANIMATED_REQUEST_ID_PREFIX);
 }
 
 /**
@@ -2613,7 +2656,7 @@ async function handleExportStickerPack(payload) {
     : DEFAULT_FILENAMES.WASTICKERS_DEFAULT_AUTHOR;
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
-    : `pack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    : generateRequestId(REQUEST_ID_PREFIXES.PACK);
   const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
   const targetUrl = (firstHttpItem && firstHttpItem.url) || 'pack://stickers';
   const rawStem = resolveDownloadStem(packName, targetUrl);
@@ -2687,7 +2730,7 @@ async function handleExportBatchZip(payload) {
   }
   const requestId = typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
-    : `zip_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    : generateRequestId(REQUEST_ID_PREFIXES.ZIP);
   const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
   const targetUrl = (firstHttpItem && firstHttpItem.url) || (typeof payload.referer === 'string' ? payload.referer : '') || 'zip://archive';
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, targetUrl);
@@ -2733,7 +2776,7 @@ async function handleOpenStreamSaver(payload) {
     throw new Error('INVALID_URL');
   }
   const settings = await loadSettings();
-  const jobId = `saver_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const jobId = generateRequestId(REQUEST_ID_PREFIXES.SAVER_JOB);
   const rawStem = resolveDownloadStem(payload.filename, targetUrl);
   const jobRecord = {
     jobId,
@@ -2806,11 +2849,34 @@ async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget) {
 }
 
 /**
+ * Returns true when the download originates from an incognito tab, so it is not written to history.
+ * Uses the sender tab when known, else looks the payload tab id up; unknown means false.
+ * @param {{ tabId?: unknown }} payload
+ * @param {{ incognito?: unknown } | undefined} senderTab
+ * @returns {Promise<boolean>}
+ */
+async function isIncognitoOrigin(payload, senderTab) {
+  if (senderTab && typeof senderTab.incognito === 'boolean') {
+    return senderTab.incognito;
+  }
+  const tabId = payload && payload.tabId;
+  if (typeof tabId !== 'number' || tabId < 0 || !chrome.tabs || typeof chrome.tabs.get !== 'function') {
+    return false;
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return Boolean(tab && tab.incognito === true);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Starts a download either directly, via image conversion, via MSE export, or via HLS/DASH offscreen assembly.
  * @param {{ url: string, playlistUrl?: string, isStream?: boolean, isMse?: boolean, convertTo?: string, filename?: string, saveAs?: boolean, requestId?: string }} payload
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
-async function handleDownloadMedia(payload) {
+async function handleDownloadMedia(payload, senderTab) {
   if (!payload || typeof payload !== 'object') {
     throw new Error('INVALID_URL');
   }
@@ -2822,7 +2888,7 @@ async function handleDownloadMedia(payload) {
   const rawStem = resolveDownloadStem(payload.filename, payload.url);
   const requestId = typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
-    : `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    : generateRequestId(REQUEST_ID_PREFIXES.DOWNLOAD);
   const historyBase = {
     url: payload.url,
     playlistUrl: payload.playlistUrl || payload.url,
@@ -2837,12 +2903,16 @@ async function handleDownloadMedia(payload) {
     downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : ''
   };
 
+  const incognito = await isIncognitoOrigin(payload, senderTab);
+
   try {
     const result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget);
-    await recordDownloadHistory({ ...historyBase, ok: true });
+    if (!incognito) {
+      await recordDownloadHistory({ ...historyBase, ok: true });
+    }
     return result;
   } catch (err) {
-    if (!err || err.message !== 'DOWNLOAD_CANCELLED') {
+    if (!incognito && (!err || err.message !== 'DOWNLOAD_CANCELLED')) {
       await recordDownloadHistory({
         ...historyBase,
         ok: false,
@@ -2996,7 +3066,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
-    handleDownloadMedia(message.payload)
+    handleDownloadMedia(message.payload, sender && sender.tab)
       .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

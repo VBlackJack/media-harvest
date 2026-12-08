@@ -990,3 +990,246 @@ test('createStreamSaverController shows a bare localized reason and maps picker 
   assert.ok(failing.statusEl.textContent.startsWith('saver_error_failed|'));
   assert.ok(!failing.statusEl.textContent.includes('Failed to fetch'));
 });
+
+const RANGE_URL = 'https://cdn.example.com/whole.ts';
+const RANGE_PLAYLIST_URL = 'https://cdn.example.com/ranges.m3u8';
+const RANGE_SEGMENT_COUNT = 6;
+const RANGE_SEGMENT_BYTES = 3;
+
+function buildRangePlaylist(count = RANGE_SEGMENT_COUNT) {
+  const lines = ['#EXTM3U'];
+  for (let i = 0; i < count; i += 1) {
+    lines.push('#EXTINF:2.0,', `#EXT-X-BYTERANGE:${RANGE_SEGMENT_BYTES}@${i * RANGE_SEGMENT_BYTES}`, RANGE_URL);
+  }
+  lines.push('#EXT-X-ENDLIST');
+  return lines.join('\n');
+}
+
+function createIgnoringRangeFetch(fullBody, playlist, extra = {}) {
+  const counts = { body: 0 };
+  const fetchFn = async (url, opts) => {
+    if (url.endsWith('.m3u8')) {
+      return { ok: true, status: 200, text: async () => playlist };
+    }
+    counts.body += 1;
+    await new Promise((resolve) => setImmediate(resolve));
+    if (extra.onBodyFetch) {
+      extra.onBodyFetch(opts);
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (name.toLowerCase() === 'content-length' && extra.contentLength !== undefined ? String(extra.contentLength) : null) },
+      body: createChunkedBody(fullBody, extra.chunkSize || 4)
+    };
+  };
+  return { fetchFn, counts };
+}
+
+test('P-30: a server that ignores Range is fetched once for N byte-range segments of one URL', async () => {
+  const writable = createMemoryWritable();
+  const fullBody = new Uint8Array(RANGE_SEGMENT_COUNT * RANGE_SEGMENT_BYTES).map((_, i) => (i * 7) % 256);
+  const { fetchFn, counts } = createIgnoringRangeFetch(fullBody, buildRangePlaylist());
+  const bodyCache = { entries: new Map(), bytes: 0 };
+  await streamPlaylistToWritable(
+    { url: RANGE_PLAYLIST_URL, playlistUrl: RANGE_PLAYLIST_URL, isStream: true, concurrency: 4 },
+    writable,
+    { fetchFn, bodyCache }
+  );
+  assert.equal(counts.body, 1);
+  assert.deepEqual(mergedBytes(writable), Array.from(fullBody));
+  assert.equal(bodyCache.entries.size, 0, 'cache released once the job ended');
+  assert.equal(bodyCache.bytes, 0);
+});
+
+test('P-30: a Content-Length above the cap skips buffering and keeps the per-segment fetches', async () => {
+  const writable = createMemoryWritable();
+  const fullBody = new Uint8Array(RANGE_SEGMENT_COUNT * RANGE_SEGMENT_BYTES).map((_, i) => i + 1);
+  const { fetchFn, counts } = createIgnoringRangeFetch(fullBody, buildRangePlaylist(), {
+    contentLength: LIMITS.SAVER_FULL_BODY_CACHE_MAX_BYTES + 1
+  });
+  await streamPlaylistToWritable(
+    { url: RANGE_PLAYLIST_URL, playlistUrl: RANGE_PLAYLIST_URL, isStream: true, concurrency: 2 },
+    writable,
+    { fetchFn }
+  );
+  assert.equal(counts.body, RANGE_SEGMENT_COUNT);
+  assert.deepEqual(mergedBytes(writable), Array.from(fullBody));
+});
+
+test('P-30: a body that outgrows the cap without Content-Length falls back to per-segment fetches', async () => {
+  const writable = createMemoryWritable();
+  const bigBody = new Uint8Array(LIMITS.SAVER_FULL_BODY_CACHE_MAX_BYTES + 16);
+  bigBody.set([9, 8, 7, 6, 5, 4], 0);
+  const { fetchFn, counts } = createIgnoringRangeFetch(bigBody, buildRangePlaylist(2), { chunkSize: 4 * 1024 * 1024 });
+  await streamPlaylistToWritable(
+    { url: RANGE_PLAYLIST_URL, playlistUrl: RANGE_PLAYLIST_URL, isStream: true, concurrency: 1 },
+    writable,
+    { fetchFn }
+  );
+  assert.equal(counts.body, 2);
+  assert.deepEqual(mergedBytes(writable), [9, 8, 7, 6, 5, 4]);
+});
+
+test('P-30: two URLs fetched at once never hold more than the cache cap together', async () => {
+  const cap = 64;
+  const bodyBytes = 40;
+  const urlA = 'https://cdn.example.com/a.ts';
+  const urlB = 'https://cdn.example.com/b.ts';
+  const bodies = {
+    [urlA]: new Uint8Array(bodyBytes).map((_, i) => (i + 1) % 251),
+    [urlB]: new Uint8Array(bodyBytes).map((_, i) => (i + 100) % 251)
+  };
+  const lines = ['#EXTM3U'];
+  for (const [url, offset] of [[urlA, 0], [urlB, 0], [urlA, 3], [urlB, 3]]) {
+    lines.push('#EXTINF:2.0,', `#EXT-X-BYTERANGE:3@${offset}`, url);
+  }
+  lines.push('#EXT-X-ENDLIST');
+  const fetchFn = async (url) => {
+    if (url.endsWith('.m3u8')) {
+      return { ok: true, status: 200, text: async () => lines.join('\n') };
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    return { ok: true, status: 200, headers: { get: () => null }, body: createChunkedBody(bodies[url], 8) };
+  };
+  let held = 0;
+  let maxHeld = 0;
+  const bodyCache = { entries: new Map(), maxBytes: cap };
+  Object.defineProperty(bodyCache, 'bytes', {
+    get: () => held,
+    set: (value) => {
+      held = value;
+      maxHeld = Math.max(maxHeld, value);
+    }
+  });
+  const writable = createMemoryWritable();
+  await streamPlaylistToWritable(
+    { url: RANGE_PLAYLIST_URL, playlistUrl: RANGE_PLAYLIST_URL, isStream: true, concurrency: 4 },
+    writable,
+    { fetchFn, bodyCache }
+  );
+  assert.ok(maxHeld > 0, 'at least one body was cached');
+  assert.ok(maxHeld <= cap, `cached bytes ${maxHeld} must not exceed the cap ${cap}`);
+  assert.deepEqual(
+    mergedBytes(writable),
+    [...bodies[urlA].subarray(0, 3), ...bodies[urlB].subarray(0, 3), ...bodies[urlA].subarray(3, 6), ...bodies[urlB].subarray(3, 6)]
+  );
+});
+
+test('P-30: cancelling a job releases the cached full body', async () => {
+  const writable = createMemoryWritable();
+  const fullBody = new Uint8Array(RANGE_SEGMENT_COUNT * RANGE_SEGMENT_BYTES).map((_, i) => i);
+  const controller = new AbortController();
+  const bodyCache = { entries: new Map(), bytes: 0 };
+  const { fetchFn } = createIgnoringRangeFetch(fullBody, buildRangePlaylist());
+  const abortingWritable = {
+    ...writable,
+    async write(chunk) {
+      assert.ok(bodyCache.bytes > 0, 'body was cached while the job ran');
+      controller.abort();
+      return writable.write(chunk);
+    }
+  };
+  await assert.rejects(
+    streamPlaylistToWritable(
+      { url: RANGE_PLAYLIST_URL, playlistUrl: RANGE_PLAYLIST_URL, isStream: true, concurrency: 1 },
+      abortingWritable,
+      { fetchFn, bodyCache, signal: controller.signal }
+    ),
+    /CANCELLED|cancel/i
+  );
+  assert.equal(bodyCache.entries.size, 0);
+  assert.equal(bodyCache.bytes, 0);
+});
+
+function createAnnounceHarness(segmentCount) {
+  const log = { announced: [], visible: [], order: [], focusCalls: 0, activeIsCancel: true };
+  const elements = new Map();
+  const makeEl = (id) => {
+    let text = '';
+    const el = {
+      disabled: false,
+      style: {},
+      setAttribute() {},
+      addEventListener() {},
+      classList: {
+        toggle() {},
+        remove() {},
+        add(cls) { log.order.push(`${id}.add.${cls}`); }
+      },
+      focus() { log.focusCalls += 1; log.order.push(`${id}.focus`); },
+      get textContent() { return text; },
+      set textContent(value) {
+        text = value;
+        if (id === 'statusAnnouncer') { log.announced.push(value); }
+        if (id === 'statusText') { log.visible.push(value); }
+      }
+    };
+    return el;
+  };
+  const doc = {
+    documentElement: {},
+    get activeElement() { return log.activeIsCancel ? elements.get('cancelBtn') : null; },
+    getElementById(id) {
+      if (!elements.has(id)) { elements.set(id, makeEl(id)); }
+      return elements.get(id);
+    }
+  };
+  const playlist = ['#EXTM3U'];
+  for (let i = 0; i < segmentCount; i += 1) {
+    playlist.push('#EXTINF:2.0,', `https://cdn.example.com/s${i}.ts`);
+  }
+  playlist.push('#EXT-X-ENDLIST');
+  const controller = createStreamSaverController({
+    documentRef: doc,
+    windowRef: {
+      location: { search: '?jobId=ann' },
+      showSaveFilePicker: async () => ({ createWritable: async () => createMemoryWritable() })
+    },
+    chromeApi: { storage: { session: { get: async (k) => ({ [k]: {
+      url: 'https://cdn.example.com/a.m3u8', playlistUrl: 'https://cdn.example.com/a.m3u8', isStream: true, concurrency: 1
+    } }) } } },
+    fetchFn: async (url) => (url.endsWith('.m3u8')
+      ? { ok: true, status: 200, text: async () => playlist.join('\n') }
+      : { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2]).buffer }),
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  return { controller, log };
+}
+
+test('U-N4: the visible status updates every segment while the live region announces milestones only', async () => {
+  const { controller, log } = createAnnounceHarness(8);
+  await controller.init();
+  await controller.handleStartClick();
+  const streaming = log.visible.filter((m) => m.startsWith('saver_status_streaming'));
+  assert.equal(streaming.length, 8, 'every segment refreshes the visible text');
+  assert.ok(log.announced.every((m) => !m.startsWith('saver_status_streaming')), 'progress ticks are not announced');
+  const milestones = log.announced.filter((m) => m.startsWith('saver_status_milestone'));
+  assert.deepEqual(milestones, [
+    'saver_status_milestone:25',
+    'saver_status_milestone:50',
+    'saver_status_milestone:75',
+    'saver_status_milestone:100'
+  ]);
+  assert.ok(log.announced.some((m) => m.startsWith('saver_status_done')), 'the final result is announced');
+});
+
+test('U-N4: focus moves to Start before Cancel hides itself', async () => {
+  const { controller, log } = createAnnounceHarness(2);
+  await controller.init();
+  await controller.handleStartClick();
+  const focusAt = log.order.indexOf('startBtn.focus');
+  const hideAt = log.order.lastIndexOf('cancelBtn.add.hidden');
+  assert.ok(focusAt >= 0, 'Start received focus');
+  assert.ok(focusAt < hideAt, 'focus moved before the Cancel button was hidden');
+});
+
+test('U-N4: the saver page keeps the frequently rewritten status out of the live region', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../src/saver/stream_saver.html', import.meta.url), 'utf8');
+  const statusTag = html.match(/<p id="statusText"[^>]*>/)[0];
+  assert.ok(!statusTag.includes('aria-live'));
+  assert.match(html, /id="statusAnnouncer"[^>]*aria-live="polite"/);
+});
