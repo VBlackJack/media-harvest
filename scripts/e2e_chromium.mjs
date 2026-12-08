@@ -38,7 +38,9 @@
  * flow (scripts/e2e/popup_ui_flows.mjs) opens the real action popup and drives it with trusted
  * mouse clicks for an MSE capture: the card GIF button, "+ Pack", then the pack drawer export.
  * Another flow (mse-iframe-prune) checks that captures of a reloaded or removed iframe leave
- * the tab listing.
+ * the tab listing. A live TS + packed AAC flow (scripts/e2e/live_transmux_flows.mjs) records a
+ * master playlist with an H.264 TS video playlist and a separate ADTS audio rendition and checks
+ * the two-track fragmented MP4 it saves.
  *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.

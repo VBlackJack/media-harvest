@@ -22,7 +22,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { describeFmp4 } from '../../tests/live_media_fixtures.js';
+import { describeFmp4, totalSamples } from '../../tests/live_media_fixtures.js';
 import {
   assertDownloadLocation,
   assertSpoolCleaned,
@@ -35,7 +35,7 @@ import {
   waitDownloadComplete,
   waitResponse
 } from './flows.mjs';
-import { LIVE_TS_FRAMES_PER_SEGMENT, PATH_LIVE_TS_MASTER } from './live_transmux_fixtures.mjs';
+import { LIVE_TS_AAC_FRAMES_PER_SEGMENT, LIVE_TS_FRAMES_PER_SEGMENT, PATH_LIVE_TS_MASTER } from './live_transmux_fixtures.mjs';
 
 const MSG_DOWNLOAD_MEDIA = 'DOWNLOAD_MEDIA';
 const MSG_STOP_LIVE_RECORD = 'STOP_LIVE_RECORD';
@@ -109,16 +109,18 @@ async function flowLiveTsAac(ctx) {
   const videoTrack = description.tracks.find((track) => track.handler === HANDLER_VIDEO);
   const audioTrack = description.tracks.find((track) => track.handler === HANDLER_AUDIO);
 
-  const sampleCount = (trackId) => description.fragments
-    .filter((fragment) => fragment.trackId === trackId)
-    .reduce((sum, fragment) => sum + fragment.sampleCount, 0);
   const videoSegments = stats.video.segmentsServed.size;
   assert.equal(
-    sampleCount(videoTrack.trackId),
+    totalSamples(description, videoTrack.trackId),
     LIVE_TS_FRAMES_PER_SEGMENT * videoSegments,
     `video samples differ from ${LIVE_TS_FRAMES_PER_SEGMENT} frames x ${videoSegments} served video segments`
   );
-  assert.ok(sampleCount(audioTrack.trackId) > 0, 'audio track has no samples');
+  const audioSegments = stats.audio.segmentsServed.size;
+  assert.equal(
+    totalSamples(description, audioTrack.trackId),
+    LIVE_TS_AAC_FRAMES_PER_SEGMENT * audioSegments,
+    `audio samples differ from ${LIVE_TS_AAC_FRAMES_PER_SEGMENT} frames x ${audioSegments} served audio segments`
+  );
 
   for (const track of [videoTrack, audioTrack]) {
     const times = description.fragments.filter((fragment) => fragment.trackId === track.trackId).map((fragment) => fragment.baseDecodeTime);

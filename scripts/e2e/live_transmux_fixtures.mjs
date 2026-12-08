@@ -60,7 +60,7 @@ const PLAYLIST_PATHS = Object.freeze({
   [TRACK_VIDEO]: `${LIVE_TS_PATH_PREFIX}/${VIDEO_PLAYLIST_NAME}`,
   [TRACK_AUDIO]: `${LIVE_TS_PATH_PREFIX}/${AUDIO_PLAYLIST_NAME}`
 });
-const SEGMENT_PATH = /^\/livets\/(v|a)\/(\d+)\.(ts|aac)$/;
+const SEGMENT_PATH = new RegExp(`^${LIVE_TS_PATH_PREFIX}/(v|a)/(\\d+)\\.(ts|aac)$`);
 const SEGMENT_DIRS = Object.freeze({ v: TRACK_VIDEO, a: TRACK_AUDIO });
 const SEGMENT_EXTENSIONS = Object.freeze({ [TRACK_VIDEO]: 'ts', [TRACK_AUDIO]: 'aac' });
 
