@@ -281,10 +281,10 @@ export function createPopupController(deps = {}) {
    * error. Only the most severe note is shown: truncated, then end reason, then skipped
    * segments, then excluded stream periods (content left out on purpose, the file is otherwise
    * complete). Unknown or absent notes keep the plain success message.
-   * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number }} [result]
+   * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number, liveCapBytes?: number }} [result]
    */
   function showDownloadSuccessStatus(result = {}) {
-    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec } = result || {};
+    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result || {};
     if (segmentsTruncated === true) {
       setStatusBanner(
         translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]),
@@ -294,8 +294,10 @@ export function createPopupController(deps = {}) {
       return;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
+      // The cap a recording ran under can exceed the default when it was spooled to disk.
+      const capBytes = Number.isSafeInteger(liveCapBytes) && liveCapBytes > 0 ? liveCapBytes : LIMITS.MAX_HLS_BUFFER_BYTES;
       setStatusBanner(
-        translateFn('popup_status_live_truncated_size', [formatBytes(LIMITS.MAX_HLS_BUFFER_BYTES, translateFn)]),
+        translateFn('popup_status_live_truncated_size', [formatBytes(capBytes, translateFn)]),
         false,
         { warning: true }
       );

@@ -29,6 +29,7 @@ const WEBM_AUDIO_MIME_TYPE = 'audio/webm';
 const MP4_VIDEO_MIME_TYPE = 'video/mp4';
 const TS_VIDEO_MIME_TYPE = 'video/mp2t';
 const EMPTY_OUTPUT_ERROR = 'HLS_EMPTY';
+const STREAM_TOO_LARGE_ERROR = 'STREAM_TOO_LARGE';
 const READER_CONSUMED_ERROR = 'SPOOL_READER_CONSUMED';
 const EBML_MAGIC = [0x1a, 0x45, 0xdf, 0xa3];
 
@@ -95,6 +96,26 @@ function resolveLayout(mediaPlaylist, audioPlaylist, videoReader, audioReader, T
 }
 
 /**
+ * An output spool that fell back to memory holds the whole output at once, so it cannot take a
+ * recording larger than the memory cap. Throws before anything is read; the attempt loop then falls
+ * back to the raw handoff, which does not need the output in memory.
+ * @param {{ isDiskBacked: boolean }} spool The output spool.
+ * @param {...({ byteLength?: number } | null)} readers The raw readers the output is built from.
+ */
+function assertOutputFitsSpool(spool, ...readers) {
+  if (spool.isDiskBacked) {
+    return;
+  }
+  const inputBytes = readers.reduce(
+    (sum, reader) => sum + (reader && Number.isFinite(reader.byteLength) ? reader.byteLength : 0),
+    0
+  );
+  if (inputBytes > LIMITS.MAX_HLS_BUFFER_BYTES) {
+    throw new Error(STREAM_TOO_LARGE_ERROR);
+  }
+}
+
+/**
  * Feeds the segments pair by pair into a stream muxer and writes its output to a fresh spool.
  * Peak memory is one segment pair plus the muxer's own window.
  * @param {object} args
@@ -113,6 +134,7 @@ async function streamPairsToSpool({
 }) {
   const spool = await createOpfsSpool(requestId, mimeType, { storageApi, role: LIVE_SPOOL_ROLES.OUTPUT });
   try {
+    assertOutputFitsSpool(spool, videoReader, audioReader);
     const writeParts = async (parts) => {
       for (const part of parts) {
         await spool.append(part);
@@ -155,6 +177,7 @@ async function streamTsVideoOnlyToSpool({
 }) {
   const spool = await createOpfsSpool(requestId, MP4_VIDEO_MIME_TYPE, { storageApi, role: LIVE_SPOOL_ROLES.OUTPUT });
   try {
+    assertOutputFitsSpool(spool, videoReader);
     const transmuxer = createIncrementalTsTransmuxer(TransmuxerCtor);
     let wroteInit = false;
     const flush = async (options) => {

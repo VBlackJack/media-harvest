@@ -43,6 +43,20 @@ import {
   findMseItem,
   summarizeMseItem
 } from '../scripts/e2e/recorded_media.mjs';
+import {
+  buildRefererPageUrl,
+  countRefererRequestsOnHost,
+  createRefererRoutes,
+  describeRefererLog,
+  extractHostname,
+  filterRefererLog,
+  findRefererViolations,
+  isRefererAccepted,
+  isRefererPath,
+  listenOnSecondHost,
+  renderRefererMaster,
+  renderRefererMedia
+} from '../scripts/e2e/referer_scope.mjs';
 import { crc32, readZipEntries } from '../scripts/e2e/zip_reader.mjs';
 import { buildZipUint8Array, buildZipUint8ArrayAsync } from '../src/shared/zip_builder.js';
 
@@ -682,5 +696,263 @@ describe('createRecordedMediaRoutes', () => {
     const getUpload = await fetch(`${base}/upload/clip.mp4`);
     assert.equal(getUpload.status, HTTP_TEAPOT);
     await getUpload.arrayBuffer();
+  });
+});
+
+describe('referer-scope helpers', () => {
+  const PAGE_URL = 'http://127.0.0.1:4000/page.html';
+  const FIRST_HOST = '127.0.0.1';
+  const SECOND_HOST = '127.0.0.2';
+  const SECOND_BASE = 'http://127.0.0.2:4001';
+
+  it('builds the page URL the download is started from', () => {
+    assert.equal(buildRefererPageUrl('http://127.0.0.1:4000'), PAGE_URL);
+  });
+
+  it('recognizes the paths under the gate and nothing else', () => {
+    assert.equal(isRefererPath('/referer/master.m3u8'), true);
+    assert.equal(isRefererPath('/referer/seg/0.m4s'), true);
+    assert.equal(isRefererPath('/referer'), false);
+    assert.equal(isRefererPath('/refererx/a'), false);
+    assert.equal(isRefererPath('/vod/index.m3u8'), false);
+    assert.equal(isRefererPath(''), false);
+  });
+
+  it('extracts the host name of a Host header and never maps one host to another', () => {
+    assert.equal(extractHostname('127.0.0.2:8080'), SECOND_HOST);
+    assert.equal(extractHostname('127.0.0.1:1'), FIRST_HOST);
+    assert.equal(extractHostname('127.0.0.1'), FIRST_HOST);
+    assert.equal(extractHostname('[::1]:80'), '::1');
+    assert.equal(extractHostname(undefined), '');
+    assert.equal(extractHostname(''), '');
+  });
+
+  it('accepts only a Referer that equals the expected page URL exactly', () => {
+    assert.equal(isRefererAccepted(PAGE_URL, PAGE_URL), true);
+    assert.equal(isRefererAccepted('', PAGE_URL), false);
+    assert.equal(isRefererAccepted(undefined, PAGE_URL), false);
+    assert.equal(isRefererAccepted('http://127.0.0.1:4000/', PAGE_URL), false);
+    assert.equal(isRefererAccepted('http://127.0.0.1:4000', PAGE_URL), false);
+    assert.equal(isRefererAccepted(`${PAGE_URL}?x=1`, PAGE_URL), false);
+    assert.equal(isRefererAccepted('http://localhost:4000/page.html', PAGE_URL), false);
+    assert.equal(isRefererAccepted('', ''), false);
+    assert.equal(isRefererAccepted(PAGE_URL, ''), false);
+  });
+
+  it('filters the request log to the gated paths, in order', () => {
+    const log = [
+      { host: FIRST_HOST, path: '/page.html', referer: '' },
+      { host: FIRST_HOST, path: '/referer/master.m3u8', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/referer/init.mp4', referer: '' },
+      { host: FIRST_HOST, path: '/vod/index.m3u8', referer: '' }
+    ];
+    assert.deepEqual(filterRefererLog(log).map((entry) => entry.path), ['/referer/master.m3u8', '/referer/init.mp4']);
+    assert.deepEqual(filterRefererLog([]), []);
+    assert.deepEqual(filterRefererLog(null), []);
+  });
+
+  it('counts the gated requests of one exact host', () => {
+    const log = [
+      { host: FIRST_HOST, path: '/referer/master.m3u8', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/referer/init.mp4', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/referer/seg/0.m4s', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/other', referer: PAGE_URL }
+    ];
+    assert.equal(countRefererRequestsOnHost(log, SECOND_HOST), 2);
+    assert.equal(countRefererRequestsOnHost(log, FIRST_HOST), 1);
+    assert.equal(countRefererRequestsOnHost(log, 'localhost'), 0);
+  });
+
+  it('lists every gated request whose Referer differs', () => {
+    const log = [
+      { host: FIRST_HOST, path: '/referer/master.m3u8', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/referer/init.mp4', referer: '' },
+      { host: SECOND_HOST, path: '/referer/seg/0.m4s', referer: 'http://other.invalid/' },
+      { host: FIRST_HOST, path: '/vod/index.m3u8', referer: '' }
+    ];
+    const violations = findRefererViolations(log, PAGE_URL);
+    assert.deepEqual(violations.map((entry) => entry.path), ['/referer/init.mp4', '/referer/seg/0.m4s']);
+    assert.deepEqual(findRefererViolations(log.slice(0, 1), PAGE_URL), []);
+  });
+
+  it('describes the received and expected Referer per host', () => {
+    const log = [
+      { host: FIRST_HOST, path: '/referer/master.m3u8', referer: PAGE_URL },
+      { host: SECOND_HOST, path: '/referer/init.mp4', referer: '' },
+      { host: SECOND_HOST, path: '/referer/seg/0.m4s', referer: '' }
+    ];
+    const text = describeRefererLog(log, PAGE_URL);
+    assert.ok(text.includes(`expected Referer "${PAGE_URL}"`), text);
+    assert.match(text, /127\.0\.0\.1: 1 request\(s\), 0 refused/);
+    assert.match(text, /127\.0\.0\.2: 2 request\(s\), 2 refused/);
+    assert.ok(text.includes('received (none) x2'), text);
+    assert.ok(text.includes(`received "${PAGE_URL}" x1`), text);
+    assert.match(describeRefererLog([], PAGE_URL), /no request reached the gated paths/);
+  });
+
+  it('renders a master playlist that names neither host nor scheme', () => {
+    const text = renderRefererMaster();
+    assert.ok(text.startsWith('#EXTM3U'));
+    assert.match(text, /#EXT-X-STREAM-INF:/);
+    assert.ok(text.includes('media.m3u8'));
+    assert.ok(!text.includes('127.0.0.'), 'the second host must stay unknown in the master playlist');
+    assert.ok(!/https?:/.test(text), 'the master playlist must use relative URIs only');
+  });
+
+  it('renders a media playlist whose init and segments are absolute URLs on the second host', () => {
+    const text = renderRefererMedia(SECOND_BASE);
+    assert.ok(text.includes('#EXT-X-PLAYLIST-TYPE:VOD'));
+    assert.ok(text.trimEnd().endsWith('#EXT-X-ENDLIST'));
+    assert.ok(text.includes(`#EXT-X-MAP:URI="${SECOND_BASE}/referer/init.mp4"`));
+    const uris = text.split('\n').filter((line) => line && !line.startsWith('#'));
+    assert.deepEqual(uris, [0, 1, 2, 3].map((i) => `${SECOND_BASE}/referer/seg/${i}.m4s`));
+    assert.equal((text.match(/#EXTINF:1\.000,/g) || []).length, VOD_SEGMENTS);
+  });
+});
+
+describe('createRefererRoutes', () => {
+  const PAGE_URL = 'http://127.0.0.1:4000/page.html';
+  const HTTP_FORBIDDEN = 403;
+  const BIND_FAILURE_HOST = '203.0.113.1';
+  const routes = createRefererRoutes();
+  let server;
+  let base;
+
+  /**
+   * Plain HTTP GET with arbitrary headers (fetch would refuse or rewrite a Referer header).
+   * @param {string} url
+   * @param {object} [headers]
+   * @returns {Promise<{status: number, body: Buffer, type: string}>}
+   */
+  function get(url, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const request = http.get(url, { headers }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks), type: String(res.headers['content-type'] || '') }));
+      });
+      request.on('error', reject);
+    });
+  }
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      if (!routes.handle(req, res)) {
+        res.writeHead(HTTP_TEAPOT);
+        res.end('fallback');
+      }
+    });
+    await new Promise((resolve) => server.listen(0, LOCALHOST, resolve));
+    base = `http://${LOCALHOST}:${server.address().port}`;
+  });
+
+  after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  beforeEach(() => {
+    routes.reset();
+    routes.configure({ expectedReferer: PAGE_URL, secondBaseUrl: 'http://127.0.0.2:4001' });
+  });
+
+  it('answers 403 without a Referer and logs the request', async () => {
+    const res = await get(`${base}/referer/master.m3u8`);
+    assert.equal(res.status, HTTP_FORBIDDEN);
+    assert.deepEqual(routes.log, [{ host: LOCALHOST, path: '/referer/master.m3u8', referer: '' }]);
+  });
+
+  it('answers 403 for a Referer that differs, even by a trailing slash, and logs what it received', async () => {
+    const wrong = await get(`${base}/referer/media.m3u8`, { Referer: 'http://127.0.0.1:4000/' });
+    assert.equal(wrong.status, HTTP_FORBIDDEN);
+    const lookalike = await get(`${base}/referer/init.mp4`, { Referer: 'http://localhost:4000/page.html' });
+    assert.equal(lookalike.status, HTTP_FORBIDDEN);
+    assert.deepEqual(routes.log.map((entry) => entry.referer), ['http://127.0.0.1:4000/', 'http://localhost:4000/page.html']);
+  });
+
+  it('serves the playlists and fragments when the Referer is exactly the page URL', async () => {
+    const headers = { Referer: PAGE_URL };
+    const master = await get(`${base}/referer/master.m3u8`, headers);
+    assert.equal(master.status, HTTP_OK);
+    assert.equal(master.type, 'application/vnd.apple.mpegurl');
+    assert.equal(master.body.toString('utf8'), renderRefererMaster());
+    const media = await get(`${base}/referer/media.m3u8`, headers);
+    assert.equal(media.status, HTTP_OK);
+    assert.equal(media.body.toString('utf8'), renderRefererMedia('http://127.0.0.2:4001'));
+    const init = await get(`${base}/referer/init.mp4`, headers);
+    assert.ok(init.body.equals(Buffer.from(buildFmp4Init())));
+    assert.equal(init.type, 'video/mp4');
+    const chunks = [init.body];
+    for (let i = 0; i < VOD_SEGMENTS; i += 1) {
+      const seg = await get(`${base}/referer/seg/${i}.m4s`, headers);
+      assert.equal(seg.status, HTTP_OK);
+      chunks.push(seg.body);
+    }
+    assert.ok(Buffer.concat(chunks).equals(Buffer.from(expectedVodFile())));
+    assert.equal((await get(`${base}/referer/seg/${VOD_SEGMENTS}.m4s`, headers)).status, HTTP_NOT_FOUND);
+    assert.equal(findRefererViolations(routes.log, PAGE_URL).length, 0);
+  });
+
+  it('gates an unknown path under the prefix before answering 404', async () => {
+    assert.equal((await get(`${base}/referer/unknown`)).status, HTTP_FORBIDDEN);
+    assert.equal((await get(`${base}/referer/unknown`, { Referer: PAGE_URL })).status, HTTP_NOT_FOUND);
+  });
+
+  it('refuses everything while no expected Referer is configured', async () => {
+    routes.configure({ expectedReferer: '', secondBaseUrl: '' });
+    assert.equal((await get(`${base}/referer/master.m3u8`, { Referer: PAGE_URL })).status, HTTP_FORBIDDEN);
+  });
+
+  it('leaves other paths and non-GET methods to the next handler without logging them', async () => {
+    assert.equal((await get(`${base}/vod/index.m3u8`)).status, HTTP_TEAPOT);
+    const post = await new Promise((resolve, reject) => {
+      const request = http.request(`${base}/referer/master.m3u8`, { method: 'POST', headers: { Referer: PAGE_URL } }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    assert.equal(post, HTTP_TEAPOT);
+    assert.deepEqual(routes.log, []);
+  });
+
+  it('empties the log in place on reset so a held reference stays valid', async () => {
+    const held = routes.log;
+    await get(`${base}/referer/master.m3u8`);
+    assert.equal(held.length, 1);
+    routes.reset();
+    assert.equal(held.length, 0);
+    assert.equal(routes.log, held);
+  });
+
+  it('reports a bind failure as a skip with the host in the reason, and listens when the host exists', async (t) => {
+    const refused = await listenOnSecondHost(() => {}, BIND_FAILURE_HOST);
+    assert.equal(typeof refused.skipped, 'string');
+    assert.ok(refused.skipped.includes(BIND_FAILURE_HOST), refused.skipped);
+    assert.equal(refused.server, undefined);
+
+    const second = await listenOnSecondHost((req, res) => {
+      if (!routes.handle(req, res)) {
+        res.writeHead(HTTP_TEAPOT);
+        res.end('fallback');
+      }
+    });
+    if (second.skipped) {
+      t.skip(`127.0.0.2 cannot be bound on this machine: ${second.skipped}`);
+      return;
+    }
+    try {
+      assert.ok(second.baseUrl.startsWith('http://127.0.0.2:'), second.baseUrl);
+      assert.notEqual(second.baseUrl, base);
+      assert.equal((await get(`${second.baseUrl}/referer/init.mp4`)).status, HTTP_FORBIDDEN);
+      assert.equal((await get(`${second.baseUrl}/referer/init.mp4`, { Referer: PAGE_URL })).status, HTTP_OK);
+      assert.deepEqual(routes.log.map((entry) => entry.host), ['127.0.0.2', '127.0.0.2']);
+      assert.equal(countRefererRequestsOnHost(routes.log, '127.0.0.2'), 2);
+      assert.equal(countRefererRequestsOnHost(routes.log, LOCALHOST), 0);
+    } finally {
+      second.server.closeAllConnections();
+      await new Promise((resolve) => second.server.close(resolve));
+    }
   });
 });

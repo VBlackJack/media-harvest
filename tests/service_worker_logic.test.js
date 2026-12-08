@@ -131,6 +131,17 @@ globalThis.chrome = {
   declarativeNetRequest: {
     updateSessionRules: async (update) => {
       dnrUpdates.push(update);
+      // Atomic like the browser: removals first, then the additions; a duplicate id rejects the whole call.
+      const remaining = new Set(dnrLiveRules.keys());
+      for (const id of update.removeRuleIds || []) {
+        remaining.delete(id);
+      }
+      for (const rule of update.addRules || []) {
+        if (remaining.has(rule.id)) {
+          throw new Error(`Rule with id ${rule.id} does not have a unique ID.`);
+        }
+        remaining.add(rule.id);
+      }
       for (const id of update.removeRuleIds || []) {
         dnrLiveRules.delete(id);
       }
@@ -3947,5 +3958,95 @@ test('service_worker forwards a positive finite excludedDurationSec and drops in
     assert.equal(resp.ok, true);
     assert.equal('excludedDurationSec' in resp, false);
     assert.equal('excludedDurationSec' in finished, false);
+  }
+});
+
+test('the stateful session-rules mock is atomic and rejects a duplicate id like the browser', async () => {
+  const dnr = globalThis.chrome.declarativeNetRequest;
+  const rule = (id) => ({ id, priority: 1, action: { type: 'block' }, condition: { urlFilter: 'x' } });
+  const baseline = dnrLiveRules.size;
+  const probeId = 987650;
+  await dnr.updateSessionRules({ addRules: [rule(probeId)] });
+  try {
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(probeId)] }),
+      /Rule with id 987650 does not have a unique ID\./
+    );
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(987651), rule(987651)] }),
+      /Rule with id 987651 does not have a unique ID\./
+    );
+    // A rejected call changes nothing, even for the valid rule that preceded the duplicate.
+    assert.equal(dnrLiveRules.has(987651), false);
+    assert.equal(dnrLiveRules.size, baseline + 1);
+    // Removing and adding the same id in one call is allowed.
+    await dnr.updateSessionRules({ removeRuleIds: [probeId], addRules: [rule(probeId)] });
+    assert.equal(dnrLiveRules.has(probeId), true);
+  } finally {
+    await dnr.updateSessionRules({ removeRuleIds: [probeId] });
+  }
+});
+
+test('service_worker forwards a positive safe integer liveCapBytes and drops invalid values', async () => {
+  const cap = 3584 * 1024 * 1024;
+  const good = await recordLiveWithExtras({ liveCapBytes: cap }, 'cap-ok');
+  assert.equal(good.resp.liveCapBytes, cap);
+  assert.equal(good.finished.liveCapBytes, cap);
+  const bad = [0, -5, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 2, '1024', null, undefined, true];
+  for (const [index, value] of bad.entries()) {
+    const { resp, finished } = await recordLiveWithExtras({ liveCapBytes: value }, `cap-bad${index}`);
+    assert.equal(resp.ok, true);
+    assert.equal('liveCapBytes' in resp, false);
+    assert.equal('liveCapBytes' in finished, false);
+  }
+});
+
+test('service_worker overlay responses carry the completion extras of a tweet and a site download', async () => {
+  const extras = { segmentsTruncated: true, excludedDurationSec: 42.5, liveSkippedSegments: 2 };
+  const previousResponder = offscreenResponder;
+  offscreenResponder = async () => ({
+    ok: true,
+    blobUrl: 'blob:chrome-extension://id/overlay-extras',
+    outputExtension: 'mp4',
+    ...extras
+  });
+  try {
+    await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB, tabId: 118 });
+    sessionStore.set('tab_media_118', [{
+      url: 'https://video.twimg.com/ext_tw_video/888888/pl/master.m3u8',
+      type: 'stream',
+      isStream: true,
+      ext: 'mp4',
+      title: 'Master'
+    }]);
+    const tweetResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: { requestId: 'req_overlay_extras_tw', mediaId: '888888', authorHandle: 'bob', tweetId: '43' }
+      },
+      { tab: { id: 118, url: 'https://x.com/bob/status/43' } }
+    );
+    assert.equal(tweetResp.ok, true);
+    assert.equal(tweetResp.segmentsTruncated, true);
+    assert.equal(tweetResp.excludedDurationSec, 42.5);
+    assert.equal(tweetResp.liveSkippedSegments, 2);
+
+    const siteResp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+        payload: {
+          requestId: 'req_overlay_extras_site',
+          directSrc: 'https://cdn.example.com/site/overlay_extras.m3u8',
+          isStream: true,
+          pageTitle: 'Page'
+        }
+      },
+      { tab: { id: 118, url: 'https://example.com/watch' } }
+    );
+    assert.equal(siteResp.ok, true, JSON.stringify(siteResp));
+    assert.equal(siteResp.segmentsTruncated, true);
+    assert.equal(siteResp.excludedDurationSec, 42.5);
+  } finally {
+    offscreenResponder = previousResponder;
   }
 });

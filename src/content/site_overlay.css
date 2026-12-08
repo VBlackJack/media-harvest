@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-.mh-site-overlay-host {
+.mh-site-overlay-host-positioned {
   position: relative;
 }
 
@@ -129,6 +129,10 @@
 .mh-site-quality-wrap.mh-is-open .mh-site-quality-toggle {
   background: #0369a1;
   color: #ffffff;
+}
+
+.mh-site-quality-toggle:focus-visible {
+  box-shadow: 0 0 0 2px var(--mh-focus-ring-inner), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .mh-site-quality-menu {

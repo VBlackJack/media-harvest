@@ -888,7 +888,9 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
  * Processes segment batches in bounded sliding windows and immediately flushes ordered chunks.
  * @param {object} job
  * @param {FileSystemWritableFileStream} writable
- * @param {{ fetchFn?: Function, signal?: AbortSignal, onProgress?: Function, bodyCache?: object }} [options={}]
+ * @param {{ fetchFn?: Function, signal?: AbortSignal, onProgress?: Function, onPlan?: (plan: { segmentsTruncated: boolean }) => void, bodyCache?: object }} [options={}]
+ *   `onPlan` is called once, after the plan and the audio track are resolved, with whether the stream
+ *   was planned only in part (segment limit reached).
  *   `bodyCache` is an optional store for full bodies of servers that ignore Range (inspectable in tests);
  *   it is always emptied when the job ends or is cancelled.
  * @returns {Promise<number>}
@@ -1002,6 +1004,13 @@ async function runPlaylistStream(job, writable, options, keyCache) {
     (audioPlaylist.mimeType || '').toLowerCase() !== 'audio/webm'
   ) {
     audioPlaylist = null;
+  }
+
+  if (typeof options.onPlan === 'function') {
+    options.onPlan({
+      segmentsTruncated: mediaPlaylist.segmentsTruncated === true
+        || Boolean(audioPlaylist && audioPlaylist.segmentsTruncated === true)
+    });
   }
 
   registerRangedUses(fullBodyCaches.get(keyCache), [mediaPlaylist, audioPlaylist]);
@@ -1317,11 +1326,15 @@ export function createStreamSaverController(deps = {}) {
     setProgress(0, 1);
 
     let writable = null;
+    let planTruncated = false;
     try {
       writable = await fileHandle.createWritable();
       const totalBytes = await streamPlaylistToWritable(activeJob, writable, {
         fetchFn,
         signal: activeAbortController.signal,
+        onPlan: (plan) => {
+          planTruncated = plan.segmentsTruncated === true;
+        },
         onProgress: (done, total, bytes, transmuxing) => {
           setProgress(done, total);
           setStatus(translateFn(
@@ -1334,7 +1347,12 @@ export function createStreamSaverController(deps = {}) {
       await writable.close();
       writable = null;
       setProgress(1, 1);
-      setStatus(translateFn('saver_status_done', [formatBytes(totalBytes)]), 'done');
+      setStatus(
+        planTruncated
+          ? translateFn('saver_status_done_truncated', [formatBytes(totalBytes), String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)])
+          : translateFn('saver_status_done', [formatBytes(totalBytes)]),
+        'done'
+      );
     } catch (err) {
       if (writable && typeof writable.abort === 'function') {
         await writable.abort().catch(() => {});

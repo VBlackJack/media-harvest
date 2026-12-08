@@ -23,6 +23,7 @@
     CANCEL_MESSAGE_TYPE: 'CANCEL_DOWNLOAD',
     PROGRESS_MESSAGE_TYPE: 'DOWNLOAD_PROGRESS',
     HOST_CLASS: 'mh-site-overlay-host',
+    HOST_POSITIONED_CLASS: 'mh-site-overlay-host-positioned',
     BUTTON_CLASS: 'mh-site-download-btn',
     QUALITY_WRAP_CLASS: 'mh-site-quality-wrap',
     QUALITY_MENU_CLASS: 'mh-site-quality-menu',
@@ -225,6 +226,20 @@
     return { label, isError, tooltip: label };
   }
 
+  /**
+   * Tells whether the overlay host needs the extension to position it. A host that the page positions itself
+   * (relative, absolute, fixed, sticky) keeps its own position. If the style cannot be read, the host is positioned.
+   * @param {Element} host
+   * @returns {boolean}
+   */
+  function needsHostPositioning(host) {
+    try {
+      return window.getComputedStyle(host).position === 'static';
+    } catch {
+      return true;
+    }
+  }
+
   function isEligibleVideo(video) {
     if (!video) {
       return false;
@@ -373,6 +388,9 @@
       }
       host.setAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR, 'true');
       host.classList.add(SITE_OVERLAY_CONFIG.HOST_CLASS);
+      if (needsHostPositioning(host)) {
+        host.classList.add(SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
+      }
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
@@ -446,7 +464,12 @@
             flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
             return;
           }
-          flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          const completionNote = OVERLAY_COMMON.formatCompletionNote(response, msg);
+          if (completionNote) {
+            flashButtonState(btn, labelEl, msg('x_btn_done_partial'), false, completionNote);
+          } else {
+            flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          }
         } catch (err) {
           const errInfo = formatOverlayError(err && err.message ? err.message : '');
           flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
@@ -595,7 +618,7 @@
     }
     for (const host of document.querySelectorAll(`[${SITE_OVERLAY_CONFIG.BUTTON_ATTR}]`)) {
       host.removeAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
-      host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS);
+      host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS, SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
     }
   }
 

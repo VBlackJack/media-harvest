@@ -108,6 +108,17 @@ globalThis.chrome = {
   },
   declarativeNetRequest: {
     updateSessionRules: async (update) => {
+      // Atomic like the browser: removals first, then the additions; a duplicate id rejects the whole call.
+      const remaining = new Set(dnrLiveRules.keys());
+      for (const id of update.removeRuleIds || []) {
+        remaining.delete(id);
+      }
+      for (const rule of update.addRules || []) {
+        if (remaining.has(rule.id)) {
+          throw new Error(`Rule with id ${rule.id} does not have a unique ID.`);
+        }
+        remaining.add(rule.id);
+      }
       for (const id of update.removeRuleIds || []) {
         dnrLiveRules.delete(id);
       }
@@ -932,4 +943,28 @@ test('firefox routes the referer scope extension to the background handler local
   assert.equal(extendViaRuntime.length, 0);
   assert.equal(dnrLiveRules.size, rulesBefore);
   assert.deepEqual(await requestRefererScopeExtension('ff-scope-1', ['https://seg.cdn-ff.net/a.ts']), { ok: false });
+});
+
+test('firefox stateful session-rules mock is atomic and rejects a duplicate id like the browser', async () => {
+  const dnr = globalThis.chrome.declarativeNetRequest;
+  const rule = (id) => ({ id, priority: 1, action: { type: 'block' }, condition: { urlFilter: 'x' } });
+  const baseline = dnrLiveRules.size;
+  const probeId = 987650;
+  await dnr.updateSessionRules({ addRules: [rule(probeId)] });
+  try {
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(probeId)] }),
+      /Rule with id 987650 does not have a unique ID\./
+    );
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(987651), rule(987651)] }),
+      /Rule with id 987651 does not have a unique ID\./
+    );
+    assert.equal(dnrLiveRules.has(987651), false);
+    assert.equal(dnrLiveRules.size, baseline + 1);
+    await dnr.updateSessionRules({ removeRuleIds: [probeId], addRules: [rule(probeId)] });
+    assert.equal(dnrLiveRules.has(probeId), true);
+  } finally {
+    await dnr.updateSessionRules({ removeRuleIds: [probeId] });
+  }
 });

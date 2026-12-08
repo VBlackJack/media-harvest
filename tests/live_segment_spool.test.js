@@ -16,7 +16,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveSegmentSpool } from '../src/offscreen/live_segment_spool.js';
+import { LIMITS } from '../src/config/constants.js';
+import { createLiveSegmentSpool, resolveLiveSpoolCapBytes } from '../src/offscreen/live_segment_spool.js';
 
 function createRecordingStorage() {
   const removed = [];
@@ -160,4 +161,37 @@ test('live segment spool counts a segment only once its write has completed', as
   await pending;
   assert.equal(spool.getSegmentCount(), 1);
   assert.equal(spool.getBytesSpooled(), 3);
+});
+
+const GIB = 1024 * 1024 * 1024;
+
+test('resolveLiveSpoolCapBytes keeps the memory cap off disk and for unknown or exhausted headroom', () => {
+  const memoryCap = LIMITS.MAX_HLS_BUFFER_BYTES;
+  assert.equal(resolveLiveSpoolCapBytes({ diskBacked: false, headroomBytes: 100 * GIB, concurrentRecordings: 1 }), memoryCap);
+  assert.equal(resolveLiveSpoolCapBytes({ diskBacked: true, headroomBytes: null, concurrentRecordings: 1 }), memoryCap);
+  assert.equal(resolveLiveSpoolCapBytes({ diskBacked: true, headroomBytes: 0, concurrentRecordings: 1 }), memoryCap);
+  assert.equal(resolveLiveSpoolCapBytes({ diskBacked: true, headroomBytes: -5, concurrentRecordings: 1 }), memoryCap);
+  assert.equal(resolveLiveSpoolCapBytes({ diskBacked: true, headroomBytes: Number.NaN, concurrentRecordings: 1 }), memoryCap);
+});
+
+test('resolveLiveSpoolCapBytes never exceeds the memory cap, whatever the headroom', () => {
+  const base = { diskBacked: true, concurrentRecordings: 1 };
+  assert.equal(LIMITS.LIVE_DISK_SPOOL_MAX_BYTES, LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 100 * GIB }), LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 2 * GIB }), LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 1 * GIB }), LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 5 * GIB, concurrentRecordings: 2 }), LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 5 * GIB, concurrentRecordings: 0 }), LIMITS.MAX_HLS_BUFFER_BYTES);
+  assert.equal(resolveLiveSpoolCapBytes({ ...base, headroomBytes: 5 * GIB, concurrentRecordings: undefined }), LIMITS.MAX_HLS_BUFFER_BYTES);
+});
+
+test('finalized readers expose the byte length of the recording, on disk and in memory', async () => {
+  const disk = await createLiveSegmentSpool('live_len_d', { storageApi: createRecordingStorage().storage });
+  await fillSpool(disk);
+  const diskReader = await disk.finalize();
+  assert.equal(diskReader.byteLength, 8);
+  const memory = await createLiveSegmentSpool('live_len_m', { storageApi: {} });
+  await fillSpool(memory);
+  const memoryReader = await memory.finalize();
+  assert.equal(memoryReader.byteLength, 8);
 });

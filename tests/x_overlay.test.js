@@ -543,3 +543,26 @@ test('x_overlay debounce has a max wait under continuous mutations', async () =>
   }
   assert.ok(harness.queryCount() > before, 'attachButtons never ran while mutations continued');
 });
+
+test('x_overlay shows the partial label with the note as tooltip on a truncated or trimmed download', async () => {
+  const harness = createDomHarness({ initialEnableXOverlay: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+
+  harness.setResponder(async () => ({ ok: true, segmentsTruncated: true }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
+  assert.equal(btn.title, 'overlay_note_stream_truncated');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: true, excludedDurationSec: 75 }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
+  assert.equal(btn.title, 'popup_status_periods_excluded:1:15');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: true }));
+  await btn.trigger('click');
+  assert.equal(btn.children[1].textContent, 'x_btn_done');
+  assert.equal(btn.title, '');
+});

@@ -28,6 +28,7 @@ import {
   countTracksInWebmInit,
   splitWebmInitAndClusters
 } from '../src/shared/webm_muxer.js';
+import { formatBytes } from '../src/popup/popup_helpers.js';
 import {
   createStreamSaverController,
   formatRangeHeader,
@@ -1473,4 +1474,90 @@ test('the saver controller aborts the writable and reports the mixed period reas
   assert.equal(writable.closed, false);
   assert.equal(writable.chunks.length, 0);
   assert.equal(doc.getElementById('statusText').textContent, 'saver_error_failed|popup_error_mixed_period_inits|');
+});
+
+const TRUNCATION_MPD_URL = 'https://cdn.example.com/dash/periods.mpd';
+
+function buildNumberedDurationMpd(segmentCount) {
+  return `<MPD type="static"><Period duration="PT${segmentCount}S">
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" width="640" height="360" bandwidth="1000">
+      <SegmentTemplate duration="1" startNumber="1" initialization="v-init.mp4" media="v-$Number$.m4s"/>
+    </Representation></AdaptationSet>
+  </Period></MPD>`;
+}
+
+function createTruncationController(mpd, translateFn) {
+  const makeEl = () => createFakeSaverEl();
+  const map = new Map([
+    ['sourceUrl', makeEl()],
+    ['startBtn', makeEl()],
+    ['cancelBtn', makeEl()],
+    ['progressBar', makeEl()],
+    ['statusText', makeEl()]
+  ]);
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(mpd);
+  const controller = createStreamSaverController({
+    documentRef: { documentElement: { lang: '' }, getElementById: (id) => map.get(id) },
+    windowRef: {
+      location: { search: '?jobId=trunc_job' },
+      showSaveFilePicker: async () => ({ createWritable: async () => writable })
+    },
+    chromeApi: {
+      storage: {
+        session: {
+          get: async (k) => ({
+            [k]: { url: TRUNCATION_MPD_URL, playlistUrl: TRUNCATION_MPD_URL, isStream: true, suggestedFilename: 'x.mp4' }
+          })
+        }
+      }
+    },
+    fetchFn,
+    translateFn,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  return { controller, writable };
+}
+
+const TRUNCATION_SEGMENT_COUNT = LIMITS.MAX_DASH_TIMELINE_SEGMENTS + 5;
+
+test('streamPlaylistToWritable reports a truncated plan through onPlan, once, and a normal plan as not truncated', async () => {
+  const plans = [];
+  const truncated = await streamPlaylistToWritable(
+    { url: TRUNCATION_MPD_URL, playlistUrl: TRUNCATION_MPD_URL, isStream: true },
+    createMemoryWritable(),
+    { fetchFn: createPeriodsFetch(buildNumberedDurationMpd(TRUNCATION_SEGMENT_COUNT)).fetchFn, onPlan: (p) => plans.push(p) }
+  );
+  assert.ok(truncated > 0);
+  assert.deepEqual(plans, [{ segmentsTruncated: true }]);
+
+  const normalPlans = [];
+  await streamPlaylistToWritable(
+    { url: TRUNCATION_MPD_URL, playlistUrl: TRUNCATION_MPD_URL, isStream: true },
+    createMemoryWritable(),
+    { fetchFn: createPeriodsFetch(buildNumberedDurationMpd(3)).fetchFn, onPlan: (p) => normalPlans.push(p) }
+  );
+  assert.deepEqual(normalPlans, [{ segmentsTruncated: false }]);
+});
+
+test('the saver controller shows the truncated status with the size and the segment limit, and the normal status otherwise', async () => {
+  const translate = (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k);
+
+  const truncatedRun = createTruncationController(buildNumberedDurationMpd(TRUNCATION_SEGMENT_COUNT), translate);
+  await truncatedRun.controller.init();
+  await truncatedRun.controller.handleStartClick();
+  const truncatedBytes = truncatedRun.writable.chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  assert.equal(
+    truncatedRun.controller.els.statusText.textContent,
+    `saver_status_done_truncated:${formatBytes(truncatedBytes)},${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`
+  );
+  assert.equal(truncatedRun.controller.els.statusText.classList.contains('is-done'), true);
+
+  const normalRun = createTruncationController(buildNumberedDurationMpd(3), translate);
+  await normalRun.controller.init();
+  await normalRun.controller.handleStartClick();
+  const normalBytes = normalRun.writable.chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  assert.equal(normalRun.controller.els.statusText.textContent, `saver_status_done:${formatBytes(normalBytes)}`);
+  assert.equal(normalRun.controller.els.statusText.classList.contains('is-done'), true);
 });

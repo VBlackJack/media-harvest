@@ -174,6 +174,11 @@ const TKHD_VOLUME_OFFSET = 32;
 const TKHD_MATRIX_A_OFFSET = 36;
 const TKHD_MATRIX_D_OFFSET = 52;
 const TKHD_MATRIX_W_OFFSET = 68;
+// ISO/IEC 14496-12 8.4.3 hdlr body after version/flags: pre_defined(4) handler_type(4) reserved(12) name
+const HDLR_HANDLER_TYPE_OFFSET = 4;
+const HDLR_RESERVED_BYTES = 12;
+const HDLR_NAME_OFFSET = HDLR_HANDLER_TYPE_OFFSET + 4 + HDLR_RESERVED_BYTES;
+const HDLR_SOUND_NAME = 'Sound\0';
 
 export function buildFullIsoBox(type, version, flags, payload) {
   const full = new Uint8Array(4 + payload.byteLength);
@@ -236,9 +241,9 @@ export function buildSoundFmp4InitSegment({
   mdhdView.setUint16(16, 0x55c4, false); // 'und'
   const mdhd = buildFullIsoBox('mdhd', 0, 0, mdhdBody);
 
-  const hdlrBody = new Uint8Array(24);
-  hdlrBody.set(encodeAscii('soun'), 4);
-  hdlrBody.set(encodeAscii('Sound\0'), 18);
+  const hdlrBody = new Uint8Array(HDLR_NAME_OFFSET + HDLR_SOUND_NAME.length);
+  hdlrBody.set(encodeAscii('soun'), HDLR_HANDLER_TYPE_OFFSET);
+  hdlrBody.set(encodeAscii(HDLR_SOUND_NAME), HDLR_NAME_OFFSET);
   const hdlr = buildFullIsoBox('hdlr', 0, 0, hdlrBody);
 
   const smhd = buildFullIsoBox('smhd', 0, 0, new Uint8Array(4));

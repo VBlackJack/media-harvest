@@ -68,8 +68,11 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 ## Limitations & Safety Boundaries
 
 - **DRM / Encryption:** HLS `AES-128` streams (`METHOD=AES-128`) are decrypted natively in browser memory via Web Crypto, whereas DRM-protected HLS (`SAMPLE-AES` / `#EXT-X-SESSION-KEY`) and DASH (`ContentProtection`) streams are detected and blocked with a localized error message.
-- **Live Streams:** Live HLS and dynamic DASH (`type="dynamic"`) broadcasts can be captured via DVR mode (`Record live` / `Stop & Save`; segments are spooled to disk as they arrive and the `512` MB cap applies to the spooled bytes) with an active `REC` toolbar badge indicator.
-- **Memory Cap:** Offscreen stream assembly is capped at `512` MB (`LIMITS.MAX_HLS_BUFFER_BYTES`) to protect browser tab stability.
+- **Live Streams:** Live HLS and dynamic DASH (`type="dynamic"`) broadcasts can be captured via DVR mode (`Record live` / `Stop & Save`; segments are spooled to disk as they arrive) with an active `REC` toolbar badge indicator. The live cap is `512` MB, also on a disk spool, and the popup shows the cap that applied. If the assembled file can only be held in memory and the recording is larger than `512` MB, the raw recording is saved instead. A tab capture on disk is bounded to `80%` of the storage the browser grants, divided by the active captures; that storage is derived from the disk size, so the bound does not guarantee the download fits.
+- **Memory Cap:** Offscreen stream assembly in memory is capped at `512` MB (`LIMITS.MAX_HLS_BUFFER_BYTES`) to protect browser tab stability.
+- **Failing live segment:** a live segment that keeps failing is not skipped: after `LIVE_RECORD_MAX_FAILED_POLLS` consecutive failed polls the recording stops, the part recorded so far is saved, and the popup says why.
+- **MSE hook detectability:** the MSE hook marks the page window with `__mediaHarvestMseHookInstalled` so that a re-injection after an add-on reload does not wrap `MediaSource` twice; the marker, like the wrapped methods, makes the extension detectable by the page.
+- **Known limits:** multi-period live DASH is not supported; the clip window is not applied to fMP4; the Referer rule does not cover the Stream Saver nor direct downloads; decode-time gaps left by a dropped period are closed for fMP4 only, not for WebM periods; live recordings stop at 512 MB, also on a disk spool: the browser storage estimate does not reflect free disk space, and a write that fails on a full disk would lose the recording.
 
 ## Permissions
 

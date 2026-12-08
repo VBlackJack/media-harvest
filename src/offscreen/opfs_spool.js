@@ -58,6 +58,33 @@ export function pruneOrphanedOpfsSpools() {
 }
 
 /**
+ * Estimates the free space left in the origin storage quota.
+ * @param {{ estimate?: () => Promise<{ quota?: number, usage?: number }> } | null} [storageApi]
+ *   Defaults to `navigator.storage`.
+ * @returns {Promise<number | null>} `quota - usage` when both are finite numbers and the quota is larger
+ *   than the usage; null when the estimate is unavailable, invalid, exhausted or throws.
+ */
+export async function estimateStorageHeadroomBytes(storageApi) {
+  try {
+    const api = storageApi === undefined
+      ? (typeof navigator !== 'undefined' && navigator.storage ? navigator.storage : null)
+      : storageApi;
+    if (!api || typeof api.estimate !== 'function') {
+      return null;
+    }
+    const estimate = await api.estimate();
+    const quota = estimate ? estimate.quota : undefined;
+    const usage = estimate ? estimate.usage : undefined;
+    if (!Number.isFinite(quota) || !Number.isFinite(usage) || quota <= usage) {
+      return null;
+    }
+    return quota - usage;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Creates a streaming chunk spool backed by the Origin Private File System (OPFS)
  * when available, falling back transparently to in-memory chunk accumulation.
  * Keeps long Tab Capture and Live DVR recordings off the JS heap.

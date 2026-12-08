@@ -416,6 +416,17 @@ function installStatefulRules() {
       },
       updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
         updates.push({ addRules, removeRuleIds });
+        // Atomic like the browser: removals first, then the additions; a duplicate id rejects the whole call.
+        const remaining = new Set(rules.keys());
+        for (const id of removeRuleIds) {
+          remaining.delete(id);
+        }
+        for (const rule of addRules) {
+          if (remaining.has(rule.id)) {
+            throw new Error(`Rule with id ${rule.id} does not have a unique ID.`);
+          }
+          remaining.add(rule.id);
+        }
         for (const id of removeRuleIds) {
           rules.delete(id);
         }
@@ -555,6 +566,30 @@ test('withTemporaryRefererRule reports rule creation and removal on success and 
       ['created', 'number'], ['removed', 'number'],
       ['created', 'number'], ['removed', 'number']
     ]);
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('the stateful session-rules mock is atomic and rejects a duplicate id like the browser', async () => {
+  const originalChrome = globalThis.chrome;
+  try {
+    const { rules } = installStatefulRules();
+    const dnr = globalThis.chrome.declarativeNetRequest;
+    const rule = (id) => ({ id, priority: 1, action: { type: 'block' }, condition: { urlFilter: 'x' } });
+    await dnr.updateSessionRules({ addRules: [rule(11)] });
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(11)] }),
+      /Rule with id 11 does not have a unique ID\./
+    );
+    await assert.rejects(
+      dnr.updateSessionRules({ addRules: [rule(12), rule(12)] }),
+      /Rule with id 12 does not have a unique ID\./
+    );
+    assert.equal(rules.has(12), false);
+    assert.equal(rules.size, 1);
+    await dnr.updateSessionRules({ removeRuleIds: [11], addRules: [rule(11)] });
+    assert.equal(rules.has(11), true);
   } finally {
     globalThis.chrome = originalChrome;
   }

@@ -73,6 +73,16 @@ const VIDEO_TIMESCALE = TS_CLOCK_HZ;
  * SHA-256 of the no-break output of the code before the timeline rework (captured on origin/main
  * before any source edit). They pin the byte-for-byte compatibility of streams without a break.
  */
+/**
+ * Hashes of the dual TS and ADTS output before the hdlr fix (36-byte hdlr box). Asserted through
+ * restoreLegacyAdtsHdlr, they prove the hdlr is the only difference with the current output.
+ */
+const LEGACY_DUAL_TS_ADTS_HASHES = {
+  1: '2567ad27d7382ad31518fbed4e46613b606f18f189ff7a37c839938e64e0a392',
+  2: '5270f2eaf74b69ddc4f458d794a199f95319f0af333cffb3d75399a0a13d8fd8',
+  5: '6e71e120c6ab5c9416698a3d1c2cce0541c81ea3f830e7fc9b6c3dd00f74e983'
+};
+
 const NO_BREAK_HASHES = {
   videoOnly: {
     1: 'e002e22ba70d45b8caf1cfd40d8687dc0135a69e041bf49db16563dd2fa37c7c',
@@ -84,10 +94,11 @@ const NO_BREAK_HASHES = {
     2: '24c9fdeb942f0b6af647c2242cbbcefa861627fe245979ea4c1f324bfda079d2',
     5: '2efe3a7130e1cf54dc782022d737e59e618afd20e0fd845ccb7494f43ca451d2'
   },
+  /** Raw output with the ISO/IEC 14496-12 compliant hdlr of the ADTS audio track (pinned after the hdlr fix). */
   dualTsAdts: {
-    1: '2567ad27d7382ad31518fbed4e46613b606f18f189ff7a37c839938e64e0a392',
-    2: '5270f2eaf74b69ddc4f458d794a199f95319f0af333cffb3d75399a0a13d8fd8',
-    5: '6e71e120c6ab5c9416698a3d1c2cce0541c81ea3f830e7fc9b6c3dd00f74e983'
+    1: '8e484526f8ca79c893b71bb543744b33f230e6cc4fae31e892c6a337a93c5f63',
+    2: '9bc8542e2fcd09121ccde9d23f10ce0975b7e678901759e4ce60533bfff1e366',
+    5: 'b5ac40b3c0b9d462cb8971f5705006fe19212416afaf69f567a155d0c8d7c4b4'
   },
   vodVideoOnly: 'd7060e91929e6f1e173d54267a5e51b6c065ace1edbf489ea9403f43e45066e3',
   vodMuxed: '2efe3a7130e1cf54dc782022d737e59e618afd20e0fd845ccb7494f43ca451d2'
@@ -261,6 +272,76 @@ function standaloneSampleCounts(segments) {
  */
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+const BOX_HEADER_BYTES = 8;
+const HDLR_BOX_HANDLER_TYPE_OFFSET = 16;
+const HDLR_BOX_RESERVED_END_OFFSET = 32;
+/** The pre-fix hdlr started its name 2 bytes early, inside the reserved area (a 36-byte box). */
+const LEGACY_HDLR_NAME_OFFSET = 30;
+const LEGACY_HDLR_BOX_BYTES = 36;
+const HDLR_PATH = ['moov', 'trak', 'mdia'];
+
+function readBoxType(bytes, offset) {
+  return String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
+}
+
+/**
+ * Rewrites a sound hdlr box (ISO/IEC 14496-12 8.4.3 layout) back to the pre-fix 36-byte layout:
+ * name `Sound\0` starting 2 bytes early, inside the reserved area.
+ * @param {Uint8Array} box
+ * @returns {Uint8Array}
+ */
+function legacyHdlrBox(box) {
+  const legacy = new Uint8Array(LEGACY_HDLR_BOX_BYTES);
+  legacy.set(box.subarray(0, HDLR_BOX_RESERVED_END_OFFSET - 2), 0);
+  legacy.set(box.subarray(HDLR_BOX_RESERVED_END_OFFSET), LEGACY_HDLR_NAME_OFFSET);
+  new DataView(legacy.buffer).setUint32(0, LEGACY_HDLR_BOX_BYTES, false);
+  return legacy;
+}
+
+/**
+ * Walks the boxes of `bytes` and rewrites every `moov > trak > mdia > hdlr` of handler type `soun`
+ * to the legacy layout; the ancestor box sizes follow from the rebuilt children. Boxes are located
+ * by walking the structure, never by fixed offsets. Outputs with several moov boxes or none work.
+ * @param {Uint8Array} bytes
+ * @param {Array<string>} path Container types still to descend into.
+ * @returns {Uint8Array}
+ */
+function rewriteSoundHdlr(bytes, path) {
+  const parts = [];
+  let offset = 0;
+  while (offset + BOX_HEADER_BYTES <= bytes.byteLength) {
+    const size = new DataView(bytes.buffer, bytes.byteOffset + offset, BOX_HEADER_BYTES).getUint32(0, false);
+    assert.ok(size >= BOX_HEADER_BYTES && offset + size <= bytes.byteLength, `box at ${offset} is well formed`);
+    const type = readBoxType(bytes, offset);
+    const box = bytes.subarray(offset, offset + size);
+    if (path.length > 0 && type === path[0]) {
+      const children = rewriteSoundHdlr(box.subarray(BOX_HEADER_BYTES), path.slice(1));
+      const rebuilt = new Uint8Array(BOX_HEADER_BYTES + children.byteLength);
+      rebuilt.set(box.subarray(0, BOX_HEADER_BYTES), 0);
+      new DataView(rebuilt.buffer).setUint32(0, rebuilt.byteLength, false);
+      rebuilt.set(children, BOX_HEADER_BYTES);
+      parts.push(rebuilt);
+    } else if (path.length === 0 && type === 'hdlr' && String.fromCharCode(...box.subarray(HDLR_BOX_HANDLER_TYPE_OFFSET, HDLR_BOX_HANDLER_TYPE_OFFSET + 4)) === HANDLER_AUDIO) {
+      parts.push(legacyHdlrBox(box));
+    } else {
+      parts.push(box);
+    }
+    offset += size;
+  }
+  assert.equal(offset, bytes.byteLength, 'boxes tile the region exactly');
+  return concatBytes(parts);
+}
+
+/**
+ * Test helper: turns the output of the fixed transmuxer back into the bytes it produced before the
+ * hdlr fix, so the old golden hashes still prove the hdlr is the only difference.
+ * @param {Uint8Array} output
+ * @returns {Uint8Array}
+ */
+function restoreLegacyAdtsHdlr(output) {
+  return rewriteSoundHdlr(output, HDLR_PATH);
 }
 
 /* ---------------------------------------------------------------- 1. video only */
@@ -738,12 +819,27 @@ test('streams without a break keep the exact bytes produced before the timeline 
   for (const window of FLUSH_WINDOWS) {
     assert.equal(sha256(runStreamed(videoOnly, window, none)), NO_BREAK_HASHES.videoOnly[window], `video only, window ${window}`);
     assert.equal(sha256(runStreamed(muxed, window, none)), NO_BREAK_HASHES.muxed[window], `muxed, window ${window}`);
+    const dual = runDual(videoOnly, adts, window, { video: none, audio: none });
+    assert.equal(sha256(dual), NO_BREAK_HASHES.dualTsAdts[window], `dual TS and ADTS, window ${window}`);
     assert.equal(
-      sha256(runDual(videoOnly, adts, window, { video: none, audio: none })),
-      NO_BREAK_HASHES.dualTsAdts[window],
-      `dual TS and ADTS, window ${window}`
+      sha256(restoreLegacyAdtsHdlr(dual)),
+      LEGACY_DUAL_TS_ADTS_HASHES[window],
+      `dual TS and ADTS with the legacy hdlr restored, window ${window}`
     );
   }
   assert.equal(sha256(concatBytes(transmuxTsSegmentsToMp4Parts(videoOnly, Transmuxer).parts)), NO_BREAK_HASHES.vodVideoOnly);
   assert.equal(sha256(concatBytes(transmuxTsSegmentsToMp4Parts(muxed, Transmuxer).parts)), NO_BREAK_HASHES.vodMuxed);
+});
+
+test('restoreLegacyAdtsHdlr rewrites every moov of the output and leaves outputs without one untouched', () => {
+  const adts = buildAdtsSegments({ segmentCount: 2, framesPerSegment: AUDIO_FRAMES_PER_SEGMENT, sampleRate: SAMPLE_RATE_44K });
+  const video = buildTsSegments({ segmentCount: 2, framesPerSegment: FRAMES_PER_SEGMENT });
+  const dual = runDual(video, adts, 1, { video: new Set(), audio: new Set() });
+  const restored = restoreLegacyAdtsHdlr(dual);
+  assert.equal(restored.byteLength, dual.byteLength - 2, 'one sound hdlr shrinks by 2 bytes, the video hdlr is untouched');
+  const twice = restoreLegacyAdtsHdlr(concatBytes([dual, dual]));
+  assert.deepEqual(twice, concatBytes([restored, restored]), 'two concatenated outputs are both rewritten');
+  assert.equal(restoreLegacyAdtsHdlr(new Uint8Array(0)).byteLength, 0, 'empty output');
+  const noMoov = buildIsoBox('free', [new Uint8Array(8)]);
+  assert.deepEqual(restoreLegacyAdtsHdlr(noMoov), noMoov, 'no moov: unchanged');
 });

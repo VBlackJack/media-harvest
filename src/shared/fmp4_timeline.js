@@ -39,6 +39,7 @@ const FULL_BOX_VERSION_OFFSET = 8;
 const FULL_BOX_FLAGS_OFFSET = 9;
 const FIELD_BYTES = 4;
 const UINT32_MAX = 0xffffffff;
+const UINT64_MAX = 0xffffffffffffffffn;
 const FLAGS_BYTE_COUNT = 3;
 const BITS_PER_BYTE = 8;
 const VERSION_ONE = 1;
@@ -295,6 +296,197 @@ export function shiftChunkDecodeTimes(chunk, offsetByTrackId) {
     }
     view.setUint32(location.position, shifted);
   });
+}
+
+/**
+ * Dry run of shiftChunkDecodeTimes: tells whether every tfdt of a chunk can take its offset.
+ * Nothing is written.
+ * @param {Uint8Array} chunk
+ * @param {Map<number, number>} offsetByTrackId
+ * @returns {boolean} False on a non-integer offset, a negative result, or a result that does not
+ *   fit the tfdt (version 0: 32 bits, version 1: 64 bits).
+ */
+export function canShiftChunkDecodeTimes(chunk, offsetByTrackId) {
+  let ok = true;
+  forEachTraf(chunk, (children, view) => {
+    const tfhd = readTfhd(view, children.find((box) => box.type === 'tfhd'));
+    const location = locateTfdtValue(view, children.find((box) => box.type === 'tfdt'));
+    const offset = tfhd ? offsetByTrackId.get(tfhd.trackId) : 0;
+    if (!tfhd || !location || !offset) {
+      return;
+    }
+    if (!Number.isSafeInteger(offset)) {
+      ok = false;
+      return;
+    }
+    if (location.version === VERSION_ONE) {
+      const shifted = view.getBigUint64(location.position) + BigInt(offset);
+      if (shifted < 0n || shifted > UINT64_MAX) {
+        ok = false;
+      }
+      return;
+    }
+    const shifted = view.getUint32(location.position) + offset;
+    if (shifted < 0 || shifted > UINT32_MAX) {
+      ok = false;
+    }
+  });
+  return ok;
+}
+
+/**
+ * @param {Uint8Array} init
+ * @returns {{ trackId: number, timescale: number } | null} The only track of a single-track init.
+ */
+function readSingleTrack(init) {
+  const info = readTrackInfo(init);
+  if (info.size !== 1) {
+    return null;
+  }
+  const [[trackId, track]] = [...info.entries()];
+  return trackId > 0 && track.timescale > 0 ? { trackId, timescale: track.timescale } : null;
+}
+
+/**
+ * Splits the segments of one track into runs of equal period index and measures each run.
+ * @param {{ init: Uint8Array, segments: Uint8Array[], periodIndices: number[] }} track
+ * @param {{ trackId: number }} single
+ * @returns {Array<{ periodIndex: number, first: number, last: number, start: number, end: number }> | null}
+ *   Null when anything is inconsistent.
+ */
+function measureRuns(track, single) {
+  const runs = [];
+  for (let i = 0; i < track.segments.length; i += 1) {
+    const periodIndex = track.periodIndices[i];
+    if (!Number.isSafeInteger(periodIndex) || !(track.segments[i] instanceof Uint8Array)) {
+      return null;
+    }
+    const timings = readTrafTimings(track.segments[i]);
+    if (timings.length === 0) {
+      return null;
+    }
+    let start = Infinity;
+    let end = -Infinity;
+    for (const timing of timings) {
+      if (timing.trackId !== single.trackId || !Number.isSafeInteger(timing.baseDecodeTime) ||
+          !Number.isSafeInteger(timing.duration) || !Number.isSafeInteger(timing.baseDecodeTime + timing.duration)) {
+        return null;
+      }
+      start = Math.min(start, timing.baseDecodeTime);
+      end = Math.max(end, timing.baseDecodeTime + timing.duration);
+    }
+    const current = runs[runs.length - 1];
+    if (current && current.periodIndex === periodIndex) {
+      current.last = i;
+      current.end = end;
+    } else if (current && periodIndex < current.periodIndex) {
+      return null;
+    } else {
+      runs.push({ periodIndex, first: i, last: i, start, end });
+    }
+  }
+  return runs;
+}
+
+/**
+ * @param {Uint8Array[]} segments
+ * @returns {boolean} True when no two segments share a byte (a shared view would be shifted twice).
+ */
+function segmentsAreDisjoint(segments) {
+  const byBuffer = new Map();
+  for (const segment of segments) {
+    if (!(segment instanceof Uint8Array)) {
+      return false;
+    }
+    const ranges = byBuffer.get(segment.buffer) ?? [];
+    ranges.push([segment.byteOffset, segment.byteOffset + segment.byteLength]);
+    byBuffer.set(segment.buffer, ranges);
+  }
+  for (const ranges of byBuffer.values()) {
+    ranges.sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < ranges.length; i += 1) {
+      if (ranges[i][0] < ranges[i - 1][1]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Closes the decode-time gaps (or overlaps) left between the kept periods of a multi-period DASH
+ * stream: every period after the first is shifted so that it starts where the previous one ended.
+ * The first track is the primary: its offsets are derived from its own timeline, and every other
+ * track gets the same shift in seconds (rounded to its own timescale). Everything is validated and
+ * dry-run before the first byte is written: on any doubt nothing is touched.
+ * @param {Array<{ init: Uint8Array, segments: Uint8Array[], periodIndices: number[] }>} tracks
+ *   Primary track first; segments are patched in place.
+ * @returns {{ applied: boolean }} Applied is true only when at least one tfdt was rewritten.
+ */
+export function closeKeptPeriodGaps(tracks) {
+  if (!Array.isArray(tracks) || tracks.length === 0) {
+    return { applied: false };
+  }
+  const singles = [];
+  const runsByTrack = [];
+  const allSegments = [];
+  for (const track of tracks) {
+    if (!track || !Array.isArray(track.segments) || !Array.isArray(track.periodIndices) ||
+        track.segments.length !== track.periodIndices.length || track.segments.length === 0) {
+      return { applied: false };
+    }
+    const single = readSingleTrack(track.init);
+    const runs = single ? measureRuns(track, single) : null;
+    if (!runs) {
+      return { applied: false };
+    }
+    singles.push(single);
+    runsByTrack.push(runs);
+    allSegments.push(...track.segments);
+  }
+  const primaryRuns = runsByTrack[0];
+  for (const runs of runsByTrack) {
+    if (runs.length !== primaryRuns.length || runs.some((run, i) => run.periodIndex !== primaryRuns[i].periodIndex)) {
+      return { applied: false };
+    }
+  }
+  if (primaryRuns.length < 2 || !segmentsAreDisjoint(allSegments)) {
+    return { applied: false };
+  }
+  const offsets = [0];
+  for (let r = 1; r < primaryRuns.length; r += 1) {
+    const offset = (primaryRuns[r - 1].end + offsets[r - 1]) - primaryRuns[r].start;
+    if (!Number.isSafeInteger(offset)) {
+      return { applied: false };
+    }
+    offsets.push(offset);
+  }
+  // Plan every (segment, offset map) pair, then dry-run them all before writing.
+  const plan = [];
+  for (let t = 0; t < tracks.length; t += 1) {
+    for (let r = 0; r < primaryRuns.length; r += 1) {
+      const ticks = t === 0
+        ? offsets[r]
+        : Math.round((offsets[r] / singles[0].timescale) * singles[t].timescale);
+      if (!Number.isSafeInteger(ticks)) {
+        return { applied: false };
+      }
+      if (ticks === 0) {
+        continue;
+      }
+      const map = new Map([[singles[t].trackId, ticks]]);
+      for (let i = runsByTrack[t][r].first; i <= runsByTrack[t][r].last; i += 1) {
+        plan.push({ segment: tracks[t].segments[i], map });
+      }
+    }
+  }
+  if (plan.length === 0 || !plan.every((entry) => canShiftChunkDecodeTimes(entry.segment, entry.map))) {
+    return { applied: false };
+  }
+  for (const entry of plan) {
+    shiftChunkDecodeTimes(entry.segment, entry.map);
+  }
+  return { applied: true };
 }
 
 /**

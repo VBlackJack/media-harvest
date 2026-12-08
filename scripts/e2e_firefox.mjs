@@ -31,7 +31,7 @@
  * it on Firefox) by clicking the Allow access button of the popup banner, and runs the
  * extended cases of scripts/e2e/firefox_flows.mjs (EXTENDED_CASE_NAMES): MSE capture to GIF
  * on a generated fragmented MP4 H.264 clip, the shared real download flows (direct, HLS VOD,
- * ZIP, live refused, live stop, live end), recording video and audio inside Firefox, then on
+ * ZIP, live refused, live stop, live end, referer-scope across two loopback hosts), recording video and audio inside Firefox, then on
  * that recorded media MSE capture download, MSE capture to GIF, progressive video + audio
  * merge, GIF and WhatsApp sticker export and Sticker & GIF Pack export.
  *
@@ -71,6 +71,7 @@ import { fileURLToPath } from 'node:url';
 import { LIMITS } from '../src/config/constants.js';
 import { packageExtension } from './package_extension.mjs';
 import { createMediaRoutes } from './e2e/fixtures.mjs';
+import { createRefererRoutes, listenOnSecondHost } from './e2e/referer_scope.mjs';
 import { EXTENDED_CASE_NAMES, runExtendedCases } from './e2e/firefox_flows.mjs';
 import { createRecordedMediaRoutes } from './e2e/recorded_media.mjs';
 
@@ -245,9 +246,10 @@ function buildWavBuffer() {
   return buf;
 }
 
-function createFixtureServer() {
+async function createFixtureServer() {
   const routes = createMediaRoutes();
   const recorded = createRecordedMediaRoutes();
+  const referer = createRefererRoutes();
   const pngBuffer = Buffer.from(SAMPLE_PNG_BASE64, 'base64');
   const wavBuffer = buildWavBuffer();
   const html = `<!DOCTYPE html>
@@ -265,10 +267,10 @@ ${VTT_SEGMENTS.map((_, index) => `#EXTINF:${VTT_SEGMENT_DURATION_SEC}.0,\nseg${i
 #EXT-X-ENDLIST
 `;
 
-  const server = http.createServer((req, res) => {
+  const requestHandler = (req, res) => {
     const reqUrl = String(req.url || '/');
     const cors = { 'Access-Control-Allow-Origin': '*' };
-    if (recorded.handle(req, res) || routes.handle(req, res)) {
+    if (referer.handle(req, res) || recorded.handle(req, res) || routes.handle(req, res)) {
       return;
     }
     if (reqUrl.startsWith('/media/banner.png')) {
@@ -296,15 +298,22 @@ ${VTT_SEGMENTS.map((_, index) => `#EXTINF:${VTT_SEGMENT_DURATION_SEC}.0,\nseg${i
     }
     res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
-  });
+  };
+  const server = http.createServer(requestHandler);
 
-  return new Promise((resolve, reject) => {
+  const first = await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, LOCALHOST, () => {
       const addr = server.address();
-      resolve({ server, baseUrl: `http://${LOCALHOST}:${addr.port}`, routes, recorded });
+      resolve({ server, baseUrl: `http://${LOCALHOST}:${addr.port}` });
     });
   });
+  // Second listener, same handler: the referer-scope flow needs a different host, not another port.
+  const second = await listenOnSecondHost(requestHandler);
+  const refererScope = second.skipped
+    ? { routes: referer, secondBaseUrl: '', skipReason: second.skipped }
+    : { routes: referer, secondBaseUrl: second.baseUrl, skipReason: '' };
+  return { server: first.server, secondServer: second.server || null, baseUrl: first.baseUrl, routes, recorded, refererScope };
 }
 
 function getFreePort() {
@@ -769,6 +778,7 @@ async function runE2E() {
   fs.mkdirSync(downloadsDir, { recursive: true });
 
   let server = null;
+  let secondServer = null;
   let proc = null;
   let bidi = null;
   let sessionStarted = false;
@@ -825,10 +835,11 @@ async function runE2E() {
     const packaged = packageExtension({ target: 'firefox', outDir: packageDir });
     const fixture = await createFixtureServer();
     server = fixture.server;
+    secondServer = fixture.secondServer;
     const baseUrl = fixture.baseUrl;
     const fixtureUrl = `${baseUrl}${FIXTURE_PAGE_PATH}`;
     const extensionBaseUrl = `moz-extension://${EXTENSION_UUID}`;
-    const { routes, recorded } = fixture;
+    const { routes, recorded, refererScope } = fixture;
     writeProfile(profileDir, downloadsDir);
 
     const firefoxEnv = {
@@ -1054,6 +1065,7 @@ ${expression}
         downloadsDir,
         routes,
         recorded,
+        refererScope,
         callInContext,
         openTab,
         waitForPage: waitForPageInRun,
@@ -1093,11 +1105,13 @@ ${expression}
       bidi.close();
     }
     terminateProcessTree(proc);
-    if (server) {
-      if (typeof server.closeAllConnections === 'function') {
-        server.closeAllConnections();
+    for (const fixtureServer of [server, secondServer]) {
+      if (fixtureServer) {
+        if (typeof fixtureServer.closeAllConnections === 'function') {
+          fixtureServer.closeAllConnections();
+        }
+        fixtureServer.close();
       }
-      server.close();
     }
     const removed = await removeDirWithRetry(workDir);
     if (!removed) {
