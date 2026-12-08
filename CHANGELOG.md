@@ -4,6 +4,9 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Live DASH streams that use SegmentTemplate `@duration`:** they can now be inspected and recorded. The service worker passes the current time to the DASH parser when it inspects a manifest, so these streams list their qualities, and a live recording anchors the window on the recording start and re-parses with the current time on every poll, so each newly published segment is recorded once and in order.
+
 ### Fixed
 - **Live recording lost when a later poll fails:** a live recording is no longer thrown away when a poll fails after segments were recorded (a segment that expired, a network error, a playlist or MPD that cannot be re-read). The failed poll is abandoned without marking its segments as seen, the recorder waits the normal poll delay and tries again, and after `LIVE_RECORD_MAX_FAILED_POLLS` (3) consecutive failed polls it stops and saves what it has; a successful poll resets the count. A stream that turns encrypted mid-recording, or a DASH manifest that is no longer dynamic, is saved at once. A failure before any segment is recorded still fails the recording, and Cancel is unchanged.
 - **Packed AAC audio rendition of an HLS stream:** a streamed save of an HLS stream whose audio is a separate packed AAC (ADTS) rendition failed, and a live recording of such a stream silently dropped the audio. The TS transmuxer is now created on its first segment and never flushed before it received one, so an audio track that takes the in-house ADTS path no longer breaks the finish step. A transmux with no segments now reports the empty-output error instead of a TypeError.

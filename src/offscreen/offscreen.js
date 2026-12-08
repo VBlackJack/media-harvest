@@ -406,6 +406,8 @@ async function resolveStreamPlan(
     allowLiveDash: Boolean(options && options.allowLiveDash),
     variantTarget: (options && options.variantTarget) || null,
     skipAudio: Boolean(options && options.skipAudio),
+    nowMs: options && Number.isFinite(options.nowMs) ? options.nowMs : null,
+    liveStartMs: options && Number.isFinite(options.liveStartMs) ? options.liveStartMs : null,
     fetchText: (url) => fetchWithManagedTimeout(url, {
       responseMode: 'text',
       cancelSignal,
@@ -1359,13 +1361,16 @@ async function recordLiveHlsBlob(payload) {
   };
 
   try {
+    // The live window of SegmentTemplate @duration manifests is anchored on the clock at recording start
+    // and stays fixed across re-parses, so the recorded window only grows.
+    const liveStartMs = Date.now();
     const initialPlan = await resolveStreamPlan(
       originalUrl,
       playlistUrl,
       qualityPreference,
       buildController.signal,
       preferredAudioUrl,
-      { allowLiveHls: true, allowLiveDash: true }
+      { allowLiveHls: true, allowLiveDash: true, nowMs: Date.now(), liveStartMs }
     );
     if (initialPlan.format !== 'hls' && initialPlan.format !== 'dash') {
       throw new Error('LIVE_STREAM');
@@ -1397,7 +1402,7 @@ async function recordLiveHlsBlob(payload) {
               cancelSignal: buildController.signal,
               retries: LIMITS.SEGMENT_FETCH_RETRIES
             });
-            const dashParsed = parseDashManifest(xmlText, videoPlaylistUrl);
+            const dashParsed = parseDashManifest(xmlText, videoPlaylistUrl, { nowMs: Date.now(), liveStartMs });
             if (dashParsed.encrypted) {
               throw new Error('ENCRYPTED_STREAM');
             }

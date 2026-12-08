@@ -3212,6 +3212,64 @@ test('cancelling a live recording during a failing streak still cancels and remo
   }
 });
 
+test('live DASH SegmentTemplate @duration recording records the newly exposed segments once and in order', async () => {
+  const availabilityStartMs = Date.parse('2026-01-01T00:00:00Z');
+  const firstPollMs = availabilityStartMs + 100000;
+  // Elapsed 100 s with 2 s segments: numbers 36..47 are exposed, then 48..50 six seconds later.
+  const firstNumbers = Array.from({ length: 12 }, (_, i) => 36 + i);
+  const allNumbers = Array.from({ length: 15 }, (_, i) => 36 + i);
+  const init = makeFmp4Init(1);
+  const mpdText = `<MPD type="dynamic" availabilityStartTime="2026-01-01T00:00:00Z">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+          <SegmentTemplate timescale="1" duration="2" media="v-$Number$.m4s" initialization="init.mp4"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  let clockMs = firstPollMs;
+  let mpdFetches = 0;
+  const segmentFetches = [];
+  const segmentBytes = new Map(allNumbers.map((n) => [n, makePaddedMediaChunk(1, n, LIVE_TEST_SEGMENT_PAD_BYTES)]));
+  const prevNow = Date.now;
+  const opfs = installFakeOpfs();
+  try {
+    Date.now = () => clockMs;
+    globalThis.fetch = async (url) => {
+      const suffix = String(url).slice(String(url).lastIndexOf('/') + 1);
+      if (suffix === 'stream.mpd') {
+        mpdFetches += 1;
+        if (mpdFetches === 2) {
+          clockMs = firstPollMs + 6000;
+        }
+        return textResponse(mpdText);
+      }
+      if (suffix === 'init.mp4') {
+        return binaryResponse(init);
+      }
+      const number = Number(/^v-(\d+)\.m4s$/.exec(suffix)[1]);
+      segmentFetches.push(number);
+      return binaryResponse(segmentBytes.get(number));
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-dash-template-1',
+      url: 'https://cdn.example.com/live/stream.mpd',
+      stopAtSegments: allNumbers.length,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.deepEqual(segmentFetches.slice(0, firstNumbers.length), firstNumbers);
+    assert.deepEqual(segmentFetches, allNumbers);
+    const expectedBytes = init.byteLength + allNumbers.reduce((sum, n) => sum + segmentBytes.get(n).byteLength, 0);
+    assert.equal(resp.byteLength, expectedBytes);
+  } finally {
+    Date.now = prevNow;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
 test('live DASH recording stops without queuing the segment list of an MPD that turned static', async () => {
   const vInit = new Uint8Array([...buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]), ...buildIsoBox('moov', [new Uint8Array(12)])]);
   const seg1 = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
