@@ -269,3 +269,254 @@ test('SegmentTimeline keeps exact $Time$ values above Number.MAX_SAFE_INTEGER', 
   );
   assert.equal(mpd.variants[0].segments[0].duration, 2);
 });
+
+const LIVE_AST = '2026-01-01T00:00:00Z';
+const LIVE_AST_MS = Date.parse(LIVE_AST);
+const LIVE_BASE_URL = 'https://cdn.example.com/live/stream.mpd';
+const DEFAULT_LIVE_TEMPLATE = 'timescale="1" duration="2" media="v-$Number$.m4s" initialization="init.mp4"';
+
+function liveMpd({
+  mpdAttrs = `availabilityStartTime="${LIVE_AST}"`,
+  periodAttrs = '',
+  template = DEFAULT_LIVE_TEMPLATE,
+  audioTemplate = '',
+  body = ''
+} = {}) {
+  const audio = audioTemplate
+    ? `<AdaptationSet mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"><SegmentTemplate ${audioTemplate}/></Representation></AdaptationSet>`
+    : '';
+  const period = body || `<Period ${periodAttrs}>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+          <SegmentTemplate ${template}/>
+        </Representation>
+      </AdaptationSet>
+      ${audio}
+    </Period>`;
+  return `<MPD type="dynamic" ${mpdAttrs}>${period}</MPD>`;
+}
+
+function liveNumbers(parsed) {
+  return parsed.variants[0].segments.map((seg) => Number(/v-(\d+)\.m4s$/.exec(seg.url)[1]));
+}
+
+function range(first, last) {
+  return Array.from({ length: last - first + 1 }, (_, i) => first + i);
+}
+
+test('live $Number$ template exposes the window up to the live edge and sets targetDurationSec', () => {
+  const nowMs = LIVE_AST_MS + 100000;
+  const parsed = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs });
+  assert.equal(parsed.isDynamic, true);
+  // elapsed 100 s, d 2 s: newest k = 46 (end 94 <= 100 - 3 * 2), anchor 70 s -> oldest k = 35.
+  assert.deepEqual(liveNumbers(parsed), range(36, 47));
+  assert.equal(parsed.variants[0].segments[0].duration, 2);
+  assert.equal(parsed.variants[0].targetDurationSec, 2);
+  assert.equal(parsed.variants[0].initSegmentUrl, 'https://cdn.example.com/live/init.mp4');
+  const pinned = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs, liveStartMs: nowMs });
+  assert.deepEqual(liveNumbers(pinned), range(36, 47));
+});
+
+test('live template honours startNumber', () => {
+  const template = `${DEFAULT_LIVE_TEMPLATE} startNumber="100"`;
+  const parsed = parseDashManifest(liveMpd({ template }), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  assert.deepEqual(liveNumbers(parsed), range(135, 146));
+});
+
+test('live $Time$ template adds presentationTimeOffset and keeps BigInt precision above 2^53', () => {
+  const nowMs = LIVE_AST_MS + 100000;
+  const template = 'timescale="1000" duration="2000" presentationTimeOffset="5000" media="t-$Time$.m4s"';
+  const parsed = parseDashManifest(liveMpd({ template }), LIVE_BASE_URL, { nowMs });
+  assert.equal(parsed.variants[0].segments.length, 12);
+  assert.equal(parsed.variants[0].segments[0].url, 'https://cdn.example.com/live/t-75000.m4s');
+
+  const bigOffset = '9007199254740993';
+  const bigTemplate = `timescale="1000" duration="2000" presentationTimeOffset="${bigOffset}" media="t-$Time$.m4s"`;
+  const big = parseDashManifest(liveMpd({ template: bigTemplate }), LIVE_BASE_URL, { nowMs });
+  assert.equal(
+    big.variants[0].segments[0].url,
+    `https://cdn.example.com/live/t-${BigInt(bigOffset) + (35n * 2000n)}.m4s`
+  );
+});
+
+test('static $Time$ template with @duration includes presentationTimeOffset', () => {
+  const mpd = `
+  <MPD type="static" mediaPresentationDuration="PT6S">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000">
+          <SegmentTemplate timescale="1" duration="2" presentationTimeOffset="100" media="t-$Time$.m4s"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  const parsed = parseDashManifest(mpd, LIVE_BASE_URL);
+  assert.deepEqual(
+    parsed.variants[0].segments.map((seg) => seg.url.split('/').pop()),
+    ['t-100.m4s', 't-102.m4s', 't-104.m4s']
+  );
+});
+
+test('live Period@start shifts the live edge', () => {
+  const parsed = parseDashManifest(
+    liveMpd({ periodAttrs: 'start="PT10S"' }),
+    LIVE_BASE_URL,
+    { nowMs: LIVE_AST_MS + 100000 }
+  );
+  // Period time: elapsed 90 s -> newest k = 41; anchor 60 s -> oldest k = 30.
+  assert.deepEqual(liveNumbers(parsed), range(31, 42));
+});
+
+test('live segment becomes available exactly at its end (plus the edge margin)', () => {
+  const before = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 99999 });
+  const exact = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  assert.equal(liveNumbers(before).at(-1), 46);
+  assert.equal(liveNumbers(exact).at(-1), 47);
+});
+
+test('live timeShiftBufferDepth caps the start of the window', () => {
+  const mpdAttrs = `availabilityStartTime="${LIVE_AST}" timeShiftBufferDepth="PT20S"`;
+  const parsed = parseDashManifest(liveMpd({ mpdAttrs }), LIVE_BASE_URL, {
+    nowMs: LIVE_AST_MS + 100000,
+    liveStartMs: LIVE_AST_MS + 30000
+  });
+  // Segment k = 39 ends at 80 s, so it leaves the 20 s buffer exactly at 100 s.
+  assert.deepEqual(liveNumbers(parsed), range(41, 47));
+});
+
+test('a fixed liveStartMs makes the window grow across re-parses', () => {
+  const liveStartMs = LIVE_AST_MS + 100000;
+  const first = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: liveStartMs, liveStartMs });
+  const later = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 120000, liveStartMs });
+  assert.deepEqual(liveNumbers(first), range(36, 47));
+  assert.deepEqual(liveNumbers(later), range(36, 57));
+});
+
+test('live default anchor is nowMs minus the live window', () => {
+  const nowMs = LIVE_AST_MS + 100000;
+  const implicit = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs });
+  const explicit = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs, liveStartMs: nowMs });
+  assert.deepEqual(implicit.variants[0].segments, explicit.variants[0].segments);
+  assert.equal(LIMITS.DASH_LIVE_WINDOW_SEC, 30);
+  assert.equal(LIMITS.DASH_LIVE_EDGE_SEGMENTS, 3);
+});
+
+test('live manifest before availabilityStartTime yields no variants', () => {
+  const parsed = parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: LIVE_AST_MS - 10000 });
+  assert.equal(parsed.variants.length, 0);
+});
+
+test('live expansion keeps the newest MAX_TIMELINE_SEGMENTS', () => {
+  const template = 'timescale="1" duration="1" media="v-$Number$.m4s"';
+  const parsed = parseDashManifest(liveMpd({ template }), LIVE_BASE_URL, {
+    nowMs: LIVE_AST_MS + (20000 * 1000),
+    liveStartMs: LIVE_AST_MS
+  });
+  const numbers = liveNumbers(parsed);
+  assert.equal(numbers.length, 10000);
+  assert.equal(numbers.at(-1), 19997);
+  assert.equal(numbers[0], 9998);
+});
+
+test('live audio AdaptationSet with a different duration covers the same time span', () => {
+  const audioTemplate = 'timescale="48000" duration="92160" media="a-$Number$.m4s"';
+  const parsed = parseDashManifest(liveMpd({ audioTemplate }), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  const audio = parsed.audioTracks[0];
+  assert.equal(audio.segments.length, 13);
+  assert.ok(Math.abs(audio.segments[0].duration - 1.92) < 1e-9);
+  // Audio covers [69.12, 94.08); video covers [70, 94).
+  const audioStart = 36 * 1.92;
+  const audioEnd = audioStart + (audio.segments.length * 1.92);
+  assert.ok(audioStart <= 70);
+  assert.ok(audioEnd >= 94);
+});
+
+test('live two-period manifest merges periods and leaves the last period open', () => {
+  const body = `
+    <Period id="p1" start="PT0S" duration="PT60S">
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+          <SegmentTemplate ${DEFAULT_LIVE_TEMPLATE}/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+    <Period id="p2">
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+          <SegmentTemplate ${DEFAULT_LIVE_TEMPLATE}/>
+        </Representation>
+      </AdaptationSet>
+    </Period>`;
+  const parsed = parseDashManifest(liveMpd({ body }), LIVE_BASE_URL, {
+    nowMs: LIVE_AST_MS + 100000,
+    liveStartMs: LIVE_AST_MS + 40000
+  });
+  const numbers = liveNumbers(parsed);
+  // Period 1 (ends at 60 s): k 5..29 = 25 segments. Period 2 (starts at 60 s, open): k 0..16 = 17 segments.
+  assert.equal(numbers.length, 42);
+  assert.deepEqual(numbers.slice(0, 25), range(6, 30));
+  assert.deepEqual(numbers.slice(25), range(1, 17));
+});
+
+test('live availabilityStartTime without a timezone is read as UTC', () => {
+  const mpdAttrs = 'availabilityStartTime="2026-01-01T00:00:00"';
+  const parsed = parseDashManifest(liveMpd({ mpdAttrs }), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  assert.deepEqual(liveNumbers(parsed), range(36, 47));
+});
+
+test('live manifest without a valid availabilityStartTime yields no variants', () => {
+  const missing = parseDashManifest(liveMpd({ mpdAttrs: '' }), LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+  const invalid = parseDashManifest(
+    liveMpd({ mpdAttrs: 'availabilityStartTime="not-a-date"' }),
+    LIVE_BASE_URL,
+    { nowMs: LIVE_AST_MS + 100000 }
+  );
+  assert.equal(missing.variants.length, 0);
+  assert.equal(invalid.variants.length, 0);
+});
+
+test('dynamic manifests without nowMs behave as before', () => {
+  assert.equal(parseDashManifest(liveMpd(), LIVE_BASE_URL).variants.length, 0);
+  assert.equal(parseDashManifest(liveMpd(), LIVE_BASE_URL, { nowMs: null }).variants.length, 0);
+
+  const timelineMpd = `
+  <MPD type="dynamic" availabilityStartTime="${LIVE_AST}">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000">
+          <SegmentTemplate timescale="1" duration="2" media="v-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="2" r="2"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  const listMpd = `
+  <MPD type="dynamic" availabilityStartTime="${LIVE_AST}">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000">
+          <SegmentList timescale="1" duration="2">
+            <SegmentURL media="p1.m4s"/><SegmentURL media="p2.m4s"/>
+          </SegmentList>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  for (const mpd of [timelineMpd, listMpd]) {
+    const plain = parseDashManifest(mpd, LIVE_BASE_URL);
+    const withClock = parseDashManifest(mpd, LIVE_BASE_URL, { nowMs: LIVE_AST_MS + 100000 });
+    assert.ok(plain.variants[0].segments.length > 0);
+    assert.deepEqual(withClock, plain);
+  }
+});
+
+test('live manifest with a Period duration clamps to the period end', () => {
+  const parsed = parseDashManifest(
+    liveMpd({ periodAttrs: 'duration="PT40S"' }),
+    LIVE_BASE_URL,
+    { nowMs: LIVE_AST_MS + 100000, liveStartMs: LIVE_AST_MS + 40000 }
+  );
+  // Period ends at 40 s -> newest k = 19; anchor 10 s -> oldest k = 5.
+  assert.deepEqual(liveNumbers(parsed), range(6, 20));
+});

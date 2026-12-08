@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pickStreamVariant } from '../src/shared/stream_planner.js';
+import { pickStreamVariant, resolveStreamPlan } from '../src/shared/stream_planner.js';
 import { ANIMATED_FIT_MODES, QUALITY_PREFERENCES } from '../src/config/constants.js';
 
 const VARIANTS = [
@@ -71,4 +71,39 @@ test('pickStreamVariant honours an explicit preferred variant over the size targ
     fitMode: 'contain'
   });
   assert.equal(pick.url, VARIANTS[0].url);
+});
+
+const LIVE_AST = '2026-01-01T00:00:00Z';
+const LIVE_MPD = `<MPD type="dynamic" availabilityStartTime="${LIVE_AST}">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+        <SegmentTemplate timescale="1" duration="2" media="v-$Number$.m4s" initialization="init.mp4"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+test('resolveStreamPlan forwards nowMs and liveStartMs to the DASH parser', async () => {
+  const astMs = Date.parse(LIVE_AST);
+  const plan = await resolveStreamPlan({
+    masterOrMediaUrl: 'https://cdn.example.com/live/stream.mpd',
+    fetchText: async () => LIVE_MPD,
+    allowLiveDash: true,
+    nowMs: astMs + 120000,
+    liveStartMs: astMs + 100000
+  });
+  // Anchor 70 s -> k 35; elapsed 120 s -> newest k = 56.
+  assert.equal(plan.mediaPlaylist.segments.length, 22);
+});
+
+test('resolveStreamPlan still reports EMPTY_PLAYLIST for a live template without nowMs', async () => {
+  await assert.rejects(
+    resolveStreamPlan({
+      masterOrMediaUrl: 'https://cdn.example.com/live/stream.mpd',
+      fetchText: async () => LIVE_MPD,
+      allowLiveDash: true
+    }),
+    /EMPTY_PLAYLIST/
+  );
 });

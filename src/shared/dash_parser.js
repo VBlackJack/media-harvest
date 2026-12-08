@@ -21,6 +21,9 @@ const MAX_TIMELINE_SEGMENTS = 10000;
 const SEGMENT_COUNT_EPSILON = 1e-9;
 const DECIMAL_RADIX = 10;
 const LEADING_INTEGER_PATTERN = /^\s*([+-]?\d+)/;
+const TIMEZONE_SUFFIX_PATTERN = /(Z|[+-]\d{2}:?\d{2})$/i;
+const UTC_SUFFIX = 'Z';
+const MS_PER_SEC = 1000;
 
 /**
  * Decodes standard XML entities in attribute values and text nodes.
@@ -353,14 +356,166 @@ function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
 
   const segments = [];
   const count = Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil((periodDurationSec / segDurationSec) - SEGMENT_COUNT_EPSILON));
+  const offsetTicks = parseTimelineTicks(attrs.presentationTimeOffset);
   for (let i = 0; i < count; i += 1) {
     const mediaPath = expandDashTemplate(attrs.media, {
       repId,
       bandwidth,
       number: startNumber + i,
-      time: i * segDurationTicks
+      time: String(offsetTicks + BigInt(i) * BigInt(segDurationTicks))
     });
     const url = resolveUrlSafe(mediaPath, repBaseUrl);
+    if (url) {
+      segments.push({ url, duration: segDurationSec, byteRange: null });
+    }
+  }
+  return segments;
+}
+
+/**
+ * Parses an MPD availabilityStartTime into epoch seconds. A value without a timezone is read as UTC.
+ * @param {string | undefined} raw
+ * @returns {number} Epoch seconds, or NaN when missing or invalid.
+ */
+function parseAvailabilityStartSec(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return Number.NaN;
+  }
+  const text = raw.trim();
+  const ms = Date.parse(TIMEZONE_SUFFIX_PATTERN.test(text) ? text : `${text}${UTC_SUFFIX}`);
+  return ms / MS_PER_SEC;
+}
+
+/**
+ * Builds the MPD-level live context shared by every period of one parse call.
+ * Returns null when live expansion does not apply (static MPD, no clock, bad availabilityStartTime).
+ * @param {object} mpd
+ * @param {boolean} isDynamic
+ * @param {{ nowMs?: number | null, liveStartMs?: number | null }} options
+ * @returns {{ astSec: number, nowSec: number, anchorSec: number, tsbdSec: number } | null}
+ */
+function buildLiveContext(mpd, isDynamic, options) {
+  const nowMs = options.nowMs;
+  if (!isDynamic || typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  const astSec = parseAvailabilityStartSec(mpd.attrs.availabilityStartTime);
+  if (!Number.isFinite(astSec)) {
+    return null;
+  }
+  const startMs = typeof options.liveStartMs === 'number' && Number.isFinite(options.liveStartMs)
+    ? options.liveStartMs
+    : nowMs;
+  const tsbdRaw = mpd.attrs.timeShiftBufferDepth;
+  return {
+    astSec,
+    nowSec: nowMs / MS_PER_SEC,
+    anchorSec: (startMs / MS_PER_SEC) - LIMITS.DASH_LIVE_WINDOW_SEC,
+    tsbdSec: tsbdRaw ? parseIsoDurationSecExact(tsbdRaw) : Number.POSITIVE_INFINITY
+  };
+}
+
+/**
+ * Computes start and end (presentation time, seconds) of every Period.
+ * A start that cannot be computed is null; an open end is Infinity.
+ * @param {Array<object>} periods
+ * @returns {Array<{ startSec: number | null, endSec: number }>}
+ */
+function computePeriodBounds(periods) {
+  const hasAttr = (period, name) => period.attrs[name] !== undefined && period.attrs[name] !== '';
+  const bounds = [];
+  periods.forEach((period, index) => {
+    const previous = bounds[index - 1];
+    let startSec = null;
+    if (hasAttr(period, 'start')) {
+      startSec = parseIsoDurationSecExact(period.attrs.start);
+    } else if (index === 0) {
+      startSec = 0;
+    } else if (previous && previous.startSec !== null && previous.durationSec > 0) {
+      startSec = previous.startSec + previous.durationSec;
+    }
+    bounds.push({
+      startSec,
+      durationSec: hasAttr(period, 'duration') ? parseIsoDurationSecExact(period.attrs.duration) : 0,
+      endSec: Number.POSITIVE_INFINITY
+    });
+  });
+  bounds.forEach((bound, index) => {
+    const next = periods[index + 1];
+    if (next && hasAttr(next, 'start')) {
+      bound.endSec = parseIsoDurationSecExact(next.attrs.start);
+    } else if (bound.startSec !== null && bound.durationSec > 0) {
+      bound.endSec = bound.startSec + bound.durationSec;
+    }
+  });
+  return bounds;
+}
+
+/**
+ * Derives the per-period live view from the MPD live context.
+ * A period whose start cannot be computed gets a NaN start, which yields no live segments.
+ * @param {object | null} liveContext
+ * @param {{ startSec: number | null, endSec: number } | undefined} bounds
+ * @returns {object | null}
+ */
+function buildPeriodLive(liveContext, bounds) {
+  if (!liveContext) {
+    return null;
+  }
+  if (!bounds || bounds.startSec === null) {
+    return { ...liveContext, periodStartSec: Number.NaN, periodEndSec: Number.NaN };
+  }
+  return { ...liveContext, periodStartSec: bounds.startSec, periodEndSec: bounds.endSec };
+}
+
+/**
+ * Expands a duration-based SegmentTemplate of a dynamic MPD into the segments exposed at the live edge.
+ * @param {Record<string, string>} attrs
+ * @param {string} repBaseUrl
+ * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
+ * @param {{ astSec: number, nowSec: number, anchorSec: number, tsbdSec: number, periodStartSec: number, periodEndSec: number }} live
+ * @returns {Array<{ url: string, duration: number, byteRange: null }>}
+ */
+function buildLiveDurationSegments(attrs, repBaseUrl, ctx, live) {
+  const { repId, bandwidth, startNumber, timescale } = ctx;
+  const segDurationTicks = Number.parseInt(attrs.duration, 10) || 0;
+  const segDurationSec = segDurationTicks / timescale;
+  if (segDurationSec <= 0 || !attrs.media || !Number.isFinite(live.periodStartSec)) {
+    return [];
+  }
+
+  const periodOffsetSec = live.astSec + live.periodStartSec;
+  const elapsedSec = live.nowSec - periodOffsetSec;
+  if (elapsedSec < 0) {
+    return [];
+  }
+  // Newest exposed: last segment whose end is at or before the live edge margin.
+  let newest = Math.floor((elapsedSec / segDurationSec) - LIMITS.DASH_LIVE_EDGE_SEGMENTS + SEGMENT_COUNT_EPSILON) - 1;
+  if (Number.isFinite(live.periodEndSec)) {
+    const periodSegments = Math.ceil(((live.periodEndSec - live.periodStartSec) / segDurationSec) - SEGMENT_COUNT_EPSILON);
+    newest = Math.min(newest, periodSegments - 1);
+  }
+  // Oldest exposed: still inside the time shift buffer and ending after the anchor.
+  const anchorSec = live.anchorSec - periodOffsetSec;
+  const firstAfterAnchor = Math.floor((anchorSec / segDurationSec) + SEGMENT_COUNT_EPSILON);
+  const firstInBuffer = Number.isFinite(live.tsbdSec)
+    ? Math.floor(((elapsedSec - live.tsbdSec) / segDurationSec) + SEGMENT_COUNT_EPSILON)
+    : 0;
+  let oldest = Math.max(0, firstAfterAnchor, firstInBuffer);
+  if (newest - oldest + 1 > MAX_TIMELINE_SEGMENTS) {
+    oldest = newest - MAX_TIMELINE_SEGMENTS + 1;
+  }
+
+  const offsetTicks = parseTimelineTicks(attrs.presentationTimeOffset);
+  const segments = [];
+  for (let k = oldest; k <= newest; k += 1) {
+    const mediaPath = expandDashTemplate(attrs.media, {
+      repId,
+      bandwidth,
+      number: startNumber + k,
+      time: String(offsetTicks + (BigInt(k) * BigInt(segDurationTicks)))
+    });
+    const url = mediaPath ? resolveUrlSafe(mediaPath, repBaseUrl) : '';
     if (url) {
       segments.push({ url, duration: segDurationSec, byteRange: null });
     }
@@ -398,9 +553,10 @@ function buildSegmentListEntries(list, repBaseUrl) {
  * @param {string} repBaseUrl
  * @param {{ template: object | null, list: object | null }} segConfig
  * @param {number} periodDurationSec
- * @returns {{ initSegmentUrl: string | null, segments: Array<{ url: string, duration: number, byteRange: null }>, isProgressive: boolean }}
+ * @param {object | null} live
+ * @returns {{ initSegmentUrl: string | null, segments: Array<{ url: string, duration: number, byteRange: null }>, isProgressive: boolean, targetDurationSec?: number }}
  */
-function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurationSec) {
+function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurationSec, live = null) {
   const repId = repNode.attrs.id || '';
   const bandwidth = Number.parseInt(repNode.attrs.bandwidth, 10) || 0;
   const { template, list } = segConfig;
@@ -414,6 +570,14 @@ function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurat
       ? resolveUrlSafe(expandDashTemplate(attrs.initialization, { repId, bandwidth, number: startNumber, time: 0 }), repBaseUrl)
       : '';
     const ctx = { repId, bandwidth, startNumber, timescale };
+    if (!template.timeline && live && (Number.parseInt(attrs.duration, 10) || 0) > 0) {
+      return {
+        initSegmentUrl: initUrlCandidate || null,
+        segments: buildLiveDurationSegments(attrs, repBaseUrl, ctx, live),
+        isProgressive: false,
+        targetDurationSec: Number.parseInt(attrs.duration, 10) / timescale
+      };
+    }
     const segments = template.timeline
       ? buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec)
       : buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec);
@@ -479,7 +643,7 @@ function preferMp4Entries(entries, preferredMime) {
 /**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
- * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number }} ctx
+ * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null }} ctx
  * @param {{ variants: Array<object>, audioTracks: Array<object>, markProtection: (node: object) => void }} out
  */
 function collectAdaptationTracks(adaptation, ctx, out) {
@@ -501,7 +665,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
 
     const repBaseUrl = resolveElementBaseUrl(rep, adaptationBaseUrl);
     const repConfig = mergeSegmentConfigs(rep, adaptationConfig.template, adaptationConfig.list);
-    const built = buildRepresentationSegments(rep, repBaseUrl, repConfig, ctx.periodDurationSec);
+    const built = buildRepresentationSegments(rep, repBaseUrl, repConfig, ctx.periodDurationSec, ctx.live || null);
     if (built.segments.length === 0) {
       continue;
     }
@@ -535,7 +699,8 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         url: `${ctx.baseUrl}#dash-video-${repId}`,
         initSegmentUrl: built.initSegmentUrl,
         segments: built.segments,
-        isProgressive: built.isProgressive
+        isProgressive: built.isProgressive,
+        ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
       });
     }
   }
@@ -546,9 +711,11 @@ function collectAdaptationTracks(adaptation, ctx, out) {
  * Refuses DRM-protected (ContentProtection) and dynamic live manifests explicitly.
  * @param {string} xmlText
  * @param {string} baseUrl
+ * @param {{ nowMs?: number | null, liveStartMs?: number | null }} [options] nowMs enables live expansion of
+ *   dynamic SegmentTemplate @duration manifests; liveStartMs pins the window anchor across re-parses.
  * @returns {object}
  */
-export function parseDashManifest(xmlText, baseUrl) {
+export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs = null } = {}) {
   const mpd = parseXmlTree(xmlText);
   if (!mpd || mpd.tag !== 'MPD') {
     throw new Error('INVALID_DASH_MANIFEST');
@@ -575,12 +742,15 @@ export function parseDashManifest(xmlText, baseUrl) {
   };
 
   const periods = findChildren(mpd, 'Period');
+  const liveContext = buildLiveContext(mpd, isDynamic, { nowMs, liveStartMs });
+  const periodBounds = liveContext ? computePeriodBounds(periods) : [];
   let summedPeriodDurationSec = 0;
 
   if (periods.length <= 1) {
-    for (const period of periods) {
+    for (const [periodIndex, period] of periods.entries()) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
       const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration) || mpdDurationSec;
+      const live = buildPeriodLive(liveContext, periodBounds[periodIndex]);
       if (!totalDurationSec && periodDurationSec) {
         totalDurationSec = Math.round(periodDurationSec);
       }
@@ -588,7 +758,7 @@ export function parseDashManifest(xmlText, baseUrl) {
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live },
           { variants, audioTracks, markProtection }
         );
       }
@@ -596,16 +766,17 @@ export function parseDashManifest(xmlText, baseUrl) {
   } else {
     const mergedVideoByKey = new Map();
     const mergedAudioByKey = new Map();
-    for (const period of periods) {
+    for (const [periodIndex, period] of periods.entries()) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
       const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration) || 0;
+      const live = buildPeriodLive(liveContext, periodBounds[periodIndex]);
       summedPeriodDurationSec += periodDurationSec;
       const periodConfig = mergeSegmentConfigs(period, mpdConfig.template, mpdConfig.list);
       const periodOut = { variants: [], audioTracks: [], markProtection };
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live },
           periodOut
         );
       }
