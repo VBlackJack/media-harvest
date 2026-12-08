@@ -25,6 +25,8 @@ import { FIREFOX_BACKGROUND_PAGE_PATH } from '../src/config/constants.js';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const INCLUDE_ROOTS = ['_locales', 'assets', 'src'];
+const SUPPORTED_TARGETS = ['chromium', 'firefox'];
+const DEFAULT_TARGET = 'chromium';
 const MANIFEST_NAME = 'manifest.json';
 const ALLOWED_FILE_MODES = new Set(['100644', '100755']);
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
@@ -299,7 +301,10 @@ function readWorkingTreeFiles(rootDir) {
  * Packages the extension into a distributable zip archive.
  */
 export function packageExtension(options = {}) {
-  const target = options.target === 'firefox' ? 'firefox' : 'chromium';
+  const target = options.target === undefined ? DEFAULT_TARGET : options.target;
+  if (!SUPPORTED_TARGETS.includes(target)) {
+    throw new Error(`Unsupported --target "${target}"; expected one of: ${SUPPORTED_TARGETS.join(', ')}`);
+  }
   const outDir = options.outDir || DIST_DIR;
   const rootDir = options.rootDir || ROOT_DIR;
   const requireGit = options.requireGit === true;
@@ -374,7 +379,12 @@ export function packageExtension(options = {}) {
 
 if (process.argv[1] && process.argv[1].endsWith('package_extension.mjs')) {
   const targetIdx = process.argv.indexOf('--target');
-  const target = targetIdx >= 0 && process.argv[targetIdx + 1] ? process.argv[targetIdx + 1] : 'chromium';
+  const target = targetIdx >= 0 ? process.argv[targetIdx + 1] ?? '' : DEFAULT_TARGET;
   const requireGit = process.argv.includes('--require-git');
-  packageExtension({ target, requireGit });
+  try {
+    packageExtension({ target, requireGit });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
 }

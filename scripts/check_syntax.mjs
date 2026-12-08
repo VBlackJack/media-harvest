@@ -56,7 +56,16 @@ for (const file of files) {
   }
 }
 
-const PYTHON_MISSING_WARNING = 'WARNING: no Python interpreter found (python3, python, py -3); companion/media_harvest_host.py was NOT syntax-checked.';
+/**
+ * Single rule for a missing interpreter, shared by the Python, bash and pwsh checks: the check is
+ * skipped (after a visible warning) locally and fails when the CI environment variable is set.
+ * @returns {boolean} true when the missing interpreter is tolerated
+ */
+function missingInterpreterIsAllowed() {
+  return !process.env.CI;
+}
+
+const PYTHON_MISSING_WARNING ='WARNING: no Python interpreter found (python3, python, py -3); companion/media_harvest_host.py was NOT syntax-checked.';
 
 function checkPythonSyntax() {
   const pyScript = path.join(ROOT_DIR, 'companion', 'media_harvest_host.py');
@@ -72,11 +81,77 @@ function checkPythonSyntax() {
     }
   }
   console.warn(PYTHON_MISSING_WARNING);
-  return !process.env.CI;
+  return missingInterpreterIsAllowed();
 }
 
-if (!checkPythonSyntax()) {
-  failed = true;
+const BASH_MISSING_WARNING = 'WARNING: bash not found; companion/install_companion.sh was NOT syntax-checked.';
+const POWERSHELL_MISSING_WARNING = 'WARNING: pwsh not found; companion/install_companion.ps1 was NOT syntax-checked.';
+const POWERSHELL_FILE_ENV = 'MH_SYNTAX_CHECK_FILE';
+const POWERSHELL_PARSE_COMMAND = [
+  '$errors = $null; $tokens = $null',
+  `[System.Management.Automation.Language.Parser]::ParseFile($env:${POWERSHELL_FILE_ENV}, [ref]$tokens, [ref]$errors) | Out-Null`,
+  'if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }'
+].join('; ');
+
+/**
+ * Runs one interpreter-based syntax check. A missing interpreter skips the check with a visible
+ * warning locally and fails in CI, through the same rule as the Python check.
+ * @param {string} script absolute path of the script to check
+ * @param {string} command interpreter executable
+ * @param {Array<string>} probeArgs arguments that exit 0 when the interpreter works
+ * @param {Array<string>} checkArgs arguments that syntax-check the script
+ * @param {string} missingWarning
+ * @param {{env?: NodeJS.ProcessEnv, input?: Buffer}} [options] env for the child; input is fed on
+ *   stdin (so no path crosses the interpreter boundary)
+ * @returns {boolean} true when the check passed or was legitimately skipped
+ */
+function checkWithInterpreter(script, command, probeArgs, checkArgs, missingWarning, options = {}) {
+  if (!fs.existsSync(script)) {
+    return true;
+  }
+  const probe = spawnSync(command, probeArgs, { stdio: 'ignore' });
+  if (probe.status !== 0) {
+    console.warn(missingWarning);
+    return missingInterpreterIsAllowed();
+  }
+  const spawnOptions = { stdio: 'inherit', env: options.env ?? process.env };
+  if (options.input !== undefined) {
+    spawnOptions.input = options.input;
+    spawnOptions.stdio = ['pipe', 'inherit', 'inherit'];
+  }
+  const res = spawnSync(command, checkArgs, spawnOptions);
+  return res.status === 0;
+}
+
+function checkBashSyntax() {
+  // The script is fed on stdin: on Windows, "bash" can resolve to the WSL launcher, which mangles a
+  // Windows path argument ("No such file or directory"). Bytes on stdin avoid any path translation.
+  const script = path.join(ROOT_DIR, 'companion', 'install_companion.sh');
+  if (!fs.existsSync(script)) {
+    return true;
+  }
+  return checkWithInterpreter(script, 'bash', ['--version'], ['-n'], BASH_MISSING_WARNING, {
+    input: fs.readFileSync(script)
+  });
+}
+
+function checkPowerShellSyntax() {
+  const script = path.join(ROOT_DIR, 'companion', 'install_companion.ps1');
+  return checkWithInterpreter(
+    script,
+    'pwsh',
+    ['-NoProfile', '-Command', 'exit 0'],
+    ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_PARSE_COMMAND],
+    POWERSHELL_MISSING_WARNING,
+    { env: { ...process.env, [POWERSHELL_FILE_ENV]: script } }
+  );
+}
+
+// Run every check (no short-circuit) so one run reports all problems.
+for (const check of [checkPythonSyntax, checkBashSyntax, checkPowerShellSyntax]) {
+  if (!check()) {
+    failed = true;
+  }
 }
 
 if (failed) {
