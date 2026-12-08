@@ -17,7 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildIsoBox, countTracksInInit } from '../src/shared/fmp4_muxer.js';
-import { buildEbmlElement } from '../src/shared/webm_muxer.js';
+import { buildEbmlElement, parseEbmlElements } from '../src/shared/webm_muxer.js';
 import {
   createDualFmp4StreamMuxer,
   createDualWebmStreamMuxer,
@@ -297,4 +297,34 @@ test('dual fMP4 muxer rejects a video init that already has audio only when reje
     rejectVideoInitWithAudio: true
   });
   assert.ok(plainVideo.start().length > 0);
+});
+
+test('dual WebM muxer keeps every audio block of a multi-cluster audio segment', () => {
+  const ebml = buildEbmlElement(0x1a45dfa3, [buildEbmlElement(0x4282, [new TextEncoder().encode('webm')])]);
+  const info = buildEbmlElement(0x1549a966, [buildEbmlElement(0x2ad7b1, [new Uint8Array([0x0f, 0x42, 0x40])])]);
+  const makeInit = () => new Uint8Array(Buffer.concat([ebml, buildEbmlElement(0x18538067, [info, buildEbmlElement(0x1654ae6b, [
+    buildEbmlElement(0xae, [buildEbmlElement(0xd7, [new Uint8Array([1])]), buildEbmlElement(0x83, [new Uint8Array([1])])])
+  ])])]));
+  const makeCluster = (ts, blocks) => buildEbmlElement(0x1f43b675, [
+    buildEbmlElement(0xe7, [new Uint8Array([ts])]),
+    ...blocks.map((payload) => buildEbmlElement(0xa3, [new Uint8Array([0x81, 0x00, 0x00, 0x80, payload])]))
+  ]);
+  const audioSegment = new Uint8Array(Buffer.concat([
+    makeCluster(1, [0x01, 0x02]),
+    makeCluster(2, [0x03]),
+    makeCluster(3, [0x04])
+  ]));
+  const muxer = createDualWebmStreamMuxer({ videoInit: makeInit(), audioInit: makeInit() });
+  const parts = muxer.pushPair(0, makeCluster(1, [0xaa]), audioSegment);
+  const bytes = new Uint8Array(Buffer.concat(parts.slice(4)));
+  const perTrack = new Map();
+  for (const cluster of parseEbmlElements(bytes)) {
+    for (const child of parseEbmlElements(bytes, cluster.dataStart, cluster.end)) {
+      if (child.id === 0xa3) {
+        perTrack.set(child.data[0] & 0x7f, (perTrack.get(child.data[0] & 0x7f) || 0) + 1);
+      }
+    }
+  }
+  assert.equal(perTrack.get(1), 1);
+  assert.equal(perTrack.get(2), 4);
 });

@@ -547,7 +547,9 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
 }
 
 /**
- * Rewrites a WebM audio cluster for streaming insertion against a merged target TrackNumber.
+ * Rewrites every top-level Cluster of a WebM audio segment for streaming insertion against a merged
+ * target TrackNumber, keeping their order. Non-Cluster elements (Cues, Void...) are dropped, as
+ * splitWebmInitAndClusters does. Empty or Cluster-less input is returned unchanged.
  * @param {ArrayBuffer | Uint8Array} clusterInput
  * @param {number} targetTrackNumber
  * @param {number} srcScale
@@ -555,7 +557,15 @@ export function buildDualWebmStreamInit(videoInitInput, audioInitInput) {
  * @returns {Uint8Array}
  */
 export function rewriteAudioClusterForMux(clusterInput, targetTrackNumber, srcScale, dstScale) {
-  return rewriteAudioCluster(toUint8(clusterInput), targetTrackNumber, srcScale, dstScale).bytes;
+  const bytes = toUint8(clusterInput);
+  const clusterElements = parseEbmlElements(bytes).filter((el) => el.id === ID_CLUSTER);
+  if (clusterElements.length === 0) {
+    return bytes;
+  }
+  const rewritten = clusterElements.map((el) =>
+    rewriteAudioCluster(bytes.subarray(el.start, el.end), targetTrackNumber, srcScale, dstScale).bytes
+  );
+  return rewritten.length === 1 ? rewritten[0] : concatUint8Parts(rewritten);
 }
 
 function trimLeadingWebmClusters(clusters, targetScaledTs, scale) {
