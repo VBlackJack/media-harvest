@@ -30,6 +30,26 @@ function toUint8(bytes) {
 }
 
 /**
+ * Decides how many bytes a live recording may spool. A recording whose spool lives in memory keeps
+ * LIMITS.MAX_HLS_BUFFER_BYTES. A disk-backed one may use a share of the free storage quota (split
+ * between the recordings running at the same time), never less than the memory cap and never more
+ * than LIMITS.LIVE_DISK_SPOOL_MAX_BYTES.
+ * @param {{ diskBacked: boolean, headroomBytes: number | null, concurrentRecordings: number }} args
+ * @returns {number}
+ */
+export function resolveLiveSpoolCapBytes({ diskBacked, headroomBytes, concurrentRecordings }) {
+  const memoryCap = LIMITS.MAX_HLS_BUFFER_BYTES;
+  if (!diskBacked || !Number.isFinite(headroomBytes) || headroomBytes <= 0) {
+    return memoryCap;
+  }
+  const recordings = Number.isFinite(concurrentRecordings) && concurrentRecordings >= 1
+    ? Math.floor(concurrentRecordings)
+    : 1;
+  const share = Math.floor((headroomBytes * LIMITS.LIVE_DISK_SPOOL_QUOTA_SHARE) / recordings);
+  return Math.max(memoryCap, Math.min(LIMITS.LIVE_DISK_SPOOL_MAX_BYTES, share));
+}
+
+/**
  * Raw per-track segment spool for live recordings. The init segment (if any) is written first and
  * the segments follow in order, so the spooled bytes are exactly `init + seg0 + seg1 + ...`.
  * Segment bytes live on disk (OPFS) when available; only a small index stays in memory.
@@ -48,6 +68,7 @@ function toUint8(bytes) {
  *     headBytes: Uint8Array,
  *     initSegment: Uint8Array | null,
  *     count: number,
+ *     byteLength: number,
  *     discontinuityIndices: Set<number>,
  *     readSegment: (index: number) => Promise<Uint8Array>,
  *     dispose: () => Promise<void>
@@ -145,6 +166,7 @@ export async function createLiveSegmentSpool(requestId, options = {}) {
           headBytes: head.slice(0, headLength),
           initSegment: initBytes,
           count,
+          byteLength: totalBytes,
           discontinuityIndices,
           async readSegment(i) {
             if (disposed) {
@@ -184,6 +206,7 @@ export async function createLiveSegmentSpool(requestId, options = {}) {
         headBytes: head.slice(0, headLength),
         initSegment: initBytes,
         count,
+        byteLength: totalBytes,
         discontinuityIndices,
         async readSegment(i) {
           if (disposed) {

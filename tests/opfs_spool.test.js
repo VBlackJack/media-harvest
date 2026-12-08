@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createOpfsSpool } from '../src/offscreen/opfs_spool.js';
+import { createOpfsSpool, estimateStorageHeadroomBytes } from '../src/offscreen/opfs_spool.js';
 
 test('createOpfsSpool streams chunks to OPFS disk handle and cleans up temp file on revoke', async () => {
   const writtenChunks = [];
@@ -221,4 +221,20 @@ test('pruneOrphanedOpfsSpools runs once per context and returns the same promise
   const second = fresh.pruneOrphanedOpfsSpools();
   assert.equal(first, second);
   await first;
+});
+
+test('estimateStorageHeadroomBytes returns quota minus usage when both are finite and quota is larger', async () => {
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({ quota: 1000, usage: 250 }) }), 750);
+});
+
+test('estimateStorageHeadroomBytes returns null for missing, invalid or exhausted estimates and for errors', async () => {
+  assert.equal(await estimateStorageHeadroomBytes({}), null);
+  assert.equal(await estimateStorageHeadroomBytes(null), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({}) }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({ quota: 'x', usage: 1 }) }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({ quota: 100, usage: 100 }) }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({ quota: 100, usage: 200 }) }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => ({ quota: Infinity, usage: 1 }) }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: async () => { throw new Error('boom'); } }), null);
+  assert.equal(await estimateStorageHeadroomBytes({ estimate: () => { throw new Error('sync boom'); } }), null);
 });

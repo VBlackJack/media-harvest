@@ -103,13 +103,14 @@ import {
   renderWhatsAppTrayIcon,
   resolvePresetSpec
 } from './animated_processor.js';
-import { pruneOrphanedOpfsSpools } from './opfs_spool.js';
-import { createLiveSegmentSpool } from './live_segment_spool.js';
+import { estimateStorageHeadroomBytes, pruneOrphanedOpfsSpools } from './opfs_spool.js';
+import { createLiveSegmentSpool, resolveLiveSpoolCapBytes } from './live_segment_spool.js';
 import { assembleLiveRecording } from './live_recording_assembly.js';
 import {
   startTabCaptureRecording as runTabCaptureRecording,
   stopTabCaptureSessions as runStopTabCaptureSessions
 } from './tab_capture.js';
+import { closeKeptPeriodGaps } from '../shared/fmp4_timeline.js';
 import { rebaseTimelinesTogether, transmuxTsSegmentsToMp4Parts } from '../shared/ts_transmuxer.js';
 import { buildZipBlobAsync, resolveZipEntryFilename } from '../shared/zip_builder.js';
 
@@ -123,8 +124,6 @@ const EBML_ID_DOC_TYPE = 0x4282;
 const EBML_ID_TRACK_TYPE = 0x83;
 const EBML_DOC_TYPE_MATROSKA = 'matroska';
 const EBML_TRACK_TYPE_AUDIO = 2;
-// An excluded duration is reported to the user as m:ss, so anything under a second would read 0:00.
-const MIN_REPORTED_EXCLUDED_DURATION_SEC = 1;
 const activeBuildControllers = new Map();
 const activeLiveRecorders = new Map();
 const activeTabCaptures = new Map();
@@ -547,11 +546,18 @@ function listDistinctPeriodInits(playlist) {
  *   mediaPlaylist: object,
  *   audioPlaylist: object | null,
  *   excludedDurationSec: number,
+ *   droppedPeriodCount: number,
  *   prefetchedInits: Map<string, ArrayBuffer>
  * }>}
  */
 async function dropIncompatibleDashPeriods({ mediaPlaylist, audioPlaylist, audioOnly, signal, fetchInit }) {
-  const unchanged = () => ({ mediaPlaylist, audioPlaylist, excludedDurationSec: 0, prefetchedInits: new Map() });
+  const unchanged = () => ({
+    mediaPlaylist,
+    audioPlaylist,
+    excludedDurationSec: 0,
+    droppedPeriodCount: 0,
+    prefetchedInits: new Map()
+  });
   const hasSeparateAudio = Boolean(
     audioPlaylist && Array.isArray(audioPlaylist.segments) && audioPlaylist.segments.length > 0
   );
@@ -704,12 +710,13 @@ async function dropIncompatibleDashPeriods({ mediaPlaylist, audioPlaylist, audio
       .filter(isDropped)
       .reduce((sum, seg) => sum + seg.duration, 0);
     if (dropped.size === 0) {
-      return { mediaPlaylist, audioPlaylist, excludedDurationSec: 0, prefetchedInits };
+      return { mediaPlaylist, audioPlaylist, excludedDurationSec: 0, droppedPeriodCount: 0, prefetchedInits };
     }
     return {
       mediaPlaylist: tracks.includes(mediaPlaylist) ? rebuild(mediaPlaylist) : mediaPlaylist,
       audioPlaylist: hasSeparateAudio ? rebuild(audioPlaylist) : audioPlaylist,
       excludedDurationSec,
+      droppedPeriodCount: dropped.size,
       prefetchedInits
     };
   } finally {
@@ -1420,6 +1427,50 @@ function narrowTsPlaylistToWindow(playlist, startSec, windowSec) {
 }
 
 /**
+ * @param {...(object | null | undefined)} playlists
+ * @returns {boolean} True when one of the playlists had its segment list cut at the parser limit.
+ */
+function hasTruncatedPlaylist(...playlists) {
+  return playlists.some((playlist) => Boolean(playlist) && playlist.segmentsTruncated === true);
+}
+
+/**
+ * Closes the decode-time gaps left by dropped periods, in place, on the buffers that are muxed next.
+ * Every fetched track must be an fMP4 track with an init (a WebM track, a track without init, or a
+ * missing buffer leaves everything as it is), because a track left out would lose sync with the
+ * shifted ones. The first track given is the primary one.
+ * @param {Array<{ playlist: object, buffers: Array<ArrayBuffer | Uint8Array | undefined> }>} tracks
+ * @returns {{ applied: boolean }}
+ */
+function closePeriodGapsInBuffers(tracks) {
+  const toView = (buffer) => (buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer));
+  const inputs = [];
+  for (const { playlist, buffers } of tracks) {
+    const isWebm = playlist.outputExtension === DEFAULT_FILENAMES.WEBM_EXT
+      || playlist.mimeType === WEBM_VIDEO_MIME
+      || playlist.mimeType === 'audio/webm';
+    if (
+      isWebm
+      || !playlist.initSegmentUrl
+      || !Array.isArray(playlist.segments)
+      || buffers.length !== playlist.segments.length + 1
+      || buffers.some((buffer) => !buffer)
+    ) {
+      return { applied: false };
+    }
+    inputs.push({
+      init: toView(buffers[0]),
+      segments: buffers.slice(1).map(toView),
+      periodIndices: playlist.segments.map((segment) => segment.periodIndex)
+    });
+  }
+  if (inputs.length === 0) {
+    return { applied: false };
+  }
+  return closeKeptPeriodGaps(inputs);
+}
+
+/**
  * Fetches an HLS or DASH stream, muxes segments into a Blob URL, and enforces caps/cancellation.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, audioOnly?: boolean }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
@@ -1584,6 +1635,19 @@ async function buildStreamBlob(payload) {
       throw new Error(CANCEL_REASON);
     }
 
+    if (periodFilter.droppedPeriodCount > 0 && !extractFromMuxed) {
+      // The kept periods keep their own timestamps: close the holes the dropped ones left, before any
+      // muxing reads the buffers. Anything doubtful leaves the build exactly as it was.
+      const gapTracks = [];
+      if (videoRequests.length > 0) {
+        gapTracks.push({ playlist: mediaPlaylist, buffers: videoBuffers });
+      }
+      if (shouldFetchAudio) {
+        gapTracks.push({ playlist: audioPlaylist, buffers: audioBuffers });
+      }
+      closePeriodGapsInBuffers(gapTracks);
+    }
+
     let assembled;
     if (extractFromMuxed) {
       assembled = assembleMuxedAudioOnlyParts(mediaPlaylist, videoBuffers);
@@ -1627,10 +1691,10 @@ async function buildStreamBlob(payload) {
       outputExtension: finalExtension,
       byteLength: finalBlob.size,
       ...(payload.segmentWindow ? { startOffsetSec } : {}),
-      ...(resolvedPlan.mediaPlaylist && resolvedPlan.mediaPlaylist.segmentsTruncated === true
+      ...(hasTruncatedPlaylist(videoRequests.length > 0 ? mediaPlaylist : null, shouldFetchAudio ? audioPlaylist : null)
         ? { segmentsTruncated: true }
         : {}),
-      ...(periodFilter.excludedDurationSec >= MIN_REPORTED_EXCLUDED_DURATION_SEC
+      ...(periodFilter.excludedDurationSec >= LIMITS.MIN_REPORTED_EXCLUDED_DURATION_SEC
         ? { excludedDurationSec: periodFilter.excludedDurationSec }
         : {})
     };
@@ -1967,10 +2031,13 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
  * Records a live HLS stream (DVR mode) until stopped, ended, or reaching buffer cap, then exports MP4.
  * Segments are spooled to disk batch by batch while recording, and Stop & Save streams them through
  * the muxers into the output file, so memory stays bounded to a few segments at any time.
- * `maxBufferBytes` is an internal field that can only lower `LIMITS.MAX_HLS_BUFFER_BYTES`, never raise it.
+ * A finite `maxBufferBytes` (internal field) can only lower `LIMITS.MAX_HLS_BUFFER_BYTES`, never raise it.
+ * Without it, a recording whose video spool is on disk may grow up to a share of the free storage quota
+ * (see `resolveLiveSpoolCapBytes`); an audio spool in memory brings the cap back to the memory cap.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number, maxBufferBytes?: number }} payload
- * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string, segmentsTruncated?: true }>}
- *   `liveEndReason` is set only when the recorder itself ended the recording (size cap or failed polls).
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string, liveCapBytes?: number, segmentsTruncated?: true }>}
+ *   `liveEndReason` is set only when the recorder itself ended the recording (size cap or failed polls);
+ *   `liveCapBytes` then carries the size cap that was in force when the reason is the size cap.
  */
 async function recordLiveHlsBlob(payload) {
   const { playlistUrl, originalUrl, requestId } = payload;
@@ -1984,6 +2051,7 @@ async function recordLiveHlsBlob(payload) {
     LIMITS.MIN_HLS_CONCURRENCY,
     LIMITS.MAX_HLS_CONCURRENCY
   );
+  const hasExplicitCap = Number.isFinite(payload.maxBufferBytes);
   const maxSpoolBytes = clampInteger(
     payload.maxBufferBytes,
     LIMITS.MAX_HLS_BUFFER_BYTES,
@@ -2054,6 +2122,15 @@ async function recordLiveHlsBlob(payload) {
     const audioPlaylistUrl = initialPlan.audioPlaylistUrl || '';
 
     videoSpool = await createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.VIDEO });
+    if (!hasExplicitCap && videoSpool.isDiskBacked) {
+      // The recording lives on disk, so its size is bounded by the storage headroom and not by memory.
+      // The ceiling stays at 512 MB on purpose: see LIVE_DISK_SPOOL_MAX_BYTES in src/config/constants.js.
+      fetchContext.maxBytes = resolveLiveSpoolCapBytes({
+        diskBacked: true,
+        headroomBytes: await estimateStorageHeadroomBytes(),
+        concurrentRecordings: Math.max(1, activeLiveRecorders.size)
+      });
+    }
 
     notifyProgress(requestId, originalUrl, 0, 0, { isLiveRecord: true, bytes: 0 });
 
@@ -2148,6 +2225,10 @@ async function recordLiveHlsBlob(payload) {
         );
         if (audioHasSegments && !audioSpool) {
           audioSpool = await runSpoolStep(() => createLiveSegmentSpool(requestId, { role: LIVE_SPOOL_ROLES.AUDIO }));
+          if (!audioSpool.isDiskBacked) {
+            // A memory spool cannot hold more than the memory cap, whatever the disk could take.
+            fetchContext.maxBytes = Math.min(fetchContext.maxBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+          }
           if (!isDashStream && videoSpool.getSegmentCount() === 0) {
             alignTrackStartSequences(latestMediaPlaylist, latestAudioPlaylist, seenVideoKeys, seenAudioKeys);
           }
@@ -2306,7 +2387,10 @@ async function recordLiveHlsBlob(payload) {
       outputExtension,
       byteLength,
       ...(liveEndReason ? { liveEndReason } : {}),
-      ...(latestMediaPlaylist && latestMediaPlaylist.segmentsTruncated === true ? { segmentsTruncated: true } : {})
+      ...(liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP ? { liveCapBytes: fetchContext.maxBytes } : {}),
+      ...(hasTruncatedPlaylist(latestMediaPlaylist, audioReader ? latestAudioPlaylist : null)
+        ? { segmentsTruncated: true }
+        : {})
     };
   } finally {
     fullBodyCache.clear();

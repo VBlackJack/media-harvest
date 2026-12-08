@@ -2445,6 +2445,110 @@ test('tab capture stops the recorder and fails with TAB_CAPTURE_FAILED when an O
   }
 });
 
+/** A disk-like fake OPFS that keeps what was written and reports a storage estimate. */
+function createEstimatingDiskStorage(headroomBytes) {
+  const written = [];
+  const storage = {
+    getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async () => ({
+          createWritable: async () => ({
+            write: async (chunk) => { written.push(chunk); },
+            close: async () => {},
+            abort: async () => {}
+          }),
+          getFile: async () => new Blob(written)
+        }),
+        removeEntry: async () => {}
+      })
+    })
+  };
+  if (headroomBytes !== undefined) {
+    storage.estimate = async () => ({ quota: headroomBytes + 1000, usage: 1000 });
+  }
+  return { storage, written };
+}
+
+/** A recorder that delivers `chunkCount` chunks of `chunkBytes` bytes, then is stopped by the user. */
+function createChunkedRecorderFactory({ chunkCount, chunkBytes, onCreate }) {
+  return class ChunkedRecorder {
+    static isTypeSupported() { return true; }
+    constructor() {
+      this.state = 'inactive';
+      this.ondataavailable = null;
+      this.onerror = null;
+      this.onstop = null;
+      this.stopCalls = 0;
+      onCreate(this);
+    }
+    start() {
+      this.state = 'recording';
+      queueMicrotask(() => {
+        setTimeout(() => {
+          for (let i = 0; i < chunkCount; i += 1) {
+            this.ondataavailable({ data: new Blob([new Uint8Array(chunkBytes)]) });
+          }
+          // The user stops the capture once every chunk was delivered (a no-op when a cap stopped it first).
+          this.stop();
+        }, 5);
+      });
+    }
+    stop() {
+      this.stopCalls += 1;
+      if (this.state === 'inactive') {
+        return;
+      }
+      this.state = 'inactive';
+      queueMicrotask(() => { if (this.onstop) { this.onstop(); } });
+    }
+  };
+}
+
+async function runCappedTabCapture({ headroomBytes, otherCaptures = 0, requestId }) {
+  const { startTabCaptureRecording } = await import('../src/offscreen/tab_capture.js');
+  const { storage, written } = createEstimatingDiskStorage(headroomBytes);
+  let recorder = null;
+  const factory = createChunkedRecorderFactory({
+    chunkCount: 3,
+    chunkBytes: 50,
+    onCreate: (created) => { recorder = created; }
+  });
+  const restore = installTabCaptureEnvironment({ recorderFactory: factory, storageApi: storage });
+  const deps = makeTabCaptureDeps();
+  for (let i = 0; i < otherCaptures; i += 1) {
+    deps.activeTabCaptures.set(`other-${i}`, { recorder: { state: 'recording' } });
+  }
+  try {
+    const result = await startTabCaptureRecording({ streamId: 'stream-cap', requestId }, deps);
+    return { result, recorder, written, deps };
+  } finally {
+    restore();
+  }
+}
+
+test('tab capture on disk stops and saves what it has when it reaches its share of the storage headroom', async () => {
+  // 150 bytes of headroom, share 0.8 of one capture: 120 bytes, so two chunks of 50 fit and the third does not.
+  const { result, recorder, written } = await runCappedTabCapture({ headroomBytes: 150, requestId: 'tab-cap-1' });
+  assert.equal(result.byteLength, 100);
+  assert.equal(written.length, 2);
+  assert.equal(recorder.state, 'inactive');
+  assert.ok(recorder.stopCalls >= 1);
+  assert.match(result.blobUrl, /^blob:/);
+});
+
+test('tab capture on disk splits the headroom share between the captures that are running', async () => {
+  // Two captures running: 150 * 0.8 / 2 = 60 bytes, so only the first chunk of 50 fits.
+  const { result, written } = await runCappedTabCapture({ headroomBytes: 150, otherCaptures: 1, requestId: 'tab-cap-2' });
+  assert.equal(result.byteLength, 50);
+  assert.equal(written.length, 1);
+});
+
+test('tab capture on disk with an unknown storage headroom keeps recording without a cap', async () => {
+  const { result, written } = await runCappedTabCapture({ headroomBytes: undefined, requestId: 'tab-cap-3' });
+  assert.equal(result.byteLength, 150);
+  assert.equal(written.length, 3);
+});
+
 test('audio decode rejects oversized input before decodeAudioData and oversized WAV output after decode (P-16)', async () => {
   const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
   const prevAudioCtx = globalThis.AudioContext;
@@ -5405,6 +5509,184 @@ test('live recording flags failed polls on its result after three consecutive fa
   }
 });
 
+const TEST_GIB = 1024 * 1024 * 1024;
+
+/** Gives the fake OPFS a storage estimate so the live disk cap can be derived from a fake headroom. */
+function setFakeStorageHeadroom(headroomBytes) {
+  globalThis.navigator.storage.estimate = async () => ({ quota: headroomBytes + TEST_GIB, usage: TEST_GIB });
+}
+
+/** Makes the response of one fetched URL declare a Content-Length without allocating that many bytes. */
+function declareContentLengthFor(suffix, declaredBytes) {
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (url, ...rest) => {
+    const response = await inner(url, ...rest);
+    if (!String(url).endsWith(suffix)) {
+      return response;
+    }
+    return {
+      ...response,
+      headers: {
+        get: (name) => (String(name).toLowerCase() === 'content-length' ? String(declaredBytes) : response.headers.get(name))
+      }
+    };
+  };
+}
+
+async function recordFiniteLiveForTest(requestId, fixture, { declare, extra = {} } = {}) {
+  installRoutedFetch(fixture);
+  if (declare) {
+    declareContentLengthFor(declare.suffix, declare.bytes);
+  }
+  return recordLiveForTest({
+    requestId,
+    url: fixture.entryUrl,
+    extra: { concurrency: LIVE_TEST_CONCURRENCY, ...extra }
+  });
+}
+
+test('live recording on disk with unknown storage headroom keeps the memory cap and reports it on a size cap', async () => {
+  const opfs = installFakeOpfs();
+  try {
+    const fixture = buildFmp4Fixture({ segmentCount: 6, live: false, withAudio: false });
+    const resp = await recordFiniteLiveForTest('live-disk-cap-unknown-1', fixture, {
+      declare: { suffix: 'v5.m4s', bytes: 600 * 1024 * 1024 }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(resp.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording on disk keeps the 512 MB cap whatever the storage headroom is', async () => {
+  const opfs = installFakeOpfs();
+  try {
+    setFakeStorageHeadroom(100 * TEST_GIB);
+    const fixture = buildFmp4Fixture({ segmentCount: 6, live: false, withAudio: false });
+    const within = await recordFiniteLiveForTest('live-disk-cap-raised-1', fixture, {
+      declare: { suffix: 'v5.m4s', bytes: 600 * 1024 * 1024 }
+    });
+    assert.equal(within.ok, true, within.error);
+    assert.equal(within.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(within.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+
+    const beyond = await recordFiniteLiveForTest('live-disk-cap-raised-2', fixture, {
+      declare: { suffix: 'v5.m4s', bytes: 4 * TEST_GIB }
+    });
+    assert.equal(beyond.ok, true, beyond.error);
+    assert.equal(beyond.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(beyond.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording with an explicit maxBufferBytes keeps today clamp whatever the headroom is', async () => {
+  const opfs = installFakeOpfs();
+  try {
+    setFakeStorageHeadroom(100 * TEST_GIB);
+    const fixture = buildFmp4Fixture({ segmentCount: 6, live: false, withAudio: false });
+    const raised = await recordFiniteLiveForTest('live-disk-cap-explicit-1', fixture, {
+      declare: { suffix: 'v5.m4s', bytes: 600 * 1024 * 1024 },
+      extra: { maxBufferBytes: 100 * TEST_GIB }
+    });
+    assert.equal(raised.ok, true, raised.error);
+    assert.equal(raised.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(raised.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+
+    const initSize = fixture.binaries['v_init.mp4'].byteLength;
+    const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+    const lowered = await recordFiniteLiveForTest('live-disk-cap-explicit-2', fixture, {
+      extra: { maxBufferBytes: initSize + 3 * segmentSize + 1 }
+    });
+    assert.equal(lowered.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(lowered.liveCapBytes, initSize + 3 * segmentSize + 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording drops back to the memory cap when its audio spool ends up in memory', async () => {
+  const opfs = installFakeOpfs();
+  const realStorage = globalThis.navigator.storage;
+  const realGetDirectory = realStorage.getDirectory;
+  try {
+    setFakeStorageHeadroom(100 * TEST_GIB);
+    // Audio spool files cannot be created on disk: only the video track stays disk-backed.
+    realStorage.getDirectory = async () => {
+      const root = await realGetDirectory();
+      return {
+        getDirectoryHandle: async (...args) => {
+          const dir = await root.getDirectoryHandle(...args);
+          return {
+            ...dir,
+            getFileHandle: async (name, options) => {
+              if (/_a_/.test(name)) {
+                throw new Error('FAKE_NO_DISK_FOR_AUDIO');
+              }
+              return dir.getFileHandle(name, options);
+            },
+            removeEntry: (name) => dir.removeEntry(name)
+          };
+        }
+      };
+    };
+    const fixture = buildFmp4Fixture({ segmentCount: 6, live: false, withAudio: true });
+    const resp = await recordFiniteLiveForTest('live-disk-cap-audio-mem-1', fixture, {
+      declare: { suffix: 'v5.m4s', bytes: 600 * 1024 * 1024 }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(resp.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+  } finally {
+    realStorage.getDirectory = realGetDirectory;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recordings running together keep the 512 MB cap on a disk spool', async () => {
+  const opfs = installFakeOpfs();
+  try {
+    setFakeStorageHeadroom(5 * TEST_GIB);
+    const fixture = buildFmp4Fixture({ segmentCount: 6, live: false, withAudio: false });
+    installRoutedFetch(fixture);
+    declareContentLengthFor('v5.m4s', 1.5 * TEST_GIB);
+    const prevSendMessage = globalThis.chrome.runtime.sendMessage;
+    globalThis.chrome.runtime.sendMessage = async () => ({ ok: true });
+    let first;
+    let second;
+    try {
+      [first, second] = await Promise.all(['live-disk-cap-share-1', 'live-disk-cap-share-2'].map((requestId) => (
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE,
+          requestId,
+          playlistUrl: fixture.entryUrl,
+          originalUrl: fixture.entryUrl,
+          pollIntervalMs: 10,
+          concurrency: LIVE_TEST_CONCURRENCY
+        })
+      )));
+    } finally {
+      globalThis.chrome.runtime.sendMessage = prevSendMessage;
+    }
+    for (const resp of [first, second]) {
+      assert.equal(resp.ok, true, resp.error);
+      assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+      assert.equal(resp.liveCapBytes, LIMITS.MAX_HLS_BUFFER_BYTES);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
 test('live recording starts video and audio at the same media sequence when the video window starts earlier', async () => {
   const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
   const opfs = installFakeOpfs();
@@ -6081,6 +6363,161 @@ test('DASH build keeps the programme when a short ad comes first and starts the 
     await periodBlobBytes(resp),
     expectedPeriodOutput(fixtures, 'v-main-init.mp4', ['v-m1.m4s', 'v-m2.m4s'], 'a-main-init.mp4', ['a-m1.m4s', 'a-m2.m4s'])
   );
+});
+
+const GAP_VIDEO_SEGMENT_TICKS = 360000;
+const GAP_AUDIO_SEGMENT_TICKS = 192000;
+const GAP_AUDIO_TIMESCALE = 48000;
+
+/** A media chunk with a tfhd, a version 1 tfdt and a trun carrying one sample duration. */
+function makeTimedMediaChunk(trackId, markerByte, baseDecodeTime, duration) {
+  const tfhdPayload = makeFullBoxPayload(0, 4);
+  new DataView(tfhdPayload.buffer).setUint32(4, trackId, false);
+  const tfdtPayload = new Uint8Array(12);
+  new DataView(tfdtPayload.buffer).setUint32(0, 0x01000000, false);
+  new DataView(tfdtPayload.buffer).setBigUint64(4, BigInt(baseDecodeTime), false);
+  const trunPayload = new Uint8Array(12);
+  const trunView = new DataView(trunPayload.buffer);
+  trunView.setUint32(0, 0x000100, false);
+  trunView.setUint32(4, 1, false);
+  trunView.setUint32(8, duration, false);
+  const moof = buildIsoBox('moof', [buildIsoBox('traf', [
+    buildIsoBox('tfhd', [tfhdPayload]),
+    buildIsoBox('tfdt', [tfdtPayload]),
+    buildIsoBox('trun', [trunPayload])
+  ])]);
+  return concatParts([moof, buildIsoBox('mdat', [new Uint8Array([markerByte, markerByte])])]);
+}
+
+/**
+ * Period fixtures whose chunks carry decode times. `timeline` keeps the MPD timeline (every period
+ * starts where it sits on the presentation), `restart` makes every period start again at zero.
+ */
+function timedPeriodFixtures(variant) {
+  const fixtures = periodFixtures();
+  const start = (index) => (variant === 'timeline' ? index : 0);
+  const entries = [['m1', 0, 0x11, 0x44], ['ad', 1, 0x22, 0x55], ['m2', 2, 0x33, 0x66]];
+  for (const [name, index, videoMarker, audioMarker] of entries) {
+    fixtures.set(`v-${name}.m4s`, makeTimedMediaChunk(1, videoMarker, start(index) * GAP_VIDEO_SEGMENT_TICKS, GAP_VIDEO_SEGMENT_TICKS));
+    fixtures.set(`a-${name}.m4s`, makeTimedMediaChunk(1, audioMarker, start(index) * GAP_AUDIO_SEGMENT_TICKS, GAP_AUDIO_SEGMENT_TICKS));
+  }
+  fixtures.set('a-main-init.mp4', makeSignedFmp4Init(1, 'soun', 'mp4a-main', GAP_AUDIO_TIMESCALE));
+  return fixtures;
+}
+
+function decodeTimesByTrack(bytes) {
+  const byTrack = new Map();
+  for (const fragment of describeFmp4(bytes).fragments) {
+    if (!byTrack.has(fragment.trackId)) {
+      byTrack.set(fragment.trackId, []);
+    }
+    byTrack.get(fragment.trackId).push(fragment.baseDecodeTime);
+  }
+  return byTrack;
+}
+
+for (const variant of ['timeline', 'restart']) {
+  test(`DASH build closes the decode-time gap left by a dropped middle period (${variant} timestamps)`, async () => {
+    const fixtures = timedPeriodFixtures(variant);
+    installPeriodsFetch(buildPeriodsMpd(MAIN_AD_MAIN_PERIODS), fixtures);
+    const resp = await dispatchPeriodsBuild(`periods-gap-${variant}`);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.excludedDurationSec, PERIOD_TEST_SEGMENT_SEC);
+    const byTrack = decodeTimesByTrack(await periodBlobBytes(resp));
+    assert.equal(byTrack.size, 2);
+    const [videoTimes, audioTimes] = [...byTrack.values()];
+    assert.deepEqual(videoTimes, [0, GAP_VIDEO_SEGMENT_TICKS]);
+    assert.deepEqual(audioTimes, [0, GAP_AUDIO_SEGMENT_TICKS]);
+  });
+}
+
+test('DASH build leaves every byte alone when one kept segment has no decode time', async () => {
+  const fixtures = timedPeriodFixtures('timeline');
+  fixtures.set('v-m2.m4s', makeMediaChunk(1, 0x33));
+  installPeriodsFetch(buildPeriodsMpd(MAIN_AD_MAIN_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-gap-garbage');
+  assert.equal(resp.ok, true, resp.error);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(
+      fixtures,
+      'v-main-init.mp4',
+      ['v-m1.m4s', 'v-m2.m4s'],
+      'a-main-init.mp4',
+      ['a-m1.m4s', 'a-m2.m4s']
+    )
+  );
+});
+
+test('DASH build does not touch decode times when no period was dropped', async () => {
+  const fixtures = timedPeriodFixtures('timeline');
+  const periods = [
+    { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+    { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+  ];
+  fixtures.set('v-m2.m4s', makeTimedMediaChunk(1, 0x33, 5 * GAP_VIDEO_SEGMENT_TICKS, GAP_VIDEO_SEGMENT_TICKS));
+  installPeriodsFetch(buildPeriodsMpd(periods), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-gap-nodrop');
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal('excludedDurationSec' in resp, false);
+  const [videoTimes] = [...decodeTimesByTrack(await periodBlobBytes(resp)).values()];
+  assert.deepEqual(videoTimes, [0, 5 * GAP_VIDEO_SEGMENT_TICKS]);
+});
+
+test('DASH audio-only build reports the truncation of the audio playlist', async () => {
+  const origin = PERIOD_TEST_ORIGIN;
+  const segmentCount = LIMITS.MAX_DASH_TIMELINE_SEGMENTS + 1;
+  const mpd = `<MPD type="static" mediaPresentationDuration="PT${segmentCount}S"><Period>
+    <AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="1000" initialization="v-init.mp4" media="v-$Number$.m4s" startNumber="1"/>
+      <Representation id="v" width="1280" height="720" bandwidth="1500000"/></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><SegmentTemplate timescale="1" duration="1" initialization="a-init.mp4" media="a-$Number$.m4s" startNumber="1"/>
+      <Representation id="a" bandwidth="128000"/></AdaptationSet></Period></MPD>`;
+  const chunk = makeMediaChunk(1, 0x77);
+  const init = makeFmp4Init(1);
+  globalThis.fetch = async (url) => {
+    const name = String(url).slice(origin.length);
+    if (name === 'vod.mpd') {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpd };
+    }
+    const bytes = name.endsWith('init.mp4') ? init : chunk;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.slice().buffer
+    };
+  };
+  const resp = await dispatchPeriodsBuild('periods-audio-truncated', { audioOnly: true });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal(resp.segmentsTruncated, true);
+});
+
+test('DASH audio-only build ignores the truncation of a video playlist it never fetched', async () => {
+  const origin = PERIOD_TEST_ORIGIN;
+  const segmentCount = LIMITS.MAX_DASH_TIMELINE_SEGMENTS + 1;
+  const mpd = `<MPD type="static" mediaPresentationDuration="PT${segmentCount}S"><Period>
+    <AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1" duration="1" initialization="v-init.mp4" media="v-$Number$.m4s" startNumber="1"/>
+      <Representation id="v" width="1280" height="720" bandwidth="1500000"/></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><SegmentTemplate timescale="1" duration="1000" initialization="a-init.mp4" media="a-$Number$.m4s" startNumber="1"/>
+      <Representation id="a" bandwidth="128000"/></AdaptationSet></Period></MPD>`;
+  const chunk = makeMediaChunk(1, 0x77);
+  const init = makeFmp4Init(1);
+  globalThis.fetch = async (url) => {
+    const name = String(url).slice(origin.length);
+    if (name === 'vod.mpd') {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => mpd };
+    }
+    const bytes = name.endsWith('init.mp4') ? init : chunk;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.slice().buffer
+    };
+  };
+  const resp = await dispatchPeriodsBuild('periods-audio-only-video-truncated', { audioOnly: true });
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal('segmentsTruncated' in resp, false);
 });
 
 test('DASH build keeps the programme when the ad comes last', async () => {

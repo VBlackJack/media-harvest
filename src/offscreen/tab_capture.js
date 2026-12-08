@@ -17,7 +17,7 @@
 import { DEFAULT_FILENAMES, LIMITS, UNIT_CONVERSIONS } from '../config/constants.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { clampInteger } from '../shared/settings.js';
-import { createOpfsSpool } from './opfs_spool.js';
+import { createOpfsSpool, estimateStorageHeadroomBytes } from './opfs_spool.js';
 
 /**
  * Selects the best supported MediaRecorder MIME type for tab capture.
@@ -157,6 +157,18 @@ export async function startTabCaptureRecording(payload, deps) {
   }
 
   const spool = await createOpfsSpool(requestId, mimeType || 'video/webm');
+  // A capture on disk is bounded to a share of the storage the browser grants, split between the captures
+  // running together. That quota derives from the disk size, not the free space, so this bound does not
+  // guarantee the file fits or is saved; with an unknown headroom it keeps recording until the user stops it.
+  let diskCapBytes = null;
+  if (spool.isDiskBacked) {
+    const headroomBytes = await estimateStorageHeadroomBytes();
+    if (headroomBytes !== null) {
+      diskCapBytes = Math.floor(
+        (headroomBytes * LIMITS.TAB_CAPTURE_DISK_QUOTA_SHARE) / (activeTabCaptures.size + 1)
+      );
+    }
+  }
   let totalBytes = 0;
   let chunkCount = 0;
   const startedAt = Date.now();
@@ -214,8 +226,10 @@ export async function startTabCaptureRecording(payload, deps) {
       if (!event || !event.data || event.data.size === 0) {
         return;
       }
-      // Enforce the 512 MB cap only when falling back to in-memory chunks; OPFS disk spools can exceed RAM
-      if (!spool.isDiskBacked && totalBytes + event.data.size > LIMITS.MAX_HLS_BUFFER_BYTES) {
+      // In-memory chunks stop at the memory cap; a disk spool stops at its share of the storage headroom.
+      // Either way the recorder is stopped and what was spooled so far is saved.
+      const capBytes = spool.isDiskBacked ? diskCapBytes : LIMITS.MAX_HLS_BUFFER_BYTES;
+      if (capBytes !== null && totalBytes + event.data.size > capBytes) {
         if (recorder.state !== 'inactive') {
           try {
             recorder.stop();

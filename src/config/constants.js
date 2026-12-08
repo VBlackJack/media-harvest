@@ -190,8 +190,12 @@ export const LIMITS = Object.freeze({
   MAX_HLS_CONCURRENCY: 8,
   INSPECT_CONCURRENCY: 3,
   MAX_HLS_BUFFER_BYTES: 512 * 1024 * 1024,
-  /** Live recording on a disk spool: absolute ceiling of the byte cap, whatever the free quota. */
-  LIVE_DISK_SPOOL_MAX_BYTES: 3584 * 1024 * 1024,
+  /**
+   * Live recording on a disk spool: absolute ceiling of the byte cap. It equals MAX_HLS_BUFFER_BYTES until the
+   * spool can rotate across committed files: the storage estimate reflects a quota derived from the total disk
+   * size, not from the free space, and a write that fails on a full disk discards the recording.
+   */
+  LIVE_DISK_SPOOL_MAX_BYTES: 512 * 1024 * 1024,
   /** Live recording on a disk spool: share of the free storage quota the cap may use (split across concurrent recordings). */
   LIVE_DISK_SPOOL_QUOTA_SHARE: 0.4,
   /** Tab capture on a disk spool: share of the free storage quota the capture may use (split across active captures). */

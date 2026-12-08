@@ -22,6 +22,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { LIMITS } from '../src/config/constants.js';
 import { assembleLiveRecording } from '../src/offscreen/live_recording_assembly.js';
 import { transmuxAdtsSegmentsToFmp4Parts } from '../src/shared/adts_transmuxer.js';
 import { describeWebm, WEBM_TRACK_TYPE_AUDIO, WEBM_TRACK_TYPE_VIDEO } from '../scripts/e2e/containers.mjs';
@@ -457,4 +458,114 @@ test('a consumed memory reader after a failed video-only transmux surfaces the t
     }),
     { message: EMPTY_OUTPUT_ERROR }
   );
+});
+
+/**
+ * A reader that claims a byte length without holding any bytes, so the size guard can be checked
+ * without allocating the recording. `reads` counts the segments the assembly asked for.
+ * @param {{ byteLength: number, initSegment?: Uint8Array | null, segment?: Uint8Array, count?: number }} options
+ * @returns {{ state: { reads: number, disposed: boolean }, reader: object }}
+ */
+function buildFakeSizedReader({ byteLength, initSegment = null, segment = new Uint8Array([0, 0, 0, 0]), count = 2 }) {
+  const state = { reads: 0, disposed: false };
+  return {
+    state,
+    reader: {
+      byteLength,
+      count,
+      initSegment,
+      headBytes: initSegment ? initSegment.slice(0, EBML_MAGIC.length) : new Uint8Array(0),
+      discontinuityIndices: new Set(),
+      blob: new Blob([new Uint8Array([1, 2, 3])]),
+      async readSegment() {
+        state.reads += 1;
+        return segment;
+      },
+      async dispose() {
+        state.disposed = true;
+      }
+    }
+  };
+}
+
+/**
+ * Fake sized WebM video and audio readers with valid inits, so a muxer that is allowed to run reads them.
+ * @param {number} videoBytes
+ * @param {number} audioBytes
+ * @returns {{ video: ReturnType<typeof buildFakeSizedReader>, audio: ReturnType<typeof buildFakeSizedReader>, playlists: object }}
+ */
+function buildSizedWebmPair(videoBytes, audioBytes) {
+  const video = buildFakeSizedReader({
+    byteLength: videoBytes,
+    initSegment: buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO, codec: 'V_VP8' }),
+    segment: buildWebmCluster({ timestamp: 0, blockCount: 2 })
+  });
+  const audio = buildFakeSizedReader({
+    byteLength: audioBytes,
+    initSegment: buildWebmInit({ trackType: WEBM_TRACK_TYPE_AUDIO, codec: 'A_OPUS' }),
+    segment: buildWebmCluster({ timestamp: 0, blockCount: 2 })
+  });
+  return {
+    video,
+    audio,
+    playlists: {
+      mediaPlaylist: { outputExtension: EXTENSION_WEBM, initSegmentUrl: 'https://cdn.example.com/v_init.webm' },
+      audioPlaylist: { mimeType: AUDIO_WEBM_MIME, initSegmentUrl: 'https://cdn.example.com/a_init.webm' }
+    }
+  };
+}
+
+test('an in-memory output spool refuses a dual recording above the memory cap and hands off the raw video', async () => {
+  const half = LIMITS.MAX_HLS_BUFFER_BYTES / 2 + 1;
+  const { video, audio, playlists } = buildSizedWebmPair(half, half);
+  const result = await assemble({
+    ...playlists,
+    videoReader: video.reader,
+    audioReader: audio.reader,
+    storageApi: {}
+  });
+  assert.equal(video.state.reads, 0, 'nothing is read before the guard refuses');
+  assert.equal(audio.state.reads, 0);
+  assert.equal(result.retainedRawVideo, true);
+  assert.equal(result.outputExtension, EXTENSION_WEBM);
+  assert.equal(audio.state.disposed, true);
+  assert.equal(video.state.disposed, false, 'the raw video reader is the output');
+});
+
+test('an in-memory output spool refuses a video-only transmux above the memory cap and hands off the raw video', async () => {
+  const video = buildFakeSizedReader({ byteLength: LIMITS.MAX_HLS_BUFFER_BYTES + 1 });
+  const result = await assemble({
+    mediaPlaylist: { outputExtension: 'ts' },
+    videoReader: video.reader,
+    storageApi: {}
+  });
+  assert.equal(video.state.reads, 0);
+  assert.equal(result.retainedRawVideo, true);
+  assert.equal(result.outputExtension, 'ts');
+});
+
+test('an in-memory output spool accepts a recording that fits the memory cap', async () => {
+  const { video, audio, playlists } = buildSizedWebmPair(1024, 1024);
+  const result = await assemble({
+    ...playlists,
+    videoReader: video.reader,
+    audioReader: audio.reader,
+    storageApi: {}
+  });
+  assert.ok(video.state.reads > 0, 'the attempt reads the segments when the size fits');
+  assert.equal(result.retainedRawVideo, false);
+});
+
+test('a disk output spool streams a recording above the memory cap without the size guard', async () => {
+  const rig = createMemoryStorage();
+  const half = LIMITS.MAX_HLS_BUFFER_BYTES / 2 + 1;
+  const { video, audio, playlists } = buildSizedWebmPair(half, half);
+  const result = await assemble({
+    ...playlists,
+    videoReader: video.reader,
+    audioReader: audio.reader,
+    storageApi: rig.storage
+  });
+  assert.ok(video.state.reads > 0, 'the muxer is fed from the disk readers');
+  assert.equal(result.retainedRawVideo, false);
 });
