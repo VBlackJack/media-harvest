@@ -435,7 +435,6 @@ test('dual muxer pairs breaks by ordinal when the video and the audio break at d
 });
 
 test('an ADTS break before any converted segment moves the audio onto the base once its timescale is known', () => {
-  const video = buildBrokenTs(videoOptions);
   const adts = buildAdtsSegments({
     segmentCount: SEGMENT_COUNT,
     framesPerSegment: AUDIO_FRAMES_PER_SEGMENT,
@@ -447,7 +446,6 @@ test('an ADTS break before any converted segment moves the audio onto the base o
     ...buildTsSegments({ segmentCount: 1, startTicks: TIMELINE_ONE_START_TICKS, ...videoOptions }),
     ...buildTsSegments({ segmentCount: SEGMENT_COUNT - 1, startTicks: TIMELINE_TWO_START_TICKS, firstFrameIndex: FRAMES_PER_SEGMENT, ...videoOptions })
   ];
-  assert.equal(video.length, videoSegments.length);
   for (const window of FLUSH_WINDOWS) {
     const bytes = runDual(videoSegments, adts, window, { video: firstBreak, audio: firstBreak });
     const videoTrack = trackByHandler(bytes, HANDLER_VIDEO);
@@ -457,6 +455,101 @@ test('an ADTS break before any converted segment moves the audio onto the base o
     assert.equal(audioTrack.times[0], ticksFromBase90k(base90k, SAMPLE_RATE_44K), `window ${window}: audio starts on the base`);
     assert.equal(audioTrack.times.length, (SEGMENT_COUNT - 1) * AUDIO_FRAMES_PER_SEGMENT);
     assertStrictlyIncreasing(audioTrack, `audio, window ${window}`);
+    assert.equal(
+      audioTrack.times[AUDIO_FRAMES_PER_SEGMENT],
+      audioTrack.times[0] + (AUDIO_FRAMES_PER_SEGMENT * AAC_SAMPLES_PER_FRAME),
+      `window ${window}: the shift is applied exactly once`
+    );
+  }
+});
+
+/**
+ * Builds a video rendition of SEGMENT_COUNT segments whose timeline breaks after `videoTimelineOne` of them.
+ * @param {number} videoTimelineOne
+ * @returns {Array<Uint8Array>}
+ */
+function buildVideoBrokenAt(videoTimelineOne) {
+  return [
+    ...buildTsSegments({ segmentCount: videoTimelineOne, startTicks: TIMELINE_ONE_START_TICKS, ...videoOptions }),
+    ...buildTsSegments({
+      segmentCount: SEGMENT_COUNT - videoTimelineOne,
+      startTicks: TIMELINE_TWO_START_TICKS,
+      firstFrameIndex: videoTimelineOne * FRAMES_PER_SEGMENT,
+      ...videoOptions
+    })
+  ];
+}
+
+test('dual muxer pairs breaks by ordinal when the TS audio breaks before the video', () => {
+  const VIDEO_BREAK_INDEX = BREAK_INDEX + 1;
+  const video = buildVideoBrokenAt(VIDEO_BREAK_INDEX);
+  const audioStreams = audioOnlyOptions(SAMPLE_RATE_48K);
+  const audio = [
+    ...buildTsSegments({ segmentCount: BREAK_INDEX, startTicks: TIMELINE_ONE_START_TICKS, ...audioStreams }),
+    ...buildTsSegments({ segmentCount: SEGMENT_COUNT - BREAK_INDEX, startTicks: TIMELINE_TWO_START_TICKS, ...audioStreams })
+  ];
+  const audioBoundary = BREAK_INDEX * AUDIO_FRAMES_PER_SEGMENT;
+  const videoBoundary = VIDEO_BREAK_INDEX * FRAMES_PER_SEGMENT;
+  const ticksPerAudioFrame90k = (AAC_SAMPLES_PER_FRAME * TS_CLOCK_HZ) / SAMPLE_RATE_48K;
+  // The audio breaks first: base = max(video end of 3 segments, audio end of 3 segments); the audio
+  // starts there, and the video, breaking one segment later, starts at its own end if that is later.
+  const base90k = Math.max(BREAK_INDEX * FRAMES_PER_SEGMENT * TICKS_PER_FRAME, audioBoundary * ticksPerAudioFrame90k);
+  const expectedAudioStart = ticksFromBase90k(base90k, SAMPLE_RATE_48K);
+  const expectedVideoStart = Math.max(base90k, videoBoundary * TICKS_PER_FRAME);
+  assert.equal(expectedVideoStart, videoBoundary * TICKS_PER_FRAME, 'the video lags the base, so its own end wins');
+  let reference = null;
+  for (const window of FLUSH_WINDOWS) {
+    const bytes = runDual(video, audio, window, { video: new Set([VIDEO_BREAK_INDEX]), audio: BREAKS });
+    const videoTrack = trackByHandler(bytes, HANDLER_VIDEO);
+    const audioTrack = trackByHandler(bytes, HANDLER_AUDIO);
+    assert.equal(videoTrack.times.length, SEGMENT_COUNT * FRAMES_PER_SEGMENT);
+    assert.equal(audioTrack.times.length, SEGMENT_COUNT * AUDIO_FRAMES_PER_SEGMENT);
+    assertContinuous(videoTrack, `video, window ${window}`);
+    assertContinuous(audioTrack, `audio, window ${window}`);
+    assert.equal(audioTrack.times[audioBoundary], expectedAudioStart, `window ${window}: audio starts on the ordinal base`);
+    assert.equal(videoTrack.times[videoBoundary], expectedVideoStart, `window ${window}: video starts at its own end`);
+    const timelines = {
+      video: { times: videoTrack.times, durations: videoTrack.durations, sizes: videoTrack.sizes },
+      audio: { times: audioTrack.times, durations: audioTrack.durations, sizes: audioTrack.sizes }
+    };
+    reference = reference || timelines;
+    assert.deepEqual(timelines, reference, `window ${window} yields the same per-sample timelines`);
+  }
+});
+
+test('dual muxer pairs breaks by ordinal when the ADTS audio breaks before the video', () => {
+  const VIDEO_BREAK_INDEX = BREAK_INDEX + 1;
+  const video = buildVideoBrokenAt(VIDEO_BREAK_INDEX);
+  const adts = buildAdtsSegments({
+    segmentCount: SEGMENT_COUNT,
+    framesPerSegment: AUDIO_FRAMES_PER_SEGMENT,
+    sampleRate: SAMPLE_RATE_44K
+  });
+  const audioBoundary = BREAK_INDEX * AUDIO_FRAMES_PER_SEGMENT;
+  const videoBoundary = VIDEO_BREAK_INDEX * FRAMES_PER_SEGMENT;
+  // The audio breaks first: base = max(video end of 3 segments, audio end of 3 segments rounded up to
+  // 90 kHz); the audio converter jumps to that base, the video starts at its own end when it is later.
+  const audioEnd90k = Math.ceil((audioBoundary * AAC_SAMPLES_PER_FRAME * TS_CLOCK_HZ) / SAMPLE_RATE_44K);
+  const base90k = Math.max(BREAK_INDEX * FRAMES_PER_SEGMENT * TICKS_PER_FRAME, audioEnd90k);
+  const expectedAudioStart = Math.max(audioBoundary * AAC_SAMPLES_PER_FRAME, ticksFromBase90k(base90k, SAMPLE_RATE_44K));
+  const expectedVideoStart = Math.max(base90k, videoBoundary * TICKS_PER_FRAME);
+  let reference = null;
+  for (const window of FLUSH_WINDOWS) {
+    const bytes = runDual(video, adts, window, { video: new Set([VIDEO_BREAK_INDEX]), audio: BREAKS });
+    const videoTrack = trackByHandler(bytes, HANDLER_VIDEO);
+    const audioTrack = trackByHandler(bytes, HANDLER_AUDIO);
+    assert.equal(videoTrack.times.length, SEGMENT_COUNT * FRAMES_PER_SEGMENT);
+    assert.equal(audioTrack.times.length, SEGMENT_COUNT * AUDIO_FRAMES_PER_SEGMENT);
+    assertContinuous(videoTrack, `video, window ${window}`);
+    assertStrictlyIncreasing(audioTrack, `audio, window ${window}`);
+    assert.equal(audioTrack.times[audioBoundary], expectedAudioStart, `window ${window}: audio starts on the ordinal base`);
+    assert.equal(videoTrack.times[videoBoundary], expectedVideoStart, `window ${window}: video starts at its own end`);
+    const timelines = {
+      video: { times: videoTrack.times, durations: videoTrack.durations, sizes: videoTrack.sizes },
+      audio: { times: audioTrack.times, durations: audioTrack.durations, sizes: audioTrack.sizes }
+    };
+    reference = reference || timelines;
+    assert.deepEqual(timelines, reference, `window ${window} yields the same per-sample timelines`);
   }
 });
 
