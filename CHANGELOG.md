@@ -18,11 +18,19 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Focus lost in the popup:** choosing a palette colour in the image viewer rebuilt the swatches and dropped focus outside the modal dialog, where Tab reached the controls behind it. Focus now returns to the same swatch and the dialog keeps Tab inside it from anywhere in the document. The sticker pack and history lists restore focus to the same control after they are rebuilt, and the batch confirmation moves focus to Confirm, back to the opening button on Cancel, and to Stop when the batch starts.
 - **Cancel on a live recording discarded everything at once:** it now asks for a second click, like the Clear buttons; Cancel on an ordinary download is unchanged.
 
+- **Minor findings of the audit, fixed together:**
+  - *Streams.* A static multi-period DASH manifest now gets per-period bounds, `r=-1` on a segment that is not the last one repeats up to the next `S@t`, SegmentList byte ranges (`@mediaRange`, `Initialization@range`) are honoured, and a manifest cut at `MAX_DASH_TIMELINE_SEGMENTS` is reported to the popup instead of being saved as if complete. A WebM file whose clusters have an unknown size is split correctly. File names are truncated without splitting a surrogate pair. The SVG sanitizer is a single forward scan with the same output.
+  - *Recording and export.* Stop on a live recording no longer waits for the segment downloads in flight, and never leaves one track longer than the other. An audio export that would exceed the decoded size limit is refused before decoding, from the stream duration. The spool cleanup at start is awaited before a new spool is created. Internal error text no longer reaches the popup: every handler returns an error code.
+  - *Privacy and pages.* A download started from a private window is not written to the history. A `/` or `\` in a page title can no longer create folders through the file name template. The page scan reads at most `MAX_SCAN_CANVASES` canvases of at most `MAX_SCAN_CANVAS_PIXELS`. The overlay refresh has a maximum wait, so a page that mutates constantly still gets its buttons.
+  - *Stream Saver.* When a server ignores `Range` and answers with the whole file, the body is fetched once and reused, up to `SAVER_FULL_BODY_CACHE_MAX_BYTES`, instead of once per segment. Progress is announced at milestones and focus returns to Start after Cancel.
+  - *Interface.* Every internal error code has a message and an unknown code shows a generic one, never the raw code. Controls that the browser cannot serve (tab capture, side panel, shortcut settings) are hidden by feature detection. Labels that were concatenated are now single translated messages with a placeholder, "load more" has a singular and a plural, and browser-specific wording is neutral. Overlay buttons have a two-tone focus ring visible on any background.
+  - *Tooling.* `npm run check` also parses the companion installers (`bash -n`, PowerShell parser), `package_extension` refuses an unknown `--target`, and the release notes of 1.2.0 are in the repository.
+
 ### CI
 - The release workflow now runs the full CI (unit tests, both packages, Chromium and Firefox end-to-end runs) as a required job before publishing, fails when the curated notes file is missing or the release already exists, and refuses a tag that is not on `main`.
 
 ### Tests
-- 869 tests (was 792).
+- 938 tests (was 792).
 - The ZIP corruption test of the end-to-end helpers picked the byte to corrupt by value, which could land in the DOS time and date of the header and made the test fail at some times of day; it now uses the data offset and runs under three fixed clocks.
 - The whole-file download of an MPEG-TS video rendition with a separate packed AAC rendition across a discontinuity, claimed in 1.10.0, now has a test.
 
