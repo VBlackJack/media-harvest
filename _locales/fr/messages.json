@@ -1003,6 +1003,20 @@
       }
     }
   },
+  "popup_status_live_truncated_size": {
+    "message": "Enregistrement arrêté à la limite de taille ($LIMIT$). Le fichier a été enregistré.",
+    "description": "Message affiché quand un enregistrement de direct a été arrêté et sauvegardé car il a atteint la limite de taille.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "512 MB"
+      }
+    }
+  },
+  "popup_status_live_stopped_unreachable": {
+    "message": "Enregistrement arrêté : le flux ne répond plus. Le fichier a été enregistré.",
+    "description": "Message affiché quand un enregistrement de direct a été arrêté et sauvegardé après plusieurs échecs de lecture de la playlist."
+  },
   "popup_action_download_zip": {
     "message": "Télécharger ZIP ($COUNT$)",
     "description": "Bouton pour empaqueter les éléments sélectionnés dans une archive ZIP.",
@@ -1604,6 +1618,14 @@
   "popup_status_confirm_clear": {
     "message": "Cliquer à nouveau pour confirmer le vidage.",
     "description": "Message affiché au premier clic sur un bouton de vidage."
+  },
+  "popup_confirm_discard_recording": {
+    "message": "Abandonner l'enregistrement ?",
+    "description": "Libellé de deuxième clic pour abandonner un enregistrement de direct."
+  },
+  "popup_status_confirm_discard_recording": {
+    "message": "Cliquer à nouveau pour abandonner l'enregistrement. Rien ne sera enregistré.",
+    "description": "Message affiché au premier clic sur le bouton d'abandon d'un enregistrement de direct."
   },
   "popup_error_http_status": {
     "message": "Le serveur a répondu HTTP $STATUS$.",

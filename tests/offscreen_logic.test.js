@@ -18,7 +18,7 @@ import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import v8 from 'node:v8';
 import vm from 'node:vm';
-import { LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES } from '../src/config/constants.js';
 import { CANCEL_REASON } from '../src/shared/fetch_utils.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
@@ -29,7 +29,15 @@ import {
   parseEbmlElements,
   readUintPayload
 } from '../src/shared/webm_muxer.js';
-import { loadMuxjs } from './live_media_fixtures.js';
+import {
+  AAC_SAMPLES_PER_FRAME,
+  buildAdtsSegments,
+  buildTsSegments,
+  describeFmp4,
+  loadMuxjs,
+  TS_CLOCK_HZ,
+  VIDEO_FPS
+} from './live_media_fixtures.js';
 
 v8.setFlagsFromString('--expose-gc');
 const forceGc = vm.runInNewContext('gc');
@@ -5133,6 +5141,516 @@ test('live recording flags the slid-out break once on each of the video and the 
   } finally {
     globalThis.fetch = prevFetch;
     mux.restore();
+    opfs.restore();
+  }
+});
+
+/**
+ * Builds a live (or ended) fMP4 media playlist listing the given segment URIs from `mediaSequence`.
+ * An empty `uris` list yields a playlist with no segment at all.
+ */
+function buildSequencedPlaylistText({ initUri, uris, mediaSequence = 0, endList = false }) {
+  const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2'];
+  if (mediaSequence !== null) {
+    lines.push(`#EXT-X-MEDIA-SEQUENCE:${mediaSequence}`);
+  }
+  if (initUri) {
+    lines.push(`#EXT-X-MAP:URI="${initUri}"`);
+  }
+  for (const uri of uris) {
+    lines.push('#EXTINF:2.0,', uri);
+  }
+  if (endList) {
+    lines.push('#EXT-X-ENDLIST');
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Serves scripted fMP4 playlists: the k-th fetch of video.m3u8 serves `polls[k]` (the last one once
+ * the script is exhausted); audio.m3u8 follows the video poll counter. A poll is `{ video, audio }`
+ * with each side a `buildSequencedPlaylistText` argument object (without the init URI).
+ * @returns {{ fetches: Map<string, number> }}
+ */
+function installScriptedPlaylistFetch(fixture, polls) {
+  const fetches = new Map();
+  let pollCount = 0;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    const suffix = target.slice(target.lastIndexOf('/') + 1);
+    fetches.set(suffix, (fetches.get(suffix) || 0) + 1);
+    if (suffix === 'master.m3u8') {
+      return textResponse(fixture.texts['master.m3u8']);
+    }
+    if (suffix === 'video.m3u8') {
+      pollCount += 1;
+    }
+    if (suffix === 'video.m3u8' || suffix === 'audio.m3u8') {
+      const isVideo = suffix === 'video.m3u8';
+      const poll = polls[Math.min(Math.max(pollCount, 1), polls.length) - 1];
+      const side = isVideo ? poll.video : poll.audio;
+      return textResponse(buildSequencedPlaylistText({ initUri: isVideo ? 'v_init.mp4' : 'a_init.mp4', ...side }));
+    }
+    const bytes = fixture.binaries[suffix];
+    if (!bytes) {
+      throw new Error(`Unexpected fetch ${target}`);
+    }
+    return binaryResponse(bytes);
+  };
+  return { fetches };
+}
+
+const videoUris = (...numbers) => numbers.map((n) => `v${n}.m4s`);
+
+test('live recording skips an empty playlist poll and keeps the segments published after it', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(4, 'live-empty-vod-1');
+    const served = installScriptedPlaylistFetch(fixture, [
+      { video: { uris: videoUris(1, 2) } },
+      { video: { uris: [] } },
+      { video: { uris: videoUris(1, 2, 3) } },
+      { video: { uris: videoUris(1, 2, 3, 4) } }
+    ]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-empty-1',
+      url: fixture.entryUrl,
+      stopAtSegments: 4,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'mp4');
+    assert.equal(served.fetches.get('v1.m4s'), 1);
+    assert.equal(served.fetches.get('v4.m4s'), 1);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    assert.equal(resp.liveEndReason, undefined);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording stops and saves after three empty polls and keeps the fMP4 container of the first plan', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(2, 'live-empty-vod-2');
+    installScriptedPlaylistFetch(fixture, [
+      { video: { uris: videoUris(1, 2) } },
+      { video: { uris: [] } }
+    ]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-empty-2',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'mp4');
+    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), 1);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.FAILED_POLLS);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording ends normally on a real ENDLIST and records its last segments', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(4, 'live-endlist-vod-1');
+    installScriptedPlaylistFetch(fixture, [
+      { video: { uris: videoUris(1, 2) } },
+      { video: { uris: videoUris(1, 2, 3) } },
+      { video: { uris: videoUris(1, 2, 3, 4), endList: true } }
+    ]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-endlist-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    assert.equal(resp.liveEndReason, undefined);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording ends on an empty playlist that carries ENDLIST without a failed poll', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(3, 'live-endlist-vod-2');
+    const served = installScriptedPlaylistFetch(fixture, [
+      { video: { uris: videoUris(1, 2, 3) } },
+      { video: { uris: [], endList: true } }
+    ]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-endlist-2',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('video.m3u8'), 2);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    assert.equal(resp.liveEndReason, undefined);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording flags the size cap on its result and leaves the flag out when the user stops', async () => {
+  const opfs = installFakeOpfs();
+  try {
+    const fixture = buildFmp4Fixture({ segmentCount: 10, live: true, withAudio: false });
+    const initSize = fixture.binaries['v_init.mp4'].byteLength;
+    const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+    installRoutedFetch(fixture);
+    const capped = await recordLiveForTest({
+      requestId: 'live-endreason-cap-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initSize + 3 * segmentSize + 1 }
+    });
+    assert.equal(capped.ok, true, capped.error);
+    assert.equal(capped.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+
+    const stopFixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+    installGrowingLiveFetch(stopFixture);
+    const stopped = await recordLiveForTest({
+      requestId: 'live-endreason-stop-1',
+      url: stopFixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(stopped.ok, true, stopped.error);
+    assert.equal(stopped.liveEndReason, undefined);
+    assert.equal('liveEndReason' in stopped, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording flags failed polls on its result after three consecutive failed polls', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => (suffix === 'v3.m4s' ? notFoundResponse() : undefined)
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-endreason-polls-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.FAILED_POLLS);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording starts video and audio at the same media sequence when the video window starts earlier', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3), mediaSequence: 100 },
+      audio: { uris: ['a2.m4s', 'a3.m4s', 'a4.m4s'], mediaSequence: 101 }
+    }]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-1',
+      url: fixture.entryUrl,
+      stopAtSegments: 2,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v1.m4s'), undefined, 'the leading video segment is never recorded');
+    assert.equal(served.fetches.get('v2.m4s'), 1);
+    assert.equal(served.fetches.get('v3.m4s'), 1);
+    assert.equal(served.fetches.get('a2.m4s'), 1);
+    assert.equal(served.fetches.get('a4.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording starts video and audio at the same media sequence when the audio window starts earlier', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(2, 3, 4), mediaSequence: 101 },
+      audio: { uris: ['a1.m4s', 'a2.m4s', 'a3.m4s'], mediaSequence: 100 }
+    }]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-2',
+      url: fixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('a1.m4s'), undefined, 'the leading audio segment is never recorded');
+    assert.equal(served.fetches.get('a2.m4s'), 1);
+    assert.equal(served.fetches.get('v2.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording leaves equal video and audio windows unchanged', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3), mediaSequence: 100 },
+      audio: { uris: ['a1.m4s', 'a2.m4s', 'a3.m4s'], mediaSequence: 100 }
+    }]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-3',
+      url: fixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v1.m4s'), 1);
+    assert.equal(served.fetches.get('a1.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording keeps both tracks whole when the two windows do not overlap or carry no sequence', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const disjoint = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3), mediaSequence: 100 },
+      audio: { uris: ['a1.m4s', 'a2.m4s', 'a3.m4s'], mediaSequence: 500 }
+    }]);
+    const first = await recordLiveForTest({
+      requestId: 'live-align-4',
+      url: fixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(first.ok, true, first.error);
+    assert.equal(disjoint.fetches.get('v1.m4s'), 1);
+    assert.equal(disjoint.fetches.get('a1.m4s'), 1);
+
+    // No EXT-X-MEDIA-SEQUENCE tag on either side: both windows start at the parser default
+    const untagged = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3), mediaSequence: null },
+      audio: { uris: ['a1.m4s', 'a2.m4s'], mediaSequence: null }
+    }]);
+    const second = await recordLiveForTest({
+      requestId: 'live-align-5',
+      url: fixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(second.ok, true, second.error);
+    assert.ok(untagged.fetches.get('v1.m4s') >= 1);
+    assert.ok(untagged.fetches.get('a1.m4s') >= 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+const ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS = 3;
+const ADTS_BREAK_VIDEO_TIMELINE_TWO_SEGMENTS = 2;
+const ADTS_BREAK_VIDEO_FRAMES_PER_SEGMENT = 6;
+/** Fewer audio frames than the video spans, so a per-timeline rebase and a plain concatenation differ clearly. */
+const ADTS_BREAK_AUDIO_FRAMES_PER_SEGMENT = 7;
+const ADTS_BREAK_AUDIO_SAMPLE_RATE = 48000;
+const ADTS_BREAK_VIDEO_TIMELINE_ONE_START_TICKS = 10 * TS_CLOCK_HZ;
+const ADTS_BREAK_VIDEO_TIMELINE_TWO_START_TICKS = TS_CLOCK_HZ;
+const ADTS_BREAK_HANDLER_VIDEO = 'vide';
+const ADTS_BREAK_HANDLER_AUDIO = 'soun';
+
+test('whole-file download of TS video with a separate ADTS audio rendition keeps audio time increasing across a discontinuity', async () => {
+  const prevMux = globalThis.muxjs;
+  const opfs = installFakeOpfs();
+  try {
+    globalThis.muxjs = loadMuxjs();
+    const videoSegments = [
+      ...buildTsSegments({
+        segmentCount: ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS,
+        framesPerSegment: ADTS_BREAK_VIDEO_FRAMES_PER_SEGMENT,
+        startTicks: ADTS_BREAK_VIDEO_TIMELINE_ONE_START_TICKS
+      }),
+      ...buildTsSegments({
+        segmentCount: ADTS_BREAK_VIDEO_TIMELINE_TWO_SEGMENTS,
+        framesPerSegment: ADTS_BREAK_VIDEO_FRAMES_PER_SEGMENT,
+        startTicks: ADTS_BREAK_VIDEO_TIMELINE_TWO_START_TICKS,
+        firstFrameIndex: ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS * ADTS_BREAK_VIDEO_FRAMES_PER_SEGMENT
+      })
+    ];
+    const segmentCount = videoSegments.length;
+    const audioSegments = buildAdtsSegments({
+      segmentCount,
+      framesPerSegment: ADTS_BREAK_AUDIO_FRAMES_PER_SEGMENT,
+      sampleRate: ADTS_BREAK_AUDIO_SAMPLE_RATE
+    });
+    const playlistText = (prefix, extension) => {
+      const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'];
+      for (let i = 0; i < segmentCount; i += 1) {
+        if (i === ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS) {
+          lines.push('#EXT-X-DISCONTINUITY');
+        }
+        lines.push('#EXTINF:2.0,', `${prefix}${i + 1}.${extension}`);
+      }
+      lines.push('#EXT-X-ENDLIST');
+      return lines.join('\n');
+    };
+    const binaries = {};
+    videoSegments.forEach((bytes, i) => {
+      binaries[`v${i + 1}.ts`] = bytes;
+    });
+    audioSegments.forEach((bytes, i) => {
+      binaries[`a${i + 1}.aac`] = bytes;
+    });
+    installRoutedFetch({
+      texts: {
+        'master.m3u8': LIVE_TEST_MASTER_TEXT,
+        'video.m3u8': playlistText('v', 'ts'),
+        'audio.m3u8': playlistText('a', 'aac')
+      },
+      binaries
+    });
+    const entryUrl = 'https://cdn.example.com/live/master.m3u8';
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+      requestId: 'whole-file-adts-break-1',
+      playlistUrl: entryUrl,
+      originalUrl: entryUrl,
+      concurrency: LIVE_TEST_CONCURRENCY
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.outputExtension, 'mp4');
+    const bytes = await blobBytes(resp.blobUrl);
+    const description = describeFmp4(bytes);
+    const audioTrack = description.tracks.find((track) => track.handler === ADTS_BREAK_HANDLER_AUDIO);
+    const videoTrack = description.tracks.find((track) => track.handler === ADTS_BREAK_HANDLER_VIDEO);
+    assert.ok(audioTrack && videoTrack, 'the output carries a video track and an audio track');
+    const startsOf = (trackId) => description.fragments
+      .filter((fragment) => fragment.trackId === trackId)
+      .map((fragment) => fragment.baseDecodeTime);
+    const audioStarts = startsOf(audioTrack.trackId);
+    assert.ok(audioStarts.length >= 2, 'the audio track has one fragment per timeline at least');
+    audioStarts.forEach((start, i) => {
+      assert.ok(i === 0 || start > audioStarts[i - 1], `audio fragment ${i} starts after the previous one`);
+    });
+    // transmuxAdtsTimelines rebases the audio timeline after the break onto the shared clock: it starts where
+    // the video timeline starts. A plain concatenation of the ADTS segments would start it earlier, at the
+    // end of the audio frames alone (fewer frames than the video spans).
+    const audioFramesBeforeBreak = ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS * ADTS_BREAK_AUDIO_FRAMES_PER_SEGMENT;
+    const videoSecondsBeforeBreak = (
+      ADTS_BREAK_VIDEO_TIMELINE_ONE_SEGMENTS * ADTS_BREAK_VIDEO_FRAMES_PER_SEGMENT
+    ) / VIDEO_FPS;
+    const plainAudioStartSeconds = (audioFramesBeforeBreak * AAC_SAMPLES_PER_FRAME) / ADTS_BREAK_AUDIO_SAMPLE_RATE;
+    assert.ok(videoSecondsBeforeBreak - plainAudioStartSeconds > AAC_SAMPLES_PER_FRAME / ADTS_BREAK_AUDIO_SAMPLE_RATE);
+    const frameSeconds = AAC_SAMPLES_PER_FRAME / ADTS_BREAK_AUDIO_SAMPLE_RATE;
+    const startsAtVideoClock = audioStarts.some((start) => (
+      Math.abs((start / ADTS_BREAK_AUDIO_SAMPLE_RATE) - videoSecondsBeforeBreak) < frameSeconds
+    ));
+    assert.ok(
+      startsAtVideoClock,
+      `an audio fragment starts at the video clock of the break (${videoSecondsBeforeBreak}s), got ${audioStarts.map((start) => start / ADTS_BREAK_AUDIO_SAMPLE_RATE)}`
+    );
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMux === undefined) {
+      delete globalThis.muxjs;
+    } else {
+      globalThis.muxjs = prevMux;
+    }
+    opfs.restore();
+  }
+});
+
+test('live recording leaves tracks alone when the audio counter is simply offset from the video counter', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3, 4, 5, 6), mediaSequence: 1000 },
+      audio: { uris: ['a1.m4s', 'a2.m4s', 'a3.m4s', 'a4.m4s', 'a5.m4s', 'a6.m4s'], mediaSequence: 997 }
+    }]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-offset-1',
+      url: fixture.entryUrl,
+      stopAtSegments: 6,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v1.m4s'), 1);
+    assert.equal(served.fetches.get('a1.m4s'), 1, 'no audio segment is skipped');
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording leaves tracks alone when a one segment skew comes with windows of different lengths', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 5, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [{
+      video: { uris: videoUris(1, 2, 3), mediaSequence: 100 },
+      audio: { uris: ['a2.m4s', 'a3.m4s'], mediaSequence: 101 }
+    }]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-lengths-1',
+      url: fixture.entryUrl,
+      stopAtSegments: 3,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v1.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording keeps recording after the media sequence restarts once the tracks were aligned', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const served = installScriptedPlaylistFetch(fixture, [
+      {
+        video: { uris: videoUris(1, 2, 3), mediaSequence: 100 },
+        audio: { uris: ['a2.m4s', 'a3.m4s', 'a4.m4s'], mediaSequence: 101 }
+      },
+      {
+        video: { uris: videoUris(4, 5), mediaSequence: 0, endList: true },
+        audio: { uris: ['a5.m4s', 'a6.m4s'], mediaSequence: 0 }
+      }
+    ]);
+    const resp = await recordLiveForTest({
+      requestId: 'live-align-restart-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v1.m4s'), undefined);
+    assert.equal(served.fetches.get('v4.m4s'), 1);
+    assert.equal(served.fetches.get('v5.m4s'), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
     opfs.restore();
   }
 });

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { MESSAGE_TYPES, MSE_CONSTANTS } from '../src/config/constants.js';
+import { LIMITS, MESSAGE_TYPES, MSE_CONSTANTS } from '../src/config/constants.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOOK_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_hook.js'), 'utf8');
@@ -95,4 +95,9 @@ test('the hook keeps an export cursor at least twice as long as the bridge expor
 test('the credits the bridge grants fit the hook credit bounds', () => {
   assert.equal(bridgeConfig.EXPORT_CREDIT_SLICES >= 1, true);
   assert.equal(bridgeConfig.EXPORT_CREDIT_SLICES <= hookConfig.MAX_CREDIT_SLICES, true);
+});
+
+test('bridge captured URL and title bounds mirror LIMITS', () => {
+  assert.equal(bridgeConfig.MAX_CAPTURED_URL_CHARS, LIMITS.MAX_CAPTURED_URL_CHARS);
+  assert.equal(bridgeConfig.MAX_CAPTURED_TITLE_CHARS, LIMITS.MAX_CAPTURED_TITLE_CHARS);
 });

@@ -58,6 +58,32 @@ function resolveCardDeps(context = {}) {
 }
 
 /**
+ * Disarms the "discard recording?" confirmation armed on a card's Cancel button: restores the
+ * normal label, drops the danger style and stops the expiry timer.
+ * @param {object} entry
+ * @param {object} [context={}]
+ * @param {{ clearBanner?: boolean }} [options={}] Also clear the status prompt.
+ */
+export function disarmCancelConfirm(entry, context = {}, options = {}) {
+  if (!entry || !entry.cancelArmed) {
+    return;
+  }
+  const { translate } = resolveCardDeps(context);
+  if (entry.cancelArmTimer) {
+    clearTimeout(entry.cancelArmTimer);
+  }
+  entry.cancelArmTimer = null;
+  entry.cancelArmed = false;
+  if (entry.cancelBtn) {
+    entry.cancelBtn.textContent = translate('popup_action_cancel');
+    entry.cancelBtn.classList.remove('btn-danger');
+  }
+  if (options.clearBanner && typeof context.onStatus === 'function') {
+    context.onStatus('');
+  }
+}
+
+/**
  * Builds an inline decorative SVG play triangle icon.
  * @param {Document} doc
  * @returns {HTMLSpanElement}
@@ -1115,6 +1141,29 @@ export function createMediaCard(item, context = {}) {
     if (!entry.activeRequestId) {
       return;
     }
+    // Cancelling a live recording discards everything captured so far: ask twice, like Clear.
+    const isLiveRecording = Boolean(stopRecordBtn) && !stopRecordBtn.classList.contains('hidden');
+    if (isLiveRecording && !entry.cancelArmed) {
+      entry.cancelArmed = true;
+      cancelBtn.textContent = translate('popup_confirm_discard_recording');
+      cancelBtn.classList.add('btn-danger');
+      const promptText = translate('popup_status_confirm_discard_recording');
+      if (context.onStatus) {
+        context.onStatus(promptText);
+      }
+      entry.cancelArmTimer = setTimeout(() => {
+        entry.cancelArmTimer = null;
+        // Only wipe the status area when it still shows this prompt.
+        const promptStillShown = typeof context.isStatusShowing === 'function'
+          && context.isStatusShowing(promptText);
+        disarmCancelConfirm(entry, context, { clearBanner: promptStillShown });
+      }, LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+      if (entry.cancelArmTimer && typeof entry.cancelArmTimer.unref === 'function') {
+        entry.cancelArmTimer.unref();
+      }
+      return;
+    }
+    disarmCancelConfirm(entry, context);
     cancelBtn.disabled = true;
     if (context.onCancel) {
       context.onCancel(entry.activeRequestId);

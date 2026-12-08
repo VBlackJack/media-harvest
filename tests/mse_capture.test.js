@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
+import { LIMITS } from '../src/config/constants.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOOK_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_hook.js'), 'utf8');
@@ -715,6 +716,27 @@ test('mse_bridge drops unknown and mistyped stream fields', async () => {
     Object.keys(latest).filter((key) => !['mseId', 'url', 'mimeType', 'videoMime', 'audioMime', 'totalBytes', 'pageUrl'].includes(key)),
     []
   );
+});
+
+test('mse_bridge truncates a long title and empties a pageUrl or url over the URL cap', async () => {
+  const streams = await captureWithStreamTransform((payload) => ({
+    ...payload,
+    title: 't'.repeat(LIMITS.MAX_CAPTURED_TITLE_CHARS * 10),
+    pageUrl: `https://example.com/${'p'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`,
+    url: `https://example.com/${'u'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS)}`
+  }));
+  assert.ok(streams.length >= 1);
+  const latest = streams[streams.length - 1];
+  assert.equal(latest.title.length, LIMITS.MAX_CAPTURED_TITLE_CHARS);
+  assert.equal(latest.pageUrl, '');
+  assert.equal('url' in latest, false);
+});
+
+test('mse_bridge keeps a pageUrl and url within the URL cap untouched', async () => {
+  const pageUrl = `https://example.com/${'p'.repeat(100)}`;
+  const streams = await captureWithStreamTransform((payload) => ({ ...payload, pageUrl }));
+  const latest = streams[streams.length - 1];
+  assert.equal(latest.pageUrl, pageUrl);
 });
 
 const BLOB_MESSAGE_TYPE = 'OFFSCREEN_BUILD_MSE_BLOB';

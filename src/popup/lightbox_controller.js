@@ -129,14 +129,70 @@ export function createLightboxController({
     );
   }
 
+  /** Colour inputs of the swatches currently rendered, in palette order. */
+  let swatchInputs = [];
+
+  /**
+   * Moves focus to the first visible control inside the dialog that survives a re-render:
+   * the first swatch, else the close button.
+   */
+  function focusStableDialogControl() {
+    const target = swatchInputs[0] || els.lightboxCloseBtn;
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+    }
+  }
+
+  /**
+   * Remembers which control holds focus before a re-render or a self-hiding button.
+   * @returns {{ el: object, swatchIndex: number } | null}
+   */
+  function captureFocus() {
+    const active = doc && doc.activeElement;
+    return active ? { el: active, swatchIndex: swatchInputs.indexOf(active) } : null;
+  }
+
+  /**
+   * After the palette was rebuilt, focus the same swatch index, else the nearest swatch,
+   * else the close button.
+   * @param {{ swatchIndex: number } | null} snapshot
+   */
+  function restoreSwatchFocus(snapshot) {
+    if (!snapshot || snapshot.swatchIndex < 0 || !state.lightboxEntry) {
+      return;
+    }
+    const target = swatchInputs[Math.min(snapshot.swatchIndex, swatchInputs.length - 1)] || els.lightboxCloseBtn;
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+    }
+  }
+
+  /**
+   * Moves focus into the dialog when the previously focused Reset / currentColor button hid itself.
+   * @param {{ el: object, swatchIndex: number } | null} snapshot
+   */
+  function settleFocusAfterHide(snapshot) {
+    if (!snapshot || snapshot.swatchIndex >= 0) {
+      return;
+    }
+    const { el } = snapshot;
+    const selfHiding = el === els.lightboxResetColorsBtn || el === els.lightboxCurrentColorBtn;
+    if (selfHiding && el.classList && el.classList.contains('hidden')) {
+      focusStableDialogControl();
+    }
+  }
+
   function renderLightboxPalette(svgMarkup) {
     if (!els.lightboxPaletteBar || !els.lightboxPaletteSwatches) {
       return;
     }
+    const focusSnapshot = captureFocus();
     const colors = svgMarkup ? extractSvgPalette(svgMarkup) : [];
     els.lightboxPaletteSwatches.replaceChildren();
+    swatchInputs = [];
     if (!svgMarkup || colors.length === 0) {
       els.lightboxPaletteBar.classList.add('hidden');
+      restoreSwatchFocus(focusSnapshot);
       return;
     }
     for (const color of colors) {
@@ -172,6 +228,7 @@ export function createLightboxController({
       swatch.appendChild(code);
       swatch.appendChild(input);
       els.lightboxPaletteSwatches.appendChild(swatch);
+      swatchInputs.push(input);
     }
     if (els.lightboxCurrentColorBtn) {
       els.lightboxCurrentColorBtn.classList.toggle(
@@ -180,6 +237,7 @@ export function createLightboxController({
       );
     }
     els.lightboxPaletteBar.classList.remove('hidden');
+    restoreSwatchFocus(focusSnapshot);
   }
 
   function updateResetColorsButton() {
@@ -206,6 +264,7 @@ export function createLightboxController({
       state.lightboxEntry._originalUrl = state.lightboxEntry.item.url || '';
       state.lightboxEntry._originalSvgSymbolId = state.lightboxEntry.item.svgSymbolId || '';
     }
+    const focusSnapshot = captureFocus();
     state.lightboxSvgMarkup = updatedSvg;
     const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(updatedSvg)}`;
     state.lightboxEntry.item.svgMarkup = updatedSvg;
@@ -227,6 +286,7 @@ export function createLightboxController({
     }
     renderLightboxPalette(updatedSvg);
     updateResetColorsButton();
+    settleFocusAfterHide(focusSnapshot);
   }
 
   function resetLightboxSvgColors() {
@@ -234,6 +294,7 @@ export function createLightboxController({
     if (!entry || !entry.item || typeof entry._originalSvgMarkup !== 'string') {
       return;
     }
+    const focusSnapshot = captureFocus();
     entry.item.svgMarkup = entry._originalSvgMarkup;
     entry.item.svgSymbolId = entry._originalSvgSymbolId || '';
     entry.recoloredSvgUrl = '';
@@ -255,6 +316,7 @@ export function createLightboxController({
     }
     renderLightboxPalette(entry._originalSvgMarkup);
     updateResetColorsButton();
+    settleFocusAfterHide(focusSnapshot);
   }
 
   async function copyLightboxContent() {
@@ -292,6 +354,7 @@ export function createLightboxController({
   }
 
   let lastFocusedEl = null;
+  let documentTrapBound = false;
 
   function openLightbox(entry) {
     if (!entry || !entry.item || !els.imageLightbox || !els.lightboxImg) {
@@ -350,6 +413,10 @@ export function createLightboxController({
     applyLightboxBg(state.lightboxBg);
     updateResetColorsButton();
     els.imageLightbox.classList.remove('hidden');
+    if (doc && typeof doc.addEventListener === 'function' && !documentTrapBound) {
+      doc.addEventListener('keydown', trapDocumentFocus, true);
+      documentTrapBound = true;
+    }
     if (els.lightboxCloseBtn && typeof els.lightboxCloseBtn.focus === 'function') {
       els.lightboxCloseBtn.focus();
     }
@@ -365,6 +432,10 @@ export function createLightboxController({
     showLightboxStatus('');
     renderLightboxPalette('');
     els.imageLightbox.classList.add('hidden');
+    if (documentTrapBound && doc && typeof doc.removeEventListener === 'function') {
+      doc.removeEventListener('keydown', trapDocumentFocus, true);
+    }
+    documentTrapBound = false;
     if (els.lightboxImg) {
       els.lightboxImg.src = '';
     }
@@ -373,6 +444,40 @@ export function createLightboxController({
     if (returnFocus && typeof returnFocus.focus === 'function') {
       returnFocus.focus();
     }
+  }
+
+  function getLightboxFocusables() {
+    return Array.from(
+      els.imageLightbox.querySelectorAll('button:not([disabled]):not(.hidden), input:not([disabled]):not(.hidden)')
+    ).filter((el) => !el.closest || !el.closest('.hidden'));
+  }
+
+  /**
+   * Document-level safety net: while the modal is open, a Tab pressed with focus outside the
+   * dialog (for example on <body> after a re-render) is pulled back inside.
+   * @param {KeyboardEvent} event
+   */
+  function trapDocumentFocus(event) {
+    if (
+      !event ||
+      event.key !== 'Tab' ||
+      !els.imageLightbox ||
+      els.imageLightbox.classList.contains('hidden') ||
+      typeof els.imageLightbox.querySelectorAll !== 'function' ||
+      typeof els.imageLightbox.contains !== 'function'
+    ) {
+      return;
+    }
+    const active = doc.activeElement;
+    if (active && els.imageLightbox.contains(active)) {
+      return;
+    }
+    const focusables = getLightboxFocusables();
+    if (focusables.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    (event.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
   }
 
   function trapLightboxFocus(event) {
@@ -385,9 +490,7 @@ export function createLightboxController({
     ) {
       return;
     }
-    const focusables = Array.from(
-      els.imageLightbox.querySelectorAll('button:not([disabled]):not(.hidden), input:not([disabled]):not(.hidden)')
-    ).filter((el) => !el.closest || !el.closest('.hidden'));
+    const focusables = getLightboxFocusables();
     if (focusables.length === 0) {
       return;
     }
