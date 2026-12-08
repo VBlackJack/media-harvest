@@ -19,11 +19,9 @@ import { muxOpusPacketsToOgg } from '../shared/ogg_opus_muxer.js';
 import { encodePcmWav } from '../shared/wav_encoder.js';
 
 const OPUS_SAMPLE_RATE_HZ = 48000;
-const OPUS_DEFAULT_BITRATE_BPS = 128000;
-const OPUS_CHUNK_FRAMES = 4800;
-const OPUS_DEFAULT_FRAME_DURATION_US = 20000;
 const MICROSECONDS_PER_SECOND = 1000000;
 const WAV_BYTES_PER_SAMPLE = 2;
+const FLOAT32_BYTES_PER_SAMPLE = 4;
 const WAV_HEADER_BYTES = 44;
 
 /**
@@ -66,7 +64,7 @@ export async function encodeDecodedAudioToOpusBlob(audioBuffer) {
       chunk.copyTo(bytes);
       packets.push({
         data: bytes,
-        durationUs: chunk.duration || OPUS_DEFAULT_FRAME_DURATION_US,
+        durationUs: chunk.duration || LIMITS.AUDIO_OPUS_FRAME_DURATION_US,
         timestampUs: chunk.timestamp || 0
       });
     },
@@ -79,15 +77,15 @@ export async function encodeDecodedAudioToOpusBlob(audioBuffer) {
     codec: 'opus',
     sampleRate,
     numberOfChannels: channels,
-    bitrate: OPUS_DEFAULT_BITRATE_BPS
+    bitrate: LIMITS.AUDIO_OPUS_DEFAULT_BITRATE_BPS
   });
 
   const channelArrays = Array.from({ length: channels }, (_, ch) => prepared.getChannelData(ch));
-  for (let offset = 0; offset < totalFrames; offset += OPUS_CHUNK_FRAMES) {
+  for (let offset = 0; offset < totalFrames; offset += LIMITS.AUDIO_OPUS_CHUNK_FRAMES) {
     if (encodeError) {
       break;
     }
-    const count = Math.min(OPUS_CHUNK_FRAMES, totalFrames - offset);
+    const count = Math.min(LIMITS.AUDIO_OPUS_CHUNK_FRAMES, totalFrames - offset);
     const planar = new Float32Array(count * channels);
     for (let ch = 0; ch < channels; ch += 1) {
       planar.set(channelArrays[ch].subarray(offset, offset + count), ch * count);
@@ -125,13 +123,35 @@ function estimateWavOutputBytes(decoded) {
 }
 
 /**
+ * Estimates the decoded Float32 PCM size held in memory by a decoded buffer.
+ * @param {AudioBuffer} decoded
+ * @returns {number}
+ */
+function estimateDecodedPcmBytes(decoded) {
+  const channels = Math.max(1, decoded.numberOfChannels || 1);
+  return decoded.length * channels * FLOAT32_BYTES_PER_SAMPLE;
+}
+
+/**
+ * Estimates the PCM 16-bit WAV size for a known duration, before anything is decoded.
+ * @param {number} durationSec
+ * @returns {number}
+ */
+function estimateWavBytesFromDuration(durationSec) {
+  return Math.ceil(durationSec * LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS * WAV_BYTES_PER_SAMPLE)
+    + WAV_HEADER_BYTES;
+}
+
+/**
  * Decodes assembled or fetched media bytes via Web Audio into either Ogg/Opus or PCM 16-bit WAV.
  * Falls back transparently to PCM WAV if Opus WebCodecs encoding is unavailable.
  * @param {Array<ArrayBuffer | Uint8Array>} mediaParts
  * @param {string} [targetFormat='wav']
+ * @param {{ durationHintSec?: number }} [options] `durationHintSec` is the playlist duration when known:
+ *   the output size is estimated from it and an oversized export is refused before `decodeAudioData`.
  * @returns {Promise<{ blob: Blob, extension: string }>}
  */
-export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUDIO_EXPORT_FORMATS.WAV) {
+export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUDIO_EXPORT_FORMATS.WAV, options = {}) {
   const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (typeof AudioCtx !== 'function') {
     throw new Error('NO_AUDIO_TRACK');
@@ -141,21 +161,33 @@ export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUD
   if (totalInputBytes > LIMITS.MAX_AUDIO_DECODE_INPUT_BYTES) {
     throw new Error('STREAM_TOO_LARGE');
   }
+  const isOpus = targetFormat === AUDIO_EXPORT_FORMATS.OPUS;
+  // Opus export holds the decoded PCM in memory: that cap applies, not the WAV container cap
+  const outputCapBytes = isOpus ? LIMITS.MAX_DECODED_PCM_BYTES : LIMITS.MAX_WAV_OUTPUT_BYTES;
+  const durationHintSec = Number(options && options.durationHintSec);
+  if (Number.isFinite(durationHintSec) && durationHintSec > 0
+    && estimateWavBytesFromDuration(durationHintSec) > outputCapBytes) {
+    throw new Error('STREAM_TOO_LARGE');
+  }
   const sourceBlob = new Blob(mediaParts);
   const rawBuffer = await sourceBlob.arrayBuffer();
   const audioCtx = new AudioCtx();
   try {
     const decoded = await audioCtx.decodeAudioData(rawBuffer);
-    if (estimateWavOutputBytes(decoded) > LIMITS.MAX_WAV_OUTPUT_BYTES) {
+    const wavTooLarge = estimateWavOutputBytes(decoded) > LIMITS.MAX_WAV_OUTPUT_BYTES;
+    if (isOpus ? estimateDecodedPcmBytes(decoded) > LIMITS.MAX_DECODED_PCM_BYTES : wavTooLarge) {
       throw new Error('STREAM_TOO_LARGE');
     }
-    if (targetFormat === AUDIO_EXPORT_FORMATS.OPUS) {
+    if (isOpus) {
       try {
         const opusBlob = await encodeDecodedAudioToOpusBlob(decoded);
         return { blob: opusBlob, extension: DEFAULT_FILENAMES.AUDIO_OPUS_EXT };
       } catch {
         // Fallback to PCM WAV when AudioEncoder/Opus is unavailable
       }
+    }
+    if (wavTooLarge) {
+      throw new Error('STREAM_TOO_LARGE');
     }
     const wavBytes = encodePcmWav(decoded);
     return { blob: new Blob([wavBytes], { type: 'audio/wav' }), extension: DEFAULT_FILENAMES.AUDIO_WAV_EXT };

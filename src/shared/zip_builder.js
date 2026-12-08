@@ -71,6 +71,19 @@ function encodeDosDateTime(date = new Date()) {
 }
 
 /**
+ * Truncates a string to at most `maxLength` UTF-16 units without cutting a surrogate pair in half.
+ * @param {string} text
+ * @param {number} maxLength
+ * @returns {string}
+ */
+export function truncateWithoutSplittingSurrogates(text, maxLength) {
+  const cut = text.slice(0, maxLength);
+  const last = cut.charCodeAt(cut.length - 1);
+  const isCutHighSurrogate = last >= 0xd800 && last <= 0xdbff && text.length > cut.length;
+  return isCutHighSurrogate ? cut.slice(0, -1) : cut;
+}
+
+/**
  * Normalizes a ZIP archive entry filename and avoids collisions within an archive.
  * @param {string} rawName
  * @param {number} index
@@ -92,7 +105,7 @@ export function sanitizeZipEntryName(rawName, index, usedNames = new Set()) {
   const rawStem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
   const rawExt = dotIdx > 0 ? baseName.slice(dotIdx) : '';
   const maxStemLen = Math.max(8, LIMITS.MAX_FILENAME_LENGTH - rawExt.length - 6);
-  const stem = rawStem.slice(0, maxStemLen) || `${DEFAULT_FILENAMES.BASE}_${index + 1}`;
+  const stem = truncateWithoutSplittingSurrogates(rawStem, maxStemLen) || `${DEFAULT_FILENAMES.BASE}_${index + 1}`;
 
   let candidate = `${stem}${rawExt}`;
   let suffix = 2;

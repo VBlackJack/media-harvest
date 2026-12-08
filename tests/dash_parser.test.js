@@ -684,3 +684,90 @@ test('periods sharing one init segment are still merged', () => {
   assert.equal(parsed.variants[0].segments.length, 2);
   assert.equal(parsed.variants[0].isProgressive, false);
 });
+
+const DASH_TEST_BASE_URL = 'https://cdn.example.com/dash/manifest.mpd';
+
+function singleVideoMpd(inner, { mpdAttrs = 'type="static" mediaPresentationDuration="PT30S"', periodAttrs = '' } = {}) {
+  return `<MPD ${mpdAttrs}><Period ${periodAttrs}>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000" width="640" height="360">${inner}</Representation>
+    </AdaptationSet></Period></MPD>`;
+}
+
+test('static multi-period MPD with only Period@start still yields segments (S-05)', () => {
+  const period = (start) => `<Period start="${start}">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="${start}-$Number$.m4s"/>
+      <Representation id="v1" bandwidth="1000" width="640" height="360"/>
+    </AdaptationSet></Period>`;
+  const mpd = `<MPD type="static" mediaPresentationDuration="PT20S">${period('PT0S')}${period('PT10S')}</MPD>`;
+  const parsed = parseDashManifest(mpd, DASH_TEST_BASE_URL);
+  assert.equal(parsed.variants.length, 1);
+  const urls = parsed.variants[0].segments.map((s) => s.url.split('/').pop());
+  assert.equal(urls.length, 10);
+  assert.equal(urls[0], 'PT0S-1.m4s');
+  assert.equal(urls[5], 'PT10S-1.m4s');
+  assert.equal(parsed.variants[0].segments[0].duration, 2);
+});
+
+test('r=-1 on a non-last S repeats up to the next S@t (S-06)', () => {
+  const timeline = '<SegmentTemplate timescale="1000" media="s-$Time$.m4s"><SegmentTimeline>'
+    + '<S t="0" d="2000" r="-1"/><S t="10000" d="2000"/></SegmentTimeline></SegmentTemplate>';
+  const parsed = parseDashManifest(singleVideoMpd(timeline), DASH_TEST_BASE_URL);
+  const times = parsed.variants[0].segments.map((s) => s.url.split('/').pop());
+  assert.deepEqual(times, ['s-0.m4s', 's-2000.m4s', 's-4000.m4s', 's-6000.m4s', 's-8000.m4s', 's-10000.m4s']);
+});
+
+test('r=-1 on the last S still runs to the period end (S-06)', () => {
+  const timeline = '<SegmentTemplate timescale="1000" media="s-$Time$.m4s"><SegmentTimeline>'
+    + '<S t="0" d="10000"/><S d="10000" r="-1"/></SegmentTimeline></SegmentTemplate>';
+  const parsed = parseDashManifest(singleVideoMpd(timeline), DASH_TEST_BASE_URL);
+  assert.equal(parsed.variants[0].segments.length, 3);
+});
+
+test('SegmentList maps mediaRange and Initialization@range to offset and length (S-07)', () => {
+  const list = `<BaseURL>video.mp4</BaseURL><SegmentList timescale="1" duration="2">
+    <Initialization range="0-999"/>
+    <SegmentURL mediaRange="1000-1999"/>
+    <SegmentURL media="extra.mp4" mediaRange="2000-2499"/>
+    <SegmentURL media="plain.mp4"/>
+  </SegmentList>`;
+  const parsed = parseDashManifest(singleVideoMpd(list), DASH_TEST_BASE_URL);
+  const variant = parsed.variants[0];
+  assert.equal(variant.initSegmentUrl, 'https://cdn.example.com/dash/video.mp4');
+  assert.deepEqual(variant.initSegmentByteRange, { offset: 0, length: 1000 });
+  assert.deepEqual(variant.segments.map((s) => [s.url, s.byteRange]), [
+    ['https://cdn.example.com/dash/video.mp4', { offset: 1000, length: 1000 }],
+    ['https://cdn.example.com/dash/extra.mp4', { offset: 2000, length: 500 }],
+    ['https://cdn.example.com/dash/plain.mp4', null]
+  ]);
+});
+
+test('SegmentList Initialization with sourceURL and range keeps both (S-07)', () => {
+  const list = '<SegmentList duration="2"><Initialization sourceURL="init.mp4" range="10-19"/>'
+    + '<SegmentURL media="a.m4s"/></SegmentList>';
+  const parsed = parseDashManifest(singleVideoMpd(list), DASH_TEST_BASE_URL);
+  assert.equal(parsed.variants[0].initSegmentUrl, 'https://cdn.example.com/dash/init.mp4');
+  assert.deepEqual(parsed.variants[0].initSegmentByteRange, { offset: 10, length: 10 });
+});
+
+test('a timeline above the cap is truncated and flagged, a short one carries no flag (S-08)', () => {
+  const cap = LIMITS.MAX_DASH_TIMELINE_SEGMENTS;
+  const big = `<SegmentTemplate timescale="1" media="s-$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="${cap + 50}"/></SegmentTimeline></SegmentTemplate>`;
+  const exact = `<SegmentTemplate timescale="1" media="s-$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="${cap - 1}"/></SegmentTimeline></SegmentTemplate>`;
+  const truncated = parseDashManifest(singleVideoMpd(big), DASH_TEST_BASE_URL).variants[0];
+  assert.equal(truncated.segments.length, cap);
+  assert.equal(truncated.segmentsTruncated, true);
+  const complete = parseDashManifest(singleVideoMpd(exact), DASH_TEST_BASE_URL).variants[0];
+  assert.equal(complete.segments.length, cap);
+  assert.equal('segmentsTruncated' in complete, false);
+});
+
+test('a duration-based template above the cap is flagged truncated (S-08)', () => {
+  const cap = LIMITS.MAX_DASH_TIMELINE_SEGMENTS;
+  const template = '<SegmentTemplate timescale="1" duration="1" media="s-$Number$.m4s"/>';
+  const mpd = singleVideoMpd(template, { mpdAttrs: `type="static" mediaPresentationDuration="PT${cap + 10}S"` });
+  const variant = parseDashManifest(mpd, DASH_TEST_BASE_URL).variants[0];
+  assert.equal(variant.segments.length, cap);
+  assert.equal(variant.segmentsTruncated, true);
+});

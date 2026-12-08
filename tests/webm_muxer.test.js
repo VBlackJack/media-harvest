@@ -411,3 +411,40 @@ test('rewriteAudioClusterForMux handles an unknown-size Segment holding unknown-
     assert.equal(cluster.blocks[0][0], 0x80 | AUDIO_TARGET_TRACK);
   }
 });
+
+function makeWebmStreamWithRawClusters(rawClusters) {
+  const full = makeWebmStream({ trackType: 2, clusters: [] });
+  const top = parseEbmlElements(full);
+  const segment = top.find((el) => el.id === SEGMENT_ID);
+  const prefix = full.subarray(0, segment.start);
+  const children = parseEbmlElements(full, segment.dataStart, segment.end).map((el) => full.subarray(el.start, el.end));
+  return Buffer.concat([prefix, buildEbmlElement(SEGMENT_ID, [...children, ...rawClusters])]);
+}
+
+test('splitWebmInitAndClusters returns every unknown-size Cluster with all of its blocks', () => {
+  const stream = makeWebmStreamWithRawClusters([
+    unknownSizeCluster(0, 0x01),
+    unknownSizeCluster(1000, 0x02),
+    unknownSizeCluster(2000, 0x03)
+  ]);
+  const split = splitWebmInitAndClusters(stream);
+  assert.equal(split.clusters.length, 3);
+  const read = split.clusters.map((bytes) => readClusters(bytes)[0]);
+  assert.deepEqual(read.map((c) => c.timestamp), [0, 1000, 2000]);
+  assert.deepEqual(read.map((c) => c.blocks.length), [1, 1, 1]);
+  assert.deepEqual(read.map((c) => c.blocks[0][c.blocks[0].length - 1]), [0x01, 0x02, 0x03]);
+});
+
+test('mergeWebmVideoAndAudioParts keeps every audio packet of an unknown-size Cluster capture', () => {
+  const video = makeWebmStream({ trackType: 1, clusters: [makeCluster(0, [makeSimpleBlock(1, 0xa1)]), makeCluster(1000, [makeSimpleBlock(1, 0xa2)]), makeCluster(2000, [makeSimpleBlock(1, 0xa3)])] });
+  const audio = makeWebmStreamWithRawClusters([
+    unknownSizeCluster(0, 0x01),
+    unknownSizeCluster(1000, 0x02),
+    unknownSizeCluster(2000, 0x03)
+  ]);
+  const merged = Buffer.concat(mergeWebmVideoAndAudioParts(video, audio));
+  for (const payload of [0x01, 0x02, 0x03]) {
+    const needle = Buffer.from([0x82, 0x00, 0x10, 0x80, payload]);
+    assert.ok(merged.includes(needle), `audio packet ${payload} missing`);
+  }
+});

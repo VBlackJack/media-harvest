@@ -18,11 +18,10 @@ const OPFS_SPOOL_DIR = 'media-harvest-spool';
 /** Monotonic counter that keeps temp file names unique even for the same request id and millisecond. */
 let spoolFileCounter = 0;
 
-/**
- * Removes leftover OPFS spool files from prior offscreen crashes or forced teardowns.
- * @returns {Promise<void>}
- */
-export async function pruneOrphanedOpfsSpools() {
+/** In-flight (or settled) orphan prune of this context; created lazily, shared by every caller. */
+let prunePromise = null;
+
+async function runPrune() {
   if (
     typeof navigator === 'undefined'
     || !navigator.storage
@@ -43,6 +42,19 @@ export async function pruneOrphanedOpfsSpools() {
   } catch {
     // Directory may not exist yet or OPFS may be unavailable
   }
+}
+
+/**
+ * Removes leftover OPFS spool files from prior offscreen crashes or forced teardowns.
+ * Runs at most once per context: later calls return the same promise, so a prune can never delete
+ * the files of a spool created after the first call. `createOpfsSpool` awaits this promise.
+ * @returns {Promise<void>}
+ */
+export function pruneOrphanedOpfsSpools() {
+  if (!prunePromise) {
+    prunePromise = runPrune();
+  }
+  return prunePromise;
 }
 
 /**
@@ -73,6 +85,10 @@ export async function createOpfsSpool(requestId, mimeType = 'video/webm', option
   const safeId = String(requestId || `spool_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeRole = options.role ? `${String(options.role).replace(/[^a-zA-Z0-9-]/g, '')}_` : '';
   spoolFileCounter += 1;
+  // A prune still listing the directory must finish before a new temp file appears in it
+  if (prunePromise) {
+    await prunePromise;
+  }
   const fileName = `${safeId}_${safeRole}${Date.now()}${spoolFileCounter}.bin`;
   const storageApi = options.storageApi
     || (typeof navigator !== 'undefined' && navigator.storage ? navigator.storage : null);

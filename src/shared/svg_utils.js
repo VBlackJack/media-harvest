@@ -90,9 +90,315 @@ export function decodeSvgDataUrl(dataUrl) {
   }
 }
 
+const WHITESPACE_CHAR = /\s/;
+const EVENT_ATTRIBUTE_TAIL = /on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/iy;
+const SCRIPT_HREF_TAIL = /(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/iy;
+const DEFS_CLOSE_PATTERN = /<\/defs>/iy;
+
+/**
+ * Tells whether the character at `index` is whitespace under the same definition as the \s class.
+ * @param {string} text
+ * @param {number} index
+ * @returns {boolean}
+ */
+function isWhitespaceAt(text, index) {
+  return WHITESPACE_CHAR.test(text[index]);
+}
+
+/**
+ * Returns the end of the whitespace run that starts at `from`.
+ * @param {string} text
+ * @param {number} from
+ * @returns {number}
+ */
+function skipWhitespace(text, from) {
+  let pos = from;
+  while (pos < text.length && isWhitespaceAt(text, pos)) {
+    pos += 1;
+  }
+  return pos;
+}
+
+/**
+ * Finds the first '>' at or after a position, remembering the last answer so a run of unterminated
+ * openers asks the question once instead of rescanning the rest of the input each time.
+ * @param {string} text
+ * @returns {(from: number) => number}
+ */
+function createNextGreaterThanFinder(text) {
+  let cachedFrom = -1;
+  let cachedAt = -1;
+  return (from) => {
+    if (cachedFrom !== -1 && from >= cachedFrom && (cachedAt === -1 || cachedAt >= from)) {
+      return cachedAt;
+    }
+    cachedFrom = from;
+    cachedAt = text.indexOf('>', from);
+    return cachedAt;
+  };
+}
+
+/**
+ * Removes every span that starts at a literal opener and ends at the first closer after it, in one forward
+ * pass. An opener whose closer is absent ends the pass: no later opener can find one either.
+ * @param {string} text
+ * @param {string} opener
+ * @param {string} closer
+ * @returns {string}
+ */
+function stripLiteralSpans(text, opener, closer) {
+  const parts = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf(opener, pos);
+    if (open === -1) {
+      break;
+    }
+    const close = text.indexOf(closer, open + opener.length);
+    if (close === -1) {
+      break;
+    }
+    parts.push(text.slice(pos, open));
+    pos = close + closer.length;
+  }
+  parts.push(text.slice(pos));
+  return parts.join('');
+}
+
+/**
+ * Removes `<name ...> ... </name>` blocks (case-insensitive), then optionally `<name .../>` tags.
+ * Both passes are forward-only, and an absent closer is never searched for again.
+ * @param {string} text
+ * @param {string} name
+ * @param {{ selfClosing: boolean }} options
+ * @returns {string}
+ */
+function stripNamedElements(text, name, { selfClosing }) {
+  const openPattern = new RegExp(`<${name}\\b`, 'gi');
+  const closePattern = new RegExp(`<\\/${name}>`, 'gi');
+  let working = text;
+
+  const parts = [];
+  let pos = 0;
+  const nextGreaterThan = createNextGreaterThanFinder(working);
+  for (;;) {
+    openPattern.lastIndex = pos;
+    const open = openPattern.exec(working);
+    if (!open) {
+      break;
+    }
+    const tagEnd = nextGreaterThan(open.index + open[0].length);
+    if (tagEnd === -1) {
+      break;
+    }
+    closePattern.lastIndex = tagEnd + 1;
+    const close = closePattern.exec(working);
+    if (!close) {
+      break;
+    }
+    parts.push(working.slice(pos, open.index));
+    pos = close.index + close[0].length;
+  }
+  parts.push(working.slice(pos));
+  working = parts.join('');
+  if (!selfClosing) {
+    return working;
+  }
+
+  const kept = [];
+  pos = 0;
+  let searchFrom = 0;
+  const nextTagEnd = createNextGreaterThanFinder(working);
+  const lastNonWhitespaceBefore = new Map();
+  const lastNonWhitespaceIndex = (tagEnd) => {
+    if (!lastNonWhitespaceBefore.has(tagEnd)) {
+      let index = tagEnd - 1;
+      while (index >= 0 && isWhitespaceAt(working, index)) {
+        index -= 1;
+      }
+      lastNonWhitespaceBefore.set(tagEnd, index);
+    }
+    return lastNonWhitespaceBefore.get(tagEnd);
+  };
+  for (;;) {
+    openPattern.lastIndex = searchFrom;
+    const open = openPattern.exec(working);
+    if (!open) {
+      break;
+    }
+    const nameEnd = open.index + open[0].length;
+    const tagEnd = nextTagEnd(nameEnd);
+    if (tagEnd === -1) {
+      break;
+    }
+    const slashAt = lastNonWhitespaceIndex(tagEnd);
+    if (slashAt >= nameEnd && working[slashAt] === '/') {
+      kept.push(working.slice(pos, open.index));
+      pos = tagEnd + 1;
+      searchFrom = pos;
+    } else {
+      searchFrom = open.index + 1;
+    }
+  }
+  kept.push(working.slice(pos));
+  return kept.join('');
+}
+
+/**
+ * Removes `<!DOCTYPE ...>` declarations in one forward pass.
+ * @param {string} text
+ * @returns {string}
+ */
+function stripDoctypes(text) {
+  const openPattern = /<!DOCTYPE/gi;
+  const nextGreaterThan = createNextGreaterThanFinder(text);
+  const parts = [];
+  let pos = 0;
+  for (;;) {
+    openPattern.lastIndex = pos;
+    const open = openPattern.exec(text);
+    if (!open) {
+      break;
+    }
+    const close = nextGreaterThan(open.index + open[0].length);
+    if (close === -1) {
+      break;
+    }
+    parts.push(text.slice(pos, open.index));
+    pos = close + 1;
+  }
+  parts.push(text.slice(pos));
+  return parts.join('');
+}
+
+/**
+ * Removes `<?xml ... ?>` prologs in one forward pass.
+ * @param {string} text
+ * @returns {string}
+ */
+function stripXmlProlog(text) {
+  const openPattern = /<\?xml/gi;
+  const parts = [];
+  let pos = 0;
+  for (;;) {
+    openPattern.lastIndex = pos;
+    const open = openPattern.exec(text);
+    if (!open) {
+      break;
+    }
+    const close = text.indexOf('?>', open.index + open[0].length);
+    if (close === -1) {
+      break;
+    }
+    parts.push(text.slice(pos, open.index));
+    pos = close + 2;
+  }
+  parts.push(text.slice(pos));
+  return parts.join('');
+}
+
+/**
+ * Removes every whitespace run that is followed by a match of the sticky `tailPattern`, together with that
+ * match. Each whitespace run is examined once, so long runs of spaces stay linear.
+ * @param {string} text
+ * @param {RegExp} tailPattern A sticky pattern that matches what follows the whitespace.
+ * @returns {string}
+ */
+function stripWhitespaceLedMatches(text, tailPattern) {
+  const parts = [];
+  let copyFrom = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    if (!isWhitespaceAt(text, pos)) {
+      pos += 1;
+      continue;
+    }
+    const runEnd = skipWhitespace(text, pos);
+    tailPattern.lastIndex = runEnd;
+    const match = tailPattern.exec(text);
+    if (match) {
+      parts.push(text.slice(copyFrom, pos));
+      copyFrom = runEnd + match[0].length;
+      pos = copyFrom;
+    } else {
+      pos = runEnd;
+    }
+  }
+  parts.push(text.slice(copyFrom));
+  return parts.join('');
+}
+
+/**
+ * Removes `<defs ...>` elements that hold nothing but whitespace.
+ * @param {string} text
+ * @returns {string}
+ */
+function stripEmptyDefs(text) {
+  const openPattern = /<defs\b/gi;
+  const nextGreaterThan = createNextGreaterThanFinder(text);
+  const parts = [];
+  let pos = 0;
+  let searchFrom = 0;
+  let memoTagEnd = -2;
+  let memoCloseAt = -1;
+  for (;;) {
+    openPattern.lastIndex = searchFrom;
+    const open = openPattern.exec(text);
+    if (!open) {
+      break;
+    }
+    const tagEnd = nextGreaterThan(open.index + open[0].length);
+    if (tagEnd === -1) {
+      break;
+    }
+    if (tagEnd !== memoTagEnd) {
+      memoTagEnd = tagEnd;
+      const afterWhitespace = skipWhitespace(text, tagEnd + 1);
+      DEFS_CLOSE_PATTERN.lastIndex = afterWhitespace;
+      memoCloseAt = DEFS_CLOSE_PATTERN.test(text) ? afterWhitespace + '</defs>'.length : -1;
+    }
+    if (memoCloseAt === -1) {
+      searchFrom = open.index + 1;
+      continue;
+    }
+    parts.push(text.slice(pos, open.index));
+    pos = memoCloseAt;
+    searchFrom = pos;
+  }
+  parts.push(text.slice(pos));
+  return parts.join('');
+}
+
+/**
+ * Removes whitespace that sits between a '>' and the next '<'.
+ * @param {string} text
+ * @returns {string}
+ */
+function collapseInterTagWhitespace(text) {
+  const parts = [];
+  let copyFrom = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    if (!isWhitespaceAt(text, pos)) {
+      pos += 1;
+      continue;
+    }
+    const runEnd = skipWhitespace(text, pos);
+    if (pos > 0 && text[pos - 1] === '>' && text[runEnd] === '<') {
+      parts.push(text.slice(copyFrom, pos));
+      copyFrom = runEnd;
+    }
+    pos = runEnd;
+  }
+  parts.push(text.slice(copyFrom));
+  return parts.join('');
+}
+
 /**
  * Strips prologs, comments, metadata blocks, active scripts/foreignObjects,
  * inline event attributes, javascript: hrefs, empty defs, and redundant whitespace.
+ * Every step is a single forward pass, so hostile input (long space runs, repeated unterminated
+ * openers) cannot make it quadratic.
  * @param {string} svgXml
  * @returns {string}
  */
@@ -100,22 +406,18 @@ export function optimizeSvgMarkup(svgXml) {
   if (typeof svgXml !== 'string') {
     return '';
   }
-  const cleaned = svgXml
-    .replace(/^\uFEFF/, '')
-    .replace(/<\?xml[\s\S]*?\?>/gi, '')
-    .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata>/gi, '')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<script\b[^>]*\/\s*>/gi, '')
-    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/<foreignObject\b[^>]*\/\s*>/gi, '')
-    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s+(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '')
-    .replace(/<defs\b[^>]*>\s*<\/defs>/gi, '')
-    .replace(/>\s+</g, '><')
-    .trim();
-  return cleaned;
+  let cleaned = svgXml.replace(/^\uFEFF/, '');
+  cleaned = stripXmlProlog(cleaned);
+  cleaned = stripDoctypes(cleaned);
+  cleaned = stripLiteralSpans(cleaned, '<!--', '-->');
+  cleaned = stripNamedElements(cleaned, 'metadata', { selfClosing: false });
+  cleaned = stripNamedElements(cleaned, 'script', { selfClosing: true });
+  cleaned = stripNamedElements(cleaned, 'foreignObject', { selfClosing: true });
+  cleaned = stripWhitespaceLedMatches(cleaned, EVENT_ATTRIBUTE_TAIL);
+  cleaned = stripWhitespaceLedMatches(cleaned, SCRIPT_HREF_TAIL);
+  cleaned = stripEmptyDefs(cleaned);
+  cleaned = collapseInterTagWhitespace(cleaned);
+  return cleaned.trim();
 }
 
 /**

@@ -14,12 +14,10 @@
  * limitations under the License.
  */
 
-import { DEFAULT_FILENAMES, LIMITS } from '../config/constants.js';
+import { DEFAULT_FILENAMES, LIMITS, UNIT_CONVERSIONS } from '../config/constants.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { clampInteger } from '../shared/settings.js';
 import { createOpfsSpool } from './opfs_spool.js';
-
-const BITS_PER_MEGABIT = 1000 * 1000;
 
 /**
  * Selects the best supported MediaRecorder MIME type for tab capture.
@@ -144,7 +142,7 @@ export async function startTabCaptureRecording(payload, deps) {
   );
   const recorderOptions = {
     ...(mimeType ? { mimeType } : {}),
-    videoBitsPerSecond: bitrateMbps * BITS_PER_MEGABIT
+    videoBitsPerSecond: bitrateMbps * UNIT_CONVERSIONS.BITS_PER_MBPS
   };
   const outputExtension = mimeType.includes('mp4')
     ? DEFAULT_FILENAMES.HLS_FMP4_EXT
@@ -231,7 +229,7 @@ export async function startTabCaptureRecording(payload, deps) {
       totalBytes += event.data.size;
       // A failed OPFS write makes the spooled recording unrecoverable: stop and fail instead of losing it at stop time
       spool.append(event.data).catch(() => finalizeError('TAB_CAPTURE_FAILED'));
-      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / UNIT_CONVERSIONS.MS_PER_SECOND));
       notifyProgress(requestId, originalUrl, elapsedSec, 0, {
         isLiveRecord: true,
         isTabCapture: true,

@@ -37,6 +37,14 @@ import {
   splitWebmInitAndClusters
 } from './webm_muxer.js';
 
+// Opus default pre-skip in 48 kHz samples (RFC 7845) when no valid OpusHead is available.
+const DEFAULT_OPUS_PRE_SKIP = 312;
+// Fallback AAC track parameters used when the init segment omits them.
+const DEFAULT_AAC_TIMESCALE = 44100;
+const DEFAULT_AAC_SAMPLE_RATE = 44100;
+const DEFAULT_AAC_CHANNELS = 2;
+const DEFAULT_AAC_SAMPLES_PER_FRAME = 1024;
+
 const BOX_HEADER_SIZE = 8;
 const OPUS_SAMPLE_RATE = 48000;
 const DEFAULT_OPUS_FRAME_SAMPLES = 960;
@@ -176,7 +184,7 @@ function buildDopsBoxFromOpusHead(codecPrivate, fallbackChannels, fallbackSample
     && decodeAscii(codecPrivate.subarray(0, 8)) === 'OpusHead';
 
   const channelCount = hasValidHead ? codecPrivate[9] : Math.max(1, fallbackChannels || 2);
-  let preSkip = 312;
+  let preSkip = DEFAULT_OPUS_PRE_SKIP;
   let inputRate = fallbackSampleRate || OPUS_SAMPLE_RATE;
   let outputGain = 0;
   let mappingFamily = 0;
@@ -422,11 +430,11 @@ function parseFmp4AacInitInfo(initBytes) {
   }
 
   const audioTrackId = readTrackIdFromTrak(audioTrak.data);
-  let timescale = 44100;
-  let sampleRate = 44100;
-  let channels = 2;
+  let timescale = DEFAULT_AAC_TIMESCALE;
+  let sampleRate = DEFAULT_AAC_SAMPLE_RATE;
+  let channels = DEFAULT_AAC_CHANNELS;
   let audioSpecificConfig = null;
-  let defaultSampleDuration = 1024;
+  let defaultSampleDuration = DEFAULT_AAC_SAMPLES_PER_FRAME;
   let defaultSampleSize = 0;
 
   const trakChildren = parseIsoBoxes(audioTrak.data, BOX_HEADER_SIZE);

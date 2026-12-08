@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { LIMITS } from '../config/constants.js';
+
 const OGG_CRC_POLY = 0x04c11db7;
 const OGG_CRC_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -191,7 +193,7 @@ export function muxOpusPacketsToOgg(frames, options = {}) {
     const pktSegs = Math.floor(pkt.byteLength / 255) + 1;
     const durationUs = Number.isFinite(frame.durationUs) && frame.durationUs > 0
       ? frame.durationUs
-      : 20000;
+      : LIMITS.AUDIO_OPUS_FRAME_DURATION_US;
     const deltaSamples = BigInt(Math.max(1, Math.round((durationUs * OPUS_SAMPLE_RATE) / 1000000)));
 
     if (batchPackets.length > 0 && batchSegments + pktSegs > MAX_SEGMENTS_PER_PAGE) {

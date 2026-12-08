@@ -246,6 +246,10 @@ export const LIMITS = Object.freeze({
   MAX_IMAGE_RESIZE_OPTIONS: Object.freeze([0, 512, 1024, 1920, 2560, 3840]),
   JPEG_EXPORT_QUALITY: 0.92,
   LIVE_RECORD_POLL_MIN_MS: 1500,
+  /** Live recording: target duration assumed when the playlist declares none. */
+  LIVE_DEFAULT_TARGET_DURATION_SEC: 4,
+  /** Live recording: the poll delay is the target duration divided by this (two polls per segment). */
+  LIVE_POLL_TARGET_DURATION_DIVISOR: 2,
   LIVE_RECORD_POLL_MAX_MS: 5000,
   LIVE_RECORD_MAX_FAILED_POLLS: 3,
   MSE_ASSEMBLY_TTL_MS: 5 * 60 * 1000,
@@ -294,6 +298,8 @@ export const LIMITS = Object.freeze({
   LIVE_TRACK_DURATION_TOLERANCE_SEC: 0.05,
   /** Stream Saver: largest 200 body kept in memory when a server ignores Range, so later segments reuse it. */
   SAVER_FULL_BODY_CACHE_MAX_BYTES: 64 * 1024 * 1024,
+  /** Stream Saver: byte-range requests on one URL before its full body is worth buffering. */
+  SAVER_FULL_BODY_CACHE_MIN_RANGED_USES: 2,
   /** Audio export: most decoded PCM bytes (Opus path) before the export is refused. */
   MAX_DECODED_PCM_BYTES: 1024 * 1024 * 1024,
   /** Audio export: sample rate assumed when estimating the decoded size from a duration hint. */
@@ -302,6 +308,8 @@ export const LIMITS = Object.freeze({
   WAV_ESTIMATE_CHANNELS: 2,
   /** DOM scan: most canvases serialized per scan. */
   MAX_SCAN_CANVASES: 8,
+  /** DOM scan: most canvas serialization attempts per scan, tainted canvases that throw included. */
+  MAX_SCAN_CANVAS_ATTEMPTS: 32,
   /** DOM scan: canvases with more pixels than this are not serialized. */
   MAX_SCAN_CANVAS_PIXELS: 4096 * 4096,
   /** Offscreen: MSE captures held at once (assemblies still receiving chunks plus staged animated sources). */

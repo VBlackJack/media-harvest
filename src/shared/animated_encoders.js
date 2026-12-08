@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { LIMITS } from '../config/constants.js';
 import { crc32 } from './zip_builder.js';
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -491,7 +492,7 @@ export function encodeGif(frames, width, height, options = {}) {
     const { indices, hasTransparency } = useAdaptive
       ? quantizeRgbaToAdaptivePalette(frame.rgba, w, h, palette, colorCount, lutCache)
       : quantizeRgbaToUniformPalette(frame.rgba, w * h);
-    const delayCs = Math.max(GIF_MIN_DELAY_CS, Math.round((Number(frame.delayMs) || 80) / 10));
+    const delayCs = Math.max(GIF_MIN_DELAY_CS, Math.round((Number(frame.delayMs) || LIMITS.ANIMATED_FALLBACK_FRAME_DELAY_MS) / 10));
 
     // Graphic Control Extension (8 bytes)
     const gce = new Uint8Array(8);
@@ -603,7 +604,7 @@ export function assembleAnimatedWebp(frames, width, height, options = {}) {
     }
     const rawSubChunks = chunks.map((c) => buildRiffChunk(c.fourcc, c.payload));
     const frameBody = concatUint8Arrays(rawSubChunks);
-    const delayMs = Math.max(WEBP_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || 80));
+    const delayMs = Math.max(WEBP_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || LIMITS.ANIMATED_FALLBACK_FRAME_DELAY_MS));
 
     const anmfPayload = new Uint8Array(16 + frameBody.length);
     writeUint24LE(anmfPayload, 0, 0); // Frame X / 2
@@ -712,7 +713,7 @@ export function assembleApng(frames, width, height, options = {}) {
 
   const parsedFrames = frames.map((frame) => ({
     ...parsePngFrameChunks(frame.pngBytes),
-    delayMs: Math.max(APNG_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || 80))
+    delayMs: Math.max(APNG_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || LIMITS.ANIMATED_FALLBACK_FRAME_DELAY_MS))
   }));
 
   const parts = [PNG_SIGNATURE];
@@ -828,7 +829,7 @@ export async function assembleIndexedApng(frames, width, height, options = {}) {
     const compressed = await deflateZlibBytes(scanlines);
     quantizedFrames.push({
       idat: compressed,
-      delayMs: Math.max(APNG_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || 80))
+      delayMs: Math.max(APNG_MIN_DELAY_MS, Math.round(Number(frame.delayMs) || LIMITS.ANIMATED_FALLBACK_FRAME_DELAY_MS))
     });
   }
 

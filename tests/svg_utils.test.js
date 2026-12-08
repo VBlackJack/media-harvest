@@ -120,3 +120,39 @@ test('normalizeSvgColor, extractSvgPalette, replaceSvgColor, and convertSvgToCur
   assert.equal(mono.includes('fill="currentColor"'), true);
   assert.equal(mono.includes('stroke:none'), true);
 });
+
+const SVG_HOSTILE_LENGTH = 200000;
+const SVG_HOSTILE_BOUND_MS = 1000;
+
+function elapsedMs(task) {
+  const startedAt = performance.now();
+  task();
+  return performance.now() - startedAt;
+}
+
+test('optimizeSvgMarkup stays fast on 200000 spaces after the svg tag', () => {
+  const hostile = `<svg${' '.repeat(SVG_HOSTILE_LENGTH)}`;
+  assert.ok(elapsedMs(() => optimizeSvgMarkup(hostile)) < SVG_HOSTILE_BOUND_MS);
+  const spacedOpenings = `<svg ${'  onx '.repeat(SVG_HOSTILE_LENGTH / 6)}`;
+  assert.ok(elapsedMs(() => optimizeSvgMarkup(spacedOpenings)) < SVG_HOSTILE_BOUND_MS);
+  const hrefSpaces = `<svg${' '.repeat(SVG_HOSTILE_LENGTH / 2)}href${' '.repeat(SVG_HOSTILE_LENGTH / 2)}`;
+  assert.ok(elapsedMs(() => optimizeSvgMarkup(hrefSpaces)) < SVG_HOSTILE_BOUND_MS);
+});
+
+test('optimizeSvgMarkup stays fast on repeated unterminated constructs', () => {
+  for (const unit of ['<!--', '<script ', '<metadata ', '<foreignObject ', '<?xml ', '<!DOCTYPE ', '<defs ']) {
+    const hostile = unit.repeat(Math.floor(SVG_HOSTILE_LENGTH / unit.length));
+    assert.ok(elapsedMs(() => optimizeSvgMarkup(hostile)) < SVG_HOSTILE_BOUND_MS, unit);
+  }
+});
+
+test('optimizeSvgMarkup keeps its output on well-formed markup with every strip rule', () => {
+  const dirty = '\uFEFF<?xml version="1.0"?><!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg" onclick="x()" >'
+    + '<!-- note --><metadata>m</metadata><script>alert(1)</script><script src="a"/>'
+    + '<foreignObject><p>x</p></foreignObject><a href="javascript:alert(1)" xlink:href=\'data:text/html;base64,AA\'>'
+    + '<rect fill="#fff" onmouseover=bad /></a>\n  <defs>  </defs>  <g>  <path d="M0 0"/>  </g></svg>  ';
+  assert.equal(
+    optimizeSvgMarkup(dirty),
+    '<svg xmlns="http://www.w3.org/2000/svg" ><a><rect fill="#fff" /></a><g><path d="M0 0"/></g></svg>'
+  );
+});

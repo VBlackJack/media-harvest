@@ -17,7 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pickStreamVariant, resolveStreamPlan } from '../src/shared/stream_planner.js';
-import { ANIMATED_FIT_MODES, QUALITY_PREFERENCES } from '../src/config/constants.js';
+import { ANIMATED_FIT_MODES, LIMITS, QUALITY_PREFERENCES } from '../src/config/constants.js';
 
 const VARIANTS = [
   { url: 'https://cdn.example.com/1080.m3u8', width: 1920, height: 1080, bandwidth: 5000000 },
@@ -106,4 +106,63 @@ test('resolveStreamPlan still reports EMPTY_PLAYLIST for a live template without
     }),
     /EMPTY_PLAYLIST/
   );
+});
+
+const RANGE_MPD = `<MPD type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+        <BaseURL>video.mp4</BaseURL>
+        <SegmentList timescale="1" duration="2">
+          <Initialization range="0-99"/>
+          <SegmentURL mediaRange="100-199"/>
+          <SegmentURL mediaRange="200-299"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <Representation id="a1" bandwidth="128000">
+        <BaseURL>audio.mp4</BaseURL>
+        <SegmentList timescale="1" duration="2">
+          <Initialization range="0-49"/>
+          <SegmentURL mediaRange="50-149"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+test('resolveStreamPlan passes a parser-provided DASH init byte range through', async () => {
+  const plan = await resolveStreamPlan({
+    masterOrMediaUrl: 'https://cdn.example.com/vod/stream.mpd',
+    fetchText: async () => RANGE_MPD
+  });
+  assert.deepEqual(plan.mediaPlaylist.initSegmentByteRange, { offset: 0, length: 100 });
+  assert.deepEqual(plan.audioPlaylist.initSegmentByteRange, { offset: 0, length: 50 });
+  assert.deepEqual(plan.mediaPlaylist.segments[0].byteRange, { offset: 100, length: 100 });
+});
+
+test('resolveStreamPlan keeps a null init byte range when the parser gives none', async () => {
+  const mpd = RANGE_MPD.replace('<Initialization range="0-99"/>', '').replace('<Initialization range="0-49"/>', '');
+  const plan = await resolveStreamPlan({
+    masterOrMediaUrl: 'https://cdn.example.com/vod/stream.mpd',
+    fetchText: async () => mpd
+  });
+  assert.equal(plan.mediaPlaylist.initSegmentByteRange, null);
+  assert.equal(plan.audioPlaylist.initSegmentByteRange, null);
+});
+
+test('resolveStreamPlan keeps segmentsTruncated on the selected DASH variant', async () => {
+  const cap = LIMITS.MAX_DASH_TIMELINE_SEGMENTS;
+  const mpd = `<MPD type="static" mediaPresentationDuration="PT1S"><Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1" media="s-$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="${cap + 5}"/></SegmentTimeline></SegmentTemplate>
+      <Representation id="v1" bandwidth="1000" width="640" height="360"/>
+    </AdaptationSet></Period></MPD>`;
+  const plan = await resolveStreamPlan({
+    masterOrMediaUrl: 'https://cdn.example.com/vod/stream.mpd',
+    fetchText: async () => mpd
+  });
+  assert.equal(plan.mediaPlaylist.segments.length, cap);
+  assert.equal(plan.mediaPlaylist.segmentsTruncated, true);
 });
