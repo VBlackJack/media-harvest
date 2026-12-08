@@ -209,11 +209,13 @@ finally:
 }
 
 test('companion host idle timeout is reset by output: a progressing child outlives the idle window', (t) => {
+  // Gap between lines (0.25 s) < idle window (2.5 s) < total run (5 s). The window also covers the
+  // start of the child interpreter, which can exceed one second on a loaded machine.
   runPythonTimeoutScenario(t, `
-stub_child('import time\\nfor i in range(1, 16):\\n    print("[download] %d.0%%" % (i * 6), flush=True)\\n    time.sleep(0.2)')
-msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=1.0, max_total_seconds=30)
+stub_child('import time\\nfor i in range(1, 21):\\n    print("[download] %d.0%%" % (i * 5), flush=True)\\n    time.sleep(0.25)')
+msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=2.5, max_total_seconds=30)
 assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is True, msgs
-assert elapsed > 1.0, elapsed
+assert elapsed > 2.5, elapsed
 `, 'PY_IDLE_RESET_OK');
 });
 
@@ -340,7 +342,7 @@ spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.strin
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-assert mod.HOST_VERSION == '1.3.0', mod.HOST_VERSION
+assert mod.HOST_VERSION == '1.3.1', mod.HOST_VERSION
 
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp) / 'home'
