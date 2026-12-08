@@ -22,7 +22,8 @@ import {
   expandDashTemplate,
   parseDashManifest,
   parseIsoDurationSec,
-  parseIsoDurationSecExact
+  parseIsoDurationSecExact,
+  parseXmlTree
 } from '../src/shared/dash_parser.js';
 
 test('parseIsoDurationSec and decodeXmlEntities handle standard DASH values', () => {
@@ -549,4 +550,158 @@ test('live manifest with an epoch availabilityStartTime and a realistic clock', 
   assert.equal(numbers.at(-1), expectedNewestNumber);
   assert.ok(numbers.at(-1) > 9e8);
   assert.ok(numbers.length >= 11 && numbers.length <= 14);
+});
+
+const DASH_PERF_BOUND_MS = 1000;
+const DASH_PERF_REPEATS = 200000;
+
+test('parseXmlTree stays linear on unterminated constructs', () => {
+  const hostileInputs = [
+    `<MPD>${'<!--'.repeat(DASH_PERF_REPEATS)}`,
+    '<a '.repeat(DASH_PERF_REPEATS),
+    `<MPD>${'<![CDATA['.repeat(DASH_PERF_REPEATS)}`,
+    `<MPD>${'<?x '.repeat(DASH_PERF_REPEATS)}`,
+    `<MPD>${'<!'.repeat(DASH_PERF_REPEATS)}`
+  ];
+  for (const input of hostileInputs) {
+    const startedAt = Date.now();
+    parseXmlTree(input);
+    assert.ok(Date.now() - startedAt < DASH_PERF_BOUND_MS);
+  }
+});
+
+test('parseXmlTree reads attributes of one huge tag in linear time', () => {
+  const noEquals = `<a ${'A'.repeat(DASH_PERF_REPEATS)}>`;
+  const unterminated = `<a href="${'A'.repeat(DASH_PERF_REPEATS)}>`;
+  for (const input of [noEquals, unterminated]) {
+    const startedAt = Date.now();
+    parseXmlTree(input);
+    assert.ok(Date.now() - startedAt < DASH_PERF_BOUND_MS);
+  }
+});
+
+test('parseXmlTree parses well-formed attributes', () => {
+  const tree = parseXmlTree(`<a  x = "1" y='two words' xlink:href="u?a=1&amp;b=2" z="" w='"'  />`);
+  assert.deepEqual(tree.attrs, { x: '1', y: 'two words', 'xlink:href': 'u?a=1&b=2', z: '', w: '"' });
+});
+
+test('parseDashManifest survives a stray unterminated construct before valid content', () => {
+  const body = `<Period duration="PT10S"><AdaptationSet mimeType="video/mp4">
+      <Representation id="v" width="1280" height="720" bandwidth="1000000">
+        <SegmentList duration="2"><SegmentURL media="s1.m4s"/></SegmentList>
+      </Representation></AdaptationSet></Period>`;
+  for (const stray of ['<?pi', '<!-- open', '<![CDATA[ open']) {
+    const xml = `${stray} x>\n<MPD type="static">${body}</MPD>`;
+    const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/stray.mpd');
+    assert.equal(parsed.variants.length, 1, stray);
+  }
+});
+
+test('parseDashManifest ignores comments, CDATA and processing instructions in a valid MPD', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE MPD>
+    <!-- leading comment with <Period> inside -->
+    <MPD type="static" mediaPresentationDuration="PT10S">
+      <?pi target data?>
+      <Period>
+        <!-- <AdaptationSet mimeType="video/mp4"> -->
+        <AdaptationSet mimeType="video/mp4">
+          <Representation id="v1" width="1280" height="720" bandwidth="2000000">
+            <BaseURL><![CDATA[video.mp4]]></BaseURL>
+            <SegmentBase indexRange="0-99"><!-- note --><Initialization range="0-49"/></SegmentBase>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/m.mpd');
+  assert.equal(parsed.variants.length, 1);
+  assert.equal(parsed.variants[0].segments[0].url, 'https://cdn.example.com/dash/video.mp4');
+
+  const tree = parseXmlTree('<a>x<!-- c -->y<![CDATA[z]]><?p q?></a>');
+  assert.equal(tree.text, 'xyz');
+});
+
+function adPeriodMpd(periods) {
+  const body = periods.map(({ duration, init, media }) => `
+      <Period duration="${duration}">
+        <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401e">
+          <Representation id="v" width="1280" height="720" bandwidth="2000000">
+            <SegmentList duration="2">
+              <Initialization sourceURL="${init}"/>
+              <SegmentURL media="${media}"/>
+            </SegmentList>
+          </Representation>
+        </AdaptationSet>
+      </Period>`).join('');
+  return `<MPD type="static">${body}</MPD>`;
+}
+
+test('periods with their own BaseURL and init are all merged, none is dropped', () => {
+  const period = (duration, base) => `
+    <Period duration="${duration}">
+      <BaseURL>${base}/</BaseURL>
+      <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401e">
+        <Representation id="v" width="1280" height="720" bandwidth="2000000">
+          <SegmentTemplate timescale="1" duration="2" media="s$Number$.m4s" initialization="init.mp4"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>`;
+  const xml = `<MPD type="static">${period('PT600S', 'p1')}${period('PT400S', 'p2')}</MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/base.mpd');
+  assert.equal(parsed.variants.length, 1);
+  assert.equal(parsed.variants[0].segments.length, 500);
+  assert.equal(parsed.variants[0].segments[0].url, 'https://cdn.example.com/dash/p1/s1.m4s');
+  assert.equal(parsed.variants[0].segments[499].url, 'https://cdn.example.com/dash/p2/s200.m4s');
+});
+
+test('multi-period codecs at one resolution are not mixed into one segment list', () => {
+  const period = (tag) => `
+    <Period duration="PT10S">
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="a" codecs="avc1.640028" width="1920" height="1080" bandwidth="4000000">
+          <SegmentList duration="2"><SegmentURL media="avc-${tag}.m4s"/></SegmentList>
+        </Representation>
+        <Representation id="h" codecs="hvc1.1.6.L120" width="1920" height="1080" bandwidth="3000000">
+          <SegmentList duration="2"><SegmentURL media="hevc-${tag}.m4s"/></SegmentList>
+        </Representation>
+      </AdaptationSet>
+    </Period>`;
+  const parsed = parseDashManifest(`<MPD type="static">${period('1')}${period('2')}</MPD>`, 'https://cdn.example.com/dash/c.mpd');
+  assert.equal(parsed.variants.length, 2);
+  for (const variant of parsed.variants) {
+    const kinds = new Set(variant.segments.map((s) => s.url.split('/').pop().split('-')[0]));
+    assert.equal(kinds.size, 1);
+    assert.equal(variant.segments.length, 2);
+  }
+});
+
+test('single-period output keeps every codec, bitrate and audio track', () => {
+  const xml = `<MPD type="static"><Period duration="PT10S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="a" codecs="avc1.640028" width="1920" height="1080" bandwidth="4000000">
+        <SegmentList duration="2"><SegmentURL media="a.m4s"/></SegmentList></Representation>
+      <Representation id="h" codecs="hvc1.1.6.L120" width="1920" height="1080" bandwidth="3000000">
+        <SegmentList duration="2"><SegmentURL media="h.m4s"/></SegmentList></Representation>
+      <Representation id="b" codecs="avc1.640028" width="1920" height="1080" bandwidth="2000000">
+        <SegmentList duration="2"><SegmentURL media="b.m4s"/></SegmentList></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en">
+      <Representation id="a1" bandwidth="128000"><SegmentList duration="2"><SegmentURL media="a1.m4s"/></SegmentList></Representation>
+      <Representation id="a2" bandwidth="64000"><SegmentList duration="2"><SegmentURL media="a2.m4s"/></SegmentList></Representation>
+    </AdaptationSet>
+  </Period></MPD>`;
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/s.mpd');
+  assert.equal(parsed.variants.length, 3);
+  assert.equal(parsed.audioTracks.length, 2);
+});
+
+test('periods sharing one init segment are still merged', () => {
+  const xml = adPeriodMpd([
+    { duration: 'PT10S', init: 'init.mp4', media: 'a1.m4s' },
+    { duration: 'PT10S', init: 'init.mp4', media: 'a2.m4s' }
+  ]);
+  const parsed = parseDashManifest(xml, 'https://cdn.example.com/dash/same.mpd');
+  assert.equal(parsed.variants.length, 1);
+  assert.equal(parsed.variants[0].segments.length, 2);
+  assert.equal(parsed.variants[0].isProgressive, false);
 });
