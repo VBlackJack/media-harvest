@@ -197,6 +197,21 @@ describe('zip_reader', () => {
     assert.deepEqual(entries[1].data, text);
   });
 
+  // Local file header layout: fixed part, then file name, then extra field, then the data.
+  const LOCAL_HEADER_FIXED_BYTES = 30;
+  const LOCAL_HEADER_NAME_LENGTH_OFFSET = 26;
+  const LOCAL_HEADER_EXTRA_LENGTH_OFFSET = 28;
+
+  /** Offset of the first entry's data, read from the local header (first entry starts at 0). */
+  function localDataOffset(zip) {
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    return (
+      LOCAL_HEADER_FIXED_BYTES +
+      view.getUint16(LOCAL_HEADER_NAME_LENGTH_OFFSET, true) +
+      view.getUint16(LOCAL_HEADER_EXTRA_LENGTH_OFFSET, true)
+    );
+  }
+
   it('reads a synchronous store-only archive', () => {
     const data = Uint8Array.of(1, 2, 3, 4, 5);
     const entries = readZipEntries(buildZipUint8Array([{ name: 'a.bin', data }]));
@@ -208,9 +223,28 @@ describe('zip_reader', () => {
   it('flags a corrupted entry through crcOk', () => {
     const data = new TextEncoder().encode('corrupt me please');
     const zip = buildZipUint8Array([{ name: 'a.txt', data }]);
-    const at = zip.indexOf(data[0]);
-    zip[at] ^= 0xff;
+    zip[localDataOffset(zip)] ^= 0xff;
     assert.equal(readZipEntries(zip)[0].crcOk, false);
+  });
+
+  describe('corruption detection is independent of the clock', () => {
+    // 12:26:00 local puts 0x63 ('c', the first byte of the payload) into the DOS time field.
+    const CLOCK_TIMES = [
+      ['12:26 (DOS time holds the first payload byte)', new Date(2026, 5, 15, 12, 26, 0)],
+      ['03:03 on 3 March', new Date(2026, 2, 3, 3, 3, 0)],
+      ['23:59 on 31 December', new Date(2026, 11, 31, 23, 59, 58)]
+    ];
+
+    for (const [label, now] of CLOCK_TIMES) {
+      it(`flags a corrupted entry at ${label}`, (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+        const data = new TextEncoder().encode('corrupt me please');
+        const zip = buildZipUint8Array([{ name: 'a.txt', data }]);
+        assert.equal(readZipEntries(zip)[0].crcOk, true);
+        zip[localDataOffset(zip)] ^= 0xff;
+        assert.equal(readZipEntries(zip)[0].crcOk, false);
+      });
+    }
   });
 
   it('throws on malformed input', () => {
