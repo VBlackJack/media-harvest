@@ -272,17 +272,27 @@ const TS_STUFFING_BYTE = 0xff;
 const TS_PID_PAT = 0x0000;
 const TS_PID_PMT = 0x1000;
 const TS_PID_VIDEO = 0x0100;
+const TS_PID_AUDIO = 0x0101;
 const TS_COUNTER_MODULUS = 16;
 const TS_AFC_PAYLOAD_ONLY = 1;
 const TS_AFC_ADAPTATION_AND_PAYLOAD = 3;
 /** Adaptation field length that leaves room for a payload of n bytes: 188 - 4 - 1 - n. */
 const TS_ADAPTATION_BUDGET = TS_PAYLOAD_BYTES - 1;
 const STREAM_TYPE_H264 = 0x1b;
+const STREAM_TYPE_AAC_ADTS = 0x0f;
 const PROGRAM_NUMBER = 1;
 const TRANSPORT_STREAM_ID = 1;
 const PSI_VERSION_BYTE = 0xc1;
 const PES_START_CODE_AND_VIDEO_STREAM_ID = Uint8Array.of(0x00, 0x00, 0x01, 0xe0);
 const PES_UNBOUNDED_LENGTH = Uint8Array.of(0x00, 0x00);
+const PES_START_CODE_AND_AUDIO_STREAM_ID = Uint8Array.of(0x00, 0x00, 0x01, 0xc0);
+const PES_FLAGS_PTS_ONLY = 0x80;
+const PES_HEADER_DATA_BYTES_PTS_ONLY = 5;
+/** PES_packet_length counts the three flag bytes and the PTS that follow the length field. */
+const PES_AUDIO_FIXED_BYTES = 3 + PES_HEADER_DATA_BYTES_PTS_ONLY;
+const PTS_PREFIX_PTS_ONLY = 0x2;
+const PMT_FIXED_SECTION_BYTES = 13;
+const PMT_STREAM_ENTRY_BYTES = 5;
 /** '10' marker bits, no scrambling, data alignment off. */
 const PES_FLAGS_MARKER = 0x80;
 const PES_FLAGS_PTS_DTS = 0xc0;
@@ -339,6 +349,24 @@ function buildPmtSection() {
     0xf0, 0x00, // program_info_length
     STREAM_TYPE_H264, 0xe0 | ((TS_PID_VIDEO >> 8) & 0x1f), TS_PID_VIDEO & 0xff, 0xf0, 0x00
   ];
+  return withCrc(Uint8Array.from(body));
+}
+
+/**
+ * @param {Array<{ type: number, pid: number }>} streams Elementary streams to declare; the first one carries the PCR.
+ * @returns {Uint8Array} Program map table section.
+ */
+function buildPmtSectionFor(streams) {
+  const body = [
+    0x02, 0xb0, PMT_FIXED_SECTION_BYTES + (streams.length * PMT_STREAM_ENTRY_BYTES),
+    (PROGRAM_NUMBER >> 8) & 0xff, PROGRAM_NUMBER & 0xff,
+    PSI_VERSION_BYTE, 0x00, 0x00,
+    0xe0 | ((streams[0].pid >> 8) & 0x1f), streams[0].pid & 0xff, // PCR_PID
+    0xf0, 0x00 // program_info_length
+  ];
+  for (const stream of streams) {
+    body.push(stream.type, 0xe0 | ((stream.pid >> 8) & 0x1f), stream.pid & 0xff, 0xf0, 0x00);
+  }
   return withCrc(Uint8Array.from(body));
 }
 
@@ -435,6 +463,22 @@ function buildVideoPes(accessUnit, ticks) {
 }
 
 /**
+ * @param {Uint8Array} adtsFrames Packed ADTS frames.
+ * @param {number} ticks PTS on the 90 kHz clock.
+ * @returns {Uint8Array} PES packet carrying a PTS only, with an explicit length.
+ */
+function buildAudioPes(adtsFrames, ticks) {
+  const length = PES_AUDIO_FIXED_BYTES + adtsFrames.byteLength;
+  return concatBytes([
+    PES_START_CODE_AND_AUDIO_STREAM_ID,
+    Uint8Array.of((length >> BITS_PER_BYTE) & 0xff, length & 0xff),
+    Uint8Array.of(PES_FLAGS_MARKER, PES_FLAGS_PTS_ONLY, PES_HEADER_DATA_BYTES_PTS_ONLY),
+    encodePesTimestamp(PTS_PREFIX_PTS_ONLY, ticks),
+    adtsFrames
+  ]);
+}
+
+/**
  * Builds video-only MPEG-TS segments. Each segment opens with PAT and PMT; its first access unit
  * carries SPS and PPS; every access unit starts with an AUD and holds one IDR picture.
  * @param {{
@@ -472,10 +516,83 @@ export function buildTsVideoSegments({
   return segments;
 }
 
+/**
+ * Builds MPEG-TS segments that carry video, audio or both, with their own PIDs and a timeline that
+ * can restart: build each timeline with its own call and `startTicks`, then join the arrays.
+ * Video is the same I_PCM H.264 as buildTsVideoSegments. Audio is ADTS AAC in PES packets that carry
+ * a PTS only (stream type 0x0f); the audio clock is continuous across the segments of one call.
+ * @param {{
+ *   segmentCount: number,
+ *   framesPerSegment?: number,
+ *   audioFramesPerSegment?: number,
+ *   sampleRate?: number,
+ *   startTicks?: number,
+ *   audioLeadTicks?: number,
+ *   firstFrameIndex?: number,
+ *   video?: boolean,
+ *   audio?: boolean,
+ *   videoPid?: number,
+ *   audioPid?: number
+ * }} options `startTicks` is the first video PTS/DTS; the first audio PTS is `startTicks -
+ *   audioLeadTicks` (audio leads video when positive).
+ * @returns {Array<Uint8Array>}
+ */
+export function buildTsSegments({
+  segmentCount,
+  framesPerSegment = 0,
+  audioFramesPerSegment = 0,
+  sampleRate = ADTS_DEFAULT_SAMPLE_RATE,
+  startTicks = TS_CLOCK_HZ,
+  audioLeadTicks = 0,
+  firstFrameIndex = 0,
+  video = true,
+  audio = false,
+  videoPid = TS_PID_VIDEO,
+  audioPid = TS_PID_AUDIO
+}) {
+  const writer = new TsPacketWriter();
+  const sps = buildSps();
+  const pps = buildPps();
+  const streams = [];
+  if (video) {
+    streams.push({ type: STREAM_TYPE_H264, pid: videoPid });
+  }
+  if (audio) {
+    streams.push({ type: STREAM_TYPE_AAC_ADTS, pid: audioPid });
+  }
+  const pmt = buildPmtSectionFor(streams);
+  const ticksPerAudioFrame = (AAC_SAMPLES_PER_FRAME * TS_CLOCK_HZ) / sampleRate;
+  const segments = [];
+  for (let s = 0; s < segmentCount; s += 1) {
+    const packets = [writer.psi(TS_PID_PAT, buildPatSection()), writer.psi(TS_PID_PMT, pmt)];
+    if (video) {
+      for (let f = 0; f < framesPerSegment; f += 1) {
+        const globalIndex = (s * framesPerSegment) + f;
+        const parts = [buildAud()];
+        if (f === 0) {
+          parts.push(sps, pps);
+        }
+        parts.push(buildIdrSlice(firstFrameIndex + globalIndex));
+        const pes = buildVideoPes(concatBytes(parts), startTicks + (globalIndex * TICKS_PER_FRAME));
+        packets.push(...writer.packets(videoPid, pes));
+      }
+    }
+    if (audio) {
+      const [adts] = buildAdtsSegments({ segmentCount: 1, framesPerSegment: audioFramesPerSegment, sampleRate });
+      const firstAudioFrame = s * audioFramesPerSegment;
+      const pts = Math.round(startTicks - audioLeadTicks + (firstAudioFrame * ticksPerAudioFrame));
+      packets.push(...writer.packets(audioPid, buildAudioPes(adts, pts)));
+    }
+    segments.push(concatBytes(packets));
+  }
+  return segments;
+}
+
 /* ---------------------------------------------------------------- ADTS */
 
-/** 48 kHz sampling frequency index of ADTS. */
-const ADTS_FREQ_INDEX_48K = 3;
+/** ADTS sampling frequency indexes of the sample rates the fixtures support. */
+const ADTS_FREQ_INDEX_BY_RATE = new Map([[48000, 3], [44100, 4]]);
+const ADTS_DEFAULT_SAMPLE_RATE = 48000;
 /** AAC-LC audio object type 2, stored minus one in the ADTS profile field. */
 const ADTS_PROFILE_AAC_LC = 1;
 const ADTS_CHANNELS_MONO = 1;
@@ -493,11 +610,16 @@ const ADTS_FRAME_LENGTH_LOW_SHIFT = 5;
 export const AAC_SAMPLES_PER_FRAME = 1024;
 
 /**
- * Builds packed ADTS AAC segments (mono, 48 kHz, AAC-LC) of opaque raw frames.
- * @param {{ segmentCount: number, framesPerSegment: number }} options
+ * Builds packed ADTS AAC segments (mono, AAC-LC) of opaque raw frames.
+ * @param {{ segmentCount: number, framesPerSegment: number, sampleRate?: number }} options
+ *   `sampleRate` is 48000 (default) or 44100.
  * @returns {Array<Uint8Array>}
  */
-export function buildAdtsSegments({ segmentCount, framesPerSegment }) {
+export function buildAdtsSegments({ segmentCount, framesPerSegment, sampleRate = ADTS_DEFAULT_SAMPLE_RATE }) {
+  const frequencyIndex = ADTS_FREQ_INDEX_BY_RATE.get(sampleRate);
+  if (frequencyIndex === undefined) {
+    throw new Error(`Unsupported ADTS sample rate ${sampleRate}`);
+  }
   const frameLength = ADTS_HEADER_BYTES + ADTS_RAW_FRAME_BYTES;
   const segments = [];
   for (let s = 0; s < segmentCount; s += 1) {
@@ -506,7 +628,7 @@ export function buildAdtsSegments({ segmentCount, framesPerSegment }) {
       const header = Uint8Array.of(
         0xff,
         ADTS_BYTE1,
-        (ADTS_PROFILE_AAC_LC << 6) | (ADTS_FREQ_INDEX_48K << 2) | (ADTS_CHANNELS_MONO >> 2),
+        (ADTS_PROFILE_AAC_LC << 6) | (frequencyIndex << 2) | (ADTS_CHANNELS_MONO >> 2),
         ((ADTS_CHANNELS_MONO & 0x03) << 6) | (frameLength >> ADTS_FRAME_LENGTH_HIGH_SHIFT),
         (frameLength >> ADTS_FRAME_LENGTH_MID_SHIFT) & 0xff,
         ((frameLength & ADTS_FRAME_LENGTH_LOW_MASK) << ADTS_FRAME_LENGTH_LOW_SHIFT) | ADTS_BUFFER_FULLNESS_VBR_LOW,
@@ -530,6 +652,20 @@ const TFHD_TRACK_ID_OFFSET = 4;
 const TFDT_VALUE_OFFSET = 4;
 const TFDT_VERSION_64 = 1;
 const TRUN_SAMPLE_COUNT_OFFSET = 4;
+const TRUN_FIRST_FIELD_OFFSET = 8;
+const TRUN_DATA_OFFSET_FLAG = 0x000001;
+const TRUN_FIRST_SAMPLE_FLAGS_FLAG = 0x000004;
+const TRUN_SAMPLE_DURATION_FLAG = 0x000100;
+const TRUN_SAMPLE_SIZE_FLAG = 0x000200;
+const TRUN_SAMPLE_FLAGS_FLAG = 0x000400;
+const TRUN_SAMPLE_CTS_FLAG = 0x000800;
+const TRUN_FIELD_BYTES = 4;
+const TFHD_FIRST_OPTIONAL_OFFSET = 8;
+const TFHD_BASE_DATA_OFFSET_FLAG = 0x000001;
+const TFHD_SAMPLE_DESCRIPTION_FLAG = 0x000002;
+const TFHD_DEFAULT_DURATION_FLAG = 0x000008;
+const TFHD_BASE_DATA_OFFSET_BYTES = 8;
+const UINT24_MASK = 0xffffff;
 const UINT32_RANGE = 2 ** 32;
 
 /**
@@ -565,13 +701,74 @@ function findChild(bytes, parent, type) {
 }
 
 /**
+ * @param {DataView} view
+ * @param {number} tfhdStart Offset of the tfhd payload (its version and flags word).
+ * @returns {number} The default sample duration, 0 when the tfhd carries none.
+ */
+function readTfhdDefaultDuration(view, tfhdStart) {
+  const flags = view.getUint32(tfhdStart) & UINT24_MASK;
+  if ((flags & TFHD_DEFAULT_DURATION_FLAG) === 0) {
+    return 0;
+  }
+  let cursor = tfhdStart + TFHD_FIRST_OPTIONAL_OFFSET;
+  if ((flags & TFHD_BASE_DATA_OFFSET_FLAG) !== 0) {
+    cursor += TFHD_BASE_DATA_OFFSET_BYTES;
+  }
+  if ((flags & TFHD_SAMPLE_DESCRIPTION_FLAG) !== 0) {
+    cursor += TRUN_FIELD_BYTES;
+  }
+  return view.getUint32(cursor);
+}
+
+/**
+ * @param {DataView} view
+ * @param {number} trunStart Offset of the trun payload (its version and flags word).
+ * @param {number} defaultDuration Duration of a sample whose trun entry has none (tfhd default).
+ * @returns {{ sampleDurations: Array<number>, sampleSizes: Array<number> }}
+ */
+function readTrunSampleFields(view, trunStart, defaultDuration) {
+  const flags = view.getUint32(trunStart) & UINT24_MASK;
+  const sampleCount = view.getUint32(trunStart + TRUN_SAMPLE_COUNT_OFFSET);
+  let cursor = trunStart + TRUN_FIRST_FIELD_OFFSET;
+  if ((flags & TRUN_DATA_OFFSET_FLAG) !== 0) {
+    cursor += TRUN_FIELD_BYTES;
+  }
+  if ((flags & TRUN_FIRST_SAMPLE_FLAGS_FLAG) !== 0) {
+    cursor += TRUN_FIELD_BYTES;
+  }
+  const sampleDurations = [];
+  const sampleSizes = [];
+  for (let i = 0; i < sampleCount; i += 1) {
+    if ((flags & TRUN_SAMPLE_DURATION_FLAG) !== 0) {
+      sampleDurations.push(view.getUint32(cursor));
+      cursor += TRUN_FIELD_BYTES;
+    } else if (defaultDuration > 0) {
+      sampleDurations.push(defaultDuration);
+    }
+    if ((flags & TRUN_SAMPLE_SIZE_FLAG) !== 0) {
+      sampleSizes.push(view.getUint32(cursor));
+      cursor += TRUN_FIELD_BYTES;
+    }
+    if ((flags & TRUN_SAMPLE_FLAGS_FLAG) !== 0) {
+      cursor += TRUN_FIELD_BYTES;
+    }
+    if ((flags & TRUN_SAMPLE_CTS_FLAG) !== 0) {
+      cursor += TRUN_FIELD_BYTES;
+    }
+  }
+  return { sampleDurations, sampleSizes };
+}
+
+/**
  * Reads the structure of a fragmented MP4: top-level box order, the tracks of the moov box and,
  * for every moof, the track id, base decode time and sample count of each traf.
  * @param {Uint8Array} bytes
+ * `sampleDurations` and `sampleSizes` list the per-sample durations (trun entry, else the tfhd default) and
+ * sizes; a list is empty when neither source carries it.
  * @returns {{
  *   topLevelTypes: Array<string>,
  *   tracks: Array<{ trackId: number, handler: string }>,
- *   fragments: Array<{ trackId: number, baseDecodeTime: number, sampleCount: number }>
+ *   fragments: Array<{ trackId: number, baseDecodeTime: number, sampleCount: number, sampleDurations: Array<number>, sampleSizes: Array<number> }>
  * }}
  */
 export function describeFmp4(bytes) {
@@ -601,7 +798,8 @@ export function describeFmp4(bytes) {
         fragments.push({
           trackId: view.getUint32(tfhd.start + BOX_HEADER_BYTES + TFHD_TRACK_ID_OFFSET),
           baseDecodeTime,
-          sampleCount: view.getUint32(trun.start + BOX_HEADER_BYTES + TRUN_SAMPLE_COUNT_OFFSET)
+          sampleCount: view.getUint32(trun.start + BOX_HEADER_BYTES + TRUN_SAMPLE_COUNT_OFFSET),
+          ...readTrunSampleFields(view, trun.start + BOX_HEADER_BYTES, readTfhdDefaultDuration(view, tfhd.start + BOX_HEADER_BYTES))
         });
       }
     }
