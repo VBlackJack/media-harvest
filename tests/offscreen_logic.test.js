@@ -2776,10 +2776,12 @@ for (const [label, audioKind, withAudio] of [
 
 test('live recording of fMP4 video + ADTS audio with mux.js loaded keeps both tracks', async () => {
   const segmentCount = 4;
+  const MUXED_TRACK_COUNT = 2;
   const prevMux = globalThis.muxjs;
-  const opfs = installFakeOpfs();
-  globalThis.muxjs = loadMuxjs();
+  let opfs = null;
   try {
+    opfs = installFakeOpfs();
+    globalThis.muxjs = loadMuxjs();
     const fixture = buildFmp4Fixture({ segmentCount, live: true, withAudio: true, audioKind: 'adts' });
     installRoutedFetch(fixture);
     const resp = await recordLiveForTest({
@@ -2789,7 +2791,7 @@ test('live recording of fMP4 video + ADTS audio with mux.js loaded keeps both tr
       extra: { concurrency: LIVE_TEST_CONCURRENCY }
     });
     assert.equal(resp.ok, true, resp.error);
-    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), 2);
+    assert.equal(countTracksInInit(await blobBytes(resp.blobUrl)), MUXED_TRACK_COUNT);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevMux === undefined) {
@@ -2797,7 +2799,9 @@ test('live recording of fMP4 video + ADTS audio with mux.js loaded keeps both tr
     } else {
       globalThis.muxjs = prevMux;
     }
-    opfs.restore();
+    if (opfs) {
+      opfs.restore();
+    }
   }
 });
 

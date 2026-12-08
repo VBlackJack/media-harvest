@@ -267,6 +267,7 @@ test('createStreamSaverController handles missing job, unsupported picker, and f
 
   await okCtrl.handleStartClick();
   assert.deepEqual(pickedOptions, { suggestedName: 'big_movie.mp4' });
+  assert.equal(writable.closed, true);
   assert.deepEqual(Array.from(writable.chunks[0]), [10, 20, 30, 40]);
   assert.equal(okCtrl.els.statusText.classList.contains('is-done'), true);
 });

@@ -408,15 +408,15 @@ test('fMP4 video with init + ADTS finishes with audio', () => {
   const audio = buildAdtsSegments({ segmentCount: REAL_SEGMENT_COUNT, framesPerSegment: REAL_AUDIO_FRAMES_PER_SEGMENT });
   const bytes = runDualMux({ videoInit: makeFmp4Init(1) }, videoSegments, audio);
   assert.equal(countTracksInInit(bytes), EXPECTED_TRACK_COUNT);
-  const audioFragmentCount = describeFmp4Fragments(bytes);
-  assert.ok(audioFragmentCount >= REAL_SEGMENT_COUNT * EXPECTED_TRACK_COUNT);
+  const moofCount = countMoofBoxes(bytes);
+  assert.ok(moofCount >= REAL_SEGMENT_COUNT * EXPECTED_TRACK_COUNT);
 });
 
 /**
  * @param {Uint8Array} bytes
  * @returns {number} Number of moof boxes in the stream.
  */
-function describeFmp4Fragments(bytes) {
+function countMoofBoxes(bytes) {
   return parseTopLevelTypes(bytes).filter((type) => type === 'moof').length;
 }
 
