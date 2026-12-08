@@ -2988,6 +2988,483 @@ test('cancelling a live recording mid-way removes every temp file', async () => 
   }
 });
 
+const LIVE_TEST_FIRST_WINDOW = 2;
+
+/**
+ * Serves a live playlist whose window grows by one segment per served poll. `onRequest` runs before
+ * every request (suffix, per-suffix attempt number, polls served so far) and may throw or return a
+ * response to simulate a failure; it returns undefined to let the request through.
+ * @returns {{ polls: () => number, fetches: Map<string, number> }}
+ */
+function installGrowingLiveFetch(fixture, { onRequest } = {}) {
+  const totalSegments = Object.keys(fixture.binaries).filter((name) => /^v\d+\.m4s$/.test(name)).length;
+  const fetches = new Map();
+  let polls = 0;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    const suffix = target.slice(target.lastIndexOf('/') + 1);
+    const attempt = (fetches.get(suffix) || 0) + 1;
+    fetches.set(suffix, attempt);
+    if (onRequest) {
+      const early = await onRequest({ suffix, attempt, polls });
+      if (early) {
+        return early;
+      }
+    }
+    if (suffix === 'master.m3u8') {
+      return textResponse(fixture.texts['master.m3u8']);
+    }
+    if (suffix === 'video.m3u8' || suffix === 'audio.m3u8') {
+      const isVideo = suffix === 'video.m3u8';
+      if (isVideo) {
+        polls += 1;
+      }
+      const visible = Math.min(totalSegments, LIVE_TEST_FIRST_WINDOW + polls - 1);
+      const prefix = isVideo ? 'v' : 'a';
+      const segmentUris = Array.from({ length: visible }, (_, i) => `${prefix}${i + 1}.m4s`);
+      return textResponse(buildMediaPlaylistText({ initUri: `${prefix}_init.mp4`, segmentUris, live: true }));
+    }
+    const bytes = fixture.binaries[suffix];
+    if (!bytes) {
+      throw new Error(`Unexpected fetch ${target}`);
+    }
+    return binaryResponse(bytes);
+  };
+  return { polls: () => polls, fetches };
+}
+
+function notFoundResponse() {
+  return { ok: false, status: 404, headers: { get: () => null } };
+}
+
+/** Builds the VOD output of the first `count` segments of a fixture, the expected live result. */
+async function buildVodBytesForTest(count, requestId, withAudio = false) {
+  const vodFixture = buildFmp4Fixture({ segmentCount: count, live: false, withAudio });
+  installRoutedFetch(vodFixture);
+  const vodResp = await dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB,
+    requestId,
+    playlistUrl: vodFixture.entryUrl,
+    originalUrl: vodFixture.entryUrl,
+    concurrency: LIVE_TEST_CONCURRENCY
+  });
+  assert.equal(vodResp.ok, true, vodResp.error);
+  return blobBytes(vodResp.blobUrl);
+}
+
+test('live recording survives a segment that fails once at a later poll with no duplicate and no gap', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(5, 'live-resilience-vod-1');
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, attempt }) => (suffix === 'v4.m4s' && attempt === 1 ? notFoundResponse() : undefined)
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-1',
+      url: fixture.entryUrl,
+      stopAtSegments: 5,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v4.m4s'), 2);
+    assert.equal(served.fetches.get('v1.m4s'), 1);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording stops and saves what it has after three consecutive failed polls', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(2, 'live-resilience-vod-2');
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => (suffix === 'v3.m4s' ? notFoundResponse() : undefined)
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-2',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v3.m4s'), LIMITS.LIVE_RECORD_MAX_FAILED_POLLS);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording survives a playlist re-fetch that fails once after its retries', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(4, 'live-resilience-vod-3');
+    let playlistFailures = 0;
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, polls }) => {
+        if (suffix === 'video.m3u8' && polls === 1 && playlistFailures < LIMITS.SEGMENT_FETCH_RETRIES + 1) {
+          playlistFailures += 1;
+          throw new TypeError('Failed to fetch');
+        }
+        return undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-3',
+      url: fixture.entryUrl,
+      stopAtSegments: 4,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(playlistFailures, LIMITS.SEGMENT_FETCH_RETRIES + 1);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording that turns encrypted at a later poll saves what was recorded', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(2, 'live-resilience-vod-4');
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, polls }) => {
+        if (suffix === 'video.m3u8' && polls >= 1) {
+          return textResponse([
+            '#EXTM3U',
+            '#EXT-X-TARGETDURATION:2',
+            '#EXT-X-MEDIA-SEQUENCE:0',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://key"',
+            '#EXTINF:2.0,',
+            'v1.m4s'
+          ].join('\n'));
+        }
+        return undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-4',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording whose first poll fails with nothing recorded still throws and cleans up', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => (/^v\d+\.m4s$/.test(suffix) ? notFoundResponse() : undefined)
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-5',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, false);
+    assert.match(String(resp.error), /404/);
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('cancelling a live recording during a failing streak still cancels and removes every temp file', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, attempt }) => {
+        if (suffix !== 'v3.m4s') {
+          return undefined;
+        }
+        if (attempt === 2) {
+          dispatchOffscreenMessage({
+            target: 'offscreen',
+            type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+            requestId: 'live-resilience-6'
+          });
+        }
+        return notFoundResponse();
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-6',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+    assert.equal(opfs.files.size, 0);
+    assert.equal(createdBlobs.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live DASH SegmentTemplate @duration recording records the newly exposed segments once and in order', async () => {
+  const availabilityStartMs = Date.parse('2026-01-01T00:00:00Z');
+  const firstPollMs = availabilityStartMs + 100000;
+  // Elapsed 100 s with 2 s segments: numbers 36..47 are exposed, then 48..50 six seconds later.
+  const firstNumbers = Array.from({ length: 12 }, (_, i) => 36 + i);
+  const allNumbers = Array.from({ length: 15 }, (_, i) => 36 + i);
+  const init = makeFmp4Init(1);
+  const mpdText = `<MPD type="dynamic" availabilityStartTime="2026-01-01T00:00:00Z">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000000" width="1280" height="720">
+          <SegmentTemplate timescale="1" duration="2" media="v-$Number$.m4s" initialization="init.mp4"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  let clockMs = firstPollMs;
+  let mpdFetches = 0;
+  const segmentFetches = [];
+  const segmentBytes = new Map(allNumbers.map((n) => [n, makePaddedMediaChunk(1, n, LIVE_TEST_SEGMENT_PAD_BYTES)]));
+  const prevNow = Date.now;
+  const opfs = installFakeOpfs();
+  try {
+    Date.now = () => clockMs;
+    globalThis.fetch = async (url) => {
+      const suffix = String(url).slice(String(url).lastIndexOf('/') + 1);
+      if (suffix === 'stream.mpd') {
+        mpdFetches += 1;
+        if (mpdFetches === 2) {
+          clockMs = firstPollMs + 6000;
+        }
+        return textResponse(mpdText);
+      }
+      if (suffix === 'init.mp4') {
+        return binaryResponse(init);
+      }
+      const number = Number(/^v-(\d+)\.m4s$/.exec(suffix)[1]);
+      segmentFetches.push(number);
+      return binaryResponse(segmentBytes.get(number));
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-dash-template-1',
+      url: 'https://cdn.example.com/live/stream.mpd',
+      stopAtSegments: allNumbers.length,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.deepEqual(segmentFetches.slice(0, firstNumbers.length), firstNumbers);
+    assert.deepEqual(segmentFetches, allNumbers);
+    const expectedBytes = init.byteLength + allNumbers.reduce((sum, n) => sum + segmentBytes.get(n).byteLength, 0);
+    assert.equal(resp.byteLength, expectedBytes);
+  } finally {
+    Date.now = prevNow;
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording resets the failed poll counter after a successful poll', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 8, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(7, 'live-resilience-vod-8');
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, attempt }) => {
+        const failFirst = suffix === 'v3.m4s' && attempt === 1;
+        const failNext = suffix === 'v5.m4s' && attempt <= 2;
+        return failFirst || failNext ? notFoundResponse() : undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-8',
+      url: fixture.entryUrl,
+      stopAtSegments: 6,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v5.m4s'), 3);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live recording retries a failed audio batch after its video batch was spooled without duplicates', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: true });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(5, 'live-resilience-vod-9', true);
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, attempt }) => (suffix === 'a4.m4s' && attempt === 1 ? notFoundResponse() : undefined)
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-9',
+      url: fixture.entryUrl,
+      stopAtSegments: 5,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v4.m4s'), 1);
+    assert.equal(served.fetches.get('a4.m4s'), 2);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('pressing Stop during a failing streak saves what was recorded without waiting for more polls', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(2, 'live-resilience-vod-10');
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix, attempt }) => {
+        if (suffix !== 'v3.m4s') {
+          return undefined;
+        }
+        if (attempt === 2) {
+          dispatchOffscreenMessage({
+            target: 'offscreen',
+            type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+            requestId: 'live-resilience-10'
+          });
+        }
+        return notFoundResponse();
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-10',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.fetches.get('v3.m4s'), 2);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('a spool write failure at a later poll fails the recording and removes every temp file', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  let diskFull = false;
+  opfs.stats.failWrite = () => diskFull;
+  try {
+    installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => {
+        if (suffix === 'v3.m4s') {
+          diskFull = true;
+        }
+        return undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-11',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'FAKE_WRITE_FAILED');
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('an unknown error at a later poll saves what was recorded at once with no further fetch', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  try {
+    const expected = await buildVodBytesForTest(2, 'live-resilience-vod-12');
+    const served = installGrowingLiveFetch(fixture, {
+      onRequest: ({ suffix }) => {
+        if (suffix === 'v3.m4s') {
+          throw new RangeError('UNEXPECTED_FAILURE');
+        }
+        return undefined;
+      }
+    });
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-12',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(served.polls(), 2);
+    assert.equal(served.fetches.has('v4.m4s'), false);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live DASH recording stops without queuing the segment list of an MPD that turned static', async () => {
+  const vInit = new Uint8Array([...buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]), ...buildIsoBox('moov', [new Uint8Array(12)])]);
+  const seg1 = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
+  const buildMpd = (type, segmentCount) => `
+    <MPD type="${type}">
+      <Period>
+        <AdaptationSet mimeType="video/mp4">
+          <Representation id="v720" bandwidth="1500000" width="1280" height="720">
+            <SegmentList>
+              <Initialization sourceURL="init.mp4"/>
+              ${Array.from({ length: segmentCount }, (_, i) => `<SegmentURL media="dash_${i + 1}.m4s"/>`).join('')}
+            </SegmentList>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+  let mpdPolls = 0;
+  const fetched = [];
+  const opfs = installFakeOpfs();
+  try {
+    globalThis.fetch = async (url) => {
+      const suffix = String(url).slice(String(url).lastIndexOf('/') + 1);
+      fetched.push(suffix);
+      if (suffix === 'live.mpd') {
+        mpdPolls += 1;
+        return textResponse(mpdPolls === 1 ? buildMpd('dynamic', 1) : buildMpd('static', 3));
+      }
+      if (suffix === 'init.mp4') {
+        return binaryResponse(vInit);
+      }
+      return binaryResponse(seg1);
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-resilience-7',
+      url: 'https://cdn.example.com/dash/live.mpd',
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(mpdPolls, 2);
+    assert.deepEqual(fetched.filter((name) => name.startsWith('dash_')), ['dash_1.m4s']);
+    assert.equal(resp.byteLength, vInit.byteLength + seg1.byteLength);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
 test('an error while registering the finished recording removes the output and the raw temp files', async () => {
   for (const withAudio of [true, false]) {
     const fixture = buildFmp4Fixture({ segmentCount: 4, live: true, withAudio });

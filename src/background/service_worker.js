@@ -1066,7 +1066,7 @@ async function inspectHlsStream(url, referer = '') {
     const looksDash = isDashDescriptor(url) || looksLikeDashXml(text);
 
     if (looksDash) {
-      const parsed = parseDashManifest(text, url);
+      const parsed = parseDashManifest(text, url, { nowMs: Date.now() });
       const durationSec = parsed.totalDurationSec;
       const variantsWithEstimate = parsed.variants.map((variant) => ({
         ...variant,

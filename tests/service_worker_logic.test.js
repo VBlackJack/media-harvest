@@ -259,6 +259,40 @@ test('service_worker GET_MEDIA_FOR_TAB applies filenameTemplate and updates badg
   assert.equal(badgeText, '1');
 });
 
+test('service_worker INSPECT_HLS lists the variant of a live SegmentTemplate @duration manifest', async () => {
+  const availabilityStart = new Date(Date.now() - 100000).toISOString();
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('.mpd')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `
+          <MPD type="dynamic" availabilityStartTime="${availabilityStart}">
+            <Period>
+              <AdaptationSet mimeType="video/mp4">
+                <Representation id="hd" bandwidth="2000000" width="1280" height="720">
+                  <SegmentTemplate timescale="1" duration="2" initialization="init.mp4" media="seg-$Number$.m4s"/>
+                </Representation>
+              </AdaptationSet>
+            </Period>
+          </MPD>`
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  const inspectResp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.INSPECT_HLS,
+    url: 'https://cdn.example.com/live/manifest.mpd'
+  });
+  assert.equal(inspectResp.ok, true);
+  assert.equal(inspectResp.streamFormat, 'dash');
+  assert.equal(inspectResp.isDynamic, true);
+  assert.equal(inspectResp.variants.length, 1);
+  assert.equal(inspectResp.variants[0].resolution, '1280x720');
+  assert.ok(inspectResp.variants[0].segments.length > 0);
+});
+
 test('service_worker INSPECT_HLS parses DASH .mpd manifests and CANCEL_DOWNLOAD aborts active stream build', async () => {
   globalThis.fetch = async (url) => {
     if (String(url).endsWith('.mpd')) {

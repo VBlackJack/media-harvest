@@ -4,7 +4,11 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Live DASH streams that use SegmentTemplate `@duration`:** they can now be inspected and recorded. The service worker passes the current time to the DASH parser when it inspects a manifest, so these streams list their qualities, and a live recording anchors the window on the recording start and re-parses with the current time on every poll, so each newly published segment is recorded once and in order.
+
 ### Fixed
+- **Live recording lost when a later poll fails:** a live recording is no longer thrown away when a poll fails after segments were recorded. A transient failure (an expired segment or other HTTP error, a timeout, a network error, a playlist or MPD that cannot be re-read) abandons that poll without marking its segments as seen, waits the normal poll delay and tries again; after `LIVE_RECORD_MAX_FAILED_POLLS` (3) consecutive failed polls the recording is saved, and a successful poll resets the count. A stream that turns encrypted mid-recording, a DASH manifest that is no longer dynamic, or an unexpected error is saved at once. A disk write failure still fails the recording, as does any failure before the first segment is recorded; Cancel is unchanged.
 - **Packed AAC audio rendition of an HLS stream:** a streamed save of an HLS stream whose audio is a separate packed AAC (ADTS) rendition failed, and a live recording of such a stream silently dropped the audio. The TS transmuxer is now created on its first segment and never flushed before it received one, so an audio track that takes the in-house ADTS path no longer breaks the finish step. A transmux with no segments now reports the empty-output error instead of a TypeError.
 - **Audio lost after the first cluster in dual-track WebM:** a DASH WebM audio segment can hold several Clusters, but live recordings and streamed saves rewrote only the first one, so the audio after it was missing from the saved file. `rewriteAudioClusterForMux` now remaps and rescales every Cluster of the segment and keeps their order, including segments that carry their own EBML header and Segment and Clusters of unknown size; input without any Cluster now contributes nothing instead of raw bytes. The whole-array merge path already handled each cluster separately and is unchanged.
 
