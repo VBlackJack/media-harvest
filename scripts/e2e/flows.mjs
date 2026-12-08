@@ -41,7 +41,9 @@
  * What they do NOT prove: that data reached the disk before the stop (the spool file is
  * only readable after finalize, so a spool that buffered everything until finalize still
  * passes), that the finalize-time spool file was observed on every run, and nothing about
- * dual-track or WebM muxing or the MPEG-TS transmux paths.
+ * dual-track or WebM muxing or the MPEG-TS transmux paths. The MPEG-TS transmux and dual-track
+ * path (H.264 TS video plus a packed AAC rendition, muxed in the offscreen document) is covered
+ * by the separate flow "live-ts-aac" in live_transmux_flows.mjs.
  */
 
 import assert from 'node:assert/strict';
@@ -166,7 +168,7 @@ export async function evalInPage(ctx, expression, awaitPromise = false) {
  * @param {object} message
  * @returns {Promise<void>}
  */
-async function startMessage(ctx, key, message) {
+export async function startMessage(ctx, key, message) {
   await evalInPage(ctx, `(() => {
     window.__e2e = window.__e2e || {};
     delete window.__e2e[${JSON.stringify(`${key}_r`)}];
@@ -207,7 +209,7 @@ export async function sendAndWait(ctx, key, message, timeoutMs) {
  * @param {number} timeoutMs
  * @returns {Promise<object>}
  */
-async function waitResponse(ctx, key, timeoutMs) {
+export async function waitResponse(ctx, key, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const response = await peekResponse(ctx, key);
@@ -319,7 +321,7 @@ export function normalizePath(value) {
  * @param {{filename: string}} done
  * @param {string} expectedName
  */
-function assertDownloadLocation(ctx, done, expectedName) {
+export function assertDownloadLocation(ctx, done, expectedName) {
   assert.equal(path.basename(done.filename), expectedName, `unexpected download file name: ${done.filename}`);
   assert.equal(
     normalizePath(path.dirname(done.filename)),
@@ -364,7 +366,7 @@ async function describeBuilds(ctx) {
  * @param {() => Promise<void>} body
  * @returns {Promise<void>}
  */
-async function runFlow(ctx, name, body) {
+export async function runFlow(ctx, name, body) {
   const started = Date.now();
   try {
     await body();
@@ -502,7 +504,7 @@ async function proveLiveSpool(ctx) {
  * @param {object} ctx
  * @param {string} requestId
  */
-async function assertSpoolCleaned(ctx, requestId) {
+export async function assertSpoolCleaned(ctx, requestId) {
   let leftovers = [];
   const clean = await pollUntil(async () => {
     const names = await listSpoolDir(ctx);
