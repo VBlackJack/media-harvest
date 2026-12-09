@@ -28,6 +28,7 @@ import {
   countTracksInWebmInit,
   splitWebmInitAndClusters
 } from '../src/shared/webm_muxer.js';
+import { readTrafTimings } from '../src/shared/fmp4_timeline.js';
 import { formatBytes } from '../src/popup/popup_helpers.js';
 import {
   createStreamSaverController,
@@ -1252,7 +1253,7 @@ function buildTwoPeriodMpd(secondVideoInit, secondAudioInit = null, mpdType = 's
 const PERIODS_ORIGIN = 'https://cdn.example.com/dash/';
 
 /** fMP4 init whose trak carries the fields the init signature is built from (handler, timescale, stsd). */
-function makeSignedInit(handler, codecTag, timescale = 90000) {
+function makeSignedInit(handler, codecTag, timescale = 90000, trackId = 1) {
   const fullBox = (size) => new Uint8Array(4 + size);
   const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x6d])]);
   const mdhdPayload = fullBox(20);
@@ -1268,9 +1269,9 @@ function makeSignedInit(handler, codecTag, timescale = 90000) {
     buildIsoBox('minf', [buildIsoBox('stbl', [buildIsoBox('stsd', [stsdPayload])])])
   ]);
   const tkhdPayload = fullBox(80);
-  new DataView(tkhdPayload.buffer).setUint32(12, 1, false);
+  new DataView(tkhdPayload.buffer).setUint32(12, trackId, false);
   const trexPayload = fullBox(20);
-  new DataView(trexPayload.buffer).setUint32(4, 1, false);
+  new DataView(trexPayload.buffer).setUint32(4, trackId, false);
   const moov = buildIsoBox('moov', [
     buildIsoBox('mvhd', [fullBox(96)]),
     buildIsoBox('trak', [buildIsoBox('tkhd', [tkhdPayload]), mdia]),
@@ -1454,6 +1455,207 @@ test('streamPlaylistToWritable streams a multi-period DASH video whose periods s
   assert.ok(total > 0);
   assert.ok(fetched.includes('https://cdn.example.com/dash/v-p1.m4s'));
   assert.ok(fetched.includes('https://cdn.example.com/dash/v-p2.m4s'));
+});
+
+const RETIME_VIDEO_SEGMENT_TICKS = 180000;
+const RETIME_AUDIO_TIMESCALE = 44100;
+const RETIME_AUDIO_SEGMENT_TICKS = 88200;
+const RETIME_TRUN_FLAGS = 0x300;
+
+/** One moof/mdat fragment of `trackId` starting at `time` (tfdt version 1) and lasting `duration` ticks. */
+function buildRetimeFragment(trackId, time, duration, { withoutDuration = false } = {}) {
+  const tfhd = new Uint8Array(8);
+  new DataView(tfhd.buffer).setUint32(4, trackId);
+  const tfdt = new Uint8Array(12);
+  const tfdtView = new DataView(tfdt.buffer);
+  tfdtView.setUint32(0, 1 << 24);
+  tfdtView.setBigUint64(4, BigInt(time));
+  const trun = new Uint8Array(16);
+  const trunView = new DataView(trun.buffer);
+  if (!withoutDuration) {
+    trunView.setUint32(0, RETIME_TRUN_FLAGS);
+    trunView.setUint32(4, 1);
+    trunView.setUint32(8, duration);
+  } else {
+    trunView.setUint32(4, 1);
+  }
+  const moof = buildIsoBox('moof', [
+    buildIsoBox('traf', [buildIsoBox('tfhd', [tfhd]), buildIsoBox('tfdt', [tfdt]), buildIsoBox('trun', [trun])])
+  ]);
+  const mdat = buildIsoBox('mdat', [new Uint8Array(4)]);
+  const out = new Uint8Array(moof.byteLength + mdat.byteLength);
+  out.set(moof, 0);
+  out.set(mdat, moof.byteLength);
+  return out;
+}
+
+/** Two periods of two segments per rendition; every period restarts its timeline at 0. */
+function buildRetimeMpd({ withAudio = false, periodCount = 2, type = 'static', audioInit = true, audioPeriods = null } = {}) {
+  const period = (n) => `<Period duration="PT8S">
+    <AdaptationSet mimeType="video/mp4"><Representation id="v" width="640" height="360" bandwidth="1000">
+      <SegmentList duration="4"><Initialization sourceURL="v-init-a.mp4"/><SegmentURL media="v-p${n}a.m4s"/><SegmentURL media="v-p${n}b.m4s"/></SegmentList>
+    </Representation></AdaptationSet>
+    ${withAudio && (!audioPeriods || audioPeriods.includes(n)) ? `<AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000">
+      <SegmentList duration="4">${audioInit ? '<Initialization sourceURL="a-init-a.mp4"/>' : ''}<SegmentURL media="a-p${n}a.m4s"/><SegmentURL media="a-p${n}b.m4s"/></SegmentList>
+    </Representation></AdaptationSet>` : ''}
+  </Period>`;
+  return `<MPD type="${type}">${Array.from({ length: periodCount }, (_, k) => period(k + 1)).join('')}</MPD>`;
+}
+
+function retimeFiles(periodCount = 2, audioSegmentTicks = RETIME_AUDIO_SEGMENT_TICKS) {
+  const files = new Map([
+    ['v-init-a.mp4', makeSignedInit('vide', 'avc1-a')],
+    ['a-init-a.mp4', makeSignedInit('soun', 'mp4a-a', RETIME_AUDIO_TIMESCALE)]
+  ]);
+  for (let n = 1; n <= periodCount; n += 1) {
+    files.set(`v-p${n}a.m4s`, buildRetimeFragment(1, 0, RETIME_VIDEO_SEGMENT_TICKS));
+    files.set(`v-p${n}b.m4s`, buildRetimeFragment(1, RETIME_VIDEO_SEGMENT_TICKS, RETIME_VIDEO_SEGMENT_TICKS));
+    files.set(`a-p${n}a.m4s`, buildRetimeFragment(1, 0, audioSegmentTicks));
+    files.set(`a-p${n}b.m4s`, buildRetimeFragment(1, audioSegmentTicks, audioSegmentTicks));
+  }
+  return files;
+}
+
+function startsByTrack(bytes) {
+  const byTrack = new Map();
+  for (const timing of readTrafTimings(bytes)) {
+    byTrack.set(timing.trackId, [...(byTrack.get(timing.trackId) || []), timing.baseDecodeTime]);
+  }
+  return byTrack;
+}
+
+test('streamPlaylistToWritable keeps the decode times of a single-track multi-period fMP4 increasing', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildRetimeMpd(), retimeFiles());
+  await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, writable, { fetchFn });
+  const step = RETIME_VIDEO_SEGMENT_TICKS;
+  assert.deepEqual(startsByTrack(writtenBytes(writable)).get(1), [0, step, 2 * step, 3 * step]);
+});
+
+test('streamPlaylistToWritable keeps three periods of a single-track fMP4 contiguous', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildRetimeMpd({ periodCount: 3 }), retimeFiles(3));
+  await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, writable, { fetchFn });
+  const step = RETIME_VIDEO_SEGMENT_TICKS;
+  assert.deepEqual(startsByTrack(writtenBytes(writable)).get(1), [0, 1, 2, 3, 4, 5].map((n) => n * step));
+});
+
+test('streamPlaylistToWritable writes a single-period fMP4 byte for byte as fetched', async () => {
+  const writable = createMemoryWritable();
+  const files = retimeFiles();
+  const { fetchFn } = createPeriodsFetch(buildRetimeMpd({ periodCount: 1 }), files);
+  await streamPlaylistToWritable({ url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }, writable, { fetchFn });
+  const expected = [files.get('v-init-a.mp4'), files.get('v-p1a.m4s'), files.get('v-p1b.m4s')];
+  assert.deepEqual(writtenBytes(writable), new Uint8Array(expected.flatMap((part) => [...part])));
+});
+
+test('streamPlaylistToWritable keeps both tracks of a dual video+audio multi-period fMP4 increasing', async () => {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(buildRetimeMpd({ withAudio: true }), retimeFiles());
+  await streamPlaylistToWritable(
+    {
+      url: PERIODS_MPD_URL,
+      playlistUrl: PERIODS_MPD_URL,
+      audioUrl: `${PERIODS_MPD_URL}#dash-audio-a`,
+      isStream: true
+    },
+    writable,
+    { fetchFn }
+  );
+  const byTrack = startsByTrack(writtenBytes(writable));
+  assert.deepEqual(byTrack.get(1), [0, 1, 2, 3].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
+  assert.deepEqual(byTrack.get(2), [0, 1, 2, 3].map((n) => n * RETIME_AUDIO_SEGMENT_TICKS));
+});
+
+const RETIME_DUAL_JOB = {
+  url: PERIODS_MPD_URL,
+  playlistUrl: PERIODS_MPD_URL,
+  audioUrl: `${PERIODS_MPD_URL}#dash-audio-a`,
+  isStream: true
+};
+const RETIME_SHORT_AUDIO_SEGMENT_TICKS = 80000;
+
+async function saveRetimed(mpd, files, job = RETIME_DUAL_JOB) {
+  const writable = createMemoryWritable();
+  const { fetchFn } = createPeriodsFetch(mpd, files);
+  await streamPlaylistToWritable(job, writable, { fetchFn });
+  return startsByTrack(writtenBytes(writable));
+}
+
+test('streamPlaylistToWritable gives audio and video the same shift in seconds when their periods differ in length', async () => {
+  // Video periods last 4 s, audio periods only 2 x 80000 ticks at 44100 Hz: independent offsets would
+  // make the audio drift earlier by 0.37 s per period.
+  const byTrack = await saveRetimed(
+    buildRetimeMpd({ withAudio: true, periodCount: 3 }),
+    retimeFiles(3, RETIME_SHORT_AUDIO_SEGMENT_TICKS)
+  );
+  const videoStep = 2 * RETIME_VIDEO_SEGMENT_TICKS;
+  assert.deepEqual(byTrack.get(1), [0, 1, 2, 3, 4, 5].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
+  const audioStarts = byTrack.get(2);
+  const secondsOf = (ticks, timescale) => ticks / timescale;
+  [2, 4].forEach((index) => {
+    const period = index / 2;
+    assert.equal(secondsOf(audioStarts[index], RETIME_AUDIO_TIMESCALE), secondsOf(period * videoStep, 90000));
+  });
+});
+
+test('streamPlaylistToWritable does not re-time a live (dynamic) multi-period DASH, video or audio', async () => {
+  const byTrack = await saveRetimed(buildRetimeMpd({ withAudio: true, type: 'dynamic' }), retimeFiles());
+  const videoStarts = [0, 1, 0, 1].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS);
+  const audioStarts = [0, 1, 0, 1].map((n) => n * RETIME_AUDIO_SEGMENT_TICKS);
+  assert.deepEqual(byTrack.get(1), videoStarts);
+  assert.deepEqual(byTrack.get(2), audioStarts);
+});
+
+test('streamPlaylistToWritable does not re-time either track when a period is missing from one of them', async () => {
+  const byTrack = await saveRetimed(buildRetimeMpd({ withAudio: true, audioPeriods: [1] }), retimeFiles());
+  assert.deepEqual(byTrack.get(1), [0, 1, 0, 1].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
+  assert.deepEqual(byTrack.get(2), [0, 1].map((n) => n * RETIME_AUDIO_SEGMENT_TICKS));
+});
+
+test('streamPlaylistToWritable stops re-timing both tracks from the period where one track cannot be shifted', async () => {
+  const files = retimeFiles(3);
+  files.set('a-p2a.m4s', buildRetimeFragment(1, 0, RETIME_AUDIO_SEGMENT_TICKS, { withoutDuration: true }));
+  const byTrack = await saveRetimed(buildRetimeMpd({ withAudio: true, periodCount: 3 }), files);
+  const videoStarts = byTrack.get(1);
+  // Period 1 is shifted; from period 2 (where the audio fragment has no duration) nothing is.
+  assert.equal(videoStarts[2], RETIME_VIDEO_SEGMENT_TICKS * 2);
+  assert.deepEqual(videoStarts.slice(4), [0, RETIME_VIDEO_SEGMENT_TICKS]);
+  assert.deepEqual(byTrack.get(2).slice(4), [0, RETIME_AUDIO_SEGMENT_TICKS]);
+});
+
+test('streamPlaylistToWritable leaves a muxed init (several tracks in one init) untouched', async () => {
+  const fullBox = (size) => new Uint8Array(4 + size);
+  const trak = (trackId, handler) => {
+    const tkhd = fullBox(80);
+    new DataView(tkhd.buffer).setUint32(12, trackId, false);
+    const mdhd = fullBox(20);
+    new DataView(mdhd.buffer).setUint32(12, 90000, false);
+    const hdlr = new Uint8Array(25);
+    hdlr.set(Uint8Array.from(handler, (ch) => ch.charCodeAt(0)), 8);
+    return buildIsoBox('trak', [buildIsoBox('tkhd', [tkhd]), buildIsoBox('mdia', [buildIsoBox('mdhd', [mdhd]), buildIsoBox('hdlr', [hdlr])])]);
+  };
+  const muxedMoov = buildIsoBox('moov', [trak(1, 'vide'), trak(2, 'soun')]);
+  const files = retimeFiles();
+  files.set('v-init-a.mp4', muxedMoov);
+  const byTrack = await saveRetimed(buildRetimeMpd(), files, { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true });
+  assert.deepEqual(byTrack.get(1), [0, 1, 0, 1].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
+});
+
+test('streamPlaylistToWritable does not re-time either track when one init has a zero timescale', async () => {
+  const files = retimeFiles();
+  files.set('a-init-a.mp4', makeSignedInit('soun', 'mp4a-a', 0));
+  const byTrack = await saveRetimed(buildRetimeMpd({ withAudio: true }), files);
+  assert.deepEqual(byTrack.get(1), [0, 1, 0, 1].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
+  assert.deepEqual(byTrack.get(2), [0, 1, 0, 1].map((n) => n * RETIME_AUDIO_SEGMENT_TICKS));
+});
+
+test('streamPlaylistToWritable in the mixed path (fMP4 video, audio without init) does not shift the video alone', async () => {
+  const files = retimeFiles();
+  const [adts] = buildAdtsSegments({ segmentCount: 1, framesPerSegment: 2, sampleRate: RETIME_AUDIO_TIMESCALE });
+  ['a-p1a.m4s', 'a-p1b.m4s', 'a-p2a.m4s', 'a-p2b.m4s'].forEach((name) => files.set(name, adts));
+  const byTrack = await saveRetimed(buildRetimeMpd({ withAudio: true, audioInit: false }), files);
+  assert.deepEqual(byTrack.get(1), [0, 1, 0, 1].map((n) => n * RETIME_VIDEO_SEGMENT_TICKS));
 });
 
 test('the saver controller aborts the writable and reports the mixed period reason when the stream is refused', async () => {
