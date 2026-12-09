@@ -4,6 +4,8 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-09
+
 ### Security
 - **DASH manifests could freeze the extension:** the DASH parser is now bounded by a parse budget (`MAX_DASH_SEGMENT_REFS_PER_MANIFEST` segment references per manifest) and by `MAX_DASH_REPRESENTATIONS_PER_ADAPTATION_SET` Representations per set, and a `SegmentList` is capped like the other segment sources, so a small hostile manifest can no longer hold the service worker or the popup for seconds. A manifest cut by the budget is reported as truncated, not saved as complete. Video and audio have separate segment budgets. A track cut by the budget is flagged truncated; when a whole Representation or chain has to be left out, every track of that kind is flagged. Chain building visits only the periods that carry the chain's MIME type and stays linear in the number of periods; the budgets are sized so a long VOD with many renditions is not flagged and keeps every language.
 - **Direct-download Referer rule too broad:** the rule that adds the page Referer to a direct download used to be an unanchored substring match on the full URL, so it could match a request to any host. It is now anchored at the start of the canonical download URL (fragment removed) and limited to the download host (`requestDomains`).
@@ -17,7 +19,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **`INSPECT_HLS` answers without segment lists:** the inspection reply to the popup no longer carries the per-segment lists, which were large and unused there.
 - **File names of dotted titles:** a title containing dots (`Episode 1.5 final`) lost the part after the last dot as if it were an extension. Animated overlay exports (including MSE ones), subtitle exports and pack names now strip only a real extension, so dotted titles are kept.
 - **Companion downloads with a double extension:** a companion download could be saved as `name.mp4.mp4`; the extension is now added once. Companion downloads send a bare stem, so a MIME-derived suffix (for example `xwav`) is no longer kept before the real extension.
-- **Companion not installed reported as a failure:** a "host not found" answer from the browser is now mapped to "companion unavailable" like the other connection errors, and the companion output is decoded without dying on bytes that are not valid in the console code page.
+- **Companion not installed reported as a failure (host `1.3.2`):** a "host not found" answer from the browser is now mapped to "companion unavailable" like the other connection errors, and the companion output is decoded without dying on bytes that are not valid in the console code page.
 - **Opus export size pre-check:** the decoded-size estimate before an Opus export now counts float32 samples. When a duration is known (stream exports), a long export is refused before decoding instead of failing during it; direct and MSE audio exports are still checked after decoding.
 - **Tab capture size cap reported:** a tab capture that stops at the size cap now says so instead of reporting a normal finish.
 - **Sibling fetches kept running after a failed batch:** in a live recording, a failed video segment batch now aborts the other fetches of that batch (only the video batch does); the Stream Saver aborts all of its in-flight fetches.
