@@ -20,6 +20,8 @@ import { isHttpUrl } from '../shared/media_classifier.js';
 const DNR_BASE_PRIORITY = 1;
 const MIN_LABELS_FOR_PARENT_DOMAIN = 3;
 const IPV4_HOST_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+// Characters that are special in a declarativeNetRequest urlFilter and cannot be escaped.
+const DNR_URL_FILTER_SPECIAL_CHARS = /[*^|]/;
 
 let dnrRuleCounter = 0;
 let dnrPriorityCounter = 0;
@@ -195,6 +197,26 @@ function buildRequestDomains(targetUrl, refererUrl, relatedUrls = []) {
 }
 
 /**
+ * Anchors a URL at its start as a urlFilter ("|url"). There is no trailing anchor: DNR may still see the fragment
+ * of the request URL, so a closing "|" could miss it, and the host-scoped requestDomains keep the match narrow.
+ * DNR has no escape for its special characters, so a URL containing one of them keeps the plain substring form.
+ * The anchored value is the canonical href (no fragment, normalized host and percent-encoding).
+ * @param {string} url
+ * @returns {string}
+ */
+function anchorUrlFilter(url) {
+  let canonical;
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    canonical = parsed.href;
+  } catch {
+    return url;
+  }
+  return DNR_URL_FILTER_SPECIAL_CHARS.test(canonical) ? url : `|${canonical}`;
+}
+
+/**
  * Adds a temporary session declarativeNetRequest rule injecting Referer and Origin headers.
  * @param {string} targetUrl
  * @param {string} refererUrl
@@ -241,9 +263,14 @@ export async function addTemporaryRefererRule(targetUrl, refererUrl, options = {
       }
     } else {
       condition = {
-        urlFilter: targetUrl,
+        urlFilter: anchorUrlFilter(targetUrl),
         resourceTypes: ['xmlhttprequest', 'media', 'image', 'other']
       };
+      // No initiatorDomains or tabIds: requests started by chrome.downloads may have no initiator.
+      const targetHost = safeHostname(targetUrl);
+      if (targetHost) {
+        condition.requestDomains = [targetHost];
+      }
     }
     if (hasTabScope) {
       condition.tabIds = validTabIds;

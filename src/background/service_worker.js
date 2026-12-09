@@ -92,7 +92,8 @@ import {
 import {
   cancelCompanionDownload,
   checkCompanionStatus,
-  downloadWithCompanion
+  downloadWithCompanion,
+  stripKnownMediaExtension
 } from './companion_client.js';
 import {
   clearDownloadHistory,
@@ -832,13 +833,21 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
+    // A hostile header must not bloat the stored entry: an oversized value is dropped, the entry is kept
+    // (its type is already classified) and consumers fall back to the generic extension as for an unknown type.
+    const headerMimeType = contentType.split(';')[0].trim();
+    const mimeType = headerMimeType.length > LIMITS.MAX_CAPTURED_MIME_CHARS ? '' : headerMimeType;
+    const ext = typeof classified.ext === 'string' && classified.ext.length > LIMITS.MAX_CAPTURED_EXT_CHARS
+      ? ''
+      : classified.ext;
+
     recordNetworkMedia(details.tabId, {
       url: details.url,
       type: classified.type,
-      ext: classified.ext,
+      ext,
       isStream: classified.isStream,
       source: MEDIA_SOURCES.NETWORK,
-      mimeType: contentType.split(';')[0].trim(),
+      mimeType,
       sizeBytes,
       width: 0,
       height: 0,
@@ -1296,6 +1305,36 @@ function lookupInspectedStreamUrls(urls) {
 }
 
 /**
+ * Replaces the `segments` array of a parsed track by its length so the message sent to the popup stays small.
+ * @param {object} track Parsed playlist, variant or audio track.
+ * @returns {object}
+ */
+function stripSegmentsForPopup(track) {
+  if (!track || typeof track !== 'object' || !Array.isArray(track.segments)) {
+    return track;
+  }
+  const { segments, ...rest } = track;
+  return { ...rest, segmentCount: segments.length };
+}
+
+/**
+ * Strips the segment lists from an inspected stream: the popup only needs per-track metadata and counts
+ * (the preview player re-parses the manifest itself). `segmentsTruncated` flags are kept.
+ * @param {object} result
+ * @returns {object}
+ */
+function stripSegmentsFromInspection(result) {
+  const stripped = stripSegmentsForPopup(result);
+  if (Array.isArray(stripped.variants)) {
+    stripped.variants = stripped.variants.map(stripSegmentsForPopup);
+  }
+  if (Array.isArray(stripped.audioTracks)) {
+    stripped.audioTracks = stripped.audioTracks.map(stripSegmentsForPopup);
+  }
+  return stripped;
+}
+
+/**
  * Fetches and parses an HLS or DASH manifest so the UI can list variants, duration, and size.
  * @param {string} url
  * @param {string} [referer='']
@@ -1318,12 +1357,12 @@ async function inspectHlsStream(url, referer = '') {
         durationSec,
         estimatedBytes: estimateHlsBytes(variant.bandwidth, durationSec)
       }));
-      return {
+      return stripSegmentsFromInspection({
         ...parsed,
         streamFormat: 'dash',
         totalDurationSec: durationSec,
         variants: variantsWithEstimate
-      };
+      });
     }
 
     const parsed = parseHlsPlaylist(text, url);
@@ -1366,7 +1405,7 @@ async function inspectHlsStream(url, referer = '') {
       estimatedBytes: estimateHlsBytes(variant.bandwidth, durationSec)
     }));
 
-    return {
+    return stripSegmentsFromInspection({
       ...parsed,
       encrypted: rootBlockedEncrypted || sampleBlockedEncrypted,
       decryptableAes128: Boolean(parsed.decryptableAes128 || sampleDecryptableAes128),
@@ -1375,7 +1414,7 @@ async function inspectHlsStream(url, referer = '') {
       streamFormat: 'hls',
       totalDurationSec: durationSec,
       variants: variantsWithEstimate
-    };
+    });
   });
 }
 
@@ -2008,11 +2047,29 @@ async function startMseDownload(payload, rawStem, requestId) {
 
 /**
  * Resolves raw download filename stem without stripping folder dots like "example.com/clip".
+ * Only a real media extension (or the known target extension of the call) is stripped, so stems such as
+ * "Mr. Bean at the beach" or "Stickers v1.2" keep their last dot-suffix.
+ * @param {string | undefined} rawFilename
+ * @param {string} fallbackUrl
+ * @param {string} [knownExt=''] Target extension of the call (without dot), when known.
+ * @returns {string}
+ */
+function resolveDownloadStem(rawFilename, fallbackUrl, knownExt = '') {
+  if (typeof rawFilename === 'string' && rawFilename) {
+    return stripKnownMediaExtension(rawFilename, knownExt);
+  }
+  return deriveFilenameStem(fallbackUrl, '');
+}
+
+/**
+ * Resolves the stem of a caller that passes a `suggestedFilename`: such a name always ends with an extension
+ * derived from the MIME type (possibly not on the known media list, e.g. bmp or x-icon), so the last dot-suffix
+ * is always stripped.
  * @param {string | undefined} rawFilename
  * @param {string} fallbackUrl
  * @returns {string}
  */
-function resolveDownloadStem(rawFilename, fallbackUrl) {
+function resolveSuggestedFilenameStem(rawFilename, fallbackUrl) {
   if (typeof rawFilename === 'string' && rawFilename) {
     return rawFilename.replace(/\.[^./\\]+$/, '');
   }
@@ -2451,7 +2508,7 @@ async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
   }
   const frameId = typeof payload.frameId === 'number' ? payload.frameId : undefined;
   const requestId = resolveAnimatedRequestId(payload);
-  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
+  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url, spec.ext);
   const codecMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
 
   return executeOffscreenBlobDownload({
@@ -2538,7 +2595,7 @@ async function handleExportAnimatedMedia(payload) {
   }
 
   const requestId = resolveAnimatedRequestId(payload);
-  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url);
+  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url, spec.ext);
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl: payload.url,
@@ -2795,7 +2852,7 @@ async function handleExportBatchZip(payload) {
     : generateRequestId(REQUEST_ID_PREFIXES.ZIP);
   const firstHttpItem = items.find((item) => item && isHttpUrl(item.url));
   const targetUrl = (firstHttpItem && firstHttpItem.url) || (typeof payload.referer === 'string' ? payload.referer : '') || 'zip://archive';
-  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, targetUrl);
+  const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, targetUrl, DEFAULT_FILENAMES.ZIP_EXT);
   const archiveCategory = resolveArchiveCategory(items.map(resolveZipItemCategory));
   return executeOffscreenBlobDownload({
     requestId,
@@ -2839,7 +2896,7 @@ async function handleOpenStreamSaver(payload) {
   }
   const settings = await loadSettings();
   const jobId = generateRequestId(REQUEST_ID_PREFIXES.SAVER_JOB);
-  const rawStem = resolveDownloadStem(payload.filename, targetUrl);
+  const rawStem = resolveSuggestedFilenameStem(payload.filename, targetUrl);
   const jobRecord = {
     jobId,
     url: typeof payload.url === 'string' ? payload.url : targetUrl,
@@ -2947,7 +3004,7 @@ async function handleDownloadMedia(payload, senderTab) {
     throw new Error('INVALID_URL');
   }
 
-  const rawStem = resolveDownloadStem(payload.filename, payload.url);
+  const rawStem = resolveSuggestedFilenameStem(payload.filename, payload.url);
   const requestId = typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
     : generateRequestId(REQUEST_ID_PREFIXES.DOWNLOAD);

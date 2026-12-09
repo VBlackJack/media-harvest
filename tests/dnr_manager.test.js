@@ -594,3 +594,66 @@ test('the stateful session-rules mock is atomic and rejects a duplicate id like 
     globalThis.chrome = originalChrome;
   }
 });
+
+test('addTemporaryRefererRule anchors the canonical request URL (no fragment, normalized, encoded)', async () => {
+  const originalChrome = globalThis.chrome;
+  const addedRules = [];
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  try {
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4?x=1#frag', 'https://page.test/watch');
+    assert.equal(addedRules[0].condition.urlFilter, '|https://cdn.example.com/a.mp4?x=1');
+
+    await addTemporaryRefererRule('https://cdn.example.com/my video.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[1].condition.urlFilter, '|https://cdn.example.com/my%20video.mp4');
+
+    await addTemporaryRefererRule('HTTPS://CDN.Example.COM/A.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[2].condition.urlFilter, '|https://cdn.example.com/A.mp4');
+
+    // Special characters: the plain unanchored form is kept
+    await addTemporaryRefererRule('https://cdn.example.com/a*b.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[3].condition.urlFilter, 'https://cdn.example.com/a*b.mp4');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('addTemporaryRefererRule anchors the direct-download urlFilter and scopes it to the target host', async () => {
+  const originalChrome = globalThis.chrome;
+  const addedRules = [];
+  globalThis.chrome = {
+    runtime: { id: 'test_extension_id' },
+    declarativeNetRequest: {
+      updateSessionRules: async ({ addRules = [] }) => {
+        addedRules.push(...addRules);
+      }
+    }
+  };
+  try {
+    await addTemporaryRefererRule('https://cdn.example.com/a.mp4?x=1', 'https://page.test/watch');
+    assert.equal(addedRules[0].condition.urlFilter, '|https://cdn.example.com/a.mp4?x=1');
+    assert.deepEqual(addedRules[0].condition.requestDomains, ['cdn.example.com']);
+    assert.equal('initiatorDomains' in addedRules[0].condition, false);
+    assert.equal('tabIds' in addedRules[0].condition, false);
+
+    // DNR special characters cannot be escaped: the plain substring form is kept, still host-scoped
+    await addTemporaryRefererRule('https://cdn.example.com/a*b.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[1].condition.urlFilter, 'https://cdn.example.com/a*b.mp4');
+    assert.deepEqual(addedRules[1].condition.requestDomains, ['cdn.example.com']);
+    await addTemporaryRefererRule('https://cdn.example.com/a^b|c.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[2].condition.urlFilter, 'https://cdn.example.com/a^b|c.mp4');
+
+    // IPv6 literals are never passed to requestDomains
+    await addTemporaryRefererRule('http://[::1]/a.mp4', 'https://page.test/watch');
+    assert.equal(addedRules[3].condition.requestDomains, undefined);
+    assert.equal(addedRules[3].condition.urlFilter, '|http://[::1]/a.mp4');
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
