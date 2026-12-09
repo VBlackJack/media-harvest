@@ -35,6 +35,7 @@ import {
   createIncrementalTsTransmuxer
 } from '../shared/streaming_mux.js';
 import { computeInitSignature, sameInitSignature } from '../shared/fmp4_init_signature.js';
+import { createPeriodRetimeGroup, createPeriodRetimer, readSingleTrack } from '../shared/fmp4_timeline.js';
 import { resolveStreamPlan } from '../shared/stream_planner.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
@@ -640,10 +641,73 @@ function buildPlaylistSegmentRequests(playlist) {
       url: seg.url,
       byteRange: seg.byteRange || '',
       key: seg.key || null,
-      sequenceNumber: Number.isFinite(seg.sequenceNumber) ? seg.sequenceNumber : i
+      sequenceNumber: Number.isFinite(seg.sequenceNumber) ? seg.sequenceNumber : i,
+      ...(Number.isInteger(seg.periodIndex) ? { periodIndex: seg.periodIndex } : {})
     });
   }
   return reqs;
+}
+
+/**
+ * @param {Array<{ periodIndex?: number }>} reqs Segment requests of one track.
+ * @returns {number[] | null} The period indices in order, without repeats; null when a request has none.
+ */
+function listPeriodSequence(reqs) {
+  const sequence = [];
+  for (const req of reqs) {
+    if (!Number.isInteger(req.periodIndex)) {
+      return null;
+    }
+    if (sequence[sequence.length - 1] !== req.periodIndex) {
+      sequence.push(req.periodIndex);
+    }
+  }
+  return sequence;
+}
+
+/**
+ * Builds the re-timers that keep fMP4 decode times increasing across the periods of a static DASH
+ * download, one per track and sharing one offset per period. Every track gets one or none: a track
+ * without an fMP4 init of exactly one track (WebM, TS, ADTS, a muxed init, which the standard download
+ * leaves alone too), a dynamic (live) manifest, a zero track id or timescale, a single period, or tracks that do not list the same
+ * periods in the same order all mean no re-timing at all, so audio and video never end up shifted
+ * differently.
+ * @param {object | null} mediaPlaylist The playlist that carries isDynamic for the whole download.
+ * @param {Array<{ init: Uint8Array | null, reqs: Array<{ periodIndex?: number }> }>} tracks
+ * @returns {Array<ReturnType<typeof createPeriodRetimer> | null>} One entry per track.
+ */
+function createPeriodRetimers(mediaPlaylist, tracks) {
+  const none = tracks.map(() => null);
+  if (!mediaPlaylist || mediaPlaylist.isDynamic) {
+    return none;
+  }
+  if (tracks.some((track) => !track.init || !readSingleTrack(track.init))) {
+    return none;
+  }
+  const sequences = tracks.map((track) => listPeriodSequence(track.reqs));
+  const [first] = sequences;
+  if (!first || first.length < 2 || sequences.some((sequence) => !sequence || sequence.join() !== first.join())) {
+    return none;
+  }
+  const group = createPeriodRetimeGroup();
+  return tracks.map((track) => createPeriodRetimer({ init: track.init, group }));
+}
+
+/**
+ * Re-times one fetched fMP4 segment to its period. The fetched buffer is returned as is when nothing
+ * has to change (single period, no period index, re-timer stopped).
+ * @param {ReturnType<typeof createPeriodRetimer> | null} retimer
+ * @param {ArrayBuffer | Uint8Array | null} buf
+ * @param {{ periodIndex?: number }} req
+ * @returns {ArrayBuffer | Uint8Array | null}
+ */
+function retimeSegment(retimer, buf, req) {
+  if (!retimer || !buf || !req || !Number.isInteger(req.periodIndex)) {
+    return buf;
+  }
+  const view = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const out = retimer.retime(view, req.periodIndex);
+  return out === view ? buf : out;
 }
 
 /**
@@ -679,6 +743,10 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
     )
   ]);
 
+  const [videoRetimer, audioRetimer] = createPeriodRetimers(mediaPlaylist, [
+    { init: new Uint8Array(videoInitBuf), reqs: videoSegReqs },
+    { init: new Uint8Array(audioInitBuf), reqs: audioSegReqs }
+  ]);
   const muxer = createDualFmp4StreamMuxer({
     videoInit: new Uint8Array(videoInitBuf),
     audioInit: new Uint8Array(audioInitBuf)
@@ -717,7 +785,12 @@ async function streamDualFmp4ToWritable(mediaPlaylist, audioPlaylist, writable, 
         throw new Error(CANCEL_REASON);
       }
       const [vBuf, aBuf] = pairBuffers[i];
-      totalBytesWritten += await writeParts(writable, muxer.pushPair(start + i, vBuf, aBuf));
+      const pairIdx = start + i;
+      totalBytesWritten += await writeParts(writable, muxer.pushPair(
+        pairIdx,
+        retimeSegment(videoRetimer, vBuf, videoSegReqs[pairIdx]),
+        retimeSegment(audioRetimer, aBuf, audioSegReqs[pairIdx])
+      ));
       if (vBuf) {
         completedCount += 1;
       }
@@ -837,6 +910,8 @@ async function streamDualMixedToWritable(mediaPlaylist, audioPlaylist, writable,
   const audioInitBytes = hasAudioInit
     ? new Uint8Array(await fetchAndDecryptSegment({ url: audioPlaylist.initSegmentUrl, byteRange: audioPlaylist.initSegmentByteRange || '', key: null, sequenceNumber: 0 }, signal, fetchFn, keyCache))
     : null;
+  // Not re-timed across DASH periods: re-timing needs two fMP4 inits, and that case takes the dual fMP4
+  // path. TS and ADTS tracks have their own timeline handling.
   const muxer = createDualFmp4StreamMuxer({
     TransmuxerCtor,
     videoInit: videoInitBytes,
@@ -1134,6 +1209,8 @@ async function runPlaylistStream(job, writable, options, keyCache) {
   const discontinuitySet = collectDiscontinuityIndices(mediaPlaylist);
 
   const transmuxer = shouldTransmuxTs ? createIncrementalTsTransmuxer(TransmuxerCtor) : null;
+  // The init request is first (and carries no period index): the re-timer is built from it once it is fetched.
+  let periodRetimer = null;
   let wroteInitSegment = false;
 
   let totalBytesWritten = 0;
@@ -1167,8 +1244,14 @@ async function runPlaylistStream(job, writable, options, keyCache) {
           totalBytesWritten += await writeParts(writable, outParts);
         }
       } else {
-        await writable.write(chunk);
-        totalBytesWritten += chunk.byteLength;
+        if (!transmuxer && mediaPlaylist.initSegmentUrl && start + i === 0) {
+          [periodRetimer] = createPeriodRetimers(mediaPlaylist, [
+            { init: new Uint8Array(chunk), reqs: requests.slice(1) }
+          ]);
+        }
+        const toWrite = retimeSegment(periodRetimer, chunk, requests[start + i]);
+        await writable.write(toWrite);
+        totalBytesWritten += toWrite.byteLength;
       }
       completedCount += 1;
       buffers[i] = null;
