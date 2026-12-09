@@ -18,8 +18,11 @@ set -euo pipefail
 EXTENSION_ID="${1:-}"
 HOST_NAME="com.mediaharvest.companion"
 
-if [[ ! "${EXTENSION_ID}" =~ ^[a-p]{32}$ ]]; then
-  echo "Usage: ./companion/install_companion.sh <32-char-extension-id>" >&2
+# Usage: ./companion/install_companion.sh [<32-char-extension-id>]
+# Without an id only the Firefox host manifest is installed; with an id the
+# Chromium manifests (Chrome, Chromium, Edge) are installed as well.
+if [[ -n "${EXTENSION_ID}" && ! "${EXTENSION_ID}" =~ ^[a-p]{32}$ ]]; then
+  echo "Usage: ./companion/install_companion.sh [<32-char-extension-id>]" >&2
   exit 1
 fi
 
@@ -57,13 +60,16 @@ else
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  MANIFEST_CONTENT="$(python3 -c 'import json, sys; print(json.dumps({
+  MANIFEST_CONTENT=""
+  if [[ -n "${EXTENSION_ID}" ]]; then
+    MANIFEST_CONTENT="$(python3 -c 'import json, sys; print(json.dumps({
     "name": sys.argv[1],
     "description": "Media Harvest Native Messaging companion for yt-dlp and ffmpeg",
     "path": sys.argv[2],
     "type": "stdio",
     "allowed_origins": [f"chrome-extension://{sys.argv[3]}/"]
   }, indent=2))' "${HOST_NAME}" "${HOST_SCRIPT}" "${EXTENSION_ID}")"
+  fi
   FIREFOX_MANIFEST_CONTENT="$(python3 -c 'import json, sys; print(json.dumps({
     "name": sys.argv[1],
     "description": "Media Harvest Native Messaging companion for yt-dlp and ffmpeg",
@@ -74,7 +80,9 @@ if command -v python3 >/dev/null 2>&1; then
 else
   ESCAPED_HOST_SCRIPT="${HOST_SCRIPT//\\/\\\\}"
   ESCAPED_HOST_SCRIPT="${ESCAPED_HOST_SCRIPT//\"/\\\"}"
-  MANIFEST_CONTENT=$(cat <<EOF
+  MANIFEST_CONTENT=""
+  if [[ -n "${EXTENSION_ID}" ]]; then
+    MANIFEST_CONTENT=$(cat <<EOF
 {
   "name": "${HOST_NAME}",
   "description": "Media Harvest Native Messaging companion for yt-dlp and ffmpeg",
@@ -86,6 +94,7 @@ else
 }
 EOF
 )
+  fi
   FIREFOX_MANIFEST_CONTENT=$(cat <<EOF
 {
   "name": "${HOST_NAME}",
@@ -100,12 +109,16 @@ EOF
 )
 fi
 
-for target_dir in "${TARGET_DIRS[@]}"; do
-  mkdir -p "${target_dir}"
-  manifest_path="${target_dir}/${HOST_NAME}.json"
-  printf '%s\n' "${MANIFEST_CONTENT}" > "${manifest_path}"
-  echo "Registered host manifest at: ${manifest_path}"
-done
+if [[ -n "${EXTENSION_ID}" ]]; then
+  for target_dir in "${TARGET_DIRS[@]}"; do
+    mkdir -p "${target_dir}"
+    manifest_path="${target_dir}/${HOST_NAME}.json"
+    printf '%s\n' "${MANIFEST_CONTENT}" > "${manifest_path}"
+    echo "Registered host manifest at: ${manifest_path}"
+  done
+else
+  echo "Chromium registration skipped: pass the 32-char extension id as the first argument to register Chrome, Chromium and Edge."
+fi
 
 for target_dir in "${FIREFOX_DIRS[@]}"; do
   mkdir -p "${target_dir}"
