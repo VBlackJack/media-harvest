@@ -22,7 +22,7 @@ import {
   MESSAGE_TYPES
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
-import { loadSettings, normalizeSettings, saveSettings, validateDownloadFolder } from '../shared/settings.js';
+import { loadSettingsStrict, normalizeSettings, saveSettings, validateDownloadFolder } from '../shared/settings.js';
 
 const DOWNLOAD_FOLDER_KEYS = Object.freeze(Object.values(DOWNLOAD_FOLDER_SETTING_KEYS));
 const ERROR_ELEMENT_SUFFIX = 'Error';
@@ -30,6 +30,8 @@ const ARIA_INVALID_ATTRIBUTE = 'aria-invalid';
 const ARIA_INVALID_TRUE = 'true';
 const HIDDEN_CLASS = 'hidden';
 const EXTENSION_ID_PLACEHOLDER = '<EXTENSION_ID>';
+// Chromium extension ids are 32 letters a-p; anything else (a Firefox gecko id) has no installer argument.
+const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHORTCUT_SETTINGS_URL = 'chrome://extensions/shortcuts';
 
 /**
@@ -150,7 +152,7 @@ export function applyInputBounds(els) {
  */
 export function createOptionsController(deps = {}) {
   const doc = deps.documentRef || document;
-  const loadFn = deps.loadSettingsFn || loadSettings;
+  const loadFn = deps.loadSettingsFn || loadSettingsStrict;
   const saveFn = deps.saveSettingsFn || saveSettings;
   const translateFn = deps.translateFn || t;
   const getLangFn = deps.getUiLanguageFn || getUiLanguage;
@@ -164,6 +166,9 @@ export function createOptionsController(deps = {}) {
   const els = collectOptionElements(doc);
   let statusTimer = null;
   let baselineSettings = null;
+  // True after a failed settings read: Save stays blocked so defaults never overwrite the real settings.
+  let loadFailed = false;
+  const isChromeExtensionId = CHROME_EXTENSION_ID_PATTERN.test(chromeRuntimeId);
 
   /**
    * Checks whether form controls have unsaved changes relative to baseline.
@@ -195,9 +200,13 @@ export function createOptionsController(deps = {}) {
    * Updates the companion installation PowerShell command with the active runtime extension ID.
    */
   function updateCompanionSnippet() {
-    if (els.companionCmd && chromeRuntimeId) {
-      els.companionCmd.textContent = `.\\companion\\install_companion.ps1 -ExtensionId ${chromeRuntimeId}`;
+    if (!els.companionCmd || !chromeRuntimeId) {
+      return;
     }
+    // The installer takes an extension id only for Chromium; without one it installs the Firefox host manifest.
+    els.companionCmd.textContent = isChromeExtensionId
+      ? `.\\companion\\install_companion.ps1 -ExtensionId ${chromeRuntimeId}`
+      : '.\\companion\\install_companion.ps1';
   }
 
   /**
@@ -554,10 +563,9 @@ export function createOptionsController(deps = {}) {
       els.companionUpdateWindows.textContent = translateFn('options_companion_update_steps_windows');
     }
     if (els.companionUpdateUnix) {
-      els.companionUpdateUnix.textContent = translateFn(
-        'options_companion_update_steps_unix',
-        [chromeRuntimeId || EXTENSION_ID_PLACEHOLDER]
-      );
+      els.companionUpdateUnix.textContent = chromeRuntimeId && !isChromeExtensionId
+        ? translateFn('options_companion_update_steps_unix_firefox')
+        : translateFn('options_companion_update_steps_unix', [chromeRuntimeId || EXTENSION_ID_PLACEHOLDER]);
     }
   }
 
@@ -569,6 +577,10 @@ export function createOptionsController(deps = {}) {
       event.preventDefault();
     }
     hideResetConfirm();
+    if (loadFailed) {
+      showStatus(translateFn('options_error_load_failed'), true);
+      return;
+    }
     if (!validateFolderFields()) {
       showStatus(translateFn('options_error_invalid_fields'), true);
       return;
@@ -589,6 +601,11 @@ export function createOptionsController(deps = {}) {
     hideResetConfirm();
     try {
       const restored = await saveFn(DEFAULT_SETTINGS);
+      // A successful save of the defaults replaces whatever failed to load: unblock Save.
+      loadFailed = false;
+      if (els.saveBtn) {
+        els.saveBtn.disabled = false;
+      }
       renderForm(restored);
       showStatus(translateFn('options_status_reset'));
     } catch {
@@ -645,6 +662,10 @@ export function createOptionsController(deps = {}) {
       const loaded = await loadFn();
       renderForm(loaded);
     } catch {
+      loadFailed = true;
+      if (els.saveBtn) {
+        els.saveBtn.disabled = true;
+      }
       renderForm(DEFAULT_SETTINGS);
       showStatus(translateFn('options_error_load_failed'), true);
     }

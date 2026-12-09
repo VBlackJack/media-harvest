@@ -284,6 +284,8 @@ export function parseHlsPlaylist(text, baseUrl) {
   let pendingSegmentDuration = 0;
   let pendingByteRangeSpec = null;
   let pendingDiscontinuity = false;
+  // Parts carry the tag on their own flag so the parent full segment keeps its own.
+  let pendingPartDiscontinuity = false;
   let discontinuityCount = 0;
   let currentKey = null;
   let encrypted = false;
@@ -315,6 +317,7 @@ export function parseHlsPlaylist(text, baseUrl) {
 
     if (line === HLS_TAGS.DISCONTINUITY || line.startsWith(`${HLS_TAGS.DISCONTINUITY}:`)) {
       pendingDiscontinuity = true;
+      pendingPartDiscontinuity = true;
       discontinuityCount += 1;
       continue;
     }
@@ -417,14 +420,14 @@ export function parseHlsPlaylist(text, baseUrl) {
           duration: Number.parseFloat(attrs.DURATION) || 0,
           byteRange: partByteRange,
           sequenceNumber: mediaSequence + partSegments.length,
-          discontinuity: pendingDiscontinuity,
+          discontinuity: pendingPartDiscontinuity,
           discontinuitySequence: segmentDiscontinuitySequence(),
           initSegmentUrl: currentMapUrl,
           initSegmentByteRange: currentMapByteRange,
           key: currentKey ? { ...currentKey } : null,
           isPartial: true
         });
-        pendingDiscontinuity = false;
+        pendingPartDiscontinuity = false;
       }
       continue;
     }
@@ -435,7 +438,8 @@ export function parseHlsPlaylist(text, baseUrl) {
     }
 
     if (line.startsWith(HLS_TAGS.EXTINF)) {
-      pendingSegmentDuration = Number.parseFloat(line.slice(HLS_TAGS.EXTINF.length).split(',')[0]) || 0;
+      const parsedDuration = Number.parseFloat(line.slice(HLS_TAGS.EXTINF.length).split(',')[0]);
+      pendingSegmentDuration = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : 0;
       continue;
     }
 

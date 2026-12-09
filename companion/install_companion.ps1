@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Usage:
+#   .\install_companion.ps1                        Firefox only
+#   .\install_companion.ps1 -ExtensionId <id>      Firefox and Chromium (Chrome, Edge)
+# <id> is the 32-character Chromium extension id (letters a-p).
 param(
-  [Parameter(Mandatory = $true)]
+  [Parameter(Mandatory = $false)]
   [ValidatePattern('^[a-p]{32}$')]
   [string]$ExtensionId
 )
@@ -36,17 +40,20 @@ $AppDataDir = Join-Path $env:LOCALAPPDATA 'MediaHarvest'
 New-Item -ItemType Directory -Path $AppDataDir -Force | Out-Null
 
 $ManifestPath = Join-Path $AppDataDir "$HostName.json"
-$ManifestObj = [ordered]@{
-  name = $HostName
-  description = 'Media Harvest Native Messaging companion for yt-dlp and ffmpeg'
-  path = $BatchPath
-  type = 'stdio'
-  allowed_origins = @(
-    "chrome-extension://$ExtensionId/"
-  )
+$HasChromiumId = -not [string]::IsNullOrEmpty($ExtensionId)
+if ($HasChromiumId) {
+  $ManifestObj = [ordered]@{
+    name = $HostName
+    description = 'Media Harvest Native Messaging companion for yt-dlp and ffmpeg'
+    path = $BatchPath
+    type = 'stdio'
+    allowed_origins = @(
+      "chrome-extension://$ExtensionId/"
+    )
+  }
+  $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
+  [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
 }
-$ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
-[System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
 
 $FirefoxManifestPath = Join-Path $AppDataDir "$HostName.firefox.json"
 $FirefoxManifestObj = [ordered]@{
@@ -65,9 +72,11 @@ $RegistryPaths = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName"
 )
-foreach ($RegPath in $RegistryPaths) {
-  New-Item -Path $RegPath -Force | Out-Null
-  Set-ItemProperty -Path $RegPath -Name '(Default)' -Value $ManifestPath
+if ($HasChromiumId) {
+  foreach ($RegPath in $RegistryPaths) {
+    New-Item -Path $RegPath -Force | Out-Null
+    Set-ItemProperty -Path $RegPath -Name '(Default)' -Value $ManifestPath
+  }
 }
 $FirefoxRegPath = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
 New-Item -Path $FirefoxRegPath -Force | Out-Null
@@ -87,5 +96,10 @@ if (-not $HasPython) {
 $HasYtDlp = [bool](Get-Command yt-dlp -ErrorAction SilentlyContinue)
 $HasFfmpeg = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue)
 
-Write-Host "Registered Native Messaging host manifests at $ManifestPath and $FirefoxManifestPath"
+if ($HasChromiumId) {
+  Write-Host "Registered Native Messaging host manifests at $ManifestPath and $FirefoxManifestPath"
+} else {
+  Write-Host "Registered the Firefox Native Messaging host manifest at $FirefoxManifestPath"
+  Write-Host "Chromium registration skipped: pass -ExtensionId <32-char-id> to register Chrome and Edge."
+}
 Write-Host "Checks -> Python: $HasPython | yt-dlp: $HasYtDlp | ffmpeg: $HasFfmpeg"

@@ -1402,6 +1402,9 @@ test('streamPlaylistToWritable does not refuse a live multi-period DASH whose pe
   assert.ok(!failure || !/MIXED_PERIOD_INITS/.test(failure.message), 'live DASH is out of scope of the refusal');
 });
 
+// Since the parser builds one chain per rendition with at most one track per period, no parser output
+// carries two inits for one period any more; the saver guard (periods.has) stays as a defensive branch.
+// This test only pins that two renditions with different inits in the same period do not trigger a refusal.
 test('streamPlaylistToWritable does not refuse a track with two different inits declared by one period (ambiguous)', async () => {
   const writable = createMemoryWritable();
   const mpd = `<MPD type="static">
@@ -1419,6 +1422,25 @@ test('streamPlaylistToWritable does not refuse a track with two different inits 
     { fetchFn }
   );
   assert.ok(total > 0);
+});
+
+test('streamPlaylistToWritable refuses a multi-rendition two-period DASH video whose period 2 init really differs', async () => {
+  const writable = createMemoryWritable();
+  const rendition = (id, bandwidth, init, media) => `<Representation id="${id}" width="640" height="360" bandwidth="${bandwidth}"><SegmentList duration="4"><Initialization sourceURL="${init}"/><SegmentURL media="${media}"/></SegmentList></Representation>`;
+  const mpd = `<MPD type="static">
+    <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">${rendition('v', 1000, 'v-init-a.mp4', 'v-p1.m4s')}${rendition('w', 900, 'v-init-a.mp4', 'w-p1.m4s')}</AdaptationSet></Period>
+    <Period duration="PT4S"><AdaptationSet mimeType="video/mp4">${rendition('v', 1000, 'v-init-b.mp4', 'v-p2.m4s')}${rendition('w', 900, 'v-init-b.mp4', 'w-p2.m4s')}</AdaptationSet></Period></MPD>`;
+  const { fetchFn, fetched } = createPeriodsFetch(mpd, periodInitFiles());
+  await assert.rejects(
+    streamPlaylistToWritable(
+      { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true },
+      writable,
+      { fetchFn }
+    ),
+    /MIXED_PERIOD_INITS/
+  );
+  assert.equal(writable.chunks.length, 0);
+  assert.equal(fetched.some((url) => /.m4s$/.test(url)), false, 'no segment is fetched before the refusal');
 });
 
 test('streamPlaylistToWritable streams a multi-period DASH video whose periods share one init', async () => {
@@ -1560,4 +1582,60 @@ test('the saver controller shows the truncated status with the size and the segm
   const normalBytes = normalRun.writable.chunks.reduce((sum, c) => sum + c.byteLength, 0);
   assert.equal(normalRun.controller.els.statusText.textContent, `saver_status_done:${formatBytes(normalBytes)}`);
   assert.equal(normalRun.controller.els.statusText.classList.contains('is-done'), true);
+});
+
+test('the saver controller aborts the signal of a failed run so in-flight sibling fetches stop (OF-7)', async () => {
+  const messages = (key, subs = []) => `${key}|${subs.join(',')}`;
+  const elements = new Map();
+  const doc = {
+    documentElement: {},
+    getElementById(id) {
+      if (!elements.has(id)) {
+        elements.set(id, { classList: { toggle() {}, add() {}, remove() {} }, style: {}, setAttribute() {}, addEventListener() {} });
+      }
+      return elements.get(id);
+    }
+  };
+  const writable = createMemoryWritable();
+  const { fetchFn: baseFetch } = createPeriodsFetch(
+    buildTwoPeriodMpd('v-init-a.mp4'),
+    periodInitFiles(),
+    new Set(['v-p1.m4s'])
+  );
+  const siblingSignals = [];
+  const fetchFn = (url, init) => {
+    if (String(url).endsWith('v-p2.m4s')) {
+      // A sibling that never completes on its own: it only ends when its signal is aborted
+      siblingSignals.push(init.signal);
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    }
+    return baseFetch(url, init);
+  };
+  const controller = createStreamSaverController({
+    documentRef: doc,
+    windowRef: {
+      location: { search: '?jobId=1' },
+      showSaveFilePicker: async () => ({ createWritable: async () => writable })
+    },
+    chromeApi: {
+      storage: {
+        session: {
+          get: async () => ({
+            [`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}1`]: { url: PERIODS_MPD_URL, playlistUrl: PERIODS_MPD_URL, isStream: true }
+          })
+        }
+      }
+    },
+    translateFn: messages,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {},
+    fetchFn
+  });
+  await controller.init();
+  await controller.handleStartClick();
+  assert.equal(writable.aborted, true);
+  assert.ok(siblingSignals.length > 0, 'the sibling segment was requested');
+  assert.ok(siblingSignals.every((signal) => signal.aborted), 'the sibling fetch signal is aborted once the run failed');
 });

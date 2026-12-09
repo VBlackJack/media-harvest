@@ -743,6 +743,8 @@ def stream_download(
         'stdout': subprocess.PIPE,
         'stderr': subprocess.STDOUT,
         'text': True,
+        'encoding': 'utf-8',
+        'errors': 'replace',
         'shell': False,
         **build_popen_group_kwargs(),
     }

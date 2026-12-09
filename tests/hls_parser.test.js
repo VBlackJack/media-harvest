@@ -307,8 +307,8 @@ test('parseHlsPlaylist numbers LL-HLS parts, and the parent segment after a tagg
     'full.m4s'
   ]);
   assert.equal(withParent.isLowLatency, false);
-  // The first part consumed the pending tag, but the parent segment still sits after it
-  assert.equal(withParent.segments[0].discontinuity, false);
+  // The parts carry the tag on their own flag, so the parent segment is still flagged
+  assert.equal(withParent.segments[0].discontinuity, true);
   assert.equal(withParent.segments[0].discontinuitySequence, 3);
 });
 
@@ -348,4 +348,28 @@ test('parseHlsAttributes stays linear on hostile input', () => {
     parseHlsAttributes(input);
     assert.ok(Date.now() - startedAt < HLS_PERF_BOUND_MS);
   }
+});
+
+test('parseHlsPlaylist keeps a discontinuity on the parent segment after LL-HLS parts', () => {
+  const playlist = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:4',
+    '#EXT-X-MEDIA-SEQUENCE:10',
+    '#EXTINF:4,',
+    's10.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-PART:DURATION=1,URI="s11.p0.ts"',
+    '#EXT-X-PART:DURATION=1,URI="s11.p1.ts"',
+    '#EXTINF:2,',
+    's11.ts'
+  ].join('\n');
+  const result = parseHlsPlaylist(playlist, 'https://example.com/a.m3u8');
+  assert.deepEqual(result.segments.map((segment) => segment.discontinuity), [false, true]);
+  assert.equal(result.discontinuityCount, 1);
+});
+
+test('parseHlsPlaylist treats a negative EXTINF duration as zero', () => {
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:-5,\na.ts\n#EXTINF:2,\nb.ts\n';
+  const result = parseHlsPlaylist(playlist, 'https://example.com/a.m3u8');
+  assert.deepEqual(result.segments.map((segment) => segment.duration), [0, 2]);
 });

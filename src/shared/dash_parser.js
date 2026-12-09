@@ -24,6 +24,8 @@ const LEADING_INTEGER_PATTERN = /^\s*([+-]?\d+)/;
 const TIMEZONE_SUFFIX_PATTERN = /(Z|[+-]\d{2}:?\d{2})$/i;
 const UTC_SUFFIX = 'Z';
 const MS_PER_SEC = 1000;
+// BCP 47 tag of an undetermined language; such an AdaptationSet can stand in for a missing language group.
+const UNDETERMINED_LANGUAGE = 'und';
 
 /**
  * Decodes standard XML entities in attribute values and text nodes.
@@ -412,12 +414,12 @@ function mergeSegmentConfigs(node, inheritedTemplate, inheritedList) {
  * Expands SegmentTimeline <S> nodes into segment entries.
  * @param {object} template
  * @param {string} repBaseUrl
- * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
+ * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number, maxSegments: number }} ctx
  * @param {number} periodDurationSec
  * @returns {{ segments: Array<{ url: string, duration: number, byteRange: null }>, truncated: boolean }}
  */
 function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
-  const { repId, bandwidth, startNumber, timescale } = ctx;
+  const { repId, bandwidth, startNumber, timescale, maxSegments } = ctx;
   const segments = [];
   let truncated = false;
   // The running time is a BigInt: live epoch timestamps exceed Number.MAX_SAFE_INTEGER.
@@ -439,13 +441,17 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
         const spanTicks = Number(parseTimelineTicks(nextNode.attrs.t) - currentTime);
         r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, Math.ceil(spanTicks / d) - 1));
       } else if (d > 0 && periodDurationSec > 0) {
-        const totalTicks = Math.ceil(((periodDurationSec * timescale) - Number(currentTime)) / d);
-        r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, totalTicks - 1));
+        // Times are on the media timeline: the Period ends presentationTimeOffset + duration ticks in (SH-08).
+        const periodEndTicks = parseTimelineTicks(template.attrs.presentationTimeOffset)
+          + BigInt(Math.ceil((periodDurationSec * timescale) - SEGMENT_COUNT_EPSILON));
+        const leftTicks = periodEndTicks - currentTime;
+        const total = leftTicks > 0n ? Number((leftTicks + dTicks - 1n) / dTicks) : 0;
+        r = Math.max(0, Math.min(MAX_TIMELINE_SEGMENTS, total - 1));
       } else {
         r = 0;
       }
     }
-    const remaining = MAX_TIMELINE_SEGMENTS - segments.length;
+    const remaining = maxSegments - segments.length;
     const count = Math.min(r + 1, remaining);
     if (r + 1 > remaining) {
       truncated = true;
@@ -464,7 +470,7 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
       currentTime += dTicks;
       segNumber += 1;
     }
-    if (segments.length >= MAX_TIMELINE_SEGMENTS) {
+    if (segments.length >= maxSegments) {
       if (sIndex < sNodes.length - 1) {
         truncated = true;
       }
@@ -478,12 +484,12 @@ function buildTimelineSegments(template, repBaseUrl, ctx, periodDurationSec) {
  * Expands duration-based SegmentTemplate attributes into segment entries.
  * @param {Record<string, string>} attrs
  * @param {string} repBaseUrl
- * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
+ * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number, maxSegments: number }} ctx
  * @param {number} periodDurationSec
  * @returns {{ segments: Array<{ url: string, duration: number, byteRange: null }>, truncated: boolean }}
  */
 function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
-  const { repId, bandwidth, startNumber, timescale } = ctx;
+  const { repId, bandwidth, startNumber, timescale, maxSegments } = ctx;
   const segDurationTicks = Number.parseInt(attrs.duration, 10) || 0;
   const segDurationSec = segDurationTicks / timescale;
   if (segDurationSec <= 0 || periodDurationSec <= 0 || !attrs.media) {
@@ -492,7 +498,7 @@ function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
 
   const segments = [];
   const wanted = Math.ceil((periodDurationSec / segDurationSec) - SEGMENT_COUNT_EPSILON);
-  const count = Math.min(MAX_TIMELINE_SEGMENTS, wanted);
+  const count = Math.min(maxSegments, wanted);
   const offsetTicks = parseTimelineTicks(attrs.presentationTimeOffset);
   for (let i = 0; i < count; i += 1) {
     const mediaPath = expandDashTemplate(attrs.media, {
@@ -506,7 +512,7 @@ function buildDurationSegments(attrs, repBaseUrl, ctx, periodDurationSec) {
       segments.push({ url, duration: segDurationSec, byteRange: null });
     }
   }
-  return { segments, truncated: wanted > MAX_TIMELINE_SEGMENTS };
+  return { segments, truncated: wanted > maxSegments };
 }
 
 /**
@@ -628,22 +634,23 @@ function buildPeriodLive(liveContext, bounds) {
  * Expands a duration-based SegmentTemplate of a dynamic MPD into the segments exposed at the live edge.
  * @param {Record<string, string>} attrs
  * @param {string} repBaseUrl
- * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number }} ctx
+ * @param {{ repId: string, bandwidth: number, startNumber: number, timescale: number, maxSegments: number }} ctx
  * @param {{ astSec: number, nowSec: number, anchorSec: number, tsbdSec: number, periodStartSec: number, periodEndSec: number }} live
- * @returns {Array<{ url: string, duration: number, byteRange: null }>}
+ * @returns {{ segments: Array<{ url: string, duration: number, byteRange: null }>, truncated: boolean }} truncated is
+ *   only set when the manifest-wide budget (not the per-window cap) shortened the window
  */
 function buildLiveDurationSegments(attrs, repBaseUrl, ctx, live) {
-  const { repId, bandwidth, startNumber, timescale } = ctx;
+  const { repId, bandwidth, startNumber, timescale, maxSegments } = ctx;
   const segDurationTicks = Number.parseInt(attrs.duration, 10) || 0;
   const segDurationSec = segDurationTicks / timescale;
   if (segDurationSec <= 0 || !attrs.media || !Number.isFinite(live.periodStartSec)) {
-    return [];
+    return { segments: [], truncated: false };
   }
 
   const periodOffsetSec = live.astSec + live.periodStartSec;
   const elapsedSec = live.nowSec - periodOffsetSec;
   if (elapsedSec < 0) {
-    return [];
+    return { segments: [], truncated: false };
   }
   // Newest exposed: last segment whose end is at or before the live edge margin.
   let newest = Math.floor((elapsedSec / segDurationSec) - LIMITS.DASH_LIVE_EDGE_SEGMENTS + SEGMENT_COUNT_EPSILON) - 1;
@@ -658,8 +665,10 @@ function buildLiveDurationSegments(attrs, repBaseUrl, ctx, live) {
     ? Math.floor(((elapsedSec - live.tsbdSec) / segDurationSec) + SEGMENT_COUNT_EPSILON)
     : 0;
   let oldest = Math.max(0, firstAfterAnchor, firstInBuffer);
-  if (newest - oldest + 1 > MAX_TIMELINE_SEGMENTS) {
-    oldest = newest - MAX_TIMELINE_SEGMENTS + 1;
+  let truncated = false;
+  if (newest - oldest + 1 > maxSegments) {
+    oldest = newest - maxSegments + 1;
+    truncated = maxSegments < MAX_TIMELINE_SEGMENTS;
   }
 
   const offsetTicks = parseTimelineTicks(attrs.presentationTimeOffset);
@@ -676,7 +685,7 @@ function buildLiveDurationSegments(attrs, repBaseUrl, ctx, live) {
       segments.push({ url, duration: segDurationSec, byteRange: null });
     }
   }
-  return segments;
+  return { segments, truncated };
 }
 
 /**
@@ -701,9 +710,10 @@ function parseDashByteRange(raw) {
  * Resolves SegmentList child entries into validated HTTP(S) segment descriptors.
  * @param {object} list
  * @param {string} repBaseUrl
- * @returns {{ initSegmentUrl: string | null, initSegmentByteRange?: { offset: number, length: number }, segments: Array<{ url: string, duration: number, byteRange: { offset: number, length: number } | null }>, isProgressive: boolean }}
+ * @param {number} maxSegments most entries kept; the rest are dropped and the result is flagged truncated
+ * @returns {{ initSegmentUrl: string | null, initSegmentByteRange?: { offset: number, length: number }, segments: Array<{ url: string, duration: number, byteRange: { offset: number, length: number } | null }>, isProgressive: boolean, segmentsTruncated?: boolean }}
  */
-function buildSegmentListEntries(list, repBaseUrl) {
+function buildSegmentListEntries(list, repBaseUrl, maxSegments) {
   const initEl = findChildren(list, 'Initialization')[0];
   const initRange = initEl ? parseDashByteRange(initEl.attrs.range) : null;
   let initSegmentUrl = null;
@@ -715,25 +725,30 @@ function buildSegmentListEntries(list, repBaseUrl) {
   }
   const timescale = Number.parseInt(list.attrs.timescale, 10) || 1;
   const duration = (Number.parseInt(list.attrs.duration, 10) || 0) / timescale;
-  const segments = findChildren(list, 'SegmentURL')
-    .map((s) => {
-      const byteRange = parseDashByteRange(s.attrs.mediaRange);
-      if (!s.attrs.media && !byteRange) {
-        return null;
-      }
-      return {
-        // A SegmentURL without @media addresses the Representation BaseURL (its byte range selects the part).
-        url: s.attrs.media ? resolveUrlSafe(s.attrs.media, repBaseUrl) : repBaseUrl,
-        duration,
-        byteRange
-      };
-    })
-    .filter((s) => s !== null && Boolean(s.url));
+  const segments = [];
+  let truncated = false;
+  for (const s of findChildren(list, 'SegmentURL')) {
+    const byteRange = parseDashByteRange(s.attrs.mediaRange);
+    if (!s.attrs.media && !byteRange) {
+      continue;
+    }
+    // A SegmentURL without @media addresses the Representation BaseURL (its byte range selects the part).
+    const url = s.attrs.media ? resolveUrlSafe(s.attrs.media, repBaseUrl) : repBaseUrl;
+    if (!url) {
+      continue;
+    }
+    if (segments.length >= maxSegments) {
+      truncated = true;
+      break;
+    }
+    segments.push({ url, duration, byteRange });
+  }
   return {
     initSegmentUrl,
     ...(initSegmentUrl && initRange ? { initSegmentByteRange: initRange } : {}),
     segments,
-    isProgressive: false
+    isProgressive: false,
+    ...(truncated ? { segmentsTruncated: true } : {})
   };
 }
 
@@ -744,9 +759,10 @@ function buildSegmentListEntries(list, repBaseUrl) {
  * @param {{ template: object | null, list: object | null }} segConfig
  * @param {number} periodDurationSec
  * @param {object | null} live
+ * @param {number} maxSegments most segment references this Representation may expand to
  * @returns {{ initSegmentUrl: string | null, segments: Array<{ url: string, duration: number, byteRange: null }>, isProgressive: boolean, targetDurationSec?: number }}
  */
-function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurationSec, live = null) {
+function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurationSec, live, maxSegments) {
   const repId = repNode.attrs.id || '';
   const bandwidth = Number.parseInt(repNode.attrs.bandwidth, 10) || 0;
   const { template, list } = segConfig;
@@ -759,13 +775,15 @@ function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurat
     const initUrlCandidate = attrs.initialization
       ? resolveUrlSafe(expandDashTemplate(attrs.initialization, { repId, bandwidth, number: startNumber, time: 0 }), repBaseUrl)
       : '';
-    const ctx = { repId, bandwidth, startNumber, timescale };
+    const ctx = { repId, bandwidth, startNumber, timescale, maxSegments };
     if (!template.timeline && live && (Number.parseInt(attrs.duration, 10) || 0) > 0) {
+      const liveBuilt = buildLiveDurationSegments(attrs, repBaseUrl, ctx, live);
       return {
         initSegmentUrl: initUrlCandidate || null,
-        segments: buildLiveDurationSegments(attrs, repBaseUrl, ctx, live),
+        segments: liveBuilt.segments,
         isProgressive: false,
-        targetDurationSec: Number.parseInt(attrs.duration, 10) / timescale
+        targetDurationSec: Number.parseInt(attrs.duration, 10) / timescale,
+        ...(liveBuilt.truncated ? { segmentsTruncated: true } : {})
       };
     }
     const { segments, truncated } = template.timeline
@@ -780,7 +798,7 @@ function buildRepresentationSegments(repNode, repBaseUrl, segConfig, periodDurat
   }
 
   if (list) {
-    return buildSegmentListEntries(list, repBaseUrl);
+    return buildSegmentListEntries(list, repBaseUrl, maxSegments);
   }
 
   const segmentBase = findChildren(repNode, 'SegmentBase')[0];
@@ -843,9 +861,36 @@ function preferMp4Entries(entries, preferredMime) {
 const representationIds = new WeakMap();
 
 /**
+ * Seconds of media in each collected per-Period track (sum of its segment durations).
+ * @type {WeakMap<object, number>}
+ */
+const trackDurations = new WeakMap();
+
+/**
+ * Share (0..1) of the presentation a chained track covers with Representations of its own group, as opposed to
+ * Periods filled in from the nearest other group. Ranks renditions so one that only exists in an ad Period
+ * never beats the renditions of the main content. Absent on single-Period tracks (all main there).
+ * @type {WeakMap<object, number>}
+ */
+const nativeCoverages = new WeakMap();
+
+/**
+ * Creates the segment reference budgets of one parse phase: video and audio draw on separate budgets so that
+ * one cannot starve the other. `exhausted` is only set when a whole Representation (or chain) had to be left
+ * out for lack of budget; a track that was merely shortened carries its own segmentsTruncated flag.
+ * @returns {{ video: { remaining: number, exhausted: boolean }, audio: { remaining: number, exhausted: boolean } }}
+ */
+function createSegmentBudgets() {
+  return {
+    video: { remaining: LIMITS.MAX_DASH_SEGMENT_REFS_PER_MANIFEST, exhausted: false },
+    audio: { remaining: LIMITS.MAX_DASH_SEGMENT_REFS_PER_MANIFEST, exhausted: false }
+  };
+}
+
+/**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
- * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number }} ctx
+ * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number, budgets: { video: { remaining: number, exhausted: boolean }, audio: { remaining: number, exhausted: boolean } } }} ctx
  * @param {{ variants: Array<object>, audioTracks: Array<object>, markProtection: (node: object) => void }} out
  */
 function collectAdaptationTracks(adaptation, ctx, out) {
@@ -856,7 +901,14 @@ function collectAdaptationTracks(adaptation, ctx, out) {
   const adaptationMime = (adaptation.attrs.mimeType || '').toLowerCase();
   const lang = adaptation.attrs.lang || '';
 
-  for (const rep of findChildren(adaptation, 'Representation')) {
+  const allRepresentations = findChildren(adaptation, 'Representation');
+  const maxRepresentations = LIMITS.MAX_DASH_REPRESENTATIONS_PER_ADAPTATION_SET;
+  // Extra Representations are ignored (document order wins), but their DRM declaration still counts.
+  for (const ignored of allRepresentations.slice(maxRepresentations)) {
+    out.markProtection(ignored);
+  }
+
+  for (const rep of allRepresentations.slice(0, maxRepresentations)) {
     out.markProtection(rep);
     const repMime = (rep.attrs.mimeType || adaptationMime).toLowerCase();
     const isAudio = contentType === 'audio' || repMime.startsWith('audio/');
@@ -864,16 +916,31 @@ function collectAdaptationTracks(adaptation, ctx, out) {
     if (!isAudio && !isVideo) {
       continue;
     }
+    const budget = isAudio ? ctx.budgets.audio : ctx.budgets.video;
+    if (budget.remaining <= 0) {
+      budget.exhausted = true;
+      continue;
+    }
 
     const repBaseUrl = resolveElementBaseUrl(rep, adaptationBaseUrl);
     const repConfig = mergeSegmentConfigs(rep, adaptationConfig.template, adaptationConfig.list);
-    const built = buildRepresentationSegments(rep, repBaseUrl, repConfig, ctx.periodDurationSec, ctx.live || null);
+    const maxSegments = Math.min(MAX_TIMELINE_SEGMENTS, budget.remaining);
+    const built = buildRepresentationSegments(
+      rep, repBaseUrl, repConfig, ctx.periodDurationSec, ctx.live || null, maxSegments
+    );
     if (built.segments.length === 0) {
       continue;
     }
+    budget.remaining -= built.segments.length;
     // Provenance for S-03: the Period of every segment and the init segment that Period declared.
+    // The builders return fresh objects, so the Period index is stamped in place.
     const periodIndex = ctx.periodIndex || 0;
-    const segments = built.segments.map((segment) => ({ ...segment, periodIndex }));
+    let durationSec = 0;
+    for (const segment of built.segments) {
+      segment.periodIndex = periodIndex;
+      durationSec += segment.duration || 0;
+    }
+    const segments = built.segments;
     const periodInits = [{
       periodIndex,
       initSegmentUrl: built.initSegmentUrl,
@@ -901,6 +968,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         ...(built.segmentsTruncated ? { segmentsTruncated: true } : {})
       };
       representationIds.set(track, repId);
+      trackDurations.set(track, durationSec);
       out.audioTracks.push(track);
     } else {
       const track = {
@@ -921,6 +989,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
       };
       representationIds.set(track, repId);
+      trackDurations.set(track, durationSec);
       out.variants.push(track);
     }
   }
@@ -945,85 +1014,383 @@ function audioGroupKey(track) {
 }
 
 /**
+ * Pixel area of a video track, the distance used to find the nearest rendition group of another Period.
+ * @param {{ width: number, height: number }} track
+ * @returns {number}
+ */
+function videoArea(track) {
+  return track.width * track.height;
+}
+
+/**
+ * Indexes the tracks of one Period group so continuation lookups cost a map read or a binary search
+ * instead of a scan per chain.
+ * @param {Array<object>} tracks in document order
+ * @returns {{ tracks: Array<object>, byId: Map<string, Array<object>>, byBandwidth: Map<number, Array<object>>, bandwidths: Array<number> }}
+ */
+function buildCandidateIndex(tracks) {
+  const byId = new Map();
+  const byBandwidth = new Map();
+  for (const track of tracks) {
+    const id = representationIds.get(track);
+    if (id !== undefined) {
+      if (!byId.has(id)) {
+        byId.set(id, []);
+      }
+      byId.get(id).push(track);
+    }
+    if (!byBandwidth.has(track.bandwidth)) {
+      byBandwidth.set(track.bandwidth, []);
+    }
+    byBandwidth.get(track.bandwidth).push(track);
+  }
+  return { tracks, byId, byBandwidth, bandwidths: [...byBandwidth.keys()].sort((a, b) => a - b) };
+}
+
+/**
+ * Returns the value of an ascending list nearest to the target; a tie goes to the higher value.
+ * @param {Array<number>} sorted non-empty, ascending
+ * @param {number} target
+ * @returns {number}
+ */
+function nearestValueTiesUp(sorted, target) {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (sorted[mid] < target) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low === 0) {
+    return sorted[0];
+  }
+  if (low === sorted.length) {
+    return sorted[low - 1];
+  }
+  return (sorted[low] - target) <= (target - sorted[low - 1]) ? sorted[low] : sorted[low - 1];
+}
+
+/**
  * Picks the track of one non-template Period that continues a rendition chain. Matching is by Representation
  * id (video and audio alike) when any candidate shares it, otherwise by nearest bandwidth (ties go to the
  * higher bandwidth). When several candidates match equally, the one at the same document position as the
  * template track within its group is preferred when it is among them, else the first of them.
- * @param {Array<object>} candidates tracks of one Period in one group, in document order
+ * @param {ReturnType<typeof buildCandidateIndex>} index candidates of one Period in one group
  * @param {object} templateTrack
  * @param {number} templatePosition document position of templateTrack within the template Period's group
+ *   (-1 when the candidates come from another group)
  * @returns {object}
  */
-function pickChainContinuation(candidates, templateTrack, templatePosition) {
+function pickChainContinuation(index, templateTrack, templatePosition) {
   const templateId = representationIds.get(templateTrack);
-  let matches = templateId === undefined
-    ? []
-    : candidates.filter((candidate) => representationIds.get(candidate) === templateId);
-  if (matches.length === 0) {
-    let bestGap = Infinity;
-    let bestBandwidth = -Infinity;
-    for (const candidate of candidates) {
-      const gap = Math.abs(candidate.bandwidth - templateTrack.bandwidth);
-      if (gap < bestGap || (gap === bestGap && candidate.bandwidth > bestBandwidth)) {
-        bestGap = gap;
-        bestBandwidth = candidate.bandwidth;
-      }
-    }
-    matches = candidates.filter((candidate) => candidate.bandwidth === bestBandwidth);
+  const idMatches = templateId === undefined ? undefined : index.byId.get(templateId);
+  const atPosition = index.tracks[templatePosition];
+  if (idMatches && idMatches.length > 0) {
+    return atPosition && representationIds.get(atPosition) === templateId ? atPosition : idMatches[0];
   }
-  const atPosition = candidates[templatePosition];
-  return atPosition && matches.includes(atPosition) ? atPosition : matches[0];
+  const bestBandwidth = nearestValueTiesUp(index.bandwidths, templateTrack.bandwidth);
+  return atPosition && atPosition.bandwidth === bestBandwidth
+    ? atPosition
+    : index.byBandwidth.get(bestBandwidth)[0];
+}
+
+/**
+ * Per-Period view of the tracks of one content type: groups by key plus lazily built continuation indexes.
+ * @param {Array<object>} tracks
+ * @param {(track: object) => string} groupKeyOf
+ * @returns {{ hasTracks: boolean, groups: Map<string, { tracks: Array<object>, index: object | null }>, cache: Map<string, any> }}
+ */
+function indexPeriodTracks(tracks, groupKeyOf) {
+  const groups = new Map();
+  for (const track of tracks) {
+    const key = groupKeyOf(track);
+    if (!groups.has(key)) {
+      groups.set(key, { tracks: [], index: null });
+    }
+    groups.get(key).tracks.push(track);
+  }
+  return { hasTracks: tracks.length > 0, groups, cache: new Map() };
+}
+
+/**
+ * Returns the candidate index of one group of a Period, building it on first use.
+ * @param {{ tracks: Array<object>, index: object | null }} group
+ * @returns {ReturnType<typeof buildCandidateIndex>}
+ */
+function groupCandidateIndex(group) {
+  if (!group.index) {
+    group.index = buildCandidateIndex(group.tracks);
+  }
+  return group.index;
+}
+
+/**
+ * Finds the tracks a chain continues from in a Period that has none of its group (SH-04). Video: the groups
+ * of the same MIME type with the nearest pixel area (a tie goes to the larger one). Audio: the groups of
+ * the same MIME type with an empty or "und" language, else any group of that MIME type. Null when the Period
+ * has no track of a compatible MIME type.
+ * @param {'video' | 'audio'} kind
+ * @param {ReturnType<typeof indexPeriodTracks>} period
+ * @param {object} templateTrack
+ * @returns {ReturnType<typeof buildCandidateIndex> | null}
+ */
+function findContinuationCandidates(kind, period, templateTrack) {
+  const mime = templateTrack.mimeType;
+  if (kind === 'video') {
+    const areasKey = `areas|${mime}`;
+    if (!period.cache.has(areasKey)) {
+      const byArea = new Map();
+      for (const group of period.groups.values()) {
+        if (group.tracks[0].mimeType !== mime) {
+          continue;
+        }
+        const area = videoArea(group.tracks[0]);
+        if (!byArea.has(area)) {
+          byArea.set(area, []);
+        }
+        byArea.get(area).push(group);
+      }
+      period.cache.set(areasKey, { byArea, areas: [...byArea.keys()].sort((a, b) => a - b) });
+    }
+    const { byArea, areas } = period.cache.get(areasKey);
+    if (areas.length === 0) {
+      return null;
+    }
+    const area = nearestValueTiesUp(areas, videoArea(templateTrack));
+    const indexKey = `video|${mime}|${area}`;
+    if (!period.cache.has(indexKey)) {
+      period.cache.set(indexKey, buildCandidateIndex(byArea.get(area).flatMap((group) => group.tracks)));
+    }
+    return period.cache.get(indexKey);
+  }
+  const indexKey = `audio|${mime}`;
+  if (!period.cache.has(indexKey)) {
+    const sameMime = [...period.groups.values()].filter((group) => group.tracks[0].mimeType === mime);
+    const undetermined = sameMime.filter((group) => {
+      const language = (group.tracks[0].language || '').toLowerCase();
+      return language === '' || language === UNDETERMINED_LANGUAGE;
+    });
+    const pool = undetermined.length > 0 ? undetermined : sameMime;
+    period.cache.set(
+      indexKey,
+      pool.length > 0 ? buildCandidateIndex(pool.flatMap((group) => group.tracks)) : null
+    );
+  }
+  return period.cache.get(indexKey);
+}
+
+/**
+ * Merges two ascending index lists into one ascending list without duplicates.
+ * @param {Array<number>} first
+ * @param {Array<number> | undefined} second
+ * @returns {Array<number>}
+ */
+function mergeSortedIndexes(first, second) {
+  if (!second) {
+    return first;
+  }
+  const merged = [];
+  let i = 0;
+  let j = 0;
+  while (i < first.length || j < second.length) {
+    const next = j >= second.length || (i < first.length && first[i] <= second[j]) ? first[i] : second[j];
+    if (merged.length === 0 || merged[merged.length - 1] !== next) {
+      merged.push(next);
+    }
+    if (i < first.length && first[i] === next) {
+      i += 1;
+    }
+    if (j < second.length && second[j] === next) {
+      j += 1;
+    }
+  }
+  return merged;
 }
 
 /**
  * Builds rendition chains across Periods. Per group, the first Period with the most tracks is the template:
  * each of its tracks starts a chain, and every other Period of the group contributes exactly one track to
- * each chain. Tracks of one Period are therefore never concatenated into the same chain.
+ * each chain. Tracks of one Period are therefore never concatenated into the same chain. A chain spans every
+ * Period that has any track of the content type: a Period without a member of the chain's group is filled
+ * from the nearest group (see findContinuationCandidates), so video and audio chains cover the same Periods.
+ * Copies into chains are counted against the manifest-wide segment budget.
  * @param {Array<Array<object>>} tracksByPeriod tracks collected per Period, in document order
- * @param {(track: object) => string} groupKeyOf
+ * @param {'video' | 'audio'} kind
+ * @param {{ remaining: number, exhausted: boolean }} budget the budget of this content type
  * @returns {Array<object>}
  */
-function buildRenditionChains(tracksByPeriod, groupKeyOf) {
-  const groups = new Map();
-  for (const periodTracks of tracksByPeriod) {
-    const inPeriod = new Map();
-    for (const track of periodTracks) {
-      const key = groupKeyOf(track);
-      if (!inPeriod.has(key)) {
-        inPeriod.set(key, []);
-      }
-      inPeriod.get(key).push(track);
+function buildRenditionChains(tracksByPeriod, kind, budget) {
+  const groupKeyOf = kind === 'video' ? videoGroupKey : audioGroupKey;
+  const periods = tracksByPeriod.map((tracks) => indexPeriodTracks(tracks, groupKeyOf));
+  const activePeriods = [];
+  const spans = [];
+  let totalSpanSec = 0;
+  periods.forEach((period, periodIndex) => {
+    spans.push(tracksByPeriod[periodIndex].reduce((max, track) => Math.max(max, trackDurations.get(track) || 0), 0));
+    totalSpanSec += spans[periodIndex];
+    if (period.hasTracks) {
+      activePeriods.push(periodIndex);
     }
-    for (const [key, tracks] of inPeriod) {
+  });
+
+  const groups = new Map();
+  for (const periodIndex of activePeriods) {
+    for (const key of periods[periodIndex].groups.keys()) {
       if (!groups.has(key)) {
         groups.set(key, []);
       }
-      groups.get(key).push(tracks);
+      groups.get(key).push(periodIndex);
+    }
+  }
+
+  // Active Periods holding at least one track of each MIME type, ascending: a chain only walks the Periods
+  // that can contribute to it, so the work stays proportional to the segments charged to the budget.
+  const mimePeriods = new Map();
+  for (const periodIndex of activePeriods) {
+    for (const group of periods[periodIndex].groups.values()) {
+      const mime = group.tracks[0].mimeType;
+      const list = mimePeriods.get(mime);
+      if (!list) {
+        mimePeriods.set(mime, [periodIndex]);
+      } else if (list[list.length - 1] !== periodIndex) {
+        list.push(periodIndex);
+      }
     }
   }
 
   const chains = [];
-  for (const periodsOfGroup of groups.values()) {
-    const template = periodsOfGroup.reduce((best, tracks) => (tracks.length > best.length ? tracks : best));
-    for (const [templatePosition, templateTrack] of template.entries()) {
+  for (const [key, groupPeriods] of groups) {
+    const templatePeriod = groupPeriods.reduce((best, periodIndex) => (
+      periods[periodIndex].groups.get(key).tracks.length > periods[best].groups.get(key).tracks.length
+        ? periodIndex
+        : best
+    ));
+    for (const [templatePosition, templateTrack] of periods[templatePeriod].groups.get(key).tracks.entries()) {
+      if (budget.remaining <= 0) {
+        budget.exhausted = true;
+        return chains;
+      }
       const chain = { ...templateTrack, segments: [], periodInits: [] };
       let contributions = 0;
-      for (const candidates of periodsOfGroup) {
-        const track = candidates === template
-          ? templateTrack
-          : pickChainContinuation(candidates, templateTrack, templatePosition);
-        chain.segments.push(...track.segments);
-        chain.periodInits.push(...track.periodInits);
+      let nativeSec = 0;
+      let firstTrack = null;
+      let firstOwnTrack = null;
+      for (const periodIndex of mergeSortedIndexes(groupPeriods, mimePeriods.get(templateTrack.mimeType))) {
+        const own = periods[periodIndex].groups.get(key);
+        let track;
+        if (own) {
+          track = periodIndex === templatePeriod
+            ? templateTrack
+            : pickChainContinuation(groupCandidateIndex(own), templateTrack, templatePosition);
+        } else {
+          const candidates = findContinuationCandidates(kind, periods[periodIndex], templateTrack);
+          if (!candidates) {
+            continue;
+          }
+          track = pickChainContinuation(candidates, templateTrack, -1);
+        }
+        if (budget.remaining <= 0) {
+          chain.segmentsTruncated = true;
+          break;
+        }
+        for (const segment of track.segments) {
+          if (budget.remaining <= 0) {
+            chain.segmentsTruncated = true;
+            break;
+          }
+          chain.segments.push(segment);
+          budget.remaining -= 1;
+        }
+        for (const entry of track.periodInits) {
+          chain.periodInits.push(entry);
+        }
+        firstTrack = firstTrack || track;
+        if (own) {
+          firstOwnTrack = firstOwnTrack || track;
+        }
         contributions += 1;
+        if (own) {
+          nativeSec += spans[periodIndex];
+        }
         if (track.segmentsTruncated) {
           chain.segmentsTruncated = true;
         }
       }
+      if (chain.segments.length === 0) {
+        continue;
+      }
+      const initTrack = firstOwnTrack || firstTrack;
+      if (initTrack) {
+        // The init comes from the first Period that contributes a track of the chain's own group (SH-11); a
+        // Period filled in from another group (a pre-roll ad) only provides it when there is no own track.
+        chain.initSegmentUrl = initTrack.initSegmentUrl;
+        if (initTrack.initSegmentByteRange) {
+          chain.initSegmentByteRange = initTrack.initSegmentByteRange;
+        } else {
+          delete chain.initSegmentByteRange;
+        }
+      }
       chain.isProgressive = contributions > 1 ? false : templateTrack.isProgressive;
+      representationIds.set(chain, representationIds.get(templateTrack));
+      nativeCoverages.set(chain, totalSpanSec > 0 ? nativeSec / totalSpanSec : 1);
       chains.push(chain);
     }
   }
   return chains;
+}
+
+/**
+ * Gives every track a URL unique across the list. The identifier stays "<prefix>-<id>" while the id is unique;
+ * Representation ids that repeat across groups (or Periods) are qualified with their group key (NEW-1), and a
+ * remaining duplicate gets a counter.
+ * @param {Array<object>} tracks
+ * @param {string} baseUrl
+ * @param {string} prefix
+ * @param {(track: object) => string} groupKeyOf
+ */
+function assignUniqueTrackUrls(tracks, baseUrl, prefix, groupKeyOf) {
+  const idCounts = new Map();
+  for (const track of tracks) {
+    const id = representationIds.get(track) ?? '';
+    idCounts.set(id, (idCounts.get(id) || 0) + 1);
+  }
+  const used = new Set();
+  for (const track of tracks) {
+    const id = representationIds.get(track) ?? '';
+    const stem = idCounts.get(id) > 1
+      ? `${baseUrl}#${prefix}-${encodeURIComponent(groupKeyOf(track))}-${id}`
+      : `${baseUrl}#${prefix}-${id}`;
+    let url = stem;
+    for (let attempt = 2; used.has(url); attempt += 1) {
+      url = `${stem}-${attempt}`;
+    }
+    used.add(url);
+    track.url = url;
+  }
+}
+
+/**
+ * Orders tracks so renditions of the main content come first: a track whose own Periods cover less than
+ * LIMITS.DASH_MAIN_RENDITION_MIN_COVERAGE of the presentation (an ad-only rendition) goes after them, ordered by coverage; within a
+ * tier the caller's order applies. Single-Period tracks all rank as main.
+ * @param {Array<object>} tracks
+ * @param {(a: object, b: object) => number} order
+ * @returns {Array<object>} the same array, sorted in place
+ */
+function sortByCoverageThen(tracks, order) {
+  const coverageOf = (track) => nativeCoverages.get(track) ?? 1;
+  const isMain = (track) => coverageOf(track) >= LIMITS.DASH_MAIN_RENDITION_MIN_COVERAGE;
+  return tracks.sort((a, b) => {
+    const mainA = isMain(a);
+    const mainB = isMain(b);
+    if (mainA !== mainB) {
+      return mainA ? -1 : 1;
+    }
+    return (mainA ? 0 : coverageOf(b) - coverageOf(a)) || order(a, b);
+  });
 }
 
 /**
@@ -1067,6 +1434,9 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
   const deriveStaticDurations = !isDynamic && periods.length > 1;
   const periodBounds = liveContext || deriveStaticDurations ? computePeriodBounds(periods, mpdDurationSec) : [];
   let summedPeriodDurationSec = 0;
+  // One budget bounds the refs expanded from the XML, a second one the refs copied into rendition chains.
+  const collectBudgets = createSegmentBudgets();
+  const chainBudgets = createSegmentBudgets();
 
   if (periods.length <= 1) {
     for (const [periodIndex, period] of periods.entries()) {
@@ -1080,7 +1450,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, budgets: collectBudgets },
           { variants, audioTracks, markProtection }
         );
       }
@@ -1099,24 +1469,48 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, budgets: collectBudgets },
           periodOut
         );
       }
       videoByPeriod.push(periodOut.variants);
       audioByPeriod.push(periodOut.audioTracks);
     }
-    variants.push(...buildRenditionChains(videoByPeriod, videoGroupKey));
-    audioTracks.push(...buildRenditionChains(audioByPeriod, audioGroupKey));
+    for (const chain of buildRenditionChains(videoByPeriod, 'video', chainBudgets.video)) {
+      variants.push(chain);
+    }
+    for (const chain of buildRenditionChains(audioByPeriod, 'audio', chainBudgets.audio)) {
+      audioTracks.push(chain);
+    }
     if (!totalDurationSec && summedPeriodDurationSec > 0) {
       totalDurationSec = Math.round(summedPeriodDurationSec);
     }
   }
 
-  const filteredVariants = preferMp4Entries(variants, 'video/mp4')
-    .sort((a, b) => (b.width * b.height - a.width * a.height) || (b.bandwidth - a.bandwidth));
-  const filteredAudio = preferMp4Entries(audioTracks, 'audio/mp4')
-    .sort((a, b) => b.bandwidth - a.bandwidth);
+  assignUniqueTrackUrls(variants, baseUrl, 'dash-video', videoGroupKey);
+  assignUniqueTrackUrls(audioTracks, baseUrl, 'dash-audio', audioGroupKey);
+  // A track shortened by a budget already carries its own flag. A Representation left out entirely cannot be
+  // mapped to a track, so every track of that content type is then flagged as possibly incomplete.
+  if (collectBudgets.video.exhausted || chainBudgets.video.exhausted) {
+    for (const track of variants) {
+      track.segmentsTruncated = true;
+    }
+  }
+  if (collectBudgets.audio.exhausted || chainBudgets.audio.exhausted) {
+    for (const track of audioTracks) {
+      track.segmentsTruncated = true;
+    }
+  }
+
+  // Covered duration ranks first, so a rendition that only exists in an ad Period is never the best one.
+  const filteredVariants = sortByCoverageThen(
+    preferMp4Entries(variants, 'video/mp4'),
+    (a, b) => (b.width * b.height - a.width * a.height) || (b.bandwidth - a.bandwidth)
+  );
+  const filteredAudio = sortByCoverageThen(
+    preferMp4Entries(audioTracks, 'audio/mp4'),
+    (a, b) => b.bandwidth - a.bandwidth
+  );
 
   if (!totalDurationSec && filteredVariants.length > 0) {
     totalDurationSec = Math.round(

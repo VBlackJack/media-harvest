@@ -171,11 +171,12 @@ input:focus-visible {
   cursor: pointer;
 }
 
-.action-chip:hover:not(:disabled) {
+.action-chip:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--surface-hover);
 }
 
-.action-chip:disabled {
+.action-chip:disabled,
+.action-chip[aria-disabled="true"] {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -688,7 +689,7 @@ input:focus-visible {
   color: var(--danger-text);
 }
 
-.btn-cancel:hover:not(:disabled) {
+.btn-cancel:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--danger-bg-hover);
 }
 
@@ -699,7 +700,7 @@ input:focus-visible {
   color: var(--danger-text);
 }
 
-.btn-danger:hover:not(:disabled) {
+.btn-danger:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--danger-bg-hover);
 }
 

@@ -580,6 +580,21 @@ test('parseXmlTree reads attributes of one huge tag in linear time', () => {
   }
 });
 
+const DASH_PERF_MIME_PERIODS = 3000;
+
+test('parseDashManifest builds chains in linear time over Periods of distinct MIME types', () => {
+  for (const type of ['video', 'audio']) {
+    const periods = Array.from({ length: DASH_PERF_MIME_PERIODS }, (_, index) => (
+      `<Period duration="PT1S"><AdaptationSet mimeType="${type}/x${index}"><Representation/></AdaptationSet></Period>`
+    )).join('');
+    const xml = `<MPD type="static" mediaPresentationDuration="PT${DASH_PERF_MIME_PERIODS}S">`
+      + `<SegmentTemplate media="s" duration="1"/>${periods}</MPD>`;
+    const startedAt = Date.now();
+    parseDashManifest(xml, 'https://cdn.example.com/dash/mime.mpd');
+    assert.ok(Date.now() - startedAt < DASH_PERF_BOUND_MS, type);
+  }
+});
+
 test('parseXmlTree parses well-formed attributes', () => {
   const tree = parseXmlTree(`<a  x = "1" y='two words' xlink:href="u?a=1&amp;b=2" z="" w='"'  />`);
   assert.deepEqual(tree.attrs, { x: '1', y: 'two words', 'xlink:href': 'u?a=1&b=2', z: '', w: '"' });
@@ -1095,4 +1110,209 @@ test('audio Representation ids are matched across periods even when bandwidths a
   const byFirst = new Map(parsed.audioTracks.map((track) => [names(track)[0], names(track)]));
   assert.deepEqual(byFirst.get('low0.m4s'), ['low0.m4s', 'low1.m4s']);
   assert.deepEqual(byFirst.get('high0.m4s'), ['high0.m4s', 'high1.m4s']);
+});
+
+// Manifest-wide segment budget, SegmentList cap, Representation cap (SH-01, SH-02, SH-03, SH-07).
+
+const refCount = (parsed) => [...parsed.variants, ...parsed.audioTracks]
+  .reduce((sum, track) => sum + track.segments.length, 0);
+
+test('an inherited timeline expanded per bare Representation stays within the manifest budget', () => {
+  const reps = Array.from({ length: 400 }, () => '<Representation/>').join('');
+  const xml = `<MPD type="static"><SegmentTemplate media="s$Number$"><SegmentTimeline><S d="1" r="9999"/></SegmentTimeline></SegmentTemplate>`
+    + `<Period><AdaptationSet mimeType="video/mp4">${reps}</AdaptationSet></Period></MPD>`;
+  const started = performance.now();
+  const parsed = parseDashManifest(xml, DASH_TEST_BASE_URL);
+  assert.ok(performance.now() - started < 5000);
+  assert.ok(refCount(parsed) <= LIMITS.MAX_DASH_SEGMENT_REFS_PER_MANIFEST);
+  assert.ok(parsed.variants.length > 0);
+  assert.ok(parsed.variants.every((variant) => variant.segmentsTruncated === true));
+});
+
+test('a short period copied into many chains is bounded by the manifest budget and flagged', () => {
+  const reps = Array.from({ length: 64 }, (_, i) =>
+    `<Representation id="r${i}" bandwidth="${i + 1}"><SegmentTemplate media="s" duration="1"/></Representation>`).join('');
+  const sets = Array.from({ length: 50 }, (_, i) =>
+    `<AdaptationSet mimeType="video/mp4" width="${i + 1}" height="1">${reps}</AdaptationSet>`).join('');
+  const xml = `<MPD type="static"><Period duration="PT1S">${sets}</Period>`
+    + '<Period duration="PT1S"><AdaptationSet mimeType="video/mp4" width="1" height="1"><Representation id="x" bandwidth="1">'
+    + '<SegmentTemplate media="t"><SegmentTimeline><S d="1" r="9999"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
+  const parsed = parseDashManifest(xml, DASH_TEST_BASE_URL);
+  assert.ok(refCount(parsed) <= LIMITS.MAX_DASH_SEGMENT_REFS_PER_MANIFEST);
+  assert.ok(parsed.variants.length > 0);
+  assert.ok(parsed.variants.every((variant) => variant.segmentsTruncated === true));
+});
+
+test('video and audio draw on separate segment budgets and a complete track is never flagged', () => {
+  const template = (id) => `<SegmentTemplate timescale="1" duration="2" media="${id}-$Number$.m4s"/>`;
+  const video = (count) => Array.from({ length: count }, (_, i) =>
+    `<Representation id="v${i}" width="${1920 - i}" height="1080" bandwidth="${i + 1}">${template(`v${i}`)}</Representation>`).join('');
+  const audio = ['en', 'fr', 'it', 'pt'].map((lang) =>
+    `<AdaptationSet mimeType="audio/mp4" lang="${lang}"><Representation id="a-${lang}" bandwidth="1">${template(`a-${lang}`)}</Representation></AdaptationSet>`).join('');
+  const xml = (videoCount) => `<MPD type="static"><Period duration="PT19800S"><AdaptationSet mimeType="video/mp4">${video(videoCount)}</AdaptationSet>${audio}</Period></MPD>`;
+  const perRep = 9900;
+  // 16 video + 4 audio Representations exceed one shared budget but fit their own: nothing is cut.
+  const fits = parseDashManifest(xml(16), DASH_TEST_BASE_URL);
+  assert.equal(fits.variants.length, 16);
+  assert.equal(fits.audioTracks.length, 4);
+  for (const track of [...fits.variants, ...fits.audioTracks]) {
+    assert.equal(track.segments.length, perRep);
+    assert.equal('segmentsTruncated' in track, false);
+  }
+  // 25 video Representations overflow the video budget only: audio stays complete and unflagged.
+  const over = parseDashManifest(xml(25), DASH_TEST_BASE_URL);
+  assert.ok(over.variants.some((track) => track.segmentsTruncated === true));
+  assert.equal(over.audioTracks.length, 4);
+  for (const track of over.audioTracks) {
+    assert.equal(track.segments.length, perRep);
+    assert.equal('segmentsTruncated' in track, false);
+  }
+});
+
+test('Representations beyond the per-AdaptationSet cap are ignored in document order', () => {
+  const cap = LIMITS.MAX_DASH_REPRESENTATIONS_PER_ADAPTATION_SET;
+  const reps = Array.from({ length: cap + 5 }, (_, i) =>
+    `<Representation id="r${i}" bandwidth="${i + 1}" width="640" height="360"><SegmentTemplate media="s-$RepresentationID$-$Number$" duration="2" timescale="1"/></Representation>`).join('');
+  const xml = `<MPD type="static" mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="video/mp4">${reps}</AdaptationSet></Period></MPD>`;
+  const parsed = parseDashManifest(xml, DASH_TEST_BASE_URL);
+  assert.equal(parsed.variants.length, cap);
+  assert.equal(parsed.variants.some((variant) => variant.id === `r${cap}`), false);
+  assert.equal(parsed.variants.some((variant) => variant.id === `r${cap - 1}`), true);
+});
+
+test('a SegmentList above the cap is truncated and flagged, and two big periods do not overflow the stack', () => {
+  const cap = LIMITS.MAX_DASH_TIMELINE_SEGMENTS;
+  const list = (count, media) => `<SegmentList duration="1">${`<SegmentURL media="${media}"/>`.repeat(count)}</SegmentList>`;
+  const period = (count, media) => `<Period><AdaptationSet mimeType="video/mp4"><Representation id="a" width="1" height="1" bandwidth="1">${list(count, media)}</Representation></AdaptationSet></Period>`;
+  const single = parseDashManifest(`<MPD type="static">${period(cap + 20, 'a')}</MPD>`, DASH_TEST_BASE_URL).variants[0];
+  assert.equal(single.segments.length, cap);
+  assert.equal(single.segmentsTruncated, true);
+  const exact = parseDashManifest(`<MPD type="static">${period(cap, 'a')}</MPD>`, DASH_TEST_BASE_URL).variants[0];
+  assert.equal(exact.segments.length, cap);
+  assert.equal('segmentsTruncated' in exact, false);
+  const big = 100000;
+  const chained = parseDashManifest(`<MPD type="static">${period(big, 'a')}${period(big, 'b')}</MPD>`, DASH_TEST_BASE_URL).variants[0];
+  assert.equal(chained.segments.length, 2 * cap);
+  assert.equal(chained.segmentsTruncated, true);
+});
+
+// Multi-period coverage (SH-04, SH-05, SH-11) and variant URLs (NEW-1).
+
+const coveredPeriods = (track) => [...new Set(track.segments.map((segment) => segment.periodIndex))];
+const lastName = (url) => url.split('/').pop();
+
+/**
+ * Builds a Period with a video AdaptationSet and one English-or-given audio Representation, all SegmentList based.
+ * @param {string} tag prefix of every media and init file of the Period
+ * @param {Array<{ id: string, width: number, height: number, bandwidth: number }>} videos
+ * @param {string} audioLang
+ * @returns {string}
+ */
+function adLadderPeriod(tag, videos, audioLang = 'en') {
+  const video = videos.map((v) => `<Representation id="${v.id}" width="${v.width}" height="${v.height}" bandwidth="${v.bandwidth}">
+    <SegmentList duration="2"><Initialization sourceURL="${tag}-${v.id}-init.mp4"/><SegmentURL media="${tag}-${v.id}-1.m4s"/><SegmentURL media="${tag}-${v.id}-2.m4s"/></SegmentList></Representation>`).join('');
+  return `<Period duration="PT4S"><AdaptationSet mimeType="video/mp4">${video}</AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="${audioLang}"><Representation id="a" bandwidth="128000">
+    <SegmentList duration="2"><Initialization sourceURL="${tag}-a-init.mp4"/><SegmentURL media="${tag}-a-1.m4s"/><SegmentURL media="${tag}-a-2.m4s"/></SegmentList></Representation></AdaptationSet></Period>`;
+}
+const CONTENT_LADDER = [
+  { id: 'v1080', width: 1920, height: 1080, bandwidth: 5000000 },
+  { id: 'v720', width: 1280, height: 720, bandwidth: 3000000 },
+  { id: 'v360', width: 640, height: 360, bandwidth: 800000 }
+];
+const AD_LADDER = [
+  { id: 'ad720', width: 1280, height: 720, bandwidth: 2000000 },
+  { id: 'ad360', width: 640, height: 360, bandwidth: 700000 }
+];
+
+test('every chain spans the ad period even when its group is missing there, with the init of the contributing track', () => {
+  const xml = `<MPD type="static">${adLadderPeriod('c0', CONTENT_LADDER)}${adLadderPeriod('ad', AD_LADDER)}${adLadderPeriod('c2', CONTENT_LADDER)}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 3);
+  for (const variant of parsed.variants) {
+    assert.deepEqual(coveredPeriods(variant), [0, 1, 2]);
+    assert.deepEqual(variant.periodInits.map((entry) => entry.periodIndex), [0, 1, 2]);
+  }
+  const byId = Object.fromEntries(parsed.variants.map((variant) => [variant.id, variant]));
+  // 1080p has no ad rendition of its own: it continues from the nearest resolution (720p), as the init says.
+  assert.deepEqual(segmentNames(byId.v1080), ['c0-v1080-1.m4s', 'c0-v1080-2.m4s', 'ad-ad720-1.m4s', 'ad-ad720-2.m4s', 'c2-v1080-1.m4s', 'c2-v1080-2.m4s']);
+  assert.deepEqual(byId.v1080.periodInits.map((entry) => lastName(entry.initSegmentUrl)), ['c0-v1080-init.mp4', 'ad-ad720-init.mp4', 'c2-v1080-init.mp4']);
+  assert.deepEqual(segmentNames(byId.v360).slice(2, 4), ['ad-ad360-1.m4s', 'ad-ad360-2.m4s']);
+  assert.equal(parsed.variants[0].id, 'v1080');
+  // The audio chain covers the same periods, with the init of the audio of each period.
+  assert.equal(parsed.audioTracks.length, 1);
+  assert.deepEqual(coveredPeriods(parsed.audioTracks[0]), [0, 1, 2]);
+});
+
+test('a chain takes its init from a period of its own group, not from a pre-roll ad of another group', () => {
+  const xml = `<MPD type="static">${adLadderPeriod('ad', AD_LADDER)}${adLadderPeriod('c1', CONTENT_LADDER)}${adLadderPeriod('c2', CONTENT_LADDER)}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  const v1080 = parsed.variants.find((variant) => variant.id === 'v1080');
+  assert.deepEqual(coveredPeriods(v1080), [0, 1, 2]);
+  assert.equal(lastName(v1080.initSegmentUrl), 'c1-v1080-init.mp4');
+  // The per-period inits still name the actual contributor of each period.
+  assert.deepEqual(v1080.periodInits.map((entry) => lastName(entry.initSegmentUrl)), ['ad-ad720-init.mp4', 'c1-v1080-init.mp4', 'c2-v1080-init.mp4']);
+});
+
+test('an ad audio set tagged und still gives the same periods to the audio chain', () => {
+  const xml = `<MPD type="static">${adLadderPeriod('c0', CONTENT_LADDER)}${adLadderPeriod('ad', AD_LADDER, 'und')}${adLadderPeriod('c2', CONTENT_LADDER)}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.audioTracks[0].language, 'en');
+  for (const track of parsed.audioTracks) {
+    assert.deepEqual(coveredPeriods(track), [0, 1, 2]);
+    assert.deepEqual(track.periodInits.map((entry) => entry.periodIndex), [0, 1, 2]);
+  }
+  const english = parsed.audioTracks.find((track) => track.language === 'en');
+  assert.deepEqual(english.periodInits.map((entry) => lastName(entry.initSegmentUrl)), ['c0-a-init.mp4', 'ad-a-init.mp4', 'c2-a-init.mp4']);
+});
+
+test('a rendition that only exists in an ad period is never the best variant (SH-05)', () => {
+  const ad4k = [{ id: 'ad4k', width: 3840, height: 2160, bandwidth: 9000000 }];
+  const xml = `<MPD type="static">${adLadderPeriod('c0', CONTENT_LADDER)}${adLadderPeriod('ad', ad4k)}${adLadderPeriod('c2', CONTENT_LADDER)}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.variants[0].id, 'v1080');
+  assert.deepEqual(coveredPeriods(parsed.variants[0]), [0, 1, 2]);
+  const adOnly = parsed.variants.find((variant) => variant.id === 'ad4k');
+  assert.ok(adOnly);
+  assert.equal(parsed.variants.indexOf(adOnly), parsed.variants.length - 1);
+});
+
+test('a chain takes its init segment from its first contributing period, not the template period (SH-11)', () => {
+  const lo = (p) => chainRep('video/mp4', 'lo', 1000, HD, `lo-p${p}`);
+  const hi = (p) => chainRep('video/mp4', 'hi', 2000, HD, `hi-p${p}`);
+  const xml = `<MPD type="static">${chainPeriod(lo(0))}${chainPeriod(lo(1) + hi(1))}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 2);
+  for (const variant of parsed.variants) {
+    assert.equal(lastName(variant.initSegmentUrl), 'lo-p0-init.mp4');
+    assert.equal(variant.initSegmentUrl, variant.periodInits[0].initSegmentUrl);
+  }
+});
+
+test('a last S with r=-1 counts the repeats from presentationTimeOffset plus the period duration (SH-08)', () => {
+  const template = (offset) => `<SegmentTemplate media="t$Time$" timescale="1000" presentationTimeOffset="${offset}"><SegmentTimeline><S t="${offset}" d="2000" r="-1"/></SegmentTimeline></SegmentTemplate>`;
+  const mpd = (offset) => singleVideoMpd(template(offset), { mpdAttrs: 'type="static" mediaPresentationDuration="PT10S"' });
+  for (const offset of [0, 8000, 3600000]) {
+    const variant = parseDashManifest(mpd(offset), DASH_TEST_BASE_URL).variants[0];
+    assert.equal(variant.segments.length, 5);
+    assert.equal(lastName(variant.segments[4].url), `t${offset + 8000}`);
+  }
+});
+
+test('Representation ids repeating across groups still give unique variant and audio URLs (NEW-1)', () => {
+  const period = (p) => `<Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="${p === 0 ? 'x' : 'y'}" width="1280" height="720" bandwidth="3000000"><SegmentList duration="2"><SegmentURL media="hd-p${p}.m4s"/></SegmentList></Representation>
+      <Representation id="${p === 0 ? 'y' : 'x'}" width="640" height="360" bandwidth="800000"><SegmentList duration="2"><SegmentURL media="sd-p${p}.m4s"/></SegmentList></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="en"><Representation id="a" bandwidth="64000"><SegmentList duration="2"><SegmentURL media="en-p${p}.m4s"/></SegmentList></Representation></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="fr"><Representation id="a" bandwidth="64000"><SegmentList duration="2"><SegmentURL media="fr-p${p}.m4s"/></SegmentList></Representation></AdaptationSet>
+  </Period>`;
+  const parsed = parseDashManifest(`<MPD type="static">${period(0)}${period(1)}</MPD>`, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 2);
+  assert.equal(new Set(parsed.variants.map((variant) => variant.url)).size, 2);
+  assert.equal(new Set(parsed.audioTracks.map((track) => track.url)).size, 2);
+  for (const track of [...parsed.variants, ...parsed.audioTracks]) {
+    assert.ok(track.url.startsWith(`${CHAIN_BASE_URL}#dash-`));
+  }
 });

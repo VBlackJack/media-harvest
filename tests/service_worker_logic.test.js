@@ -318,7 +318,9 @@ test('service_worker INSPECT_HLS lists the variant of a live SegmentTemplate @du
   assert.equal(inspectResp.isDynamic, true);
   assert.equal(inspectResp.variants.length, 1);
   assert.equal(inspectResp.variants[0].resolution, '1280x720');
-  assert.ok(inspectResp.variants[0].segments.length > 0);
+  assert.equal('segments' in inspectResp.variants[0], false);
+  assert.ok(inspectResp.variants[0].segmentCount > 0);
+  assert.equal('segments' in inspectResp, false);
 });
 
 test('service_worker INSPECT_HLS parses DASH .mpd manifests and CANCEL_DOWNLOAD aborts active stream build', async () => {
@@ -514,6 +516,79 @@ test('service_worker propagates HLS subtitles and live flag, downloads HLS subti
       (m) => m.type === MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB && m.subtitleUrl === 'https://cdn.example.com/hls/subs/fr.m3u8'
     )
   );
+});
+
+test('service_worker INSPECT_HLS sends a segment count instead of the segment list of an HLS media playlist', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXTINF:4.0,',
+      'seg0.ts',
+      '#EXTINF:4.0,',
+      'seg1.ts',
+      '#EXTINF:4.0,',
+      'seg2.ts',
+      '#EXT-X-ENDLIST'
+    ].join('\n')
+  });
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.INSPECT_HLS,
+    url: 'https://cdn.example.com/hls/media.m3u8'
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.streamFormat, 'hls');
+  assert.equal('segments' in resp, false);
+  assert.equal(resp.segmentCount, 3);
+});
+
+test('service_worker keeps the last dot-suffix of extension-less download stems and strips real media extensions', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { filenameTemplate: FILENAME_TEMPLATES.HOST_STEM });
+  offscreenResponder = async () => ({
+    ok: true,
+    blobUrl: 'blob:chrome-extension://id/sub-stem',
+    outputExtension: 'vtt'
+  });
+  const cases = [
+    ['Mr. Bean at the beach', 'Mr._Bean_at_the_beach.vtt'],
+    ['example.com_clip', 'example.com_clip.vtt'],
+    ['Stickers v1.2', 'Stickers_v1.2.vtt'],
+    ['clip.mp4', 'clip.vtt'],
+    ['CLIP.MP4', 'CLIP.vtt']
+  ];
+  for (const [filename, expected] of cases) {
+    downloads.length = 0;
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+      payload: { subtitleUrl: 'https://cdn.example.com/hls/subs/fr.m3u8', filename }
+    });
+    assert.equal(resp.ok, true, filename);
+    assert.equal(downloads[0].filename, expected, filename);
+  }
+});
+
+test('service_worker strips the MIME-derived extension of a suggested filename even when it is not a known media extension', async () => {
+  const cases = [
+    ['My_clip.bmp', 'png', 'My_clip.png'],
+    ['My_clip.xicon', 'png', 'My_clip.png'],
+    ['My_clip.apng', 'png', 'My_clip.png'],
+    ['My_clip.heic', 'jpg', 'My_clip.jpg'],
+    ['Mr. Bean at the beach.mp4', 'jpg', 'Mr._Bean_at_the_beach.jpg']
+  ];
+  for (const [filename, outExt, expected] of cases) {
+    downloads.length = 0;
+    offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/suggested', outputExtension: outExt });
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/media/source', filename, convertTo: outExt }
+    });
+    assert.equal(resp.ok, true, filename);
+    assert.equal(downloads[0].filename, expected, filename);
+  }
 });
 
 test('service_worker handles MSE capture/export, DOWNLOAD_SITE_VIDEO, DNR Referer rules, and Native Companion', async () => {
@@ -1829,6 +1904,28 @@ test('service_worker site path routes an animated preset on a blob-matched MSE c
   assert.equal(converts[0].codecMime, MSE_ANIM_VIDEO_MIME);
   assert.equal(fetchCalls.length, 0);
   assert.equal(lastDownload().filename, 'GIF/Reel.gif');
+});
+
+test('service_worker MSE animated export keeps the full stem of a title with dots', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  let resp;
+  await runMseAnimatedScenario(() => MSE_STAGED_RESPONSE, async () => {
+    resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+      payload: {
+        url: 'mse://mse_dotted_title',
+        isMse: true,
+        mseId: 'mse_dotted_title',
+        frameId: 0,
+        videoMime: MSE_ANIM_VIDEO_MIME,
+        presetId: 'gif',
+        filename: 'Mr. Bean at the beach',
+        tabId: 168
+      }
+    });
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(lastDownload().filename, 'GIF/Mr._Bean_at_the_beach.gif');
 });
 
 test('service_worker EXPORT_ANIMATED_MEDIA with isMse from an extension page routes to the MSE export', async () => {
@@ -4049,4 +4146,29 @@ test('service_worker overlay responses carry the completion extras of a tweet an
   } finally {
     offscreenResponder = previousResponder;
   }
+});
+
+test('service_worker drops an oversized captured Content-Type and extension but keeps the classified entry', async () => {
+  const tabId = CAPTURE_TAB_BASE + 20;
+  const hugeContentType = `video/${'x'.repeat(200 * 1024)}`;
+  for (const handler of headersReceivedHandlers) {
+    handler({
+      tabId,
+      url: 'https://cdn.example.com/stream-without-extension',
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'Content-Type', value: hugeContentType },
+        { name: 'Content-Length', value: '5000000' }
+      ]
+    });
+  }
+  fireCapturedResponse(tabId, 'https://cdn.example.com/ok.mp4');
+  await settleCapture();
+  const entries = storedNetwork(tabId);
+  const huge = entries.find((item) => item.url.endsWith('stream-without-extension'));
+  assert.ok(huge, 'the classified entry is kept');
+  assert.equal(huge.mimeType, '');
+  assert.ok(huge.ext.length <= LIMITS.MAX_CAPTURED_EXT_CHARS);
+  assert.ok(JSON.stringify(entries).length < LIMITS.MAX_CAPTURED_URL_CHARS);
+  assert.ok(entries.some((item) => item.url.endsWith('ok.mp4') && item.mimeType === 'video/mp4'));
 });

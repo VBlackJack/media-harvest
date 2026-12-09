@@ -33,10 +33,22 @@ function detectPythonCommand() {
   return null;
 }
 
+/**
+ * Single rule for a missing Python runtime, the same as scripts/check_syntax.mjs: the test is
+ * skipped locally and fails when the CI environment variable is set.
+ * @param {import('node:test').TestContext} t
+ */
+function reportMissingPython(t) {
+  if (process.env.CI) {
+    assert.fail('Python 3 runtime not available on the CI runner; the companion host tests must not be skipped in CI');
+  }
+  t.skip('Python 3 runtime not available on test runner');
+}
+
 test('companion host validates URLs, sanitizes output stems, and handles Native Messaging framing', (t) => {
   const py = detectPythonCommand();
   if (!py) {
-    t.skip('Python 3 runtime not available on test runner');
+    reportMissingPython(t);
     return;
   }
 
@@ -122,7 +134,7 @@ print('PY_COMPANION_OK')
 test('companion host stream_download enforces wall-clock timeout and cleans up hanging child process', (t) => {
   const py = detectPythonCommand();
   if (!py) {
-    t.skip('Python 3 runtime not available on test runner');
+    reportMissingPython(t);
     return;
   }
 
@@ -193,7 +205,7 @@ def run_stream(payload, **kwargs):
 function runPythonTimeoutScenario(t, body, marker) {
   const py = detectPythonCommand();
   if (!py) {
-    t.skip('Python 3 runtime not available on test runner');
+    reportMissingPython(t);
     return;
   }
   const script = `${TIMEOUT_TEST_PRELUDE}
@@ -228,6 +240,18 @@ assert elapsed < 20, elapsed
 `, 'PY_IDLE_SILENT_OK');
 });
 
+test('companion host streaming download survives bytes that are invalid for the output encoding', (t) => {
+  // 0xFF is never valid UTF-8 and 0x81 is undefined in cp1252: a strict text-mode reader dies on
+  // the first such line and the download then stalls until the idle timeout.
+  runPythonTimeoutScenario(t, `
+stub_child('import sys, time\\nsys.stdout.buffer.write(b"[download] 10.0% caf\\\\xff\\\\x81 title\\\\n")\\nsys.stdout.buffer.flush()\\ntime.sleep(0.3)\\nsys.stdout.buffer.write(b"[download] 100.0%\\\\n")\\nsys.stdout.buffer.flush()')
+msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=8, max_total_seconds=30)
+assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is True, msgs
+assert any(m.get('event') == 'progress' and m.get('percent') == 100 for m in msgs), msgs
+assert elapsed < 7, elapsed
+`, 'PY_INVALID_BYTES_OK');
+});
+
 test('companion host hard cap triggers even when the child keeps printing', (t) => {
   runPythonTimeoutScenario(t, `
 stub_child('import time\\nwhile True:\\n    print("[download] 5.0%", flush=True)\\n    time.sleep(0.1)')
@@ -257,15 +281,17 @@ marker = work_dir / 'grandchild_alive.txt'
 grandchild = "import time\\nfor i in range(100):\\n    open(r'%s', 'a').write('x')\\n    time.sleep(0.2)" % marker
 child = "import subprocess, sys, time\\nsubprocess.Popen([sys.executable, '-c', %r])\\ntime.sleep(60)" % grandchild
 stub_child(child)
-mod.DOWNLOAD_MAX_TOTAL_SECONDS = 1.5
+mod.DOWNLOAD_MAX_TOTAL_SECONDS = 4.0
 started = time.monotonic()
 response = mod.handle_message({'action': 'download', 'url': 'https://example.com/v'})
 assert response == {'ok': False, 'error': 'COMPANION_TIMEOUT'}, response
 assert time.monotonic() - started < 30
+# The grandchild must have started and written before the kill, otherwise the test proves nothing.
+assert marker.exists() and marker.stat().st_size > 0, 'grandchild never started'
 time.sleep(0.5)
-size_after_kill = marker.stat().st_size if marker.exists() else 0
+size_after_kill = marker.stat().st_size
 time.sleep(1.0)
-size_later = marker.stat().st_size if marker.exists() else 0
+size_later = marker.stat().st_size
 assert size_later == size_after_kill, (size_after_kill, size_later)
 `, 'PY_NONSTREAM_TREE_OK');
 });
@@ -300,7 +326,7 @@ assert time.monotonic() - started > 1.0
 test('companion host builds the Signal sticker ffmpeg command with a transparent palettegen/paletteuse filter', (t) => {
   const py = detectPythonCommand();
   if (!py) {
-    t.skip('Python 3 runtime not available on test runner');
+    reportMissingPython(t);
     return;
   }
 
@@ -331,7 +357,7 @@ print('PY_SIGNAL_FILTER_OK')
 test('companion host resolves the Downloads root from XDG user-dirs with safe fallbacks', (t) => {
   const py = detectPythonCommand();
   if (!py) {
-    t.skip('Python 3 runtime not available on test runner');
+    reportMissingPython(t);
     return;
   }
 

@@ -56,6 +56,7 @@ function createFakeElement(tag) {
     },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => attrs.get(k) ?? null,
+    removeAttribute: (k) => attrs.delete(k),
     appendChild: (child) => {
       el.children.push(child);
       return child;
@@ -384,4 +385,96 @@ test('createPackController keeps the export button (Cancel) enabled while an exp
   assert.equal(els.packExportBtn.disabled, false);
   ctrl.renderPackItems([]);
   assert.equal(els.packExportBtn.disabled, true);
+});
+
+function createClearHarness(clearResponse) {
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select'),
+    statusBanner: createFakeElement('div')
+  };
+  const banners = [];
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k) => k,
+    sendMessage: async (msg) => (msg.type === MESSAGE_TYPES.CLEAR_STICKER_PACK ? clearResponse : { ok: true, items: [] }),
+    setStatusBanner: (text, isErr) => {
+      els.statusBanner.textContent = text;
+      banners.push({ text, isErr: Boolean(isErr) });
+    }
+  });
+  ctrl.renderPackItems([
+    { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+  ]);
+  return { ctrl, els, banners };
+}
+
+test('pack clear shows a success status after the confirmed clear and keeps Clear focusable', async () => {
+  const { ctrl, els, banners } = createClearHarness({ ok: true, items: [] });
+  await ctrl.clearPack();
+  assert.deepEqual(banners.at(-1), { text: 'popup_status_confirm_clear', isErr: false });
+  await ctrl.clearPack();
+  assert.deepEqual(banners.at(-1), { text: 'popup_pack_cleared', isErr: false });
+  assert.equal(ctrl.getItems().length, 0);
+  assert.equal(els.packClearBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(els.packClearBtn.disabled, false);
+  const before = banners.length;
+  await ctrl.clearPack();
+  assert.equal(banners.length, before, 'an unavailable Clear ignores activation');
+});
+
+test('pack clear reports a failed clear as an error and expires the armed banner', async () => {
+  const failing = createClearHarness({ ok: false, error: 'CLEAR_FAILED' });
+  await failing.ctrl.clearPack();
+  await failing.ctrl.clearPack();
+  assert.deepEqual(failing.banners.at(-1), { text: 'popup_error_clear_failed', isErr: true });
+  assert.equal(failing.ctrl.getItems().length, 1);
+
+  const { ctrl, banners } = createClearHarness({ ok: true, items: [] });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    await ctrl.clearPack();
+    assert.equal(banners.at(-1).text, 'popup_status_confirm_clear');
+    mock.timers.tick(LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
+    assert.equal(banners.at(-1).text, '', 'the stale "click again" prompt is cleared when the arm expires');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('pack export cancelled on the host shows the neutral cancelled status', async () => {
+  for (const code of ['CANCELLED', 'DOWNLOAD_CANCELLED']) {
+    const doc = { createElement: (tag) => createFakeElement(tag) };
+    const els = {
+      packToggleBtn: createFakeElement('button'),
+      packCountBadge: createFakeElement('span'),
+      packList: createFakeElement('ul'),
+      packEmpty: createFakeElement('p'),
+      packExportBtn: createFakeElement('button'),
+      packClearBtn: createFakeElement('button'),
+      packPresetSelect: createFakeElement('select')
+    };
+    const banners = [];
+    const ctrl = createPackController({
+      doc,
+      els,
+      translateFn: (k) => k,
+      sendMessage: async (msg) => (msg.type === MESSAGE_TYPES.EXPORT_STICKER_PACK
+        ? { ok: false, error: code }
+        : { ok: true, items: [] }),
+      setStatusBanner: (text, isErr) => banners.push({ text, isErr: Boolean(isErr) })
+    });
+    ctrl.renderPackItems([
+      { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', type: 'video', ext: 'mp4', startSec: 0, durationSec: 0 }
+    ]);
+    await ctrl.exportPack();
+    assert.deepEqual(banners.at(-1), { text: 'popup_status_download_cancelled', isErr: false }, code);
+  }
 });

@@ -15,7 +15,7 @@
  */
 
 import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
-import { localizeError } from './popup_helpers.js';
+import { isAriaDisabled, localizeError, setAriaDisabled } from './popup_helpers.js';
 
 const ARIA_DISABLED_ATTR = 'aria-disabled';
 const ARIA_TRUE = 'true';
@@ -99,7 +99,8 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     const list = Array.isArray(entries) ? entries : [];
     els.historyEmpty.classList.toggle('hidden', list.length > 0);
     if (els.historyClearBtn) {
-      els.historyClearBtn.disabled = list.length === 0;
+      // aria-disabled (not disabled): the focused Clear button must keep keyboard focus after a clear.
+      setAriaDisabled(els.historyClearBtn, list.length === 0);
     }
 
     for (const entry of list) {
@@ -223,7 +224,8 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
 
   let clearConfirmTimer = null;
 
-  function resetClearConfirm() {
+  function resetClearConfirm({ keepBanner = false } = {}) {
+    const hadArmedBanner = pendingClearConfirm && !keepBanner;
     pendingClearConfirm = false;
     if (clearConfirmTimer !== null) {
       clearTimeout(clearConfirmTimer);
@@ -232,6 +234,11 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     if (els.historyClearBtn) {
       els.historyClearBtn.textContent = translateFn('popup_history_clear');
       els.historyClearBtn.classList.remove('btn-danger');
+    }
+    // Drop the "click again" prompt only when it is still the banner on screen.
+    if (hadArmedBanner && els.statusBanner
+      && els.statusBanner.textContent === translateFn('popup_status_confirm_clear')) {
+      setStatusBanner('');
     }
   }
 
@@ -253,10 +260,14 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     }
     if (els.historyClearBtn) {
       els.historyClearBtn.addEventListener('click', async () => {
+        if (isAriaDisabled(els.historyClearBtn)) {
+          return;
+        }
         if (!pendingClearConfirm) {
           pendingClearConfirm = true;
           els.historyClearBtn.textContent = translateFn('popup_confirm_clear_action');
           els.historyClearBtn.classList.add('btn-danger');
+          setStatusBanner(translateFn('popup_status_confirm_clear'));
           // An armed confirmation must not wait forever for a second click.
           clearConfirmTimer = setTimeout(resetClearConfirm, LIMITS.CLEAR_CONFIRM_TIMEOUT_MS);
           if (clearConfirmTimer && typeof clearConfirmTimer.unref === 'function') {
@@ -264,15 +275,18 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           }
           return;
         }
-        resetClearConfirm();
+        resetClearConfirm({ keepBanner: true });
         try {
           const res = await sendMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
           if (res && res.ok === false) {
+            setStatusBanner(translateFn('popup_history_clear_failed'), true);
             return;
           }
           renderHistoryEntries([]);
+          setStatusBanner(translateFn('popup_history_cleared'));
         } catch {
-          // Keep existing entries visible on failure
+          // Keep existing entries visible on failure, and say so.
+          setStatusBanner(translateFn('popup_history_clear_failed'), true);
         }
       });
     }

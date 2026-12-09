@@ -53,7 +53,10 @@ import {
   formatBytes,
   formatDuration,
   isTabCaptureSupported,
+  isAriaDisabled,
+  isCancelledErrorCode,
   localizeError,
+  setAriaDisabled,
   matchesFilter,
   matchesImageQuickFilters,
   matchesSearch,
@@ -179,6 +182,12 @@ export function createPopupController(deps = {}) {
   const renderPageSize = typeof deps.renderPageSize === 'number' && deps.renderPageSize > 0
     ? deps.renderPageSize
     : 40;
+
+  // Nodes reused across renders so keyboard focus survives the debounced re-renders.
+  let loadMoreBtn = null;
+  let emptyResetBtn = null;
+  // Index of the first card to focus after "Load more" revealed new cards, or -1.
+  let focusCardIndexAfterRender = -1;
 
   const state = {
     activeTabId: null,
@@ -846,7 +855,7 @@ export function createPopupController(deps = {}) {
     }
     moveFocusOutOf(els.stopBatchBtn, els.searchInput);
     els.stopBatchBtn.classList.add('hidden');
-    els.stopBatchBtn.disabled = false;
+    setAriaDisabled(els.stopBatchBtn, false);
 
     if (state.pendingBatchItems) {
       els.downloadAllBtn.classList.add('hidden');
@@ -952,12 +961,12 @@ export function createPopupController(deps = {}) {
     entry.showingCapWarning = false;
     entry.downloadBtn.disabled = true;
     if (entry.item.isStream && entry.cancelBtn) {
-      entry.cancelBtn.disabled = false;
+      setAriaDisabled(entry.cancelBtn, false);
       entry.cancelBtn.classList.remove('hidden');
     }
     if (entry.stopRecordBtn) {
       const showStop = Boolean(build.isLiveRecord) && !(build.total > 0 && (build.done || 0) >= build.total);
-      entry.stopRecordBtn.disabled = !showStop;
+      setAriaDisabled(entry.stopRecordBtn, !showStop);
       entry.stopRecordBtn.classList.toggle('hidden', !showStop);
     }
     entry.progressEl.className = 'progress-line';
@@ -1018,11 +1027,11 @@ export function createPopupController(deps = {}) {
       entry.audioExtractBtn.disabled = true;
     }
     if (recordLive && stopRecordBtn) {
-      stopRecordBtn.disabled = false;
+      setAriaDisabled(stopRecordBtn, false);
       stopRecordBtn.classList.remove('hidden');
     }
     if (isOffscreenBuild && cancelBtn) {
-      cancelBtn.disabled = false;
+      setAriaDisabled(cancelBtn, false);
       cancelBtn.classList.remove('hidden');
     }
     progressEl.className = 'progress-line';
@@ -1098,12 +1107,12 @@ export function createPopupController(deps = {}) {
       moveFocusOutOf(stopRecordBtn, downloadBtn);
       if (stopRecordBtn) {
         stopRecordBtn.classList.add('hidden');
-        stopRecordBtn.disabled = false;
+        setAriaDisabled(stopRecordBtn, false);
       }
       if (cancelBtn) {
         disarmCancelConfirm(entry, cardContext);
         cancelBtn.classList.add('hidden');
-        cancelBtn.disabled = false;
+        setAriaDisabled(cancelBtn, false);
       }
       downloadBtn.disabled = false;
       if (entry.audioExtractBtn) {
@@ -1213,9 +1222,9 @@ export function createPopupController(deps = {}) {
     setStatusBanner(translateFn('popup_status_companion_started'));
     try {
       const baseFilename = entry && entry.item ? entry.item.suggestedFilename : '';
-      const targetFilename = options.audioOnly && baseFilename
-        ? `${baseFilename.replace(/\.[^./\\]+$/, '')}_audio`
-        : baseFilename;
+      // The suggested name ends with a MIME-derived extension (possibly unknown, e.g. x-wav): always send the stem.
+      const baseStem = baseFilename ? baseFilename.replace(/\.[^./\\]+$/, '') : '';
+      const targetFilename = options.audioOnly && baseStem ? `${baseStem}_audio` : baseStem;
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
         payload: {
@@ -1232,7 +1241,8 @@ export function createPopupController(deps = {}) {
       }
       setStatusBanner(translateFn('popup_status_companion_done'));
     } catch (err) {
-      setStatusBanner(localizeError(err && err.message, translateFn), true);
+      const code = err && err.message;
+      setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));
     } finally {
       if (state.activeCompanionUrl === resolvedUrl) {
         state.activeCompanionUrl = '';
@@ -1405,12 +1415,14 @@ export function createPopupController(deps = {}) {
         payload
       });
       if (!response || !response.ok) {
-        setStatusBanner(localizeError(response && response.error, translateFn), true);
+        const code = response && response.error;
+        setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));
         return;
       }
       setStatusBanner(translateFn('popup_status_download_started'));
     } catch (err) {
-      setStatusBanner(localizeError(err && err.message, translateFn), true);
+      const code = err && err.message;
+      setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));
     } finally {
       entry.activeAnimatedRequestId = '';
       entry.activeAnimatedUseCompanion = false;
@@ -1559,6 +1571,10 @@ export function createPopupController(deps = {}) {
 
     const existingEmpty = els.mediaList.querySelector('.empty-state');
     if (visible.length === 0) {
+      if (loadMoreBtn) {
+        loadMoreBtn.remove();
+        loadMoreBtn = null;
+      }
       for (const entry of state.cardsByUrl.values()) {
         closeCardPreview(entry);
         entry.card.classList.add('hidden');
@@ -1579,16 +1595,26 @@ export function createPopupController(deps = {}) {
         && (state.filter !== 'all' || state.searchQuery.trim() !== '' || hasQuickImageFilters);
       const empty = existingEmpty || doc.createElement('div');
       empty.className = 'empty-state';
-      const emptyMsg = doc.createElement('span');
-      emptyMsg.textContent = translateFn(isFilteredEmpty ? 'popup_status_filter_empty' : 'popup_status_empty');
+      const emptyMsgText = translateFn(isFilteredEmpty ? 'popup_status_filter_empty' : 'popup_status_empty');
       if (isFilteredEmpty) {
-        const resetFilterBtn = doc.createElement('button');
-        resetFilterBtn.type = 'button';
-        resetFilterBtn.className = 'btn btn-secondary btn-compact empty-reset-btn';
-        resetFilterBtn.textContent = translateFn('popup_action_reset_filters');
-        resetFilterBtn.addEventListener('click', resetFilters);
-        empty.replaceChildren(emptyMsg, resetFilterBtn);
+        if (emptyResetBtn && emptyResetBtn.parentNode === empty) {
+          // Same nodes as the previous render: update the text in place so a focused button keeps focus.
+          empty.children[0].textContent = emptyMsgText;
+          emptyResetBtn.textContent = translateFn('popup_action_reset_filters');
+        } else {
+          const emptyMsg = doc.createElement('span');
+          emptyMsg.textContent = emptyMsgText;
+          emptyResetBtn = doc.createElement('button');
+          emptyResetBtn.type = 'button';
+          emptyResetBtn.className = 'btn btn-secondary btn-compact empty-reset-btn';
+          emptyResetBtn.textContent = translateFn('popup_action_reset_filters');
+          emptyResetBtn.addEventListener('click', resetFilters);
+          empty.replaceChildren(emptyMsg, emptyResetBtn);
+        }
       } else {
+        emptyResetBtn = null;
+        const emptyMsg = doc.createElement('span');
+        emptyMsg.textContent = emptyMsgText;
         const emptyHint = doc.createElement('span');
         emptyHint.className = 'empty-state-hint';
         emptyHint.textContent = translateFn('popup_status_empty_hint');
@@ -1602,11 +1628,6 @@ export function createPopupController(deps = {}) {
 
     if (existingEmpty) {
       existingEmpty.remove();
-    }
-
-    const existingLoadMore = els.mediaList.querySelector('.load-more-btn');
-    if (existingLoadMore) {
-      existingLoadMore.remove();
     }
 
     const renderedSlice = visible.length > state.renderLimit
@@ -1642,7 +1663,7 @@ export function createPopupController(deps = {}) {
         if (entry.cancelBtn) {
           disarmCancelConfirm(entry, cardContext);
           entry.cancelBtn.classList.add('hidden');
-          entry.cancelBtn.disabled = false;
+          setAriaDisabled(entry.cancelBtn, false);
         }
         entry.progressEl.classList.add('hidden');
       }
@@ -1650,13 +1671,15 @@ export function createPopupController(deps = {}) {
       return entry;
     });
 
+    // New cards go before the persistent "Load more" button so it stays last without being moved.
+    const loadMoreTail = loadMoreBtn && loadMoreBtn.parentNode === els.mediaList ? loadMoreBtn : null;
     const hasConnected = orderedEntries.some((entry) => entry.card.isConnected);
     if (!hasConnected && typeof doc.createDocumentFragment === 'function') {
       const fragment = doc.createDocumentFragment();
       for (const entry of orderedEntries) {
         fragment.appendChild(entry.card);
       }
-      els.mediaList.appendChild(fragment);
+      els.mediaList.insertBefore(fragment, loadMoreTail);
     } else {
       for (let i = 0; i < orderedEntries.length; i += 1) {
         const entry = orderedEntries[i];
@@ -1668,11 +1691,11 @@ export function createPopupController(deps = {}) {
               break;
             }
           }
-          els.mediaList.insertBefore(entry.card, anchor);
+          els.mediaList.insertBefore(entry.card, anchor || loadMoreTail);
         } else if (state.sortBy !== SORT_MODES.DEFAULT) {
           const anchor = i + 1 < orderedEntries.length && orderedEntries[i + 1].card.isConnected
             ? orderedEntries[i + 1].card
-            : null;
+            : loadMoreTail;
           if (entry.card.nextSibling !== anchor) {
             els.mediaList.insertBefore(entry.card, anchor);
           }
@@ -1681,18 +1704,40 @@ export function createPopupController(deps = {}) {
     }
     if (visible.length > renderedSlice.length) {
       const remaining = visible.length - renderedSlice.length;
-      const loadMoreBtn = doc.createElement('button');
-      loadMoreBtn.type = 'button';
-      loadMoreBtn.className = 'btn btn-secondary btn-compact load-more-btn';
+      if (!loadMoreBtn) {
+        loadMoreBtn = doc.createElement('button');
+        loadMoreBtn.type = 'button';
+        loadMoreBtn.className = 'btn btn-secondary btn-compact load-more-btn';
+        loadMoreBtn.addEventListener('click', () => {
+          focusCardIndexAfterRender = Math.min(
+            state.renderLimit,
+            Math.max(0, getVisibleItems().length - 1)
+          );
+          state.renderLimit += renderPageSize;
+          renderList();
+        });
+      }
       loadMoreBtn.textContent = translateFn(
         remaining === 1 ? 'popup_action_load_more_one' : 'popup_action_load_more_other',
         [String(remaining)]
       );
-      loadMoreBtn.addEventListener('click', () => {
-        state.renderLimit += renderPageSize;
-        renderList();
-      });
-      els.mediaList.appendChild(loadMoreBtn);
+      // Only move the button when it is not already last: moving a focused node drops its focus.
+      if (loadMoreBtn.parentNode !== els.mediaList || loadMoreBtn.nextSibling !== null) {
+        els.mediaList.appendChild(loadMoreBtn);
+      }
+    } else if (loadMoreBtn) {
+      loadMoreBtn.remove();
+      loadMoreBtn = null;
+    }
+    if (focusCardIndexAfterRender >= 0) {
+      const target = orderedEntries[focusCardIndexAfterRender];
+      focusCardIndexAfterRender = -1;
+      const focusable = target && typeof target.card.querySelector === 'function'
+        ? target.card.querySelector('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
+        : null;
+      if (focusable && typeof focusable.focus === 'function') {
+        focusable.focus();
+      }
     }
   }
 
@@ -1706,7 +1751,7 @@ export function createPopupController(deps = {}) {
     hideBatchConfirm();
 
     els.refreshBtn.classList.add('is-spinning');
-    els.refreshBtn.disabled = true;
+    setAriaDisabled(els.refreshBtn, true);
     if (showLoading) {
       setStatusBanner(translateFn('popup_status_loading'));
     }
@@ -1794,7 +1839,7 @@ export function createPopupController(deps = {}) {
     } finally {
       if (generation === state.loadGeneration) {
         els.refreshBtn.classList.remove('is-spinning');
-        els.refreshBtn.disabled = false;
+        setAriaDisabled(els.refreshBtn, false);
       }
     }
   }
@@ -2291,12 +2336,12 @@ export function createPopupController(deps = {}) {
       moveFocusOutOf(entry.cancelBtn, entry.downloadBtn);
       if (entry.stopRecordBtn) {
         entry.stopRecordBtn.classList.add('hidden');
-        entry.stopRecordBtn.disabled = false;
+        setAriaDisabled(entry.stopRecordBtn, false);
       }
       if (entry.cancelBtn) {
         disarmCancelConfirm(entry, cardContext);
         entry.cancelBtn.classList.add('hidden');
-        entry.cancelBtn.disabled = false;
+        setAriaDisabled(entry.cancelBtn, false);
       }
       if (message.ok) {
         entry.progressEl.classList.add('hidden');
@@ -2576,7 +2621,12 @@ export function createPopupController(deps = {}) {
       });
     }
 
-    els.refreshBtn.addEventListener('click', () => loadActiveTabMedia({ showLoading: true }));
+    els.refreshBtn.addEventListener('click', () => {
+      if (isAriaDisabled(els.refreshBtn)) {
+        return;
+      }
+      loadActiveTabMedia({ showLoading: true });
+    });
     els.reloadTabBtn.addEventListener('click', reloadActiveTabAndCapture);
     if (els.tabCaptureBtn) {
       els.tabCaptureBtn.addEventListener('click', toggleTabCapture);
@@ -2712,8 +2762,12 @@ export function createPopupController(deps = {}) {
     }
 
     els.stopBatchBtn.addEventListener('click', () => {
+      if (isAriaDisabled(els.stopBatchBtn)) {
+        return;
+      }
       state.batchAbortRequested = true;
-      els.stopBatchBtn.disabled = true;
+      // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
+      setAriaDisabled(els.stopBatchBtn, true);
       if (state.activeBatchRequestId) {
         chromeApi.runtime.sendMessage({
           type: MESSAGE_TYPES.CANCEL_DOWNLOAD,

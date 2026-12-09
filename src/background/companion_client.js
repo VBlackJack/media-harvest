@@ -17,12 +17,18 @@
 import {
   ANIMATED_EXPORT_PRESETS,
   ANIMATED_FIT_MODES,
+  AUDIO_EXTENSIONS,
   COMPANION_AUDIO_FORMATS,
   COMPANION_DEFAULT_AUDIO_FORMAT,
   COOKIE_BROWSERS,
+  DEFAULT_FILENAMES,
+  IMAGE_EXTENSIONS,
   MESSAGE_TYPES,
   NATIVE_HOST,
-  QUALITY_PREFERENCES
+  QUALITY_PREFERENCES,
+  STREAM_EXTENSIONS,
+  SUBTITLE_EXTENSIONS,
+  VIDEO_EXTENSIONS
 } from '../config/constants.js';
 import { isHttpUrl, sanitizeFilename } from '../shared/media_classifier.js';
 import { loadSettings } from '../shared/settings.js';
@@ -40,8 +46,59 @@ const EDGE_USER_AGENT_PATTERN = /Edg\//i;
 const HOST_VERSION_PATTERN = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/i;
 const HOST_VERSION_PARTS = 3;
 
+// Browser lastError texts meaning the native host is not registered, not reachable or not allowed:
+// Chrome "Specified native messaging host not found." / "Access to the specified native messaging host is forbidden.",
+// Firefox "No such native application <name>".
+const NATIVE_HOST_MISSING_PATTERNS = [
+  /native messaging host.*not found/i,
+  /native messaging host.*forbidden/i,
+  /no such native application/i,
+  /native application.*not (?:found|installed)/i
+];
+
+const MEDIA_EXTENSION_SET = new Set([
+  ...VIDEO_EXTENSIONS,
+  ...AUDIO_EXTENSIONS,
+  ...IMAGE_EXTENSIONS,
+  ...SUBTITLE_EXTENSIONS,
+  ...STREAM_EXTENSIONS
+]);
+
 let cachedStatus = null;
 let cachedStatusAt = 0;
+
+/**
+ * Maps a browser native-messaging connection failure to the COMPANION_UNAVAILABLE code; other messages pass through.
+ * @param {unknown} message
+ * @param {string} fallback Code used when the message is empty.
+ * @returns {string}
+ */
+export function normalizeNativeHostError(message, fallback) {
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (!text) {
+    return fallback;
+  }
+  return NATIVE_HOST_MISSING_PATTERNS.some((pattern) => pattern.test(text)) ? 'COMPANION_UNAVAILABLE' : text;
+}
+
+/**
+ * Removes a trailing known media extension (or the given target extension) from a filename; other dot-suffixes
+ * such as the ".com_clip" of "example.com_clip" or the ".2" of "v1.2" are kept.
+ * @param {string} name
+ * @param {string} [knownExt=''] Extra extension (without dot) to strip when present.
+ * @returns {string}
+ */
+export function stripKnownMediaExtension(name, knownExt = '') {
+  const match = /\.([^./\\]+)$/.exec(name);
+  if (!match) {
+    return name;
+  }
+  const suffix = match[1].toLowerCase();
+  const target = typeof knownExt === 'string' ? knownExt.replace(/^\./, '').toLowerCase() : '';
+  return MEDIA_EXTENSION_SET.has(suffix) || (target && suffix === target)
+    ? name.slice(0, match.index)
+    : name;
+}
 
 /**
  * Parses a host version string such as "1.3.0", "v1.3" or "1.3.0-dev" into numeric parts.
@@ -160,7 +217,7 @@ export async function checkCompanionStatus() {
     return status;
   } catch (err) {
     resetCompanionStatusCache();
-    return buildUnansweredStatus((err && err.message) || 'COMPANION_UNAVAILABLE');
+    return buildUnansweredStatus(normalizeNativeHostError(err && err.message, 'COMPANION_UNAVAILABLE'));
   }
 }
 
@@ -251,8 +308,9 @@ export async function downloadWithCompanion(payload) {
   const safeReferer = typeof payload.referer === 'string' && isHttpUrl(payload.referer.trim())
     ? payload.referer.trim()
     : '';
+  // The host strips the last dot-suffix of the stem it receives, so the stem is always sent with a placeholder extension.
   const safeFilename = typeof payload.filename === 'string' && payload.filename.trim()
-    ? sanitizeFilename(payload.filename.trim())
+    ? sanitizeFilename(stripKnownMediaExtension(payload.filename.trim()), DEFAULT_FILENAMES.FALLBACK_EXT)
     : '';
   const rawQuality = typeof payload.quality === 'string' ? payload.quality.trim().toLowerCase() : '';
   const safeQuality = ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : QUALITY_PREFERENCES.BEST;
@@ -294,7 +352,7 @@ export async function downloadWithCompanion(payload) {
       } catch (err) {
         settled = true;
         activeCompanionPorts.delete(companionKey);
-        reject(new Error((err && err.message) || 'COMPANION_FAILED'));
+        reject(new Error(normalizeNativeHostError(err && err.message, 'COMPANION_FAILED')));
         return;
       }
       pending.port = port;
@@ -351,7 +409,7 @@ export async function downloadWithCompanion(payload) {
         }
         settled = true;
         const runtimeErr = chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message;
-        reject(new Error(runtimeErr || 'COMPANION_FAILED'));
+        reject(new Error(normalizeNativeHostError(runtimeErr, 'COMPANION_FAILED')));
       });
 
       try {
@@ -367,7 +425,12 @@ export async function downloadWithCompanion(payload) {
   }
 
   activeCompanionPorts.delete(companionKey);
-  const res = await chrome.runtime.sendNativeMessage(NATIVE_HOST.NAME, requestPayload);
+  let res;
+  try {
+    res = await chrome.runtime.sendNativeMessage(NATIVE_HOST.NAME, requestPayload);
+  } catch (err) {
+    throw new Error(normalizeNativeHostError(err && err.message, 'COMPANION_FAILED'));
+  }
   if (!res || !res.ok) {
     throw new Error((res && res.error) || 'COMPANION_FAILED');
   }

@@ -23,7 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { packageExtension } from '../scripts/package_extension.mjs';
+import { packageExtension, parseCliArguments } from '../scripts/package_extension.mjs';
 
 function readZipEntryUtf8(zipBuf, targetName) {
   let offset = 0;
@@ -323,6 +323,21 @@ test('an unsupported target is rejected before anything is written', () => {
   assert.throws(() => packageExtension({ target: 'safari', outDir }), /Unsupported --target "safari"/);
   assert.throws(() => packageExtension({ target: '', outDir }), /Unsupported --target/);
   assert.equal(fs.existsSync(outDir), false);
+});
+
+test('CLI: --target=firefox and --target firefox both select the Firefox target', () => {
+  assert.deepEqual(parseCliArguments(['--target=firefox']), { target: 'firefox', requireGit: false });
+  assert.deepEqual(parseCliArguments(['--target', 'firefox', '--require-git']), { target: 'firefox', requireGit: true });
+  assert.deepEqual(parseCliArguments([]), { target: 'chromium', requireGit: false });
+});
+
+test('CLI: an unknown argument exits non-zero with a clear message', () => {
+  assert.throws(() => parseCliArguments(['--tagret=firefox']), /Unknown argument "--tagret=firefox"/);
+  const scriptPath = fileURLToPath(new URL('../scripts/package_extension.mjs', import.meta.url));
+  const res = spawnSync(process.execPath, [scriptPath, '--bogus'], { encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /Unknown argument "--bogus"/);
+  assert.equal(res.stdout, '');
 });
 
 test('CLI: an unknown or empty --target exits non-zero with a clear message', () => {

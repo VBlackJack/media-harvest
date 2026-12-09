@@ -759,6 +759,10 @@
     "message": "Local companion download failed.",
     "description": "Error returned when the local yt-dlp companion fails to download a URL."
   },
+  "popup_error_companion_timeout": {
+    "message": "The companion stopped responding. Try again.",
+    "description": "Error shown when the local companion does not answer in time."
+  },
   "options_enable_social_overlay": {
     "message": "Show video download button on social sites (YouTube, Instagram, TikTok, Reddit, Twitch...)",
     "description": "Toggle in options to enable or disable the inline video button on supported social platforms."
@@ -800,6 +804,18 @@
   "popup_error_companion_outdated": {
     "message": "The local companion is too old. Update the companion files (see Options), then try again.",
     "description": "Error shown in the popup when the installed companion host is older than the minimum supported version and companion downloads are blocked."
+  },
+  "popup_error_ytdlp_not_found": {
+    "message": "yt-dlp was not found. Install it, then run the companion check in Options again.",
+    "description": "Error shown in the popup when the companion host cannot find the yt-dlp executable."
+  },
+  "popup_error_ffmpeg_not_found": {
+    "message": "ffmpeg was not found. Install it, then run the companion check in Options again.",
+    "description": "Error shown in the popup when the companion host cannot find the ffmpeg executable needed for animated exports."
+  },
+  "popup_error_invalid_preset": {
+    "message": "This animated export preset is not supported by the installed companion. Update the companion files (see Options), then try again.",
+    "description": "Error shown in the popup when the companion host rejects the requested animated export preset."
   },
   "options_companion_outdated": {
     "message": "Companion too old: installed $INSTALLED$, required $REQUIRED$. Companion downloads are blocked until you update it.",
@@ -846,6 +862,10 @@
         "example": "abcdefghijklmnopabcdefghijklmnop"
       }
     }
+  },
+  "options_companion_update_steps_unix_firefox": {
+    "message": "Linux/macOS: replace the files in the companion folder, then re-run ./companion/install_companion.sh.",
+    "description": "Instruction to update the companion on Linux and macOS in Firefox, where the installer takes no extension id."
   },
   "options_enable_generic_overlay": {
     "message": "Show video download button on other websites (any embedded HTML5 player)",
@@ -1599,6 +1619,18 @@
       }
     }
   },
+  "popup_history_cleared": {
+    "message": "History cleared.",
+    "description": "Status shown after the download history was cleared."
+  },
+  "popup_history_clear_failed": {
+    "message": "Could not clear the history.",
+    "description": "Error shown when clearing the download history failed."
+  },
+  "popup_pack_cleared": {
+    "message": "Pack cleared.",
+    "description": "Status shown after the sticker pack was cleared."
+  },
   "popup_confirm_clear_action": {
     "message": "Confirm clear",
     "description": "Second-click confirmation label on destructive clear buttons."
@@ -1776,7 +1808,7 @@
     "description": "Error when the Stream Saver refuses a DASH stream whose periods use different init segments; the standard download path drops the incompatible periods."
   },
   "options_error_load_failed": {
-    "message": "Could not load settings.",
+    "message": "Could not load settings. Saving is disabled until the settings load (reload this page) or are reset to defaults.",
     "description": "Error shown in options when the saved settings cannot be loaded and defaults are displayed."
   },
   "popup_status_batch_stopped": {

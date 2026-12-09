@@ -59,6 +59,7 @@ function createMockNode(tagName) {
     },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    removeAttribute: (k) => attrs.delete(k),
     addEventListener: (ev, fn) => {
       if (!listeners.has(ev)) {
         listeners.set(ev, []);
@@ -281,7 +282,8 @@ test('markInspectionFailed exposes retry button that re-enqueues hydration', asy
     { documentRef: doc, translateFn: (k) => k, hlsMetaByUrl: new Map(), getSettings: () => DEFAULT_SETTINGS }
   );
   assert.equal(entry.downloadBtn.disabled, true);
-  assert.equal(entry.previewBtn.disabled, true);
+  assert.equal(entry.previewBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(entry.previewBtn.disabled, false, 'aria-disabled keeps the focused Preview button focusable');
   assert.equal(entry.thumbEl.disabled, true);
 
   updateCardEntry(
@@ -615,7 +617,10 @@ test('createMediaCard supports HLS subtitles, live stream blocking, audio previe
   liveHlsCard.activeRequestId = 'live_req_99';
   await liveHlsCard.stopRecordBtn.dispatchEvent({ type: 'click' });
   assert.deepEqual(stopLiveCalls, ['live_req_99']);
-  assert.equal(liveHlsCard.stopRecordBtn.disabled, true);
+  assert.equal(liveHlsCard.stopRecordBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(liveHlsCard.stopRecordBtn.disabled, false, 'aria-disabled keeps the focused button focusable');
+  await liveHlsCard.stopRecordBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(stopLiveCalls, ['live_req_99'], 'a second activation is ignored');
 
   // Live DASH stream with explicit streamFormat='dash' enables Record live DVR mode
   const liveDashCard = createMediaCard(
@@ -1120,7 +1125,10 @@ test('cancel on a live recording needs a second click, and expiry restores the l
     entry.cancelBtn.dispatchEvent({ type: 'click' });
     entry.cancelBtn.dispatchEvent({ type: 'click' });
     assert.deepEqual(cancels, ['req_live']);
-    assert.equal(entry.cancelBtn.disabled, true);
+    assert.equal(entry.cancelBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(entry.cancelBtn.disabled, false, 'aria-disabled keeps the focused button focusable');
+    entry.cancelBtn.dispatchEvent({ type: 'click' });
+    assert.deepEqual(cancels, ['req_live'], 'a third activation is ignored');
 
     // Escape disarms without cancelling.
     const second = createCancelCard({ live: true });

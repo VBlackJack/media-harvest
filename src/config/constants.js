@@ -304,10 +304,20 @@ export const LIMITS = Object.freeze({
   MAX_CAPTURED_URL_CHARS: 16384,
   /** Page titles stored with captured entries are truncated to this many characters. */
   MAX_CAPTURED_TITLE_CHARS: 512,
+  /** Captured media entries whose Content-Type value is longer than this many characters keep the entry with an empty MIME type. */
+  MAX_CAPTURED_MIME_CHARS: 128,
+  /** Captured media entries whose file extension is longer than this many characters keep the entry with an empty extension. */
+  MAX_CAPTURED_EXT_CHARS: 10,
   /** Approximate budget for the serialized captured entries of one tab in session storage. */
   MAX_CAPTURED_BYTES_PER_TAB: 512 * 1024,
   /** DASH SegmentTimeline: most segments one representation may expand to (the variant is flagged truncated beyond it). */
   MAX_DASH_TIMELINE_SEGMENTS: 10000,
+  /** DASH: most segment references one parsed manifest may hold across all variants and audio tracks (variants are flagged truncated beyond it). */
+  MAX_DASH_SEGMENT_REFS_PER_MANIFEST: 200000,
+  /** DASH: Representations kept per AdaptationSet; extra ones are ignored. */
+  MAX_DASH_REPRESENTATIONS_PER_ADAPTATION_SET: 64,
+  /** DASH: share of the presentation a rendition's own Periods must cover for it to rank as a main rendition. */
+  DASH_MAIN_RENDITION_MIN_COVERAGE: 0.5,
   /** Live recording: most the first segments of the video and audio playlists may be offset by a fetch race, in segments. */
   LIVE_TRACK_SKEW_SEGMENTS: 1,
   /** Live recording: first segments whose durations differ by less than this (seconds) count as equal. */

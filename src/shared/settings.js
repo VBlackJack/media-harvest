@@ -312,6 +312,20 @@ export async function loadSettings() {
 }
 
 /**
+ * Loads normalized user settings like loadSettings, but lets a storage read failure
+ * propagate. Only the options page uses it, so a failed read is never mistaken for
+ * "the user has default settings" and saved back over the real ones.
+ * @returns {Promise<object>}
+ */
+export async function loadSettingsStrict() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.sync) {
+    return { ...DEFAULT_SETTINGS };
+  }
+  const stored = await chrome.storage.sync.get(STORAGE_KEYS.USER_SETTINGS);
+  return normalizeSettings(stored[STORAGE_KEYS.USER_SETTINGS]);
+}
+
+/**
  * Persists normalized user settings into chrome.storage.sync.
  * @param {object} nextSettings
  * @returns {Promise<object>}

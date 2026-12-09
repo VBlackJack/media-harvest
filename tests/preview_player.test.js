@@ -408,3 +408,30 @@ test('buildStreamPreviewUrl handles master HLS AES-128 byte-ranges, progressive 
     /ENCRYPTED_STREAM|LIVE_STREAM|PREVIEW_UNAVAILABLE/
   );
 });
+
+test('toggleVideoPreview keeps the Preview button focusable (aria-disabled) while loading', async () => {
+  const previewBtn = createMockNode('button');
+  const previewBox = createMockNode('div');
+  previewBox.classList.add('hidden');
+  const qualitySelect = createMockNode('select');
+  qualitySelect.classList.add('hidden');
+  const entry = {
+    item: { url: 'https://cdn.example.com/clip.mp4', isStream: false },
+    card: createMockNode('article'),
+    thumbEl: createMockNode('button'),
+    previewBtn,
+    previewBox,
+    qualitySelect,
+    previewBlobUrl: ''
+  };
+  let duringLoad = null;
+  const baseAppend = previewBox.appendChild;
+  previewBox.appendChild = (child) => {
+    duringLoad = { aria: previewBtn.getAttribute('aria-disabled'), disabled: previewBtn.disabled };
+    return baseAppend(child);
+  };
+  await toggleVideoPreview(entry);
+  assert.deepEqual(duringLoad, { aria: 'true', disabled: false });
+  assert.equal(previewBtn.getAttribute('aria-disabled'), null, 'cleared once the preview is ready');
+  assert.equal(previewBtn.disabled, false);
+});
