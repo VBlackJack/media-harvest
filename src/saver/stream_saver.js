@@ -1363,6 +1363,10 @@ export function createStreamSaverController(deps = {}) {
         setStatus(translateFn('saver_error_failed', [describeErrorReason(toErrorCode(err, STREAM_ERROR_FALLBACK), translateFn)]), 'error');
       }
     } finally {
+      // Stop in-flight sibling fetches of a failed run; a no-op when the run ended or was cancelled
+      if (activeAbortController) {
+        activeAbortController.abort();
+      }
       activeAbortController = null;
       if (els.startBtn) {
         els.startBtn.disabled = false;

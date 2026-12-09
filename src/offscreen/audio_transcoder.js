@@ -143,6 +143,16 @@ function estimateWavBytesFromDuration(durationSec) {
 }
 
 /**
+ * Estimates the decoded Float32 PCM size for a known duration, before anything is decoded.
+ * @param {number} durationSec
+ * @returns {number}
+ */
+function estimateDecodedPcmBytesFromDuration(durationSec) {
+  return Math.ceil(durationSec * LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS
+    * FLOAT32_BYTES_PER_SAMPLE);
+}
+
+/**
  * Decodes assembled or fetched media bytes via Web Audio into either Ogg/Opus or PCM 16-bit WAV.
  * Falls back transparently to PCM WAV if Opus WebCodecs encoding is unavailable.
  * @param {Array<ArrayBuffer | Uint8Array>} mediaParts
@@ -163,11 +173,15 @@ export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUD
   }
   const isOpus = targetFormat === AUDIO_EXPORT_FORMATS.OPUS;
   // Opus export holds the decoded PCM in memory: that cap applies, not the WAV container cap
-  const outputCapBytes = isOpus ? LIMITS.MAX_DECODED_PCM_BYTES : LIMITS.MAX_WAV_OUTPUT_BYTES;
   const durationHintSec = Number(options && options.durationHintSec);
-  if (Number.isFinite(durationHintSec) && durationHintSec > 0
-    && estimateWavBytesFromDuration(durationHintSec) > outputCapBytes) {
-    throw new Error('STREAM_TOO_LARGE');
+  if (Number.isFinite(durationHintSec) && durationHintSec > 0) {
+    const estimatedBytes = isOpus
+      ? estimateDecodedPcmBytesFromDuration(durationHintSec)
+      : estimateWavBytesFromDuration(durationHintSec);
+    const outputCapBytes = isOpus ? LIMITS.MAX_DECODED_PCM_BYTES : LIMITS.MAX_WAV_OUTPUT_BYTES;
+    if (estimatedBytes > outputCapBytes) {
+      throw new Error('STREAM_TOO_LARGE');
+    }
   }
   const sourceBlob = new Blob(mediaParts);
   const rawBuffer = await sourceBlob.arrayBuffer();

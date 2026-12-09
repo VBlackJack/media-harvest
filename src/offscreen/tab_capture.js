@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { DEFAULT_FILENAMES, LIMITS, UNIT_CONVERSIONS } from '../config/constants.js';
+import { DEFAULT_FILENAMES, LIMITS, LIVE_RECORD_END_REASONS, UNIT_CONVERSIONS } from '../config/constants.js';
 import { CANCEL_REASON } from '../shared/fetch_utils.js';
 import { clampInteger } from '../shared/settings.js';
 import { createOpfsSpool, estimateStorageHeadroomBytes } from './opfs_spool.js';
@@ -78,7 +78,8 @@ export function releaseTabCaptureMedia(session) {
  *   blobCleanupByUrl: Map<string, () => Promise<void>>,
  *   notifyProgress: (requestId: string, itemUrl: string, done: number, total: number, extra?: object) => void
  * }} deps
- * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
+ * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string, liveCapBytes?: number }>}
+ *   `liveEndReason` and `liveCapBytes` are set only when the recording stopped at its size cap.
  */
 export async function startTabCaptureRecording(payload, deps) {
   const { streamId, originalUrl = '', tabCaptureBitrateMbps, requestId } = payload;
@@ -171,6 +172,8 @@ export async function startTabCaptureRecording(payload, deps) {
   }
   let totalBytes = 0;
   let chunkCount = 0;
+  // Size cap that ended the recording, or null when the recording ended otherwise
+  let capReachedBytes = null;
   const startedAt = Date.now();
   const session = {
     requestId,
@@ -230,6 +233,9 @@ export async function startTabCaptureRecording(payload, deps) {
       // Either way the recorder is stopped and what was spooled so far is saved.
       const capBytes = spool.isDiskBacked ? diskCapBytes : LIMITS.MAX_HLS_BUFFER_BYTES;
       if (capBytes !== null && totalBytes + event.data.size > capBytes) {
+        if (capReachedBytes === null) {
+          capReachedBytes = capBytes;
+        }
         if (recorder.state !== 'inactive') {
           try {
             recorder.stop();
@@ -280,7 +286,10 @@ export async function startTabCaptureRecording(payload, deps) {
           resolve({
             blobUrl,
             outputExtension,
-            byteLength
+            byteLength,
+            ...(capReachedBytes !== null
+              ? { liveEndReason: LIVE_RECORD_END_REASONS.SIZE_CAP, liveCapBytes: capReachedBytes }
+              : {})
           });
         })
         .catch(() => reject(new Error('TAB_CAPTURE_FAILED')));

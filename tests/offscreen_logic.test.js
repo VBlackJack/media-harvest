@@ -18,7 +18,7 @@ import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import v8 from 'node:v8';
 import vm from 'node:vm';
-import { LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { DEFAULT_FILENAMES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, QUALITY_PREFERENCES } from '../src/config/constants.js';
 import { CANCEL_REASON } from '../src/shared/fetch_utils.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 import { readZipEntries } from '../scripts/e2e/zip_reader.mjs';
@@ -7205,4 +7205,171 @@ test('live recording asks for Referer scope again only when a poll reveals a new
     offscreenModule.setRefererScopeRequester(null);
     globalThis.fetch = prevFetch;
   }
+});
+
+test('audio decode pre-check estimates float32 PCM for Opus and leaves the WAV bound alone (OF-1)', async () => {
+  const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return { numberOfChannels: 1, sampleRate: 8000, length: 8000, getChannelData: () => new Float32Array(8000) };
+    }
+    async close() {}
+  };
+  try {
+    const int16BytesPerSec = LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS * 2;
+    // Fits the PCM cap as 16-bit samples but exceeds it as the decoded float32 samples
+    const betweenSec = Math.floor((LIMITS.MAX_DECODED_PCM_BYTES / int16BytesPerSec) * 0.75);
+    assert.ok(betweenSec * int16BytesPerSec < LIMITS.MAX_DECODED_PCM_BYTES);
+    assert.ok(betweenSec * int16BytesPerSec * 2 > LIMITS.MAX_DECODED_PCM_BYTES);
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'opus', { durationHintSec: betweenSec }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 0);
+    const wavOk = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: betweenSec });
+    assert.equal(wavOk.extension, 'wav');
+    assert.equal(decodeCalls, 1);
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
+test('tab capture reports the size cap on its result and leaves the flag out without a cap (OF-4)', async () => {
+  // 150 bytes of headroom, share of one capture: two chunks of 50 fit, the third does not
+  const capped = await runCappedTabCapture({ headroomBytes: 150, requestId: 'tab-cap-flag-1' });
+  const expectedCap = Math.floor(150 * LIMITS.TAB_CAPTURE_DISK_QUOTA_SHARE);
+  assert.equal(capped.result.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+  assert.equal(capped.result.liveCapBytes, expectedCap);
+
+  const free = await runCappedTabCapture({ headroomBytes: undefined, requestId: 'tab-cap-flag-2' });
+  assert.equal('liveEndReason' in free.result, false);
+  assert.equal('liveCapBytes' in free.result, false);
+});
+
+test('live DASH refresh keeps the recorded variant when two quality groups share a representation id (S4)', async () => {
+  const ftyp = buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]);
+  const moov = buildIsoBox('moov', [new Uint8Array(12)]);
+  const init = new Uint8Array(ftyp.byteLength + moov.byteLength);
+  init.set(ftyp, 0);
+  init.set(moov, ftyp.byteLength);
+  const media = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
+
+  const group = (width, height, bandwidth, prefix, count) => `
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v" bandwidth="${bandwidth}" width="${width}" height="${height}">
+        <SegmentList><Initialization sourceURL="${prefix}-init.mp4"/>
+          ${Array.from({ length: count }, (_, i) => `<SegmentURL media="${prefix}${i + 1}.m4s"/>`).join('')}
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>`;
+  const makeMpd = (count) => `<MPD type="dynamic"><Period>
+    ${group(1920, 1080, 3000000, 'hi', count)}${group(1280, 720, 1500000, 'lo', count)}
+  </Period></MPD>`;
+
+  let mpdFetches = 0;
+  const requested = [];
+  const prevSendMessage = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg && msg.type === MESSAGE_TYPES.DOWNLOAD_PROGRESS && msg.done >= 2) {
+      queueMicrotask(() => {
+        dispatchOffscreenMessage({
+          target: 'offscreen',
+          type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+          requestId: 'live-dash-shared-id'
+        });
+      });
+    }
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith('live.mpd')) {
+      mpdFetches += 1;
+      const body = makeMpd(mpdFetches === 1 ? 1 : 2);
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => body };
+    }
+    requested.push(target.slice(target.lastIndexOf('/') + 1));
+    const data = target.endsWith('init.mp4') ? init : media;
+    return { ok: true, status: 200, headers: { get: () => String(data.byteLength) }, arrayBuffer: async () => data.slice().buffer };
+  };
+
+  try {
+    const resp = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_RECORD_HLS_LIVE,
+      requestId: 'live-dash-shared-id',
+      playlistUrl: 'https://cdn.example.com/dash/live.mpd',
+      originalUrl: 'https://cdn.example.com/dash/live.mpd',
+      qualityPreference: QUALITY_PREFERENCES.LOWEST,
+      pollIntervalMs: 10
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.ok(mpdFetches >= 2);
+    assert.deepEqual(requested.filter((name) => name.startsWith('hi')), []);
+    assert.ok(requested.includes('lo2.m4s'));
+  } finally {
+    globalThis.chrome.runtime.sendMessage = prevSendMessage;
+  }
+});
+
+test('live recording aborts the sibling fetches of a failed video batch (OF-6)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: false });
+  const opfs = installFakeOpfs();
+  const siblingSignals = [];
+  try {
+    installRoutedFetch(fixture);
+    const routed = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      const target = String(url);
+      if (target.endsWith('v1.m4s')) {
+        return Promise.resolve(notFoundResponse());
+      }
+      if (target.endsWith('v2.m4s')) {
+        // A sibling that never completes on its own: it only ends when its signal is aborted
+        const signal = init && init.signal;
+        siblingSignals.push(signal);
+        return new Promise((resolve, reject) => {
+          if (signal) {
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          }
+        });
+      }
+      return routed(url, init);
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-abort-siblings-1',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, false);
+    assert.ok(siblingSignals.length > 0, 'the sibling segment was requested');
+    assert.ok(siblingSignals.every((signal) => signal && signal.aborted), 'the sibling fetch was aborted');
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('direct subtitle downloads keep only a known subtitle extension from the URL (OF-8)', async () => {
+  const serveSubtitle = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    text: async () => 'subtitle body'
+  });
+  globalThis.fetch = serveSubtitle;
+  const run = (name) => dispatchOffscreenMessage({
+    target: 'offscreen',
+    type: MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB,
+    requestId: `sub-ext-${name}`,
+    subtitleUrl: `https://cdn.example.com/subs/${name}`
+  });
+  const bad = await run('en.bat');
+  assert.equal(bad.ok, true, bad.error);
+  assert.equal(bad.outputExtension, DEFAULT_FILENAMES.SUBTITLE_EXT);
+  const ttml = await run('en.ttml');
+  assert.equal(ttml.ok, true, ttml.error);
+  assert.equal(ttml.outputExtension, 'ttml');
 });

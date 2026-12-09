@@ -27,6 +27,7 @@ import {
   MESSAGE_TYPES,
   OFFSCREEN_MESSAGE_TARGET,
   QUALITY_PREFERENCES,
+  SUBTITLE_EXTENSIONS,
   UNIT_CONVERSIONS,
   ZIP_RENAME_MODES
 } from '../config/constants.js';
@@ -431,6 +432,31 @@ async function resolveStreamPlan(
       retries: LIMITS.SEGMENT_FETCH_RETRIES
     })
   });
+}
+
+/**
+ * Finds again, in a re-parsed live MPD, the video variant a recording started on. The variant url is
+ * matched first; ids can repeat across quality groups, and the parser only qualifies a url while an id is
+ * duplicated, so without a url match an id match with the same resolution and bandwidth wins.
+ * @param {Array<object>} variants Variants of the re-parsed manifest.
+ * @param {{ url?: string, id?: string, resolution?: string, bandwidth?: number } | null} recorded Variant of the initial plan.
+ * @returns {object | null}
+ */
+function findRecordedDashVariant(variants, recorded) {
+  if (!recorded || !Array.isArray(variants)) {
+    return null;
+  }
+  const byUrl = recorded.url ? variants.find((v) => v.url === recorded.url) : null;
+  if (byUrl) {
+    return byUrl;
+  }
+  if (!recorded.id) {
+    return null;
+  }
+  const sameId = variants.filter((v) => v.id === recorded.id);
+  return sameId.find((v) => v.resolution === recorded.resolution && v.bandwidth === recorded.bandwidth)
+    || sameId[0]
+    || null;
 }
 
 /**
@@ -2183,10 +2209,8 @@ async function recordLiveHlsBlob(payload) {
               recorderState.stopped = true;
               break;
             }
-            const matchedVariant = (
-              initialPlan.selectedVariantId
-              && dashParsed.variants.find((v) => v.id === initialPlan.selectedVariantId)
-            ) || pickStreamVariant(dashParsed.variants, playlistUrl, qualityPreference);
+            const matchedVariant = findRecordedDashVariant(dashParsed.variants, initialPlan.mediaPlaylist)
+              || pickStreamVariant(dashParsed.variants, playlistUrl, qualityPreference);
             if (!matchedVariant || matchedVariant.segments.length === 0) {
               throw new Error('EMPTY_PLAYLIST');
             }
@@ -2300,6 +2324,8 @@ async function recordLiveHlsBlob(payload) {
             );
           } finally {
             recorderState.abortInFlight = null;
+            // After a failed batch the sibling fetches are still running: stop them. A no-op once all settled.
+            batchAbort.controller.abort(BUILD_FINISHED_REASON);
             batchAbort.dispose();
           }
           // The video batch returned normally: Stop arrived after its fetches resolved, so it was fully
@@ -2534,7 +2560,8 @@ async function buildSubtitleBlob(payload) {
         outputExtension = 'srt';
         blob = new Blob([srtText || manifestText], { type: 'application/x-subrip;charset=utf-8' });
       } else {
-        if (ext) {
+        // Only a known subtitle extension is kept: an arbitrary URL extension (e.g. .bat) must not name the file
+        if (ext && SUBTITLE_EXTENSIONS.includes(ext)) {
           outputExtension = ext;
         }
         blob = new Blob([manifestText], { type: 'text/plain;charset=utf-8' });
