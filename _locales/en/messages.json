@@ -1029,6 +1029,10 @@
       }
     }
   },
+  "popup_status_live_stopped_multi_period": {
+    "message": "Recording stopped: the stream moved on to a new period, which is not supported for live recording. What was recorded so far was saved.",
+    "description": "Status shown when a live DASH recording was stopped and saved because the manifest started spanning more than one period."
+  },
   "popup_status_live_stopped_unreachable": {
     "message": "Recording stopped: the stream stopped responding. The file was saved.",
     "description": "Status shown when a live recording was stopped and saved after repeated failed playlist polls."

@@ -569,3 +569,107 @@ test('a disk output spool streams a recording above the memory cap without the s
   assert.ok(video.state.reads > 0, 'the muxer is fed from the disk readers');
   assert.equal(result.retainedRawVideo, false);
 });
+
+/**
+ * Builds a dual WebM recording whose segments are spooled in full, with init files on both tracks.
+ * @param {ReturnType<typeof createMemoryStorage>} rig
+ * @param {string} requestId
+ */
+async function buildDualWebmReaders(rig, requestId) {
+  const videoInit = buildWebmInit({ trackType: WEBM_TRACK_TYPE_VIDEO, codec: 'V_VP8' });
+  const audioInit = buildWebmInit({
+    trackType: WEBM_TRACK_TYPE_AUDIO,
+    codec: 'A_OPUS',
+    timestampScale: WEBM_AUDIO_TIMESTAMP_SCALE
+  });
+  const videoSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => buildWebmCluster({
+    timestamp: s * WEBM_CLUSTER_SPACING_MS,
+    blockCount: WEBM_VIDEO_BLOCKS_PER_CLUSTER
+  }));
+  const audioSegments = Array.from({ length: WEBM_SEGMENT_COUNT }, (_, s) => buildWebmCluster({
+    timestamp: s * WEBM_CLUSTER_SPACING_MS * WEBM_AUDIO_TICKS_PER_VIDEO_TICK,
+    blockCount: WEBM_AUDIO_BLOCKS_PER_CLUSTER
+  }));
+  return {
+    videoReader: await buildReader({
+      storageApi: rig.storage, requestId, role: 'v', mimeType: WEBM_MIME, init: videoInit, segments: videoSegments
+    }),
+    audioReader: await buildReader({
+      storageApi: rig.storage, requestId, role: 'a', mimeType: AUDIO_WEBM_MIME, init: audioInit, segments: audioSegments
+    })
+  };
+}
+
+const WEBM_DUAL_PLAYLISTS = {
+  mediaPlaylist: { initSegmentUrl: 'https://cdn.example.com/video/init.webm', outputExtension: EXTENSION_WEBM, mimeType: WEBM_MIME },
+  audioPlaylist: { initSegmentUrl: 'https://cdn.example.com/audio/init.webm', outputExtension: EXTENSION_WEBM, mimeType: AUDIO_WEBM_MIME }
+};
+
+test('segment limits end each track of a dual WebM at its own count', async () => {
+  const rig = createMemoryStorage();
+  const readers = await buildDualWebmReaders(rig, 'webm-limits');
+  const result = await assemble({
+    ...WEBM_DUAL_PLAYLISTS,
+    ...readers,
+    segmentLimits: { video: WEBM_SEGMENT_COUNT, audio: 2 },
+    storageApi: rig.storage
+  });
+  const description = describeWebm(await outputBytes(result));
+  assert.equal(description.tracks[0].blockCount, WEBM_SEGMENT_COUNT * WEBM_VIDEO_BLOCKS_PER_CLUSTER);
+  assert.equal(description.tracks[1].blockCount, 2 * WEBM_AUDIO_BLOCKS_PER_CLUSTER, 'the audio limit is applied');
+});
+
+test('without segment limits the longer track of a dual WebM keeps its tail', async () => {
+  const rig = createMemoryStorage();
+  const readers = await buildDualWebmReaders(rig, 'webm-no-limits');
+  await readers.audioReader.dispose();
+  const audioReader = await buildReader({
+    storageApi: rig.storage,
+    requestId: 'webm-no-limits-short',
+    role: 'a',
+    mimeType: AUDIO_WEBM_MIME,
+    init: buildWebmInit({ trackType: WEBM_TRACK_TYPE_AUDIO, codec: 'A_OPUS', timestampScale: WEBM_AUDIO_TIMESTAMP_SCALE }),
+    segments: [buildWebmCluster({ timestamp: 0, blockCount: WEBM_AUDIO_BLOCKS_PER_CLUSTER })]
+  });
+  const result = await assemble({ ...WEBM_DUAL_PLAYLISTS, videoReader: readers.videoReader, audioReader, storageApi: rig.storage });
+  const description = describeWebm(await outputBytes(result));
+  assert.equal(description.tracks[0].blockCount, WEBM_SEGMENT_COUNT * WEBM_VIDEO_BLOCKS_PER_CLUSTER);
+  assert.equal(description.tracks[1].blockCount, WEBM_AUDIO_BLOCKS_PER_CLUSTER);
+});
+
+test('segment limits that leave only the inline init cluster of a dual WebM fail instead of saving a header-only file', async () => {
+  const rig = createMemoryStorage();
+  // No init file on either track: the first spooled file of each is the init, so a limit of 1 keeps no media.
+  const videoReader = await buildReader({
+    storageApi: rig.storage,
+    requestId: 'webm-header-only',
+    role: 'v',
+    mimeType: WEBM_MIME,
+    segments: [
+      buildWebmInit({
+        trackType: WEBM_TRACK_TYPE_VIDEO,
+        codec: 'V_VP8',
+        clusters: [buildWebmCluster({ timestamp: 0, blockCount: WEBM_VIDEO_BLOCKS_PER_CLUSTER })]
+      }),
+      buildWebmCluster({ timestamp: WEBM_CLUSTER_SPACING_MS, blockCount: WEBM_VIDEO_BLOCKS_PER_CLUSTER })
+    ]
+  });
+  const audioReader = await buildReader({
+    storageApi: rig.storage,
+    requestId: 'webm-header-only',
+    role: 'a',
+    mimeType: 'application/octet-stream',
+    segments: buildInlineInitAudioSegments(1)
+  });
+  await assert.rejects(
+    assemble({
+      mediaPlaylist: { outputExtension: EXTENSION_WEBM, mimeType: WEBM_MIME },
+      audioPlaylist: {},
+      videoReader,
+      audioReader,
+      segmentLimits: { video: 1, audio: 1 },
+      storageApi: rig.storage
+    }),
+    /STREAM_TOO_LARGE/
+  );
+});

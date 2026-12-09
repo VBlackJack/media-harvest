@@ -326,12 +326,17 @@ export const LIMITS = Object.freeze({
   SAVER_FULL_BODY_CACHE_MAX_BYTES: 64 * 1024 * 1024,
   /** Stream Saver: byte-range requests on one URL before its full body is worth buffering. */
   SAVER_FULL_BODY_CACHE_MIN_RANGED_USES: 2,
-  /** Audio export: most decoded PCM bytes (Opus path) before the export is refused. */
+  /** Audio export: most decoded PCM bytes (WAV and Opus paths) before the export is refused. */
   MAX_DECODED_PCM_BYTES: 1024 * 1024 * 1024,
-  /** Audio export: sample rate assumed when estimating the decoded size from a duration hint. */
+  /** Audio export: sample rate assumed by the Opus estimate (and the WAV one when the context rate is unknown). */
   WAV_ESTIMATE_SAMPLE_RATE: 48000,
   /** Audio export: channel count assumed when estimating the decoded size from a duration hint. */
   WAV_ESTIMATE_CHANNELS: 2,
+  /**
+   * WAV export: channel count assumed by the pre-decode estimate. One channel, at the sample rate of the
+   * audio context, so the estimate never refuses a file whose exact decoded size would fit.
+   */
+  WAV_PRECHECK_CHANNELS: 1,
   /** DOM scan: most canvases serialized per scan. */
   MAX_SCAN_CANVASES: 8,
   /** DOM scan: most canvas serialization attempts per scan, tainted canvases that throw included. */
@@ -382,7 +387,11 @@ export const LIVE_SPOOL_ROLES = Object.freeze({
 });
 
 /** Reason reported when a live recording was stopped and saved by the recorder itself rather than by the user or the end of the stream. */
-export const LIVE_RECORD_END_REASONS = Object.freeze({ SIZE_CAP: 'size_cap', FAILED_POLLS: 'failed_polls' });
+export const LIVE_RECORD_END_REASONS = Object.freeze({
+  SIZE_CAP: 'size_cap',
+  FAILED_POLLS: 'failed_polls',
+  MULTI_PERIOD: 'multi_period'
+});
 
 /**
  * Multi-tenant hosting suffixes: a parent domain equal to, or under, one of these is never added to a
