@@ -3238,9 +3238,11 @@ test('service_worker listing keeps captures of a frame that does not answer with
 test('service_worker listing keeps a stream recorded again while its frame was being probed', async () => {
   seedFrameRecords(FRAME_PROBE_TAB, ['0:busy', '0:stale']);
   let resp;
-  await withProbeResponder(async () => {
-    await new Promise((resolve) => setTimeout(resolve, FRAME_PROBE_RACE_DELAY_MS));
-    await reportMseStream(FRAME_PROBE_TAB, 0, 'busy');
+  await withProbeResponder(() => {
+    // The stream is recorded after the probe started and before the frame answers. The record
+    // write is queued at once; its settle delay is not awaited, so no timer runs between the probe
+    // and its answer, and a stalled event loop cannot let the probe timeout win and keep '0:stale'.
+    void reportMseStream(FRAME_PROBE_TAB, 0, 'busy');
     return { ok: true, mseIds: [] };
   }, async () => {
     resp = await listFrameProbeTab();

@@ -138,6 +138,9 @@ test('companion host stream_download enforces wall-clock timeout and cleans up h
     return;
   }
 
+  // The idle window opens when the child is spawned, so it must cover the start of the child
+  // interpreter or the timeout fires before the progress line exists. Measured inside full
+  // parallel runs, that start exceeded 0.4 s in 25 of 60 samples and 5 s in 2 of 60.
   const script = `
 import io, importlib.util, shutil, sys
 spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.stringify(HOST_SCRIPT)})
@@ -148,11 +151,11 @@ orig_which = shutil.which
 orig_build = mod.build_ytdlp_command
 shutil.which = lambda name: sys.executable if name == 'yt-dlp' else ''
 mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [
-    sys.executable, '-u', '-c', 'import time; print("[download] 12.5%", flush=True); time.sleep(30)'
+    sys.executable, '-u', '-c', 'import time; print("[download] 12.5%", flush=True); time.sleep(60)'
 ]
 try:
     out_buf = io.BytesIO()
-    mod.stream_download({'url': 'https://example.com/v', 'streamProgress': True}, stream=out_buf, timeout_seconds=0.4)
+    mod.stream_download({'url': 'https://example.com/v', 'streamProgress': True}, stream=out_buf, timeout_seconds=5)
     out_buf.seek(0)
     msgs = []
     while True:
