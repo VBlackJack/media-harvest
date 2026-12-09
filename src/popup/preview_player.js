@@ -31,7 +31,7 @@ import { parseHlsPlaylist, selectBestVariant } from '../shared/hls_parser.js';
 import { t } from '../shared/i18n.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
 import { transmuxTsSegmentsToMp4 } from '../shared/ts_transmuxer.js';
-import { getLeafFileName } from './popup_helpers.js';
+import { getLeafFileName, setAriaDisabled } from './popup_helpers.js';
 
 /**
  * Fetches a single preview segment buffer, honoring byte ranges when specified.
@@ -261,7 +261,8 @@ export async function toggleVideoPreview(entry) {
     return;
   }
 
-  previewBtn.disabled = true;
+  // aria-disabled (not disabled): the focused Preview button keeps keyboard focus while loading.
+  setAriaDisabled(previewBtn, true);
   previewBox.replaceChildren();
   const note = document.createElement('div');
   note.className = 'preview-note';
@@ -329,7 +330,7 @@ export async function toggleVideoPreview(entry) {
     previewBox.appendChild(errNote);
     setPreviewExpandedState(entry, true);
   } finally {
-    previewBtn.disabled = false;
+    setAriaDisabled(previewBtn, false);
   }
 }
 

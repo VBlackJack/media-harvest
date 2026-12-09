@@ -30,6 +30,7 @@ import {
   isFolderFilenameTemplate,
   isWindowsReservedName,
   loadSettings,
+  loadSettingsStrict,
   normalizeDownloadFolder,
   normalizeSettings,
   saveSettings,
@@ -241,5 +242,34 @@ test('isWindowsReservedName matches device names with or without extension, case
   }
   for (const name of ['Console', 'clock', 'com10', 'my.con', 'lpt', '', null]) {
     assert.equal(isWindowsReservedName(name), false, String(name));
+  }
+});
+
+test('loadSettingsStrict rethrows a storage failure while loadSettings falls back to defaults', async () => {
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = {
+    storage: { sync: { async get() { throw new Error('STORAGE_ERROR'); } } }
+  };
+  try {
+    assert.deepEqual(await loadSettings(), DEFAULT_SETTINGS);
+    await assert.rejects(() => loadSettingsStrict(), /STORAGE_ERROR/);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('loadSettingsStrict normalizes stored settings and falls back to defaults without storage', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    globalThis.chrome = undefined;
+    assert.deepEqual(await loadSettingsStrict(), DEFAULT_SETTINGS);
+    globalThis.chrome = {
+      storage: { sync: { async get(key) { return { [key]: { hlsFetchConcurrency: 2 } }; } } }
+    };
+    const loaded = await loadSettingsStrict();
+    assert.equal(loaded.hlsFetchConcurrency, 2);
+    assert.equal(loaded.defaultQuality, DEFAULT_SETTINGS.defaultQuality);
+  } finally {
+    globalThis.chrome = prevChrome;
   }
 });

@@ -30,6 +30,7 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   ENCRYPTED_STREAM: 'popup_error_encrypted_stream',
   RESTRICTED_PAGE: 'popup_error_restricted_page',
   DOWNLOAD_CANCELLED: 'popup_status_download_cancelled',
+  CANCELLED: 'popup_status_download_cancelled',
   EMPTY_PLAYLIST: 'popup_error_empty_playlist',
   LIVE_STREAM: 'popup_error_live_stream',
   FETCH_TIMEOUT: 'popup_error_fetch_timeout',
@@ -57,7 +58,11 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   TAB_CAPTURE_FAILED: 'popup_error_tab_capture_failed',
   COMPANION_UNAVAILABLE: 'popup_error_companion_unavailable',
   COMPANION_FAILED: 'popup_error_companion_failed',
+  COMPANION_TIMEOUT: 'popup_error_companion_timeout',
   COMPANION_OUTDATED: 'popup_error_companion_outdated',
+  YTDLP_NOT_FOUND: 'popup_error_ytdlp_not_found',
+  FFMPEG_NOT_FOUND: 'popup_error_ffmpeg_not_found',
+  INVALID_PRESET: 'popup_error_invalid_preset',
   DOWNLOAD_FAILED: 'popup_error_generic_download',
   OFFSCREEN_UNAVAILABLE: 'popup_error_offscreen_unavailable',
   DRM_PROTECTED: 'popup_error_encrypted_stream',
@@ -151,6 +156,45 @@ export function formatDuration(seconds) {
   const mins = Math.floor(seconds / UNIT_CONVERSIONS.SECONDS_PER_MINUTE);
   const secs = Math.floor(seconds % UNIT_CONVERSIONS.SECONDS_PER_MINUTE);
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+const ARIA_DISABLED_ATTRIBUTE = 'aria-disabled';
+
+/**
+ * Marks a button as unavailable without removing it from the tab order: a native
+ * `disabled` drops keyboard focus to the body, `aria-disabled` keeps it where it is.
+ * Handlers must also call isAriaDisabled and ignore activation.
+ * @param {HTMLElement|null} el
+ * @param {boolean} disabled
+ */
+export function setAriaDisabled(el, disabled) {
+  if (!el) {
+    return;
+  }
+  if (disabled) {
+    el.setAttribute(ARIA_DISABLED_ATTRIBUTE, 'true');
+  } else {
+    el.removeAttribute(ARIA_DISABLED_ATTRIBUTE);
+  }
+}
+
+/**
+ * Tells whether a button was marked unavailable with setAriaDisabled.
+ * @param {HTMLElement|null} el
+ * @returns {boolean}
+ */
+export function isAriaDisabled(el) {
+  return Boolean(el) && el.getAttribute(ARIA_DISABLED_ATTRIBUTE) === 'true';
+}
+
+/**
+ * Tells whether an internal error code means the user cancelled the operation
+ * (background code or companion host code). Cancellation is a neutral status, not an error.
+ * @param {string} errorCode
+ * @returns {boolean}
+ */
+export function isCancelledErrorCode(errorCode) {
+  return errorCode === 'DOWNLOAD_CANCELLED' || errorCode === 'CANCELLED';
 }
 
 function isKnownErrorCode(errorCode) {

@@ -3160,3 +3160,216 @@ test('DOWNLOAD_FINISHED carrying excludedDurationSec shows the excluded periods 
   });
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_periods_excluded:1:35');
 });
+
+/** Wraps a fake document so every node records focus and answers the card's first-focusable lookup. */
+function withFocusTracking(doc) {
+  const tracker = { focused: null };
+  const findFirstButton = (node) => {
+    for (const child of node.children || []) {
+      if (child.tagName === 'BUTTON') {
+        return child;
+      }
+      const nested = findFirstButton(child);
+      if (nested) {
+        return nested;
+      }
+    }
+    return null;
+  };
+  const baseCreate = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = baseCreate(tag);
+    const baseQuery = node.querySelector;
+    node.focus = () => {
+      tracker.focused = node;
+    };
+    node.querySelector = (sel) => (sel.includes(',') ? findFirstButton(node) : baseQuery(sel));
+    return node;
+  };
+  return tracker;
+}
+
+test('Load more keeps the same button across renders and moves focus to the first new card', async () => {
+  const items = Array.from({ length: 5 }, (_, i) => ({
+    url: `https://cdn.example.com/lm${i}.png`, type: 'image', ext: 'png', source: 'dom', suggestedFilename: `lm${i}.png`
+  }));
+  const doc = createFakePopupDocument();
+  const tracker = withFocusTracking(doc);
+  const controller = await createSimpleHarness({ items, deps: { documentRef: doc, renderPageSize: 2 } });
+  const findLoadMore = () => controller.els.mediaList.children.find((c) => String(c.className).includes('load-more-btn'));
+
+  const first = findLoadMore();
+  controller.renderList();
+  assert.equal(findLoadMore(), first, 'a plain re-render reuses the same node');
+
+  await first.dispatchEvent({ type: 'click' });
+  assert.equal(findLoadMore(), first, 'the node survives the click render');
+  assert.equal(first.textContent, 'popup_action_load_more_one:1');
+  assert.equal(controller.els.mediaList.children.at(-1), first, 'it stays after the cards');
+  const thirdCard = controller.state.cardsByUrl.get('https://cdn.example.com/lm2.png').card;
+  assert.ok(tracker.focused, 'focus moved');
+  const findInside = (node, target) => node === target
+    || (node.children || []).some((child) => findInside(child, target));
+  assert.equal(findInside(thirdCard, tracker.focused), true, 'focus lands inside the first newly shown card');
+
+  await first.dispatchEvent({ type: 'click' });
+  assert.equal(findLoadMore(), undefined, 'the button goes away once everything is shown');
+});
+
+test('the focus lookup after Load more skips tabindex="-1" elements', async () => {
+  const items = Array.from({ length: 3 }, (_, i) => ({
+    url: `https://cdn.example.com/ti${i}.png`, type: 'image', ext: 'png', source: 'dom', suggestedFilename: `ti${i}.png`
+  }));
+  const doc = createFakePopupDocument();
+  withFocusTracking(doc);
+  const selectors = [];
+  const baseCreate = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = baseCreate(tag);
+    const base = node.querySelector;
+    node.querySelector = (sel) => {
+      selectors.push(sel);
+      return base(sel);
+    };
+    return node;
+  };
+  const controller = await createSimpleHarness({ items, deps: { documentRef: doc, renderPageSize: 1 } });
+  const loadMore = controller.els.mediaList.children.find((c) => String(c.className).includes('load-more-btn'));
+  await loadMore.dispatchEvent({ type: 'click' });
+  const lookup = selectors.find((sel) => sel.includes('[tabindex]'));
+  assert.ok(lookup, 'the card focus lookup ran');
+  assert.ok(lookup.includes('[tabindex]:not([tabindex="-1"])'), 'negative tabindex is excluded');
+});
+
+test('the empty-state Reset filters button is the same node across renders', async () => {
+  const items = [{
+    url: 'https://cdn.example.com/only.png', type: 'image', ext: 'png', source: 'dom', suggestedFilename: 'only.png'
+  }];
+  const controller = await createSimpleHarness({ items });
+  controller.state.filter = 'audio';
+  controller.renderList();
+  const firstButton = controller.els.mediaList.querySelector('.empty-state').children[1];
+  assert.ok(firstButton && String(firstButton.className).includes('empty-reset-btn'));
+  controller.renderList();
+  const secondButton = controller.els.mediaList.querySelector('.empty-state').children[1];
+  assert.equal(secondButton, firstButton);
+});
+
+test('Refresh stays focusable (aria-disabled) while loading and ignores activation', async () => {
+  let release = null;
+  let queryCalls = 0;
+  const controller = await createSimpleHarness({
+    items: [],
+    chromeExtra: {
+      tabs: {
+        query: () => {
+          queryCalls += 1;
+          if (queryCalls === 1) {
+            return Promise.resolve([{ id: 21, url: 'https://example.com/page' }]);
+          }
+          return new Promise((resolve) => {
+            release = () => resolve([{ id: 21, url: 'https://example.com/page' }]);
+          });
+        },
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      }
+    }
+  });
+  const baseline = queryCalls;
+  const pending = controller.loadActiveTabMedia();
+  assert.equal(controller.els.refreshBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(controller.els.refreshBtn.disabled, false);
+  await controller.els.refreshBtn.dispatchEvent({ type: 'click' });
+  assert.equal(queryCalls, baseline + 1, 'a click while loading starts nothing');
+  release();
+  await pending;
+  assert.equal(controller.els.refreshBtn.getAttribute('aria-disabled'), null);
+});
+
+test('history clear announces the armed state, then reports success or failure', async () => {
+  let clearResult = { ok: true };
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+        return { ok: true, history: [{ id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true }] };
+      }
+      if (msg.type === MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY) {
+        return clearResult;
+      }
+      return undefined;
+    }
+  });
+  await controller.els.historyToggleBtn.dispatchEvent({ type: 'click' });
+  const banner = controller.els.statusBanner;
+
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(banner.textContent, 'popup_status_confirm_clear');
+  clearResult = { ok: false, error: 'CLEAR_FAILED' };
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(banner.textContent, 'popup_history_clear_failed');
+  assert.equal(banner.classList.contains('banner-error'), true);
+  assert.equal(controller.els.historyList.children.length, 1, 'entries stay visible on failure');
+
+  clearResult = { ok: true };
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(banner.textContent, 'popup_history_cleared');
+  assert.equal(banner.classList.contains('banner-error'), false);
+  assert.equal(controller.els.historyClearBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(controller.els.historyClearBtn.disabled, false, 'the focused Clear button is not natively disabled');
+  await controller.els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(controller.els.historyClearBtn.textContent, 'popup_history_clear', 'an unavailable Clear ignores activation');
+});
+
+test('a companion download cancelled on the host shows the neutral cancelled status, not an error', async () => {
+  const controller = await createSimpleHarness({
+    items: [],
+    chromeExtra: {},
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION) {
+        return { ok: false, error: 'CANCELLED' };
+      }
+      return undefined;
+    }
+  });
+  await controller.els.companionPageBtn.dispatchEvent({ type: 'click' });
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-error'), false);
+});
+
+test('a card companion download sends the stem even when the MIME-derived suffix is unknown', async () => {
+  const sent = [];
+  const controller = await createSimpleHarness({
+    items: [{
+      url: 'https://cdn.example.com/clip.wav', type: 'audio', ext: 'wav', source: 'network', suggestedFilename: 'clip.xwav'
+    }],
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION) {
+        sent.push(msg);
+        return { ok: true };
+      }
+      return undefined;
+    }
+  });
+  const entry = controller.state.cardsByUrl.get('https://cdn.example.com/clip.wav');
+  assert.ok(entry && entry.companionBtn, 'precondition: the card has a companion button');
+  await entry.companionBtn.dispatchEvent({ type: 'click' });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.filename, 'clip');
+  assert.equal(sent[0].payload.filename.includes('.xwav'), false);
+});
+
+test('the Load more button is removed when a filter empties the list', async () => {
+  const items = Array.from({ length: 5 }, (_, i) => ({
+    url: `https://cdn.example.com/le${i}.png`, type: 'image', ext: 'png', source: 'dom', suggestedFilename: `le${i}.png`
+  }));
+  const controller = await createSimpleHarness({ items, deps: { renderPageSize: 2 } });
+  const findLoadMore = () => controller.els.mediaList.children.find((c) => String(c.className).includes('load-more-btn'));
+  assert.ok(findLoadMore(), 'precondition: Load more is shown');
+  controller.state.filter = 'audio';
+  controller.renderList();
+  assert.ok(controller.els.mediaList.querySelector('.empty-state'), 'the empty state is shown');
+  assert.equal(findLoadMore(), undefined, 'Load more does not stay next to the empty state');
+});

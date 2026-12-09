@@ -25,10 +25,13 @@ import {
   formatDuration,
   getLeafFileName,
   getEstimatedStreamBytes,
+  isAriaDisabled,
+  isCancelledErrorCode,
   localizeError,
   matchesFilter,
   matchesImageQuickFilters,
   matchesSearch,
+  setAriaDisabled,
   runWithConcurrency,
   sortMediaItems
 } from '../src/popup/popup_helpers.js';
@@ -411,4 +414,41 @@ test('MIXED_PERIOD_INITS maps to its localized reason, bare and wrapped', () => 
   const translate = (key, args = []) => (args.length ? `${key}:${args.join(',')}` : key);
   assert.equal(describeErrorReason('MIXED_PERIOD_INITS', translate), 'popup_error_mixed_period_inits');
   assert.equal(localizeError('MIXED_PERIOD_INITS', translate), 'popup_error_mixed_period_inits');
+});
+
+test('host CANCELLED maps to the neutral cancelled status and COMPANION_TIMEOUT to its own message', () => {
+  const translate = (key) => key;
+  assert.equal(localizeError('CANCELLED', translate), 'popup_status_download_cancelled');
+  assert.equal(localizeError('DOWNLOAD_CANCELLED', translate), 'popup_status_download_cancelled');
+  assert.equal(localizeError('COMPANION_TIMEOUT', translate), 'popup_error_companion_timeout');
+  assert.equal(isCancelledErrorCode('CANCELLED'), true);
+  assert.equal(isCancelledErrorCode('DOWNLOAD_CANCELLED'), true);
+  assert.equal(isCancelledErrorCode('COMPANION_FAILED'), false);
+  assert.equal(isCancelledErrorCode(undefined), false);
+});
+
+test('setAriaDisabled toggles aria-disabled without touching the native disabled flag', () => {
+  const attrs = new Map();
+  const el = {
+    disabled: false,
+    setAttribute: (k, v) => attrs.set(k, v),
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    removeAttribute: (k) => attrs.delete(k)
+  };
+  assert.equal(isAriaDisabled(el), false);
+  setAriaDisabled(el, true);
+  assert.equal(isAriaDisabled(el), true);
+  assert.equal(el.disabled, false);
+  setAriaDisabled(el, false);
+  assert.equal(isAriaDisabled(el), false);
+  assert.doesNotThrow(() => setAriaDisabled(null, true));
+  assert.equal(isAriaDisabled(null), false);
+});
+
+test('companion host error codes map to actionable keys instead of the generic message', () => {
+  const translate = (key) => key;
+  assert.equal(localizeError('YTDLP_NOT_FOUND', translate), 'popup_error_ytdlp_not_found');
+  assert.equal(localizeError('FFMPEG_NOT_FOUND', translate), 'popup_error_ffmpeg_not_found');
+  assert.equal(localizeError('INVALID_PRESET', translate), 'popup_error_invalid_preset');
+  assert.equal(describeErrorReason('YTDLP_NOT_FOUND', translate), 'popup_error_ytdlp_not_found');
 });

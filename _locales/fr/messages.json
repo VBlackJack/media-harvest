@@ -759,6 +759,10 @@
     "message": "Échec du téléchargement via le compagnon local.",
     "description": "Erreur renvoyée lorsque yt-dlp échoue sur le compagnon local."
   },
+  "popup_error_companion_timeout": {
+    "message": "Le compagnon ne répond plus. Réessayez.",
+    "description": "Erreur affichée lorsque le compagnon local ne répond pas à temps."
+  },
   "options_enable_social_overlay": {
     "message": "Afficher le bouton de téléchargement sur les réseaux sociaux (YouTube, Instagram, TikTok, Reddit, Twitch...)",
     "description": "Option pour activer ou désactiver le bouton vidéo intégré sur les plateformes prises en charge."
@@ -800,6 +804,18 @@
   "popup_error_companion_outdated": {
     "message": "Le compagnon local est trop ancien. Mettez à jour les fichiers du compagnon (voir Options), puis réessayez.",
     "description": "Erreur affichée dans la popup lorsque l'hôte compagnon installé est plus ancien que la version minimale prise en charge et que les téléchargements compagnon sont bloqués."
+  },
+  "popup_error_ytdlp_not_found": {
+    "message": "yt-dlp est introuvable. Installez-le, puis relancez la vérification du compagnon dans les Options.",
+    "description": "Erreur affichée dans la popup lorsque l'hôte compagnon ne trouve pas l'exécutable yt-dlp."
+  },
+  "popup_error_ffmpeg_not_found": {
+    "message": "ffmpeg est introuvable. Installez-le, puis relancez la vérification du compagnon dans les Options.",
+    "description": "Erreur affichée dans la popup lorsque l'hôte compagnon ne trouve pas l'exécutable ffmpeg nécessaire aux exports animés."
+  },
+  "popup_error_invalid_preset": {
+    "message": "Ce préréglage d'export animé n'est pas pris en charge par le compagnon installé. Mettez à jour les fichiers du compagnon (voir Options), puis réessayez.",
+    "description": "Erreur affichée dans la popup lorsque l'hôte compagnon refuse le préréglage d'export animé demandé."
   },
   "options_companion_outdated": {
     "message": "Compagnon trop ancien : version installée $INSTALLED$, version requise $REQUIRED$. Les téléchargements compagnon sont bloqués tant qu'il n'est pas mis à jour.",
@@ -846,6 +862,10 @@
         "example": "abcdefghijklmnopabcdefghijklmnop"
       }
     }
+  },
+  "options_companion_update_steps_unix_firefox": {
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh.",
+    "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS dans Firefox, où l'installeur n'attend aucun identifiant d'extension."
   },
   "options_enable_generic_overlay": {
     "message": "Afficher le bouton de téléchargement vidéo sur tous les autres sites (lecteurs HTML5)",
@@ -1599,6 +1619,18 @@
       }
     }
   },
+  "popup_history_cleared": {
+    "message": "Historique effacé.",
+    "description": "Statut affiché après l'effacement de l'historique des téléchargements."
+  },
+  "popup_history_clear_failed": {
+    "message": "Impossible d'effacer l'historique.",
+    "description": "Erreur affichée lorsque l'effacement de l'historique des téléchargements a échoué."
+  },
+  "popup_pack_cleared": {
+    "message": "Pack vidé.",
+    "description": "Statut affiché après le vidage du pack de stickers."
+  },
   "popup_confirm_clear_action": {
     "message": "Confirmer",
     "description": "Libellé de deuxième clic pour confirmer un vidage."
@@ -1776,7 +1808,7 @@
     "description": "Erreur quand l'enregistreur de flux refuse un flux DASH dont les périodes utilisent des segments d'initialisation différents ; le téléchargement standard écarte les périodes incompatibles."
   },
   "options_error_load_failed": {
-    "message": "Impossible de charger les paramètres.",
+    "message": "Impossible de charger les paramètres. L'enregistrement est désactivé tant que les paramètres ne sont pas chargés (rechargez la page) ou réinitialisés aux valeurs par défaut.",
     "description": "Erreur affichée dans les options quand les paramètres enregistrés ne se chargent pas et que les valeurs par défaut sont affichées."
   },
   "popup_status_batch_stopped": {

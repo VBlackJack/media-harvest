@@ -39,7 +39,9 @@ import {
   formatDuration,
   getEstimatedStreamBytes,
   getLeafFileName,
-  localizeError
+  isAriaDisabled,
+  localizeError,
+  setAriaDisabled
 } from './popup_helpers.js';
 import { closeCardPreview, refreshOpenPreview, toggleVideoPreview } from './preview_player.js';
 
@@ -431,7 +433,7 @@ export function markInspectionFailed(entry, errorCode = '', context = {}) {
  */
 function setPreviewDisabled(entry, disabled) {
   if (entry.previewBtn) {
-    entry.previewBtn.disabled = disabled;
+    setAriaDisabled(entry.previewBtn, disabled);
   }
   if (entry.thumbEl && entry.thumbEl.tagName === 'BUTTON') {
     entry.thumbEl.disabled = disabled;
@@ -923,7 +925,12 @@ export function createMediaCard(item, context = {}) {
     previewBtn.className = 'action-chip';
     previewBtn.textContent = translate('popup_action_preview');
     const handlePreview = () => togglePreview(entry);
-    previewBtn.addEventListener('click', handlePreview);
+    previewBtn.addEventListener('click', () => {
+      if (isAriaDisabled(previewBtn)) {
+        return;
+      }
+      handlePreview();
+    });
     thumbEl.addEventListener('click', handlePreview);
     controls.appendChild(previewBtn);
     entry.previewBtn = previewBtn;
@@ -1132,10 +1139,11 @@ export function createMediaCard(item, context = {}) {
     stopRecordBtn.className = 'btn btn-primary hidden';
     stopRecordBtn.textContent = translate('popup_action_stop_record');
     stopRecordBtn.addEventListener('click', () => {
-      if (!entry.activeRequestId) {
+      if (!entry.activeRequestId || isAriaDisabled(stopRecordBtn)) {
         return;
       }
-      stopRecordBtn.disabled = true;
+      // aria-disabled (not disabled): the focused button keeps keyboard focus until the build ends.
+      setAriaDisabled(stopRecordBtn, true);
       if (context.onStopRecord) {
         context.onStopRecord(entry.activeRequestId);
       }
@@ -1148,7 +1156,7 @@ export function createMediaCard(item, context = {}) {
   cancelBtn.className = 'btn btn-cancel hidden';
   cancelBtn.textContent = translate('popup_action_cancel');
   cancelBtn.addEventListener('click', () => {
-    if (!entry.activeRequestId) {
+    if (!entry.activeRequestId || isAriaDisabled(cancelBtn)) {
       return;
     }
     // Cancelling a live recording discards everything captured so far: ask twice, like Clear.
@@ -1174,7 +1182,7 @@ export function createMediaCard(item, context = {}) {
       return;
     }
     disarmCancelConfirm(entry, context);
-    cancelBtn.disabled = true;
+    setAriaDisabled(cancelBtn, true);
     if (context.onCancel) {
       context.onCancel(entry.activeRequestId);
     }

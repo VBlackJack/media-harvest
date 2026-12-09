@@ -21,6 +21,10 @@ import { createOptionsController } from '../src/options/options.js';
 
 const FOLDER_KEYS = Object.values(DOWNLOAD_FOLDER_SETTING_KEYS);
 
+// A Chromium extension id: 32 letters in a-p.
+const CHROME_ID = 'abcdefghijklmnopabcdefghijklmnop';
+const FIREFOX_ID = 'media-harvest@example.test';
+
 function createFakeElement(initial = {}) {
   const classes = new Set(initial.classes || []);
   const listeners = new Map();
@@ -86,6 +90,7 @@ function createFakeDocument() {
     ['companionUpdateWindows', createFakeElement()],
     ['companionUpdateUnix', createFakeElement()],
     ['resetBtn', createFakeElement()],
+    ['saveBtn', createFakeElement({ disabled: false })],
     ['resetConfirmBar', createFakeElement({ classes: ['hidden'] })],
     ['resetConfirmBtn', createFakeElement()],
     ['resetCancelBtn', createFakeElement()],
@@ -127,7 +132,7 @@ test('options controller syncs LIMITS bounds, confirms resets, keeps errors visi
     translateFn: (key) => key,
     getUiLanguageFn: () => 'fr',
     applyTranslationsFn: () => {},
-    chromeRuntimeId: 'test-extension-id',
+    chromeRuntimeId: CHROME_ID,
     writeClipboardFn: async (text) => { copiedText = text; },
     chromeTabsApi: { create: ({ url }) => { openedTabUrl = url; } },
     sendMessageFn: async () => ({ ok: true, available: true, ytDlpVersion: '2026.01.01' })
@@ -177,7 +182,7 @@ test('options controller syncs LIMITS bounds, confirms resets, keeps errors visi
   assert.equal(controller.els.statusBanner.classList.contains('status-error'), true);
 
   // Companion snippet interpolation and copy
-  assert.ok(controller.els.companionCmd.textContent.includes('test-extension-id'));
+  assert.ok(controller.els.companionCmd.textContent.includes(CHROME_ID));
   copiedText = '';
   controller.writeClipboardFn = async (text) => { copiedText = text; };
   await controller.handleCopyCompanionCmd();
@@ -208,7 +213,7 @@ function createController(doc, overrides = {}) {
     translateFn: (key) => key,
     getUiLanguageFn: () => 'en',
     applyTranslationsFn: () => {},
-    chromeRuntimeId: 'test-extension-id',
+    chromeRuntimeId: CHROME_ID,
     sendMessageFn: async () => ({ ok: true, available: false }),
     ...overrides
   });
@@ -317,7 +322,7 @@ test('options companion check shows installed and required versions with update 
   assert.equal(els.companionUpdateMsg.textContent, 'options_companion_outdated|1.1.0|1.2.0');
   assert.equal(els.companionUpdateMsg.classList.contains('is-blocking'), true);
   assert.equal(els.companionUpdateWindows.textContent, 'options_companion_update_steps_windows');
-  assert.equal(els.companionUpdateUnix.textContent, 'options_companion_update_steps_unix|test-extension-id');
+  assert.equal(els.companionUpdateUnix.textContent, `options_companion_update_steps_unix|${CHROME_ID}`);
   assert.ok(calls.some((call) => call.key === 'options_companion_connected'));
 });
 
@@ -440,4 +445,54 @@ test('options shortcuts action uses the native API when present and hides itself
   assert.equal(refused.controller.els.openShortcutsBtn.classList.contains('hidden'), false);
   await refused.controller.els.openShortcutsBtn.dispatchEvent({ type: 'click' });
   assert.equal(refused.controller.els.openShortcutsBtn.classList.contains('hidden'), true);
+});
+
+test('options companion command passes the extension id on Chromium and none on Firefox', async () => {
+  const chromium = createController(createFakeDocument(), { chromeRuntimeId: CHROME_ID });
+  await chromium.controller.init();
+  assert.equal(
+    chromium.controller.els.companionCmd.textContent,
+    `.\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+  );
+
+  const firefox = createController(createFakeDocument(), { chromeRuntimeId: FIREFOX_ID });
+  await firefox.controller.init();
+  assert.equal(firefox.controller.els.companionCmd.textContent, '.\\companion\\install_companion.ps1');
+});
+
+test('options Unix update steps drop the extension id argument on Firefox', async () => {
+  const { controller } = createController(createFakeDocument(), {
+    chromeRuntimeId: FIREFOX_ID,
+    translateFn: (key, args) => (args ? `${key}|${args.join('|')}` : key),
+    sendMessageFn: async () => ({
+      ok: true, available: true, hostVersion: '1.1.0', minHostVersion: '1.2.0', outdated: true
+    })
+  });
+  await controller.init();
+  assert.equal(controller.els.companionUpdateUnix.textContent, 'options_companion_update_steps_unix_firefox');
+});
+
+test('options blocks Save after a failed settings load so defaults never overwrite real settings', async () => {
+  const { controller, state } = createController(createFakeDocument(), {
+    loadSettingsFn: async () => { throw new Error('STORAGE_ERROR'); }
+  });
+  await controller.init();
+  assert.equal(controller.els.statusBanner.textContent, 'options_error_load_failed');
+  await controller.handleSubmit({ preventDefault() {} });
+  assert.equal(state.saveCalls, 0, 'no save is attempted');
+  assert.equal(controller.els.statusBanner.textContent, 'options_error_load_failed');
+  assert.equal(controller.els.statusBanner.classList.contains('status-error'), true);
+});
+
+test('options Reset after a failed load clears the load failure and unblocks Save', async () => {
+  const { controller, state } = createController(createFakeDocument(), {
+    loadSettingsFn: async () => { throw new Error('STORAGE_ERROR'); }
+  });
+  await controller.init();
+  assert.equal(controller.els.saveBtn.disabled, true);
+  await controller.handleReset();
+  assert.equal(controller.els.saveBtn.disabled, false);
+  const savesBefore = state.saveCalls;
+  await controller.handleSubmit({ preventDefault() {} });
+  assert.equal(state.saveCalls, savesBefore + 1, 'Save works again after a successful Reset');
 });

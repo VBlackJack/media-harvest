@@ -21,7 +21,7 @@ import {
   MEDIA_TYPES,
   MESSAGE_TYPES
 } from '../config/constants.js';
-import { localizeError } from './popup_helpers.js';
+import { isAriaDisabled, isCancelledErrorCode, localizeError, setAriaDisabled } from './popup_helpers.js';
 
 function formatPackItemLabel(item) {
   if (item && typeof item.filename === 'string' && item.filename.trim()) {
@@ -78,7 +78,8 @@ export function createPackController({
         : translateFn('popup_header_pack_title'));
     }
     if (els.packClearBtn) {
-      els.packClearBtn.disabled = packItems.length === 0 || exporting;
+      // aria-disabled (not disabled): the focused Clear button must keep keyboard focus after a clear.
+      setAriaDisabled(els.packClearBtn, packItems.length === 0 || exporting);
     }
     if (els.packExportBtn) {
       // While an export runs the button is the Cancel control: it must stay usable
@@ -358,7 +359,8 @@ export function createPackController({
 
   let clearConfirmTimer = null;
 
-  function resetClearConfirm() {
+  function resetClearConfirm({ keepBanner = false } = {}) {
+    const hadArmedBanner = pendingClearConfirm && !keepBanner;
     pendingClearConfirm = false;
     if (clearConfirmTimer !== null) {
       clearTimeout(clearConfirmTimer);
@@ -368,10 +370,15 @@ export function createPackController({
       els.packClearBtn.textContent = translateFn('popup_pack_clear');
       els.packClearBtn.classList.remove('btn-danger');
     }
+    // Drop the "click again" prompt only when it is still the banner on screen.
+    if (hadArmedBanner && els.statusBanner
+      && els.statusBanner.textContent === translateFn('popup_status_confirm_clear')) {
+      setStatusBanner('');
+    }
   }
 
   async function clearPack() {
-    if (packItems.length === 0) {
+    if (packItems.length === 0 || exporting || isAriaDisabled(els.packClearBtn)) {
       return;
     }
     if (!pendingClearConfirm) {
@@ -388,11 +395,14 @@ export function createPackController({
       setStatusBanner(translateFn('popup_status_confirm_clear'));
       return;
     }
-    resetClearConfirm();
+    resetClearConfirm({ keepBanner: true });
     try {
       const response = await sendMessage({ type: MESSAGE_TYPES.CLEAR_STICKER_PACK });
       if (response && response.ok) {
         renderPackItems([]);
+        setStatusBanner(translateFn('popup_pack_cleared'));
+      } else {
+        setStatusBanner(localizeError(response && response.error, translateFn), true);
       }
     } catch (err) {
       setStatusBanner(localizeError(err && err.message, translateFn), true);
@@ -441,12 +451,14 @@ export function createPackController({
         }
       });
       if (!response || !response.ok) {
-        setStatusBanner(localizeError(response && response.error, translateFn), true);
+        const code = response && response.error;
+        setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));
         return;
       }
       setStatusBanner(translateFn('popup_pack_status_exported'));
     } catch (err) {
-      setStatusBanner(localizeError(err && err.message, translateFn), true);
+      const code = err && err.message;
+      setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));
     } finally {
       exporting = false;
       activeExportRequestId = '';
