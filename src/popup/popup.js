@@ -312,6 +312,10 @@ export function createPopupController(deps = {}) {
       );
       return;
     }
+    if (liveEndReason === LIVE_RECORD_END_REASONS.MULTI_PERIOD) {
+      setStatusBanner(translateFn('popup_status_live_stopped_multi_period'), false, { warning: true });
+      return;
+    }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
       setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
       return;

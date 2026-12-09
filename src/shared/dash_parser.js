@@ -888,9 +888,25 @@ function createSegmentBudgets() {
 }
 
 /**
+ * Stable identity of a Period across manifest refreshes: its id, else its start. Null when it has neither.
+ * @param {{ attrs?: Record<string, string> }} period
+ * @returns {string | null}
+ */
+function resolvePeriodKey(period) {
+  const attrs = (period && period.attrs) || {};
+  if (attrs.id) {
+    return `id:${attrs.id}`;
+  }
+  if (attrs.start) {
+    return `start:${attrs.start}`;
+  }
+  return null;
+}
+
+/**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
- * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number, budgets: { video: { remaining: number, exhausted: boolean }, audio: { remaining: number, exhausted: boolean } } }} ctx
+ * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number, periodKey?: string | null, budgets: { video: { remaining: number, exhausted: boolean }, audio: { remaining: number, exhausted: boolean } } }} ctx
  * @param {{ variants: Array<object>, audioTracks: Array<object>, markProtection: (node: object) => void }} out
  */
 function collectAdaptationTracks(adaptation, ctx, out) {
@@ -935,14 +951,20 @@ function collectAdaptationTracks(adaptation, ctx, out) {
     // Provenance for S-03: the Period of every segment and the init segment that Period declared.
     // The builders return fresh objects, so the Period index is stamped in place.
     const periodIndex = ctx.periodIndex || 0;
+    // The Period key survives the index shifting when old Periods leave a live manifest.
+    const periodKey = ctx.periodKey || null;
     let durationSec = 0;
     for (const segment of built.segments) {
       segment.periodIndex = periodIndex;
+      if (periodKey) {
+        segment.periodKey = periodKey;
+      }
       durationSec += segment.duration || 0;
     }
     const segments = built.segments;
     const periodInits = [{
       periodIndex,
+      ...(periodKey ? { periodKey } : {}),
       initSegmentUrl: built.initSegmentUrl,
       initSegmentByteRange: built.initSegmentByteRange || null
     }];
@@ -1450,7 +1472,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, budgets: collectBudgets },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, periodKey: resolvePeriodKey(period), budgets: collectBudgets },
           { variants, audioTracks, markProtection }
         );
       }
@@ -1469,7 +1491,7 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       for (const adaptation of findChildren(period, 'AdaptationSet')) {
         collectAdaptationTracks(
           adaptation,
-          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, budgets: collectBudgets },
+          { baseUrl, periodBaseUrl, periodConfig, periodDurationSec, live, periodIndex, periodKey: resolvePeriodKey(period), budgets: collectBudgets },
           periodOut
         );
       }

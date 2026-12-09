@@ -31,6 +31,7 @@ const TS_VIDEO_MIME_TYPE = 'video/mp2t';
 const EMPTY_OUTPUT_ERROR = 'HLS_EMPTY';
 const STREAM_TOO_LARGE_ERROR = 'STREAM_TOO_LARGE';
 const READER_CONSUMED_ERROR = 'SPOOL_READER_CONSUMED';
+const LIMITS_EMPTY_ERROR = 'LIVE_SEGMENT_LIMITS_EMPTY';
 const EBML_MAGIC = [0x1a, 0x45, 0xdf, 0xa3];
 
 /**
@@ -127,6 +128,7 @@ async function streamPairsToSpool({
   audioReader,
   videoSkip,
   audioSkip,
+  segmentLimits = null,
   mimeType,
   requestId,
   storageApi,
@@ -141,9 +143,19 @@ async function streamPairsToSpool({
       }
     };
     await writeParts(muxer.start());
-    const videoCount = Math.max(0, videoReader.count - videoSkip);
-    const audioCount = audioReader ? Math.max(0, audioReader.count - audioSkip) : 0;
+    // After a size cap in a segment batch, each track ends at its own limit (the same number of segments
+    // were kept from that batch on both tracks). Without limits the longer track sets the pair count.
+    const videoEnd = segmentLimits ? Math.min(videoReader.count, segmentLimits.video) : videoReader.count;
+    const audioEnd = audioReader && segmentLimits
+      ? Math.min(audioReader.count, segmentLimits.audio)
+      : (audioReader ? audioReader.count : 0);
+    const videoCount = Math.max(0, videoEnd - videoSkip);
+    const audioCount = audioReader ? Math.max(0, audioEnd - audioSkip) : 0;
     const pairCount = Math.max(videoCount, audioCount);
+    if (segmentLimits && pairCount === 0) {
+      // The limits leave no media segment: a file made of the track headers only must not be saved.
+      throw new Error(LIMITS_EMPTY_ERROR);
+    }
     for (let i = 0; i < pairCount; i += 1) {
       throwIfCancelled(cancelSignal);
       const videoBytes = i < videoCount ? await videoReader.readSegment(i + videoSkip) : null;
@@ -223,6 +235,9 @@ async function streamTsVideoOnlyToSpool({
  *
  * The caller keeps ownership of both readers except when `retainedRawVideo` is true: then the raw
  * video reader is the output and its `dispose` is the returned `cleanup`.
+ *
+ * `segmentLimits` (per-track segment counts to keep after a size cap in a batch) applies to the two-track
+ * muxes only. The video-only TS transmux and the raw handoff drop the audio and keep every video segment.
  * @param {{
  *   mediaPlaylist: object,
  *   audioPlaylist: object | null,
@@ -232,6 +247,7 @@ async function streamTsVideoOnlyToSpool({
  *   concurrency: number,
  *   cancelSignal: AbortSignal | null,
  *   TransmuxerCtor?: Function,
+ *   segmentLimits?: { video: number, audio: number } | null,
  *   storageApi?: object
  * }} args
  * @returns {Promise<{
@@ -252,6 +268,7 @@ export async function assembleLiveRecording(args) {
     concurrency,
     cancelSignal,
     TransmuxerCtor,
+    segmentLimits = null,
     storageApi
   } = args;
   const layout = resolveLayout(mediaPlaylist, audioPlaylist, videoReader, audioReader, TransmuxerCtor);
@@ -278,6 +295,7 @@ export async function assembleLiveRecording(args) {
         audioReader,
         videoSkip: videoHasInitFile ? 0 : 1,
         audioSkip: audioHasInitFile ? 0 : 1,
+        segmentLimits,
         mimeType: WEBM_VIDEO_MIME_TYPE,
         requestId,
         storageApi,
@@ -304,6 +322,7 @@ export async function assembleLiveRecording(args) {
         audioReader,
         videoSkip: 0,
         audioSkip: 0,
+        segmentLimits,
         mimeType: MP4_VIDEO_MIME_TYPE,
         requestId,
         storageApi,
@@ -340,6 +359,15 @@ export async function assembleLiveRecording(args) {
     } catch (err) {
       if (err && err.message === CANCEL_REASON) {
         throw err;
+      }
+      if (err && err.message === LIMITS_EMPTY_ERROR) {
+        // No raw fallback: it would save a recording that ignores the limits. Fail like a recording that
+        // hit the cap before its first segment.
+        await Promise.all([
+          videoReader.dispose().catch(() => {}),
+          audioReader ? audioReader.dispose().catch(() => {}) : Promise.resolve()
+        ]);
+        throw new Error(STREAM_TOO_LARGE_ERROR);
       }
       throwIfCancelled(cancelSignal);
       if (lastError && err && err.message === READER_CONSUMED_ERROR) {

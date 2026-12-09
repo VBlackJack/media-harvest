@@ -93,6 +93,7 @@ import { splitSvgSpriteUrl } from '../shared/svg_utils.js';
 import { buildMseAnimatedSource, extractVideoCodecMime } from '../shared/mse_animated_source.js';
 import { resolveStickerPackItemCap } from '../shared/sticker_pack_rules.js';
 import { decodeMediaPartsToAudioBlob } from './audio_transcoder.js';
+import { readMp4DurationSec } from '../shared/mp4_duration.js';
 import {
   imageDataUrlToBlob,
   rasterizeImageToBlob,
@@ -1461,6 +1462,95 @@ function hasTruncatedPlaylist(...playlists) {
 }
 
 /**
+ * Segment counts to keep per track when the size cap hit inside a segment batch. Each track keeps what it
+ * had before the batch plus the same number of segments of that batch on both tracks (the shorter prefix
+ * of the tracks that had segments in the batch), so the capped batch never leaves a track longer than the
+ * other because of the cap. A track with no segment in the batch keeps what it has.
+ * @param {{ preVideo: number, preAudio: number, videoPending: number, audioPending: number }} batch
+ * @param {number} videoNow Segments in the video spool after the failed batch.
+ * @param {number} audioNow Segments in the audio spool after the failed batch.
+ * @returns {{ video: number, audio: number, emptiesTrack: boolean }}
+ *   `emptiesTrack` is true when a track that had segments is left with none.
+ */
+export function computeCapSegmentLimits(batch, videoNow, audioNow) {
+  const shared = Math.min(
+    batch.videoPending > 0 ? Math.max(0, videoNow - batch.preVideo) : Number.POSITIVE_INFINITY,
+    batch.audioPending > 0 ? Math.max(0, audioNow - batch.preAudio) : Number.POSITIVE_INFINITY
+  );
+  const video = batch.videoPending > 0 ? batch.preVideo + shared : videoNow;
+  const audio = batch.audioPending > 0 ? batch.preAudio + shared : audioNow;
+  return {
+    video,
+    audio,
+    emptiesTrack: (videoNow > 0 && video === 0) || (audioNow > 0 && audio === 0)
+  };
+}
+
+const LIVE_DASH_NO_PERIOD_KEY = 'period:none';
+
+/**
+ * Stable identity of the Period of a DASH segment: its Period key (id or start) when the parser found
+ * one, else its index in the manifest, which shifts when old Periods leave a live manifest.
+ * @param {{ periodKey?: string, periodIndex?: number }} segment
+ * @returns {string}
+ */
+function livePeriodKeyOf(segment) {
+  if (segment && segment.periodKey) {
+    return segment.periodKey;
+  }
+  return segment && Number.isInteger(segment.periodIndex) ? `period:index:${segment.periodIndex}` : LIVE_DASH_NO_PERIOD_KEY;
+}
+
+/**
+ * Narrows a live DASH playlist to the one Period that is recorded. With no recorded Period yet, the
+ * live-edge (last) Period is chosen. Segments of older Periods are dropped, and the init segment of the
+ * recorded Period replaces the one of the merged chain. A Period that follows the recorded one sets
+ * `newerPeriodSeen`, so the recording can stop after the recorded Period's segments of this poll.
+ * Without stable Period keys the index cannot be trusted across polls: once a Period is recorded, any
+ * poll that spans several Periods is reported as newer and contributes no segment.
+ * @param {object | null} playlist
+ * @param {string | null} recordedKey
+ * @returns {{ playlist: object | null, recordedKey: string | null, newerPeriodSeen: boolean }}
+ */
+export function selectLiveDashPeriod(playlist, recordedKey) {
+  if (!playlist || !Array.isArray(playlist.segments) || playlist.segments.length === 0) {
+    return { playlist, recordedKey, newerPeriodSeen: false };
+  }
+  const order = [];
+  for (const segment of playlist.segments) {
+    const key = livePeriodKeyOf(segment);
+    if (!order.includes(key)) {
+      order.push(key);
+    }
+  }
+  if (order.length === 1 && (recordedKey === null || recordedKey === order[0])) {
+    return { playlist, recordedKey: order[0], newerPeriodSeen: false };
+  }
+  const stable = playlist.segments.every((segment) => Boolean(segment && segment.periodKey));
+  if (recordedKey !== null && !stable) {
+    return { playlist: { ...playlist, segments: [] }, recordedKey, newerPeriodSeen: true };
+  }
+  const key = recordedKey === null ? order[order.length - 1] : recordedKey;
+  const position = order.indexOf(key);
+  const newerPeriodSeen = position < 0 || position < order.length - 1;
+  const narrowed = { ...playlist, segments: playlist.segments.filter((segment) => livePeriodKeyOf(segment) === key) };
+  const init = Array.isArray(playlist.periodInits)
+    ? playlist.periodInits.find((entry) => (
+      (entry.periodKey || (Number.isInteger(entry.periodIndex) ? `period:index:${entry.periodIndex}` : LIVE_DASH_NO_PERIOD_KEY)) === key
+    ))
+    : null;
+  if (init) {
+    narrowed.initSegmentUrl = init.initSegmentUrl;
+    if (init.initSegmentByteRange) {
+      narrowed.initSegmentByteRange = init.initSegmentByteRange;
+    } else {
+      delete narrowed.initSegmentByteRange;
+    }
+  }
+  return { playlist: narrowed, recordedKey: key, newerPeriodSeen };
+}
+
+/**
  * Tells whether the segments of a playlist belong to more than one DASH period. HLS playlists carry
  * no periodIndex, so they never span several periods.
  * @param {{ segments?: Array<{ periodIndex?: number }> } | null | undefined} playlist
@@ -2031,6 +2121,9 @@ async function spoolTrackInitSegment(playlist, initState, spool, fetchContext) {
  * the whole recording.
  * The track state records the discontinuity sequence of each appended segment, so a failed batch
  * leaves it untouched and the retry flags the same breaks.
+ * When a segment hits the byte cap, the in-order prefix of the segments fetched before the first
+ * missing one is still appended (and marked as seen), then STREAM_TOO_LARGE is rethrown so the recording
+ * is saved and stops: the last batch is not dropped as a whole.
  * @param {Array<{ key: string, discontinuity: boolean, discontinuitySequence: number | null, req: object }>} batch
  * @param {Set<string>} seenKeys
  * @param {{ lastDiscontinuitySequence: number | null }} trackState
@@ -2043,22 +2136,34 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
     return;
   }
   const byteTracker = { bytes: fetchContext.getSpooledBytes() };
+  let capError = null;
   try {
     const buffers = await mapWithConcurrency(
       batch,
       batch.length,
       fetchContext.cancelSignal,
-      (entry) => runNetworkStep(async () => {
-        const rawBuf = await fetchSegmentBuffer(
-          entry.req.url,
-          entry.req.byteRange,
-          fetchContext.cancelSignal,
-          fetchContext.fullBodyCache,
-          byteTracker,
-          fetchContext.maxBytes
-        );
-        return maybeDecryptSegment(rawBuf, entry.req, fetchContext.keyCacheByUrl, fetchContext.cancelSignal);
-      })
+      async (entry) => {
+        try {
+          return await runNetworkStep(async () => {
+            const rawBuf = await fetchSegmentBuffer(
+              entry.req.url,
+              entry.req.byteRange,
+              fetchContext.cancelSignal,
+              fetchContext.fullBodyCache,
+              byteTracker,
+              fetchContext.maxBytes
+            );
+            return maybeDecryptSegment(rawBuf, entry.req, fetchContext.keyCacheByUrl, fetchContext.cancelSignal);
+          });
+        } catch (err) {
+          if (err && err.message === 'STREAM_TOO_LARGE') {
+            // Keep the sibling fetches: the segments before the first capped one are still spooled below.
+            capError = capError || err;
+            return null;
+          }
+          throw err;
+        }
+      }
     );
     for (let i = 0; i < batch.length; i += 1) {
       if (!buffers[i]) {
@@ -2069,6 +2174,9 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
       seenKeys.add(batch[i].key);
       trackState.lastDiscontinuitySequence = batch[i].discontinuitySequence ?? null;
       buffers[i] = null;
+    }
+    if (capError) {
+      throw capError;
     }
   } finally {
     fetchContext.fullBodyCache.clear();
@@ -2084,7 +2192,7 @@ async function spoolPendingBatch(batch, seenKeys, trackState, spool, fetchContex
  * (see `resolveLiveSpoolCapBytes`); an audio spool in memory brings the cap back to the memory cap.
  * @param {{ playlistUrl: string, originalUrl: string, requestId: string, concurrency?: number, qualityPreference?: string, audioUrl?: string, pollIntervalMs?: number, maxBufferBytes?: number }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number, liveEndReason?: string, liveCapBytes?: number, segmentsTruncated?: true }>}
- *   `liveEndReason` is set only when the recorder itself ended the recording (size cap or failed polls);
+ *   `liveEndReason` is set only when the recorder itself ended the recording (size cap, failed polls or a multi-period DASH stream);
  *   `liveCapBytes` then carries the size cap that was in force when the reason is the size cap.
  */
 async function recordLiveHlsBlob(payload) {
@@ -2126,6 +2234,11 @@ async function recordLiveHlsBlob(payload) {
   let videoSpool = null;
   let audioSpool = null;
   let recordedSegments = 0;
+  // Set when the size cap hit inside a segment batch while an audio spool existed: the final file then
+  // ends each track at its own limit, so the capped batch leaves no video tail without audio.
+  let segmentLimits = null;
+  // Stable identity of the DASH Period being recorded (the live-edge one of the first poll).
+  let recordedPeriodKey = null;
   let retainRawVideo = false;
   /** Why the recorder itself ended the recording; stays undefined for a user stop or an ended stream. */
   let liveEndReason;
@@ -2161,8 +2274,9 @@ async function recordLiveHlsBlob(payload) {
     let latestAudioPlaylist = initialPlan.audioPlaylist;
     // The container decisions of the final file (init segment, extension) come from the first plan:
     // a later poll can only add segments to the recording, never change its layout.
-    const layoutMediaPlaylist = initialPlan.mediaPlaylist;
-    const layoutAudioPlaylist = initialPlan.audioPlaylist;
+    // (For DASH they are narrowed to the recorded Period at the first poll.)
+    let layoutMediaPlaylist = initialPlan.mediaPlaylist;
+    let layoutAudioPlaylist = initialPlan.audioPlaylist;
     // Set once a poll shows the stream has ended (ENDLIST), not when a poll merely lists no segment.
     let streamEnded = !latestMediaPlaylist.isDynamic;
     const isDashStream = initialPlan.format === 'dash';
@@ -2191,6 +2305,8 @@ async function recordLiveHlsBlob(payload) {
 
       let pollFailed = false;
       let stopCutPoll = false;
+      // The segment batch being spooled, with the track counts before it: set only while a batch runs.
+      let activeBatch = null;
       try {
         if (pollIndex > 0) {
           if (isDashStream) {
@@ -2264,6 +2380,24 @@ async function recordLiveHlsBlob(payload) {
           }
         }
 
+        let stopForNewPeriod = false;
+        if (isDashStream) {
+          // Only one Period is recorded: the live-edge one of the first poll. Older Periods are ignored and
+          // a newer one ends the recording after this poll's segments of the recorded Period are kept.
+          const selection = selectLiveDashPeriod(latestMediaPlaylist, recordedPeriodKey);
+          recordedPeriodKey = selection.recordedKey;
+          latestMediaPlaylist = selection.playlist;
+          stopForNewPeriod = selection.newerPeriodSeen;
+          if (latestAudioPlaylist) {
+            latestAudioPlaylist = selectLiveDashPeriod(latestAudioPlaylist, recordedPeriodKey).playlist;
+          }
+          if (pollIndex === 0) {
+            // The layout is the one of the Period that is recorded, not of the merged chain of the plan.
+            layoutMediaPlaylist = latestMediaPlaylist;
+            layoutAudioPlaylist = layoutAudioPlaylist ? latestAudioPlaylist : layoutAudioPlaylist;
+          }
+        }
+
         const audioHasSegments = Boolean(
           latestAudioPlaylist
           && Array.isArray(latestAudioPlaylist.segments)
@@ -2304,6 +2438,14 @@ async function recordLiveHlsBlob(payload) {
           }
           const from = batchIndex * concurrency;
           const to = from + concurrency;
+          const videoBatch = pendingVideo.slice(from, to);
+          const audioBatch = audioSpool ? pendingAudio.slice(from, to) : [];
+          activeBatch = {
+            preVideo: videoSpool.getSegmentCount(),
+            preAudio: audioSpool ? audioSpool.getSegmentCount() : 0,
+            videoPending: videoBatch.length,
+            audioPending: audioBatch.length
+          };
           // Stop cuts the video segment fetches of this batch, which is not spooled yet, but only once
           // something is recorded (the first batch is always saved). Audio batches are never cut: the
           // two tracks of a batch index are spooled together or not at all.
@@ -2316,7 +2458,7 @@ async function recordLiveHlsBlob(payload) {
           }
           try {
             await spoolPendingBatch(
-              pendingVideo.slice(from, to),
+              videoBatch,
               seenVideoKeys,
               videoTrackState,
               videoSpool,
@@ -2334,8 +2476,13 @@ async function recordLiveHlsBlob(payload) {
           stopCutPoll = false;
           recordedSegments = videoSpool.getSegmentCount();
           if (audioSpool) {
-            await spoolPendingBatch(pendingAudio.slice(from, to), seenAudioKeys, audioTrackState, audioSpool, fetchContext);
+            await spoolPendingBatch(audioBatch, seenAudioKeys, audioTrackState, audioSpool, fetchContext);
           }
+          activeBatch = null;
+        }
+        if (stopForNewPeriod) {
+          liveEndReason = LIVE_RECORD_END_REASONS.MULTI_PERIOD;
+          recorderState.stopped = true;
         }
         notifyProgress(requestId, originalUrl, recordedSegments, 0, {
           isLiveRecord: true,
@@ -2346,10 +2493,17 @@ async function recordLiveHlsBlob(payload) {
         if (buildController.signal.aborted && buildController.signal.reason === CANCEL_REASON) {
           throw new Error(CANCEL_REASON);
         }
-        if (stopCutPoll) {
+        const isCapError = Boolean(err && err.message === 'STREAM_TOO_LARGE');
+        // A cap error wins over a Stop that landed while the fetched prefix was being appended: the
+        // recording is saved either way, but it must report the cap and trim its tracks.
+        if (stopCutPoll && !isCapError) {
           // Stop cut the in-flight fetches: that is not a failed poll, the batch was never spooled.
           recorderState.stopped = true;
           break;
+        }
+        if (seenVideoKeys.size > 0) {
+          // A capped batch still spooled its fetched prefix before it threw.
+          recordedSegments = videoSpool.getSegmentCount();
         }
         if (recordedSegments === 0) {
           throw err;
@@ -2359,8 +2513,22 @@ async function recordLiveHlsBlob(payload) {
           throw err;
         }
         if (action === LIVE_POLL_ACTIONS.STOP_AND_SAVE) {
-          if (err && err.message === 'STREAM_TOO_LARGE') {
+          if (isCapError) {
             liveEndReason = LIVE_RECORD_END_REASONS.SIZE_CAP;
+            if (audioSpool && activeBatch) {
+              // Only a cap hit inside a segment batch trims; a cap on a manifest or init fetch does not.
+              const limits = computeCapSegmentLimits(
+                activeBatch,
+                videoSpool.getSegmentCount(),
+                audioSpool.getSegmentCount()
+              );
+              if (limits.emptiesTrack) {
+                // Nothing would be left of a track that had data: fail like a cap before the first segment.
+                throw err;
+              }
+              segmentLimits = { video: limits.video, audio: limits.audio };
+              recordedSegments = limits.video;
+            }
           }
           recorderState.stopped = true;
           break;
@@ -2413,6 +2581,7 @@ async function recordLiveHlsBlob(payload) {
       audioReader,
       requestId,
       concurrency,
+      segmentLimits,
       cancelSignal: buildController.signal,
       TransmuxerCtor: globalThis.muxjs && globalThis.muxjs.Transmuxer
     });
@@ -3002,7 +3171,9 @@ async function decodeDirectMediaToWav(payload) {
       byteTracker: { bytes: 0 },
       retries: LIMITS.SEGMENT_FETCH_RETRIES
     });
-    const { blob, extension } = await decodeMediaPartsToAudioBlob([buf], targetFormat);
+    const { blob, extension } = await decodeMediaPartsToAudioBlob([buf], targetFormat, {
+      durationHintSec: readMp4DurationSec(buf)
+    });
     const blobUrl = URL.createObjectURL(blob);
     activeBlobUrls.add(blobUrl);
     return {
@@ -3935,7 +4106,9 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     ) {
       fetch(mseResult.blobUrl)
         .then((res) => res.arrayBuffer())
-        .then((buf) => decodeMediaPartsToAudioBlob([buf], message.audioFormat))
+        .then((buf) => decodeMediaPartsToAudioBlob([buf], message.audioFormat, {
+          durationHintSec: readMp4DurationSec(buf)
+        }))
         .then(({ blob: outAudioBlob, extension }) => {
           URL.revokeObjectURL(mseResult.blobUrl);
           activeBlobUrls.delete(mseResult.blobUrl);

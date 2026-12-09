@@ -1029,6 +1029,10 @@
       }
     }
   },
+  "popup_status_live_stopped_multi_period": {
+    "message": "Enregistrement arrêté : le flux est passé à une nouvelle période, ce qui n'est pas pris en charge pour l'enregistrement d'un direct. Ce qui a été enregistré jusque-là a été sauvegardé.",
+    "description": "Message affiché quand un enregistrement de direct DASH a été arrêté et sauvegardé parce que le manifeste couvre désormais plus d'une période."
+  },
   "popup_status_live_stopped_unreachable": {
     "message": "Enregistrement arrêté : le flux ne répond plus. Le fichier a été enregistré.",
     "description": "Message affiché quand un enregistrement de direct a été arrêté et sauvegardé après plusieurs échecs de lecture de la playlist."

@@ -133,23 +133,14 @@ function estimateDecodedPcmBytes(decoded) {
 }
 
 /**
- * Estimates the PCM 16-bit WAV size for a known duration, before anything is decoded.
- * @param {number} durationSec
- * @returns {number}
- */
-function estimateWavBytesFromDuration(durationSec) {
-  return Math.ceil(durationSec * LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS * WAV_BYTES_PER_SAMPLE)
-    + WAV_HEADER_BYTES;
-}
-
-/**
  * Estimates the decoded Float32 PCM size for a known duration, before anything is decoded.
  * @param {number} durationSec
+ * @param {number} channels
+ * @param {number} sampleRate
  * @returns {number}
  */
-function estimateDecodedPcmBytesFromDuration(durationSec) {
-  return Math.ceil(durationSec * LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_ESTIMATE_CHANNELS
-    * FLOAT32_BYTES_PER_SAMPLE);
+function estimateDecodedPcmBytesFromDuration(durationSec, channels, sampleRate) {
+  return Math.ceil(durationSec * sampleRate * channels * FLOAT32_BYTES_PER_SAMPLE);
 }
 
 /**
@@ -157,8 +148,11 @@ function estimateDecodedPcmBytesFromDuration(durationSec) {
  * Falls back transparently to PCM WAV if Opus WebCodecs encoding is unavailable.
  * @param {Array<ArrayBuffer | Uint8Array>} mediaParts
  * @param {string} [targetFormat='wav']
- * @param {{ durationHintSec?: number }} [options] `durationHintSec` is the playlist duration when known:
- *   the output size is estimated from it and an oversized export is refused before `decodeAudioData`.
+ * @param {{ durationHintSec?: number }} [options] `durationHintSec` is the media duration when known (a
+ *   playlist duration or the duration of an MP4 header): the decoded size is estimated from it and an oversized
+ *   export is refused before `decodeAudioData`. The Opus estimate assumes stereo at the estimate sample rate; the WAV
+ *   estimate assumes one channel at the sample rate of the audio context, so it never refuses what the exact
+ *   check right after decoding would accept.
  * @returns {Promise<{ blob: Blob, extension: string }>}
  */
 export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUDIO_EXPORT_FORMATS.WAV, options = {}) {
@@ -172,24 +166,30 @@ export async function decodeMediaPartsToAudioBlob(mediaParts, targetFormat = AUD
     throw new Error('STREAM_TOO_LARGE');
   }
   const isOpus = targetFormat === AUDIO_EXPORT_FORMATS.OPUS;
-  // Opus export holds the decoded PCM in memory: that cap applies, not the WAV container cap
-  const durationHintSec = Number(options && options.durationHintSec);
-  if (Number.isFinite(durationHintSec) && durationHintSec > 0) {
-    const estimatedBytes = isOpus
-      ? estimateDecodedPcmBytesFromDuration(durationHintSec)
-      : estimateWavBytesFromDuration(durationHintSec);
-    const outputCapBytes = isOpus ? LIMITS.MAX_DECODED_PCM_BYTES : LIMITS.MAX_WAV_OUTPUT_BYTES;
-    if (estimatedBytes > outputCapBytes) {
-      throw new Error('STREAM_TOO_LARGE');
-    }
-  }
-  const sourceBlob = new Blob(mediaParts);
-  const rawBuffer = await sourceBlob.arrayBuffer();
   const audioCtx = new AudioCtx();
   try {
+    // Both exports hold the Float32 decoded PCM in memory: that cap applies to WAV as well as Opus.
+    // The RIFF container cap of the WAV output is always looser than it (16-bit samples, half the bytes).
+    const durationHintSec = Number(options && options.durationHintSec);
+    if (Number.isFinite(durationHintSec) && durationHintSec > 0) {
+      // The WAV estimate uses the real rate of the context (decodeAudioData resamples to it) and one
+      // channel, so it is exact for a mono file and never refuses a file the exact check would accept.
+      const contextRate = Number(audioCtx.sampleRate);
+      const estimatedBytes = isOpus
+        ? estimateDecodedPcmBytesFromDuration(durationHintSec, LIMITS.WAV_ESTIMATE_CHANNELS, LIMITS.WAV_ESTIMATE_SAMPLE_RATE)
+        : estimateDecodedPcmBytesFromDuration(
+          durationHintSec,
+          LIMITS.WAV_PRECHECK_CHANNELS,
+          Number.isFinite(contextRate) && contextRate > 0 ? contextRate : LIMITS.WAV_ESTIMATE_SAMPLE_RATE
+        );
+      if (estimatedBytes > LIMITS.MAX_DECODED_PCM_BYTES) {
+        throw new Error('STREAM_TOO_LARGE');
+      }
+    }
+    const rawBuffer = await new Blob(mediaParts).arrayBuffer();
     const decoded = await audioCtx.decodeAudioData(rawBuffer);
     const wavTooLarge = estimateWavOutputBytes(decoded) > LIMITS.MAX_WAV_OUTPUT_BYTES;
-    if (isOpus ? estimateDecodedPcmBytes(decoded) > LIMITS.MAX_DECODED_PCM_BYTES : wavTooLarge) {
+    if (estimateDecodedPcmBytes(decoded) > LIMITS.MAX_DECODED_PCM_BYTES || (!isOpus && wavTooLarge)) {
       throw new Error('STREAM_TOO_LARGE');
     }
     if (isOpus) {

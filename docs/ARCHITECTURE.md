@@ -35,6 +35,7 @@ Media Harvest is a Manifest V3 Chrome extension (with an experimental Firefox bu
 - `stream_selector.js` - Master-preserving capture eviction (`mergeCapturedMediaEntry`), stream candidate ranking (`rankVideoCandidates`), sibling/companion audio pairing (`findSiblingStreamAudioUrl`, `findMatchingStreamForDirectUrl`, `findCompanionAudioUrl`).
 - `adts_transmuxer.js` - Pure-JS ADTS AAC (with optional ID3v2 prefix and sync rescan) parser and ISO BMFF audio fMP4 converter (`looksLikeAdtsAudio`, `parseAdtsFrames`, `transmuxAdtsSegmentsToFmp4Parts` with continuous `baseMediaDecodeTime` / `startSequenceNumber`).
 - `ts_transmuxer.js` - Adapter around `muxjs.Transmuxer` producing zero-copy `Uint8Array` parts (`transmuxTsSegmentsToMp4Parts`) with discontinuity timeline flushing (`discontinuityIndices`) for MPEG-TS streams.
+- `mp4_duration.js` - Reads the duration of a non-fragmented MP4 from its `mvhd` box (`readMp4DurationSec`, versions 0 and 1, 64-bit and size-0 boxes); returns null, never throws, for a fragmented file, an unknown or zero duration, or a truncated or invalid input. Gives the direct and MSE audio exports a duration so an oversized export is refused before decoding.
 - `wav_encoder.js` - 16-bit PCM RIFF/WAVE encoder (`encodePcmWav`) turning decoded `AudioBuffer` / `Float32Array` channels into uncompressed stereo `.wav` payloads.
 - `ogg_opus_muxer.js` - Pure-JS RFC 3533/7845 Ogg/Opus framing muxer (`oggCrc32`, `buildOpusHeadPacket`, `buildOpusTagsPacket`, `muxOpusPacketsToOgg`) packaging WebCodecs `AudioEncoder` Opus frames into `.opus` files.
 - `svg_utils.js` - SVG sanitizer and optimizer (`optimizeSvgMarkup`, stripping `<script>`, `<foreignObject>`, and `javascript:` hrefs), external sprite symbol isolator (`extractSymbolFromSvgSprite`), URL fragment splitter (`splitSvgSpriteUrl`), UTF-8 safe SVG data-URI decoder (`decodeSvgDataUrl`), and SVG palette/recolor utilities (`normalizeSvgColor`, `extractSvgPalette`, `replaceSvgColor`, `convertSvgToCurrentColor`).
@@ -108,7 +109,8 @@ Firefox has no `chrome.offscreen` API, but its Manifest V3 background is a DOM p
 - `mergeFmp4VideoAndAudioParts` and `transmuxTsSegmentsToMp4Parts` pass an ordered array of `Uint8Array` parts straight into `new Blob(outputParts)` and clear buffer references immediately afterward.
 - A live segment that keeps failing is not skipped: after `LIVE_RECORD_MAX_FAILED_POLLS` consecutive failed polls the recording stops, the part recorded so far is saved, and the popup says why.
 - The MSE hook marks the page window with `__mediaHarvestMseHookInstalled` so that a re-injection after an add-on reload does not wrap MediaSource twice; the marker, like the wrapped methods, makes the extension detectable by the page.
-- Known limits: multi-period live DASH is not supported.
+- Known limits: live DASH records only the live-edge Period and stops, saving what was recorded, when a newer Period begins (without `Period@id` or `Period@start`, as soon as a second Period appears).
+- Known limits: WAV exports are refused when the decoded audio would exceed 1 GiB in memory (about 46 minutes of 48 kHz stereo).
 - Known limits: the clip window is not applied to fMP4.
 - Known limits: the page Referer is not yet extended to other hosts (segment and CDN hosts) for the Stream Saver and for direct downloads; the direct-download rule itself is anchored to the download URL and limited to its host.
 - Known limits: a live HLS recording started while the playlist is empty fails: start it again.

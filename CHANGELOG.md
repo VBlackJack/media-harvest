@@ -4,6 +4,13 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Live recording lost its last batch at the size cap:** when one segment of a batch hit the 512 MB cap, the whole batch was dropped (up to the fetch concurrency, 1 to 8 segments), although the other segments had been downloaded. The in-order prefix of the batch is now kept before the recording is saved, also when Stop is pressed at that moment.
+- **Video without sound at the end of a capped live recording:** when the cap stopped a recording with separate video and audio, the video could end several segments after the audio. Each track now keeps exactly what the capped batch recorded (`computeCapSegmentLimits`); tracks of different lengths are not cut short, and a cap that would leave a track empty fails like a cap before the first segment.
+- **Multi-period live DASH:** a live DASH manifest with several Periods was recorded under a single init. The recording now keeps only the live-edge Period, identified by `Period@id` or `Period@start`; older Periods that stay listed, as with ad insertion, are ignored, and the recording stops and is saved when a newer Period begins, with a warning in the popup. Without `Period@id` or `Period@start` it stops as soon as a second Period appears.
+- **WAV exports bounded by memory:** a WAV export was only bounded by the 4 GiB container limit, so a long input could need several GiB of decoded audio. It is now refused above `MAX_DECODED_PCM_BYTES` (1 GiB of decoded float32 audio, about 46 minutes of 48 kHz stereo), checked right after decoding and, when a duration is known, before decoding with a mono estimate at the audio context's rate so no file that fits is refused early. Direct and MSE audio exports now read that duration from the MP4 `mvhd` box (`mp4_duration.js`); fragmented files, unknown durations and invalid headers give no duration and behave as before.
+- 1202 tests (was 1175): batch prefix at the cap, Stop during the prefix, per-track limits, live-edge Period selection and stop, WAV bound before and after decoding, `mvhd` reading.
+
 ## [1.11.1] - 2026-12-09
 
 ### Security

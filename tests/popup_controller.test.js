@@ -2917,6 +2917,15 @@ test('a live recording that lost its playlist shows the unreachable warning (res
   assert.equal(controller.els.statusAnnouncer.textContent, 'popup_status_live_stopped_unreachable');
 });
 
+test('a live DASH recording stopped on a new period shows the multi-period warning (response path)', async () => {
+  const { controller, entry } = await createLiveEndHarness({
+    ok: true, downloadId: 3, liveEndReason: LIVE_RECORD_END_REASONS.MULTI_PERIOD
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_live_stopped_multi_period');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+});
+
 test('absent or unknown liveEndReason keeps the plain success message and tone', async () => {
   for (const response of [
     { ok: true, downloadId: 3 },

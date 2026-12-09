@@ -2580,6 +2580,107 @@ test('audio decode rejects oversized input before decodeAudioData and oversized 
   }
 });
 
+test('direct WAV decode reads the mp4 mvhd duration and refuses an oversized estimate before decoding (A5)', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  const mvhdBody = new Uint8Array(100);
+  const mvhdView = new DataView(mvhdBody.buffer);
+  const float32BytesPerSec = LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_PRECHECK_CHANNELS * 4;
+  mvhdView.setUint32(12, 1, false);
+  mvhdView.setUint32(16, Math.ceil(LIMITS.MAX_DECODED_PCM_BYTES / float32BytesPerSec) + 1, false);
+  const hugeMp4 = new Uint8Array([
+    ...buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]),
+    ...buildIsoBox('moov', [buildIsoBox('mvhd', [mvhdBody])])
+  ]);
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    arrayBuffer: async () => hugeMp4.buffer.slice(hugeMp4.byteOffset, hugeMp4.byteOffset + hugeMp4.byteLength)
+  });
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return { numberOfChannels: 1, sampleRate: 8000, length: 8, getChannelData: () => new Float32Array(8) };
+    }
+    async close() {}
+  };
+  try {
+    const res = await dispatchOffscreenMessage({
+      target: 'offscreen',
+      type: MESSAGE_TYPES.OFFSCREEN_DECODE_WAV,
+      requestId: 'wav-mvhd-1',
+      targetUrl: 'https://cdn.example.com/huge.mp4'
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'STREAM_TOO_LARGE');
+    assert.equal(decodeCalls, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
+test('WAV pre-decode estimate uses the sample rate of the audio context (N-D)', async () => {
+  const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
+  const prevAudioCtx = globalThis.AudioContext;
+  const contextRate = 44100;
+  let decodeCalls = 0;
+  globalThis.AudioContext = class FakeAudioContext {
+    constructor() {
+      this.sampleRate = contextRate;
+    }
+    async decodeAudioData() {
+      decodeCalls += 1;
+      return { numberOfChannels: 1, sampleRate: contextRate, length: 8, getChannelData: () => new Float32Array(8) };
+    }
+    async close() {}
+  };
+  try {
+    const bytesPerSec48k = LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_PRECHECK_CHANNELS * 4;
+    const betweenSec = Math.floor(LIMITS.MAX_DECODED_PCM_BYTES / bytesPerSec48k) + 1;
+    // Too long at 48 kHz, but a 44.1 kHz context decodes it to fewer bytes than the cap
+    assert.ok(betweenSec * contextRate * LIMITS.WAV_PRECHECK_CHANNELS * 4 < LIMITS.MAX_DECODED_PCM_BYTES);
+    const ok = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: betweenSec });
+    assert.equal(ok.extension, 'wav');
+    assert.equal(decodeCalls, 1);
+    const beyondSec = Math.ceil(LIMITS.MAX_DECODED_PCM_BYTES / (contextRate * LIMITS.WAV_PRECHECK_CHANNELS * 4)) + 1;
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: beyondSec }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 1);
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
+test('WAV export refuses a decoded size above the decoded PCM cap right after decodeAudioData (A4)', async () => {
+  const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
+  const prevAudioCtx = globalThis.AudioContext;
+  let decodeCalls = 0;
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      // 2 channels float32: over the PCM cap, but under the RIFF container cap as 16-bit samples
+      return {
+        numberOfChannels: 2,
+        sampleRate: 48000,
+        length: Math.ceil(LIMITS.MAX_DECODED_PCM_BYTES / 8) + 1,
+        getChannelData: () => { throw new Error('encoding must not start'); }
+      };
+    }
+    async close() {}
+  };
+  try {
+    await assert.rejects(decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav'), /STREAM_TOO_LARGE/);
+    assert.equal(decodeCalls, 1);
+  } finally {
+    globalThis.AudioContext = prevAudioCtx;
+  }
+});
+
 test('audio decode refuses before decodeAudioData when the duration hint predicts an oversized output (P-31)', async () => {
   const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
   const prevAudioCtx = globalThis.AudioContext;
@@ -2615,9 +2716,12 @@ test('audio decode refuses before decodeAudioData when the duration hint predict
       /STREAM_TOO_LARGE/
     );
     assert.equal(decodeCalls, 2);
-    // The same duration is accepted for WAV (below the 4 GiB container cap)
-    const wavOk = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: opusCapSec });
-    assert.equal(wavOk.extension, 'wav');
+    // The decoded PCM cap now bounds WAV exports too, below the 4 GiB container cap
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: opusCapSec }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 2);
   } finally {
     globalThis.AudioContext = prevAudioCtx;
   }
@@ -3075,14 +3179,16 @@ test('live recording stops and saves the spooled segments when the byte cap is r
   const opfs = installFakeOpfs();
   try {
     installRoutedFetch(fixture);
-    // Room for the init plus three segments: the second batch of two cannot fit, the first one did
+    // Room for the init plus three segments: the second batch of two cannot fit whole, but its first
+    // segment did, so it is kept (the capped batch no longer drops the segments fetched before the cap)
     const resp = await recordLiveForTest({
       requestId: 'live-cap-1',
       url: fixture.entryUrl,
       extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initSize + 3 * segmentSize + 1 }
     });
     assert.equal(resp.ok, true, resp.error);
-    assert.equal(resp.byteLength, initSize + 2 * segmentSize);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(resp.byteLength, initSize + 3 * segmentSize);
     assert.ok(resp.byteLength < initSize + segmentCount * segmentSize);
     await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
     assert.equal(opfs.files.size, 0);
@@ -3090,6 +3196,403 @@ test('live recording stops and saves the spooled segments when the byte cap is r
     globalThis.fetch = prevFetch;
     opfs.restore();
   }
+});
+
+test('live recording that hits the byte cap on the audio batch ends both tracks at the same segment count (A2)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 6, live: true, withAudio: true });
+  const initBytes = fixture.binaries['v_init.mp4'].byteLength + fixture.binaries['a_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    // The video batch of two fits, then only one of the two audio segments of that batch does
+    const expected = await buildVodBytesForTest(1, 'live-cap-audio-vod', true);
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-audio',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initBytes + 3 * segmentSize + 1 }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.deepEqual(await blobBytes(resp.blobUrl), expected);
+    await dispatchOffscreenMessage({ target: 'offscreen', type: MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB, blobUrl: resp.blobUrl });
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live DASH recording stops and saves when a poll spans more than one period (A3)', async () => {
+  const vInit = new Uint8Array([...buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]), ...buildIsoBox('moov', [new Uint8Array(12)])]);
+  const seg = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
+  const period = (name, count) => `
+      <Period id="${name}">
+        <AdaptationSet mimeType="video/mp4">
+          <Representation id="v720" bandwidth="1500000" width="1280" height="720">
+            <SegmentList duration="2">
+              <Initialization sourceURL="init.mp4"/>
+              ${Array.from({ length: count }, (_, i) => `<SegmentURL media="${name}_${i + 1}.m4s"/>`).join('')}
+            </SegmentList>
+          </Representation>
+        </AdaptationSet>
+      </Period>`;
+  const buildMpd = (periods) => `<MPD type="dynamic" mediaPresentationDuration="PT60S">${periods.join('')}</MPD>`;
+  let mpdPolls = 0;
+  const fetched = [];
+  const opfs = installFakeOpfs();
+  try {
+    globalThis.fetch = async (url) => {
+      const suffix = String(url).slice(String(url).lastIndexOf('/') + 1);
+      fetched.push(suffix);
+      if (suffix === 'live.mpd') {
+        mpdPolls += 1;
+        return textResponse(buildMpd(mpdPolls === 1 ? [period('p1', 1)] : [period('p1', 1), period('p2', 2)]));
+      }
+      return binaryResponse(suffix === 'init.mp4' ? vInit : seg);
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-multi-period',
+      url: 'https://cdn.example.com/dash/live.mpd',
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.MULTI_PERIOD);
+    assert.equal(mpdPolls, 2);
+    assert.deepEqual(fetched.filter((name) => name.startsWith('p')), ['p1_1.m4s']);
+    assert.equal(resp.byteLength, vInit.byteLength + seg.byteLength);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+/** True when a recorded output holds the payload of a padded test segment (its marker byte fills the pad). */
+function outputHasSegmentMarker(bytes, markerByte) {
+  let count = 0;
+  for (const byte of bytes) {
+    if (byte === markerByte) {
+      count += 1;
+    }
+  }
+  return count >= LIVE_TEST_SEGMENT_PAD_BYTES / 2;
+}
+
+/** Builds a live HLS fixture whose audio playlist lists only the first `audioCount` segments. */
+function buildUnequalTracksFixture(videoCount, audioCount) {
+  const fixture = buildFmp4Fixture({ segmentCount: videoCount, live: true, withAudio: true });
+  fixture.texts['audio.m3u8'] = buildMediaPlaylistText({
+    initUri: 'a_init.mp4',
+    segmentUris: Array.from({ length: audioCount }, (_, i) => `a${i + 1}.m4s`),
+    live: true
+  });
+  return fixture;
+}
+
+const LIVE_TEST_VIDEO_MARKER_BASE = 0x10;
+const LIVE_TEST_AUDIO_MARKER_BASE = 0x80;
+
+test('size cap in a later batch of unequal tracks keeps the longer track segments that fit (S3)', async () => {
+  // Video 6 segments, audio 3: with a concurrency of 2 the audio has no segment in the third batch.
+  const fixture = buildUnequalTracksFixture(6, 3);
+  const initBytes = fixture.binaries['v_init.mp4'].byteLength + fixture.binaries['a_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch(fixture);
+    // Batch 0: v1 v2 a1 a2, batch 1: v3 v4 a3, batch 2: only v5 fits
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-unequal',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initBytes + 8 * segmentSize + 1 }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    const bytes = await blobBytes(resp.blobUrl);
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_VIDEO_MARKER_BASE + i), true, `video segment ${i + 1}`);
+    }
+    assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_VIDEO_MARKER_BASE + 5), false);
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_AUDIO_MARKER_BASE + i), true, `audio segment ${i + 1}`);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('computeCapSegmentLimits does not cut the video recorded before a late audio spool existed (S3)', () => {
+  // The audio spool was created at the second poll: 2 video segments before it, no audio segment yet.
+  // The first audio batch pairs the video segment 3 with the audio segment 1 and is capped after that.
+  // Pairing by total counts (the shorter of 3 and 1) would cut the video down to 1 segment.
+  const batch = { preVideo: 2, preAudio: 0, videoPending: 1, audioPending: 3 };
+  assert.deepEqual(offscreenModule.computeCapSegmentLimits(batch, 3, 1), { video: 3, audio: 1, emptiesTrack: false });
+  // Capped before any audio segment of that batch: only the pre-batch video is kept, which is not empty
+  assert.deepEqual(offscreenModule.computeCapSegmentLimits(batch, 3, 0), { video: 2, audio: 0, emptiesTrack: false });
+});
+
+test('a playlist fetch that is too large ends the recording as a size cap without trimming a track (S3)', async () => {
+  const fixture = buildUnequalTracksFixture(4, 3);
+  const opfs = installFakeOpfs();
+  let videoPlaylistFetches = 0;
+  try {
+    installRoutedFetch(fixture);
+    const routed = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith('video.m3u8')) {
+        videoPlaylistFetches += 1;
+        if (videoPlaylistFetches >= 2) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            text: async () => 'x'.repeat(LIMITS.MAX_TEXT_FETCH_BYTES + 1)
+          };
+        }
+      }
+      return routed(url);
+    };
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-manifest',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    const bytes = await blobBytes(resp.blobUrl);
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_VIDEO_MARKER_BASE + i), true, `video segment ${i + 1}`);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_AUDIO_MARKER_BASE + i), true, `audio segment ${i + 1}`);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('a size cap that leaves a track with no segment fails like a cap before the first segment (S3)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 4, live: true, withAudio: true });
+  const initBytes = fixture.binaries['v_init.mp4'].byteLength + fixture.binaries['a_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch(fixture);
+    // v1 fits and v2 does not, in the very first batch: the audio of that batch was never fetched
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-first-batch-audio',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initBytes + segmentSize + 1 }
+    });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'STREAM_TOO_LARGE');
+    assert.equal(opfs.files.size, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('a normal stop keeps the tail of the longer track when the two tracks differ in length (S3)', async () => {
+  const fixture = buildUnequalTracksFixture(4, 3);
+  const opfs = installFakeOpfs();
+  try {
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-stop-unequal',
+      url: fixture.entryUrl,
+      stopAtSegments: 4,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY }
+    });
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal('liveEndReason' in resp, false);
+    const bytes = await blobBytes(resp.blobUrl);
+    assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_VIDEO_MARKER_BASE + 3), true);
+    assert.equal(outputHasSegmentMarker(bytes, LIVE_TEST_AUDIO_MARKER_BASE + 2), true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('computeCapSegmentLimits keeps the shorter prefix of the tracks that had segments in the batch (S3)', () => {
+  const batch = { preVideo: 4, preAudio: 3, videoPending: 2, audioPending: 2 };
+  assert.deepEqual(offscreenModule.computeCapSegmentLimits(batch, 6, 4), { video: 5, audio: 4, emptiesTrack: false });
+  assert.deepEqual(offscreenModule.computeCapSegmentLimits(batch, 5, 3), { video: 4, audio: 3, emptiesTrack: false });
+  // No audio segment in the batch: the audio keeps what it has and the video keeps its own prefix
+  assert.deepEqual(
+    offscreenModule.computeCapSegmentLimits({ preVideo: 4, preAudio: 3, videoPending: 2, audioPending: 0 }, 5, 3),
+    { video: 5, audio: 3, emptiesTrack: false }
+  );
+  // First batch: video prefix of 1, no audio fetched yet, nothing is left to pair with
+  assert.equal(
+    offscreenModule.computeCapSegmentLimits({ preVideo: 0, preAudio: 0, videoPending: 2, audioPending: 2 }, 1, 0).emptiesTrack,
+    true
+  );
+});
+
+test('a Stop landing while the capped prefix is appended still reports the size cap and keeps the prefix (N2)', async () => {
+  const fixture = buildFmp4Fixture({ segmentCount: 10, live: true, withAudio: false });
+  const initSize = fixture.binaries['v_init.mp4'].byteLength;
+  const segmentSize = fixture.binaries['v1.m4s'].byteLength;
+  const opfs = installFakeOpfs();
+  let stopSent = false;
+  opfs.stats.failWrite = () => {
+    // The write of v3 (first segment of the capped second batch) is where the prefix is being appended
+    if (!stopSent && opfs.stats.writtenBytes >= initSize + 2 * segmentSize) {
+      stopSent = true;
+      dispatchOffscreenMessage({
+        target: 'offscreen',
+        type: MESSAGE_TYPES.OFFSCREEN_STOP_LIVE_RECORD,
+        requestId: 'live-cap-stop-race'
+      });
+    }
+    return false;
+  };
+  try {
+    installRoutedFetch(fixture);
+    const resp = await recordLiveForTest({
+      requestId: 'live-cap-stop-race',
+      url: fixture.entryUrl,
+      extra: { concurrency: LIVE_TEST_CONCURRENCY, maxBufferBytes: initSize + 3 * segmentSize + 1 }
+    });
+    assert.equal(stopSent, true);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.SIZE_CAP);
+    assert.equal(resp.byteLength, initSize + 3 * segmentSize);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+/** A regression of the Period handling would poll forever: fail fast instead of hanging. */
+const LIVE_DASH_TEST_TIMEOUT_MS = 15000;
+
+const LIVE_DASH_TEST_VIDEO_INIT = new Uint8Array([
+  ...buildIsoBox('ftyp', [new Uint8Array([0x69, 0x73, 0x6f, 0x35])]),
+  ...buildIsoBox('moov', [new Uint8Array(12)])
+]);
+const LIVE_DASH_TEST_SEGMENT = buildIsoBox('mdat', [new Uint8Array([1, 2, 3])]);
+
+/** A dynamic MPD whose Periods are `{ id, segments }` entries; each Period has its own init segment. */
+function buildMultiPeriodMpd(periods) {
+  const body = periods.map(({ id, segments }) => `
+    <Period id="${id}">
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="v720" bandwidth="1500000" width="1280" height="720">
+          <SegmentList duration="2">
+            <Initialization sourceURL="init_${id}.mp4"/>
+            ${Array.from({ length: segments }, (_, i) => `<SegmentURL media="${id}_${i + 1}.m4s"/>`).join('')}
+          </SegmentList>
+        </Representation>
+      </AdaptationSet>
+    </Period>`).join('');
+  return `<MPD type="dynamic" mediaPresentationDuration="PT600S">${body}</MPD>`;
+}
+
+async function recordMultiPeriodMpds(requestId, manifests, stopAtSegments = 50) {
+  let mpdPolls = 0;
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    const suffix = String(url).slice(String(url).lastIndexOf('/') + 1);
+    fetched.push(suffix);
+    if (suffix === 'live.mpd') {
+      mpdPolls += 1;
+      return textResponse(manifests[Math.min(mpdPolls, manifests.length) - 1]);
+    }
+    return binaryResponse(suffix.startsWith('init_') ? LIVE_DASH_TEST_VIDEO_INIT : LIVE_DASH_TEST_SEGMENT);
+  };
+  const resp = await recordLiveForTest({
+    requestId,
+    url: 'https://cdn.example.com/dash/live.mpd',
+    stopAtSegments,
+    extra: { concurrency: LIVE_TEST_CONCURRENCY }
+  });
+  return { resp, fetched, mpdPolls: () => mpdPolls };
+}
+
+test('live DASH that always lists two Periods records the live-edge one until a third appears (S4)', { timeout: LIVE_DASH_TEST_TIMEOUT_MS }, async () => {
+  const opfs = installFakeOpfs();
+  try {
+    const { resp, fetched } = await recordMultiPeriodMpds('live-ssai', [
+      buildMultiPeriodMpd([{ id: 'a', segments: 2 }, { id: 'b', segments: 2 }]),
+      buildMultiPeriodMpd([{ id: 'a', segments: 2 }, { id: 'b', segments: 3 }]),
+      buildMultiPeriodMpd([{ id: 'a', segments: 2 }, { id: 'b', segments: 4 }, { id: 'c', segments: 1 }])
+    ]);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.MULTI_PERIOD);
+    // Only the live-edge Period of the first poll is recorded, with its own init segment, and the
+    // segments of that Period that arrive in the stopping poll are kept
+    assert.deepEqual(fetched.filter((name) => /^[abc]_\d/.test(name)), ['b_1.m4s', 'b_2.m4s', 'b_3.m4s', 'b_4.m4s']);
+    assert.equal(fetched.includes('init_b.mp4'), true);
+    assert.equal(fetched.includes('init_a.mp4'), false);
+    assert.equal(resp.byteLength, LIVE_DASH_TEST_VIDEO_INIT.byteLength + 4 * LIVE_DASH_TEST_SEGMENT.byteLength);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live DASH whose recorded Period leaves the manifest for a new one stops with the multi-period reason (S4)', { timeout: LIVE_DASH_TEST_TIMEOUT_MS }, async () => {
+  const opfs = installFakeOpfs();
+  try {
+    const { resp, fetched } = await recordMultiPeriodMpds('live-period-swap', [
+      buildMultiPeriodMpd([{ id: 'a', segments: 2 }]),
+      buildMultiPeriodMpd([{ id: 'b', segments: 2 }])
+    ]);
+    assert.equal(resp.ok, true, resp.error);
+    assert.equal(resp.liveEndReason, LIVE_RECORD_END_REASONS.MULTI_PERIOD);
+    assert.deepEqual(fetched.filter((name) => /^[abc]_\d/.test(name)), ['a_1.m4s', 'a_2.m4s']);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('live DASH keeps recording one Period while older Periods leave the manifest (S4)', { timeout: LIVE_DASH_TEST_TIMEOUT_MS }, async () => {
+  const opfs = installFakeOpfs();
+  try {
+    const { resp, fetched, mpdPolls } = await recordMultiPeriodMpds('live-period-slide', [
+      buildMultiPeriodMpd([{ id: 'a', segments: 1 }, { id: 'b', segments: 1 }]),
+      buildMultiPeriodMpd([{ id: 'b', segments: 2 }]),
+      buildMultiPeriodMpd([{ id: 'b', segments: 3 }])
+    ], 3);
+    assert.equal(resp.ok, true, resp.error);
+    assert.ok(mpdPolls() >= 3);
+    assert.deepEqual(fetched.filter((name) => /^[abc]_\d/.test(name)).slice(0, 3), ['b_1.m4s', 'b_2.m4s', 'b_3.m4s']);
+    assert.equal(fetched.includes('a_1.m4s'), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    opfs.restore();
+  }
+});
+
+test('selectLiveDashPeriod picks the live-edge Period first and then only follows the recorded one (S4)', () => {
+  const seg = (periodKey, periodIndex, name) => ({ url: `https://cdn.example.com/${name}`, duration: 2, byteRange: null, periodIndex, periodKey });
+  const playlist = {
+    segments: [seg('id:a', 0, 'a1'), seg('id:b', 1, 'b1')],
+    initSegmentUrl: 'https://cdn.example.com/init_a.mp4',
+    periodInits: [
+      { periodIndex: 0, periodKey: 'id:a', initSegmentUrl: 'https://cdn.example.com/init_a.mp4' },
+      { periodIndex: 1, periodKey: 'id:b', initSegmentUrl: 'https://cdn.example.com/init_b.mp4' }
+    ]
+  };
+  const first = offscreenModule.selectLiveDashPeriod(playlist, null);
+  assert.equal(first.recordedKey, 'id:b');
+  assert.equal(first.newerPeriodSeen, false);
+  assert.deepEqual(first.playlist.segments.map((s) => s.url.split('/').pop()), ['b1']);
+  assert.equal(first.playlist.initSegmentUrl, 'https://cdn.example.com/init_b.mp4');
+  // The index of the recorded Period shifts when the older one leaves: the key still matches
+  const shifted = { segments: [seg('id:b', 0, 'b1'), seg('id:b', 0, 'b2')] };
+  const later = offscreenModule.selectLiveDashPeriod(shifted, 'id:b');
+  assert.equal(later.newerPeriodSeen, false);
+  assert.equal(later.playlist.segments.length, 2);
+  const newer = offscreenModule.selectLiveDashPeriod({ segments: [seg('id:b', 0, 'b2'), seg('id:c', 1, 'c1')] }, 'id:b');
+  assert.equal(newer.newerPeriodSeen, true);
+  assert.equal(newer.playlist.segments.length, 1);
 });
 
 test('live recording that hits the byte cap before any segment is spooled fails and removes its temp files', async () => {
@@ -7207,7 +7710,7 @@ test('live recording asks for Referer scope again only when a poll reveals a new
   }
 });
 
-test('audio decode pre-check estimates float32 PCM for Opus and leaves the WAV bound alone (OF-1)', async () => {
+test('audio decode pre-check estimates float32 PCM for Opus (stereo) and WAV (one channel) (OF-1)', async () => {
   const { decodeMediaPartsToAudioBlob } = await import('../src/offscreen/audio_transcoder.js');
   const prevAudioCtx = globalThis.AudioContext;
   let decodeCalls = 0;
@@ -7229,9 +7732,22 @@ test('audio decode pre-check estimates float32 PCM for Opus and leaves the WAV b
       /STREAM_TOO_LARGE/
     );
     assert.equal(decodeCalls, 0);
+    // WAV decodes the same float32 PCM, bounded by the same cap. Its pre-decode estimate assumes one
+    // channel, so a duration that only a stereo file would exceed still reaches the exact check (a
+    // mono file of that length fits, and the decoded size decides after decoding).
     const wavOk = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: betweenSec });
     assert.equal(wavOk.extension, 'wav');
     assert.equal(decodeCalls, 1);
+    const monoFloat32BytesPerSec = LIMITS.WAV_ESTIMATE_SAMPLE_RATE * LIMITS.WAV_PRECHECK_CHANNELS * 4;
+    const justUnderSec = Math.floor(LIMITS.MAX_DECODED_PCM_BYTES / monoFloat32BytesPerSec);
+    const justUnder = await decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: justUnderSec });
+    assert.equal(justUnder.extension, 'wav');
+    assert.equal(decodeCalls, 2);
+    await assert.rejects(
+      decodeMediaPartsToAudioBlob([new Uint8Array(8)], 'wav', { durationHintSec: justUnderSec + 1 }),
+      /STREAM_TOO_LARGE/
+    );
+    assert.equal(decodeCalls, 2);
   } finally {
     globalThis.AudioContext = prevAudioCtx;
   }
