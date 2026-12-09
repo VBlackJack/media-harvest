@@ -31,7 +31,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
-HOST_VERSION = '1.3.1'
+HOST_VERSION = '1.3.2'
 HOST_NAME = 'com.mediaharvest.companion'
 MAX_MESSAGE_BYTES = 1024 * 1024
 # Streaming downloads: the idle timer resets whenever the child prints a line.
