@@ -4,6 +4,8 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.2] - 2026-12-09
+
 ### Fixed
 - **Live recording lost its last batch at the size cap:** when one segment of a batch hit the 512 MB cap, the whole batch was dropped (up to the fetch concurrency, 1 to 8 segments), although the other segments had been downloaded. The in-order prefix of the batch is now kept before the recording is saved, also when Stop is pressed at that moment.
 - **Video without sound at the end of a capped live recording:** when the cap stopped a recording with separate video and audio, the video could end several segments after the audio. Each track now keeps exactly what the capped batch recorded (`computeCapSegmentLimits`); tracks of different lengths are not cut short, and a cap that would leave a track empty fails like a cap before the first segment.
