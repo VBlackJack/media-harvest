@@ -17,6 +17,9 @@
 import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
 import { localizeError } from './popup_helpers.js';
 
+const ARIA_DISABLED_ATTR = 'aria-disabled';
+const ARIA_TRUE = 'true';
+
 /**
  * Extracts compact display basename from a saved download filename path.
  * @param {string} filename
@@ -55,8 +58,12 @@ function formatHistoryLabel(filename, url) {
  * @returns {object}
  */
 export function createHistoryController({ doc, els, sendMessage, translateFn, setStatusBanner }) {
-  /** Retry buttons mapped to their entry identity, so focus survives a full re-render. */
+  /** Retry buttons mapped to their entry key and url, so focus survives a full re-render. */
   const retryButtonKeys = new WeakMap();
+  /** Entry keys whose retry is in flight; guards double submits across re-renders. */
+  const retryInFlightKeys = new Set();
+  /** Currently rendered retry button per entry key, so the in-flight mark can be cleared after a re-render. */
+  const visibleRetryButtons = new Map();
 
   /**
    * Stable identity of a history entry across refreshes.
@@ -76,8 +83,12 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
       return;
     }
     const activeEl = doc && doc.activeElement;
-    const focusedKey = activeEl && retryButtonKeys.has(activeEl) ? retryButtonKeys.get(activeEl) : null;
+    const focused = activeEl && retryButtonKeys.has(activeEl) ? retryButtonKeys.get(activeEl) : null;
+    const focusedKey = focused ? focused.key : null;
     let restoreTarget = null;
+    // A retried download is recorded under a new id, so the first same-url button is the fallback match.
+    let sameUrlTarget = null;
+    visibleRetryButtons.clear();
     if (typeof els.historyList.replaceChildren === 'function') {
       els.historyList.replaceChildren();
     } else {
@@ -120,8 +131,17 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
         retryBtn.type = 'button';
         retryBtn.className = 'btn btn-secondary btn-compact history-retry-btn';
         retryBtn.textContent = translateFn('popup_history_retry');
+        const entryKey = historyEntryKey(entry);
+        if (retryInFlightKeys.has(entryKey)) {
+          retryBtn.setAttribute(ARIA_DISABLED_ATTR, ARIA_TRUE);
+        }
         retryBtn.addEventListener('click', async () => {
-          retryBtn.disabled = true;
+          if (retryInFlightKeys.has(entryKey)) {
+            return;
+          }
+          retryInFlightKeys.add(entryKey);
+          // aria-disabled (not disabled) keeps the button focusable so keyboard focus survives the retry.
+          retryBtn.setAttribute(ARIA_DISABLED_ATTR, ARIA_TRUE);
           try {
             const response = await sendMessage({
               type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
@@ -146,15 +166,24 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           } catch (err) {
             setStatusBanner(localizeError(err && err.message, translateFn), true);
           } finally {
-            await refreshHistory();
-            retryBtn.disabled = false;
+            try {
+              await refreshHistory();
+            } finally {
+              retryInFlightKeys.delete(entryKey);
+              const visibleBtn = visibleRetryButtons.get(entryKey);
+              if (visibleBtn) {
+                visibleBtn.removeAttribute(ARIA_DISABLED_ATTR);
+              }
+            }
           }
         });
         li.appendChild(retryBtn);
-        const entryKey = historyEntryKey(entry);
-        retryButtonKeys.set(retryBtn, entryKey);
+        retryButtonKeys.set(retryBtn, { key: entryKey, url: entry.url });
+        visibleRetryButtons.set(entryKey, retryBtn);
         if (focusedKey !== null && entryKey === focusedKey) {
           restoreTarget = retryBtn;
+        } else if (focused && !sameUrlTarget && entry.url === focused.url) {
+          sameUrlTarget = retryBtn;
         }
       }
 
@@ -162,7 +191,7 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     }
     if (focusedKey !== null) {
       // The entry may be gone (or no longer retryable): fall back to a control that always exists.
-      const target = restoreTarget || els.historyToggleBtn;
+      const target = restoreTarget || sameUrlTarget || els.historyToggleBtn;
       if (target && typeof target.focus === 'function') {
         target.focus();
       }

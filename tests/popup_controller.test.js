@@ -81,6 +81,7 @@ function createFakeNode(tagName, id = '', initialClasses = []) {
     },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    removeAttribute: (k) => attrs.delete(k),
     addEventListener: (ev, fn) => {
       if (!listeners.has(ev)) {
         listeners.set(ev, []);
@@ -2357,11 +2358,22 @@ function createFocusAwareLightboxDom() {
   function makeNode(tag, hidden = false) {
     const classes = new Set(hidden ? ['hidden'] : []);
     const listeners = new Map();
+    const attrs = new Map();
+    let disabledState = false;
     const node = {
       tagName: tag.toUpperCase(),
       children: [],
       parentNode: null,
-      disabled: false,
+      // Like a real browser, disabling the focused element blurs it (nothing focused = null).
+      get disabled() {
+        return disabledState;
+      },
+      set disabled(value) {
+        disabledState = Boolean(value);
+        if (disabledState && doc.activeElement === node) {
+          doc.activeElement = null;
+        }
+      },
       textContent: '',
       value: '',
       src: '',
@@ -2379,7 +2391,9 @@ function createFocusAwareLightboxDom() {
         },
         contains: (c) => classes.has(c)
       },
-      setAttribute() {},
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => attrs.delete(k),
       addEventListener: (type, fn) => listeners.set(type, fn),
       fire: (type, ev = {}) => listeners.get(type)({ type, ...ev }),
       focus: () => {
@@ -2571,6 +2585,111 @@ test('history drawer restores focus to the same entry retry button after a re-re
   outside.focus();
   controller.renderHistoryEntries(entries);
   assert.equal(doc.activeElement, outside);
+});
+
+/**
+ * Builds a history controller on the focus-aware fake DOM whose sendMessage can be held open.
+ * @param {Array<object>} entries
+ * @returns {object}
+ */
+function createHistoryRetryHarness(entries) {
+  const { doc, els } = createFocusAwareLightboxDom();
+  els.historyList = doc.createElement('ul');
+  els.historyEmpty = doc.createElement('p');
+  els.historyToggleBtn = doc.createElement('button');
+  els.historyDrawer = doc.createElement('div');
+  const sent = [];
+  const gate = { release: null };
+  const controller = createHistoryController({
+    doc,
+    els,
+    sendMessage: async (msg) => {
+      sent.push(msg);
+      if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA && gate.release === null && gate.hold) {
+        await new Promise((resolve) => {
+          gate.release = resolve;
+        });
+      }
+      if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+        return { ok: true, history: entries.map((e) => ({ ...e })) };
+      }
+      return { ok: true };
+    },
+    translateFn: (k) => k,
+    setStatusBanner: () => {}
+  });
+  const retryOf = (idx) => els.historyList.children[idx].children.find((c) => c.tagName === 'BUTTON');
+  return { doc, els, controller, sent, gate, retryOf };
+}
+
+const HISTORY_RETRY_ENTRIES = [
+  { id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true },
+  { id: 'h2', url: 'https://cdn.example.com/b.mp4', filename: 'b.mp4', ok: true }
+];
+
+test('history retry keeps keyboard focus on the same entry retry button', async () => {
+  const { doc, controller, retryOf } = createHistoryRetryHarness(HISTORY_RETRY_ENTRIES);
+  controller.renderHistoryEntries(HISTORY_RETRY_ENTRIES);
+  const oldRetry = retryOf(1);
+  oldRetry.focus();
+  await oldRetry.fire('click');
+  assert.notEqual(retryOf(1), oldRetry);
+  assert.equal(doc.activeElement, retryOf(1));
+});
+
+test('history retry ignores a second click while the first is in flight, even after a re-render', async () => {
+  const harness = createHistoryRetryHarness(HISTORY_RETRY_ENTRIES);
+  const { controller, sent, gate, retryOf } = harness;
+  gate.hold = true;
+  controller.renderHistoryEntries(HISTORY_RETRY_ENTRIES);
+  const firstBtn = retryOf(0);
+  const first = firstBtn.fire('click');
+  await firstBtn.fire('click');
+  controller.renderHistoryEntries(HISTORY_RETRY_ENTRIES.map((e) => ({ ...e })));
+  await retryOf(0).fire('click');
+  gate.release();
+  await first;
+  assert.equal(sent.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA).length, 1);
+});
+
+test('history retry marks the re-rendered button aria-disabled only while in flight', async () => {
+  const harness = createHistoryRetryHarness(HISTORY_RETRY_ENTRIES);
+  const { controller, gate, retryOf } = harness;
+  gate.hold = true;
+  controller.renderHistoryEntries(HISTORY_RETRY_ENTRIES);
+  const first = retryOf(0).fire('click');
+  assert.equal(retryOf(0).getAttribute('aria-disabled'), 'true');
+  assert.equal(retryOf(0).disabled, false);
+  controller.renderHistoryEntries(HISTORY_RETRY_ENTRIES.map((e) => ({ ...e })));
+  assert.equal(retryOf(0).getAttribute('aria-disabled'), 'true');
+  assert.equal(retryOf(1).getAttribute('aria-disabled'), null);
+  gate.release();
+  await first;
+  assert.equal(retryOf(0).getAttribute('aria-disabled'), null);
+});
+
+test('history retry moves focus to the same-url entry when the retry is recorded under a new id', async () => {
+  const entries = HISTORY_RETRY_ENTRIES.map((e) => ({ ...e }));
+  const { doc, controller, retryOf } = createHistoryRetryHarness(entries);
+  controller.renderHistoryEntries(entries);
+  const oldRetry = retryOf(1);
+  oldRetry.focus();
+  // The refreshed history replaces h2 with a new entry id for the same url.
+  entries[1] = { id: 'h3', url: HISTORY_RETRY_ENTRIES[1].url, filename: 'b.mp4', ok: true };
+  await oldRetry.fire('click');
+  assert.equal(doc.activeElement, retryOf(1));
+  assert.notEqual(doc.activeElement, oldRetry);
+});
+
+test('history retry falls back to the toggle button when neither the entry nor its url remains', async () => {
+  const entries = HISTORY_RETRY_ENTRIES.map((e) => ({ ...e }));
+  const { doc, els, controller, retryOf } = createHistoryRetryHarness(entries);
+  controller.renderHistoryEntries(entries);
+  const oldRetry = retryOf(1);
+  oldRetry.focus();
+  entries.splice(1, 1);
+  await oldRetry.fire('click');
+  assert.equal(doc.activeElement, els.historyToggleBtn);
 });
 
 async function createBatchFocusHarness() {
