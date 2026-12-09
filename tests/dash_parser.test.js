@@ -953,3 +953,146 @@ test('the period fields never change the rest of the parsed output', () => {
     }
   }
 });
+
+// Rendition chains: Representations of one Period never merge into the same variant.
+const chainRep = (mime, id, bandwidth, size, media, lang = '') => {
+  const sizeAttrs = size ? ` width="${size[0]}" height="${size[1]}"` : '';
+  return `<AdaptationSet mimeType="${mime}"${lang ? ` lang="${lang}"` : ''}>
+    <Representation id="${id}" bandwidth="${bandwidth}"${sizeAttrs}>
+      <SegmentList duration="2"><Initialization sourceURL="${media}-init.mp4"/>
+        <SegmentURL media="${media}-1.m4s"/><SegmentURL media="${media}-2.m4s"/></SegmentList>
+    </Representation></AdaptationSet>`;
+};
+const chainPeriod = (inner) => `<Period duration="PT4S">${inner}</Period>`;
+const segmentNames = (track) => track.segments.map((s) => s.url.split('/').pop());
+const CHAIN_BASE_URL = 'https://cdn.example.com/dash/chain.mpd';
+const HD = [1280, 720];
+
+test('same-resolution renditions with stable ids form one chain each across periods', () => {
+  const period = (p) => chainPeriod(['lo', 'mid', 'hi'].map((name, i) =>
+    chainRep('video/mp4', name, (i + 1) * 1000, HD, `${name}-p${p}`)).join(''));
+  const xml = `<MPD type="static">${period(0)}${period(1)}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 3);
+  assert.equal(new Set(parsed.variants.map((v) => v.url)).size, 3);
+  for (const variant of parsed.variants) {
+    const name = variant.id;
+    assert.deepEqual(segmentNames(variant), [`${name}-p0-1.m4s`, `${name}-p0-2.m4s`, `${name}-p1-1.m4s`, `${name}-p1-2.m4s`]);
+    assert.equal(variant.periodInits.length, 2);
+    assert.deepEqual(variant.periodInits.map((entry) => entry.periodIndex), [0, 1]);
+    assert.equal(variant.isProgressive, false);
+  }
+});
+
+test('renamed ids in a later period are matched by nearest bandwidth', () => {
+  const programme = chainPeriod(['lo', 'mid', 'hi'].map((name, i) =>
+    chainRep('video/mp4', name, (i + 1) * 1000, HD, `${name}-p0`)).join(''));
+  const renamed = chainPeriod(['x3', 'x1', 'x2'].map((name, i) =>
+    chainRep('video/mp4', name, [3100, 900, 2200][i], HD, `${name}-p1`)).join(''));
+  const parsed = parseDashManifest(`<MPD type="static">${programme}${renamed}</MPD>`, CHAIN_BASE_URL);
+  const byId = Object.fromEntries(parsed.variants.map((v) => [v.id, segmentNames(v)]));
+  assert.deepEqual(byId.lo.slice(2), ['x1-p1-1.m4s', 'x1-p1-2.m4s']);
+  assert.deepEqual(byId.mid.slice(2), ['x2-p1-1.m4s', 'x2-p1-2.m4s']);
+  assert.deepEqual(byId.hi.slice(2), ['x3-p1-1.m4s', 'x3-p1-2.m4s']);
+});
+
+test('an ad period with a single rendition feeds every chain exactly once', () => {
+  const programme = chainPeriod(['lo', 'mid', 'hi'].map((name, i) =>
+    chainRep('video/mp4', name, (i + 1) * 1000, HD, `${name}-p0`)).join(''));
+  const ad = chainPeriod(chainRep('video/mp4', 'ad', 1500, HD, 'ad-p1'));
+  const xml = `<MPD type="static">${programme}${ad}</MPD>`;
+  const parsed = parseDashManifest(xml, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 3);
+  for (const variant of parsed.variants) {
+    assert.deepEqual(variant.segments.map((s) => s.periodIndex), [0, 0, 1, 1]);
+    assert.deepEqual(segmentNames(variant).slice(2), ['ad-p1-1.m4s', 'ad-p1-2.m4s']);
+    assert.deepEqual(variant.periodInits.map((entry) => entry.periodIndex), [0, 1]);
+  }
+});
+
+test('two audio bitrates of one language give two audio tracks over several periods', () => {
+  const period = (p) => chainPeriod(
+    chainRep('audio/mp4', 'a-lo', 64000, null, `alo-p${p}`, 'en')
+    + chainRep('audio/mp4', 'a-hi', 128000, null, `ahi-p${p}`, 'en')
+  );
+  const parsed = parseDashManifest(`<MPD type="static">${period(0)}${period(1)}</MPD>`, CHAIN_BASE_URL);
+  assert.equal(parsed.audioTracks.length, 2);
+  const [hi, lo] = parsed.audioTracks;
+  assert.deepEqual(segmentNames(hi), ['ahi-p0-1.m4s', 'ahi-p0-2.m4s', 'ahi-p1-1.m4s', 'ahi-p1-2.m4s']);
+  assert.deepEqual(segmentNames(lo), ['alo-p0-1.m4s', 'alo-p0-2.m4s', 'alo-p1-1.m4s', 'alo-p1-2.m4s']);
+});
+
+test('one rendition per group across periods still yields a single concatenated variant', () => {
+  const period = (p) => chainPeriod(
+    chainRep('video/mp4', 'v', 1000, [640, 360], `v-p${p}`) + chainRep('audio/mp4', 'a', 64000, null, `a-p${p}`, 'en')
+  );
+  const parsed = parseDashManifest(`<MPD type="static">${period(0)}${period(1)}</MPD>`, CHAIN_BASE_URL);
+  assert.equal(parsed.variants.length, 1);
+  assert.equal(parsed.audioTracks.length, 1);
+  assert.deepEqual(segmentNames(parsed.variants[0]), ['v-p0-1.m4s', 'v-p0-2.m4s', 'v-p1-1.m4s', 'v-p1-2.m4s']);
+  assert.deepEqual(parsed.variants[0].periodInits.map((entry) => entry.periodIndex), [0, 1]);
+  assert.equal(parsed.variants[0].isProgressive, false);
+  assert.deepEqual(segmentNames(parsed.audioTracks[0]), ['a-p0-1.m4s', 'a-p0-2.m4s', 'a-p1-1.m4s', 'a-p1-2.m4s']);
+});
+
+/**
+ * Builds a static MPD with one Period per entry; each Period lists its Representations as raw XML.
+ * @param {Array<string>} periodBodies
+ * @returns {string}
+ */
+function splitMpd(periodBodies) {
+  return `<MPD type="static">${periodBodies.map((body) => `<Period duration="PT2S">${body}</Period>`).join('')}</MPD>`;
+}
+
+/**
+ * Builds one Representation with a single-segment SegmentList.
+ * @param {{ id?: string, bandwidth: number, size?: string, tag: string }} spec
+ * @returns {string}
+ */
+function splitRep({ id, bandwidth, size = '', tag }) {
+  return `<Representation ${id ? `id="${id}" ` : ''}${size} bandwidth="${bandwidth}">
+    <SegmentList duration="2"><Initialization sourceURL="${tag}-init.mp4"/><SegmentURL media="${tag}.m4s"/></SegmentList>
+  </Representation>`;
+}
+
+test('same-resolution video reps without id and with equal bandwidth stay separate chains across periods', () => {
+  const video = (p) => `<AdaptationSet mimeType="video/mp4">
+    ${splitRep({ bandwidth: 1000, size: 'width="640" height="360"', tag: `a${p}` })}
+    ${splitRep({ bandwidth: 1000, size: 'width="640" height="360"', tag: `b${p}` })}
+  </AdaptationSet>`;
+  const parsed = parseDashManifest(splitMpd([video(0), video(1)]), 'https://cdn.example.com/dash/m.mpd');
+  assert.equal(parsed.variants.length, 2);
+  const names = (variant) => variant.segments.map((s) => s.url.split('/').pop());
+  const inits = (variant) => variant.periodInits.map((entry) => entry.initSegmentUrl.split('/').pop());
+  assert.deepEqual(parsed.variants.map(names), [['a0.m4s', 'a1.m4s'], ['b0.m4s', 'b1.m4s']]);
+  assert.deepEqual(parsed.variants.map(inits), [['a0-init.mp4', 'a1-init.mp4'], ['b0-init.mp4', 'b1-init.mp4']]);
+});
+
+test('same-language same-bandwidth audio reps with distinct ids keep their own segments across periods', () => {
+  const audio = (p) => `<AdaptationSet mimeType="audio/mp4" lang="en">
+    ${splitRep({ id: 'a1', bandwidth: 64000, tag: `x${p}` })}
+    ${splitRep({ id: 'a2', bandwidth: 64000, tag: `y${p}` })}
+  </AdaptationSet>`;
+  const parsed = parseDashManifest(splitMpd([audio(0), audio(1)]), 'https://cdn.example.com/dash/m.mpd');
+  assert.equal(parsed.audioTracks.length, 2);
+  const names = (track) => track.segments.map((s) => s.url.split('/').pop());
+  assert.deepEqual(parsed.audioTracks.map(names), [['x0.m4s', 'x1.m4s'], ['y0.m4s', 'y1.m4s']]);
+  for (const track of parsed.audioTracks) {
+    assert.equal('id' in track, false);
+  }
+});
+
+test('audio Representation ids are matched across periods even when bandwidths are swapped', () => {
+  const period = (bandwidthA, bandwidthB, p) => `<AdaptationSet mimeType="audio/mp4" lang="en">
+    ${splitRep({ id: 'low', bandwidth: bandwidthA, tag: `low${p}` })}
+    ${splitRep({ id: 'high', bandwidth: bandwidthB, tag: `high${p}` })}
+  </AdaptationSet>`;
+  const parsed = parseDashManifest(
+    splitMpd([period(64000, 128000, 0), period(128000, 64000, 1)]),
+    'https://cdn.example.com/dash/m.mpd'
+  );
+  const names = (track) => track.segments.map((s) => s.url.split('/').pop());
+  const byFirst = new Map(parsed.audioTracks.map((track) => [names(track)[0], names(track)]));
+  assert.deepEqual(byFirst.get('low0.m4s'), ['low0.m4s', 'low1.m4s']);
+  assert.deepEqual(byFirst.get('high0.m4s'), ['high0.m4s', 'high1.m4s']);
+});

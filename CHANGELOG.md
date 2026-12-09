@@ -4,6 +4,13 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Multi-period DASH renditions concatenated:** in a manifest with several periods, Representations of one period that shared a MIME type and a resolution (or, for audio, a language) were merged into a single variant, so every rendition was downloaded and written one after the other. Measured on a public two-period test stream with three 1280x720 renditions: 891 video segments and 485 MiB instead of 297 segments and 72 MiB. Renditions are now chained across periods one by one, matched by Representation id, then by nearest bandwidth; a period with fewer renditions of a group feeds each chain from its nearest one. The Stream Saver previously skipped its init comparison on such manifests and now runs it, so it can report `MIXED_PERIOD_INITS` where it used to write a concatenated file.
+- **Period timelines not re-timed unless a period was dropped:** decode times of later periods were only shifted when an incompatible period had been removed. A stream whose compatible periods restart their timeline was written with overlapping decode times (a 6 s fixture played as 4 s and dropped 26 of 86 frames). The shift now applies whenever the muxed tracks span more than one period.
+- **Period shift miscomputed when fragments carry no duration:** when sample durations come only from the `trex` default of the init segment, a period run was measured as ending at the start of its last fragment, and the next period was moved back by one segment. The `trex` default is now read, and a fragment whose duration is unknown leaves every byte untouched.
+- **Wrong duration on muxed DASH with segment indexes:** when the audio track was renumbered during muxing, the `sidx` box of each audio segment kept the old track id, so a player could attribute the audio index to the video track (a 594 s file reported 2320 s in Chrome). `sidx.reference_ID` is now renumbered with the `tfhd` track id.
+- **Focus lost after Retry in the history drawer:** the Retry button disabled itself while the download was requested, which dropped keyboard focus to the document body, and the retried entry came back under a new id. The button now stays focusable (`aria-disabled`, with a per-entry guard against a second submit) and focus returns to the Retry button of the same entry, matched by id, then by URL.
+
 ## [1.11.0] - 2026-12-08
 
 ### Security

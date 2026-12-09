@@ -54,6 +54,10 @@ const TFHD_SAMPLE_DESCRIPTION_FLAG = 0x000002;
 const TFHD_DEFAULT_DURATION_FLAG = 0x000008;
 const TFHD_BASE_DATA_OFFSET_BYTES = 8;
 
+const TREX_TRACK_ID_OFFSET = 12;
+const TREX_DEFAULT_DURATION_OFFSET = 20;
+const TREX_MIN_BYTES = 24;
+
 const TFDT_V0_MIN_BYTES = 16;
 const TFDT_V1_MIN_BYTES = 20;
 const TFDT_VALUE_OFFSET = 12;
@@ -146,8 +150,7 @@ function readTrunDuration(view, trun, defaultDuration) {
   const flags = readFlags(view, trun);
   const sampleCount = view.getUint32(trun.start + TRUN_SAMPLE_COUNT_OFFSET);
   if ((flags & TRUN_SAMPLE_DURATION_FLAG) === 0) {
-    // A trun without per-sample durations and a tfhd without a default count as 0: the trex default
-    // of the init segment is not consulted (mux.js and the in-house muxers always write durations).
+    // Without per-sample durations the caller's default applies (tfhd, else trex, else 0).
     return defaultDuration * sampleCount;
   }
   let cursor = trun.start + TRUN_FIRST_FIELD_OFFSET;
@@ -243,11 +246,13 @@ export function readTrackInfo(init) {
 
 /**
  * Reads the base decode time and total duration of every traf of a media chunk. A traf without a
- * tfdt or a trun is skipped.
+ * tfdt or a trun is skipped. A sample duration comes from the trun, else the tfhd default, else the
+ * trex default of `trexDefaults`, else counts as 0.
  * @param {Uint8Array} chunk One or more moof/mdat pairs.
+ * @param {Map<number, number>} [trexDefaults] Track id to the default_sample_duration of the init.
  * @returns {Array<{ trackId: number, baseDecodeTime: number, duration: number }>}
  */
-export function readTrafTimings(chunk) {
+export function readTrafTimings(chunk, trexDefaults) {
   const timings = [];
   forEachTraf(chunk, (children, view) => {
     const tfhd = readTfhd(view, children.find((box) => box.type === 'tfhd'));
@@ -256,9 +261,10 @@ export function readTrafTimings(chunk) {
     if (!tfhd || !tfdtLocation || truns.length === 0) {
       return;
     }
+    const defaultDuration = tfhd.defaultDuration > 0 ? tfhd.defaultDuration : (trexDefaults?.get(tfhd.trackId) ?? 0);
     let duration = 0;
     for (const trun of truns) {
-      const trunDuration = readTrunDuration(view, trun, tfhd.defaultDuration);
+      const trunDuration = readTrunDuration(view, trun, defaultDuration);
       if (trunDuration === null) {
         return;
       }
@@ -335,8 +341,39 @@ export function canShiftChunkDecodeTimes(chunk, offsetByTrackId) {
 }
 
 /**
+ * Reads the default_sample_duration of every trex (moov > mvex > trex) of an init segment. A missing
+ * or truncated box means no default for that track.
  * @param {Uint8Array} init
- * @returns {{ trackId: number, timescale: number } | null} The only track of a single-track init.
+ * @returns {Map<number, number>} Track id to default sample duration.
+ */
+function readTrexDefaultDurations(init) {
+  const defaults = new Map();
+  const view = viewOf(init);
+  for (const moov of parseIsoBoxes(init)) {
+    if (moov.type !== 'moov') {
+      continue;
+    }
+    for (const mvex of parseIsoBoxes(init, moov.start + BOX_HEADER_SIZE, moov.end)) {
+      if (mvex.type !== 'mvex') {
+        continue;
+      }
+      for (const trex of parseIsoBoxes(init, mvex.start + BOX_HEADER_SIZE, mvex.end)) {
+        if (trex.type === 'trex' && trex.end - trex.start >= TREX_MIN_BYTES) {
+          defaults.set(
+            view.getUint32(trex.start + TREX_TRACK_ID_OFFSET),
+            view.getUint32(trex.start + TREX_DEFAULT_DURATION_OFFSET)
+          );
+        }
+      }
+    }
+  }
+  return defaults;
+}
+
+/**
+ * @param {Uint8Array} init
+ * @returns {{ trackId: number, timescale: number, trexDefaults: Map<number, number> } | null} The only
+ *   track of a single-track init.
  */
 function readSingleTrack(init) {
   const info = readTrackInfo(init);
@@ -344,13 +381,15 @@ function readSingleTrack(init) {
     return null;
   }
   const [[trackId, track]] = [...info.entries()];
-  return trackId > 0 && track.timescale > 0 ? { trackId, timescale: track.timescale } : null;
+  return trackId > 0 && track.timescale > 0
+    ? { trackId, timescale: track.timescale, trexDefaults: readTrexDefaultDurations(init) }
+    : null;
 }
 
 /**
  * Splits the segments of one track into runs of equal period index and measures each run.
  * @param {{ init: Uint8Array, segments: Uint8Array[], periodIndices: number[] }} track
- * @param {{ trackId: number }} single
+ * @param {{ trackId: number, trexDefaults: Map<number, number> }} single
  * @returns {Array<{ periodIndex: number, first: number, last: number, start: number, end: number }> | null}
  *   Null when anything is inconsistent.
  */
@@ -361,15 +400,17 @@ function measureRuns(track, single) {
     if (!Number.isSafeInteger(periodIndex) || !(track.segments[i] instanceof Uint8Array)) {
       return null;
     }
-    const timings = readTrafTimings(track.segments[i]);
+    const timings = readTrafTimings(track.segments[i], single.trexDefaults);
     if (timings.length === 0) {
       return null;
     }
     let start = Infinity;
     let end = -Infinity;
     for (const timing of timings) {
+      // An unknown duration must never be taken as zero: the run end would be wrong.
       if (timing.trackId !== single.trackId || !Number.isSafeInteger(timing.baseDecodeTime) ||
-          !Number.isSafeInteger(timing.duration) || !Number.isSafeInteger(timing.baseDecodeTime + timing.duration)) {
+          !Number.isSafeInteger(timing.duration) || timing.duration <= 0 ||
+          !Number.isSafeInteger(timing.baseDecodeTime + timing.duration)) {
         return null;
       }
       start = Math.min(start, timing.baseDecodeTime);

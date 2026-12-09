@@ -836,6 +836,13 @@ function preferMp4Entries(entries, preferredMime) {
 }
 
 /**
+ * Representation id of each collected track, used only to match renditions across Periods. Kept off the
+ * returned objects on purpose: consumers (stream planner audio selection) react to a public `id` field.
+ * @type {WeakMap<object, string>}
+ */
+const representationIds = new WeakMap();
+
+/**
  * Collects video/audio representations and DRM flags from a single AdaptationSet.
  * @param {object} adaptation
  * @param {{ baseUrl: string, periodBaseUrl: string, periodConfig: object, periodDurationSec: number, live?: object | null, periodIndex?: number }} ctx
@@ -893,6 +900,7 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         isProgressive: built.isProgressive,
         ...(built.segmentsTruncated ? { segmentsTruncated: true } : {})
       };
+      representationIds.set(track, repId);
       out.audioTracks.push(track);
     } else {
       const track = {
@@ -912,9 +920,110 @@ function collectAdaptationTracks(adaptation, ctx, out) {
         ...(built.segmentsTruncated ? { segmentsTruncated: true } : {}),
         ...(built.targetDurationSec ? { targetDurationSec: built.targetDurationSec } : {})
       };
+      representationIds.set(track, repId);
       out.variants.push(track);
     }
   }
+}
+
+/**
+ * Merge group key of a video track across Periods.
+ * @param {{ mimeType: string, width: number, height: number }} track
+ * @returns {string}
+ */
+function videoGroupKey(track) {
+  return `${track.mimeType}|${track.width}x${track.height}`;
+}
+
+/**
+ * Merge group key of an audio track across Periods.
+ * @param {{ mimeType: string, language?: string }} track
+ * @returns {string}
+ */
+function audioGroupKey(track) {
+  return `${track.mimeType}|${track.language || ''}`;
+}
+
+/**
+ * Picks the track of one non-template Period that continues a rendition chain. Matching is by Representation
+ * id (video and audio alike) when any candidate shares it, otherwise by nearest bandwidth (ties go to the
+ * higher bandwidth). When several candidates match equally, the one at the same document position as the
+ * template track within its group is preferred when it is among them, else the first of them.
+ * @param {Array<object>} candidates tracks of one Period in one group, in document order
+ * @param {object} templateTrack
+ * @param {number} templatePosition document position of templateTrack within the template Period's group
+ * @returns {object}
+ */
+function pickChainContinuation(candidates, templateTrack, templatePosition) {
+  const templateId = representationIds.get(templateTrack);
+  let matches = templateId === undefined
+    ? []
+    : candidates.filter((candidate) => representationIds.get(candidate) === templateId);
+  if (matches.length === 0) {
+    let bestGap = Infinity;
+    let bestBandwidth = -Infinity;
+    for (const candidate of candidates) {
+      const gap = Math.abs(candidate.bandwidth - templateTrack.bandwidth);
+      if (gap < bestGap || (gap === bestGap && candidate.bandwidth > bestBandwidth)) {
+        bestGap = gap;
+        bestBandwidth = candidate.bandwidth;
+      }
+    }
+    matches = candidates.filter((candidate) => candidate.bandwidth === bestBandwidth);
+  }
+  const atPosition = candidates[templatePosition];
+  return atPosition && matches.includes(atPosition) ? atPosition : matches[0];
+}
+
+/**
+ * Builds rendition chains across Periods. Per group, the first Period with the most tracks is the template:
+ * each of its tracks starts a chain, and every other Period of the group contributes exactly one track to
+ * each chain. Tracks of one Period are therefore never concatenated into the same chain.
+ * @param {Array<Array<object>>} tracksByPeriod tracks collected per Period, in document order
+ * @param {(track: object) => string} groupKeyOf
+ * @returns {Array<object>}
+ */
+function buildRenditionChains(tracksByPeriod, groupKeyOf) {
+  const groups = new Map();
+  for (const periodTracks of tracksByPeriod) {
+    const inPeriod = new Map();
+    for (const track of periodTracks) {
+      const key = groupKeyOf(track);
+      if (!inPeriod.has(key)) {
+        inPeriod.set(key, []);
+      }
+      inPeriod.get(key).push(track);
+    }
+    for (const [key, tracks] of inPeriod) {
+      if (!groups.has(key)) {
+        groups.set(key, []);
+      }
+      groups.get(key).push(tracks);
+    }
+  }
+
+  const chains = [];
+  for (const periodsOfGroup of groups.values()) {
+    const template = periodsOfGroup.reduce((best, tracks) => (tracks.length > best.length ? tracks : best));
+    for (const [templatePosition, templateTrack] of template.entries()) {
+      const chain = { ...templateTrack, segments: [], periodInits: [] };
+      let contributions = 0;
+      for (const candidates of periodsOfGroup) {
+        const track = candidates === template
+          ? templateTrack
+          : pickChainContinuation(candidates, templateTrack, templatePosition);
+        chain.segments.push(...track.segments);
+        chain.periodInits.push(...track.periodInits);
+        contributions += 1;
+        if (track.segmentsTruncated) {
+          chain.segmentsTruncated = true;
+        }
+      }
+      chain.isProgressive = contributions > 1 ? false : templateTrack.isProgressive;
+      chains.push(chain);
+    }
+  }
+  return chains;
 }
 
 /**
@@ -977,8 +1086,8 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
       }
     }
   } else {
-    const mergedVideoByKey = new Map();
-    const mergedAudioByKey = new Map();
+    const videoByPeriod = [];
+    const audioByPeriod = [];
     for (const [periodIndex, period] of periods.entries()) {
       const periodBaseUrl = resolveElementBaseUrl(period, mpdBaseUrl);
       const periodDurationSec = parseIsoDurationSecExact(period.attrs.duration)
@@ -994,37 +1103,11 @@ export function parseDashManifest(xmlText, baseUrl, { nowMs = null, liveStartMs 
           periodOut
         );
       }
-      for (const v of periodOut.variants) {
-        const key = `${v.mimeType}|${v.width}x${v.height}`;
-        const existing = mergedVideoByKey.get(key);
-        if (existing) {
-          existing.segments.push(...v.segments);
-          existing.periodInits.push(...v.periodInits);
-          existing.isProgressive = false;
-          if (v.segmentsTruncated) {
-            existing.segmentsTruncated = true;
-          }
-        } else {
-          mergedVideoByKey.set(key, { ...v, segments: [...v.segments], periodInits: [...v.periodInits] });
-        }
-      }
-      for (const a of periodOut.audioTracks) {
-        const key = `${a.mimeType}|${a.language || ''}`;
-        const existing = mergedAudioByKey.get(key);
-        if (existing) {
-          existing.segments.push(...a.segments);
-          existing.periodInits.push(...a.periodInits);
-          existing.isProgressive = false;
-          if (a.segmentsTruncated) {
-            existing.segmentsTruncated = true;
-          }
-        } else {
-          mergedAudioByKey.set(key, { ...a, segments: [...a.segments], periodInits: [...a.periodInits] });
-        }
-      }
+      videoByPeriod.push(periodOut.variants);
+      audioByPeriod.push(periodOut.audioTracks);
     }
-    variants.push(...mergedVideoByKey.values());
-    audioTracks.push(...mergedAudioByKey.values());
+    variants.push(...buildRenditionChains(videoByPeriod, videoGroupKey));
+    audioTracks.push(...buildRenditionChains(audioByPeriod, audioGroupKey));
     if (!totalDurationSec && summedPeriodDurationSec > 0) {
       totalDurationSec = Math.round(summedPeriodDurationSec);
     }

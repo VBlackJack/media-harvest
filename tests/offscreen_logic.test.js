@@ -6449,7 +6449,7 @@ test('DASH build leaves every byte alone when one kept segment has no decode tim
   );
 });
 
-test('DASH build does not touch decode times when no period was dropped', async () => {
+test('DASH build leaves decode times untouched when the audio shift would go negative', async () => {
   const fixtures = timedPeriodFixtures('timeline');
   const periods = [
     { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
@@ -6462,6 +6462,72 @@ test('DASH build does not touch decode times when no period was dropped', async 
   assert.equal('excludedDurationSec' in resp, false);
   const [videoTimes] = [...decodeTimesByTrack(await periodBlobBytes(resp)).values()];
   assert.deepEqual(videoTimes, [0, 5 * GAP_VIDEO_SEGMENT_TICKS]);
+});
+
+const TWO_COMPATIBLE_PERIODS = [
+  { name: 'm1', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' },
+  { name: 'm2', videoInit: 'v-main-init.mp4', audioInit: 'a-main-init.mp4' }
+];
+const AAC_FRAME_TICKS = 1024;
+
+test('spansMultiplePeriods is true only for more than one distinct integer periodIndex', () => {
+  const { spansMultiplePeriods } = offscreenModule;
+  assert.equal(spansMultiplePeriods({ segments: [{ periodIndex: 0 }, { periodIndex: 2 }] }), true);
+  assert.equal(spansMultiplePeriods({ segments: [{ periodIndex: 1 }, { periodIndex: 1 }] }), false);
+  assert.equal(spansMultiplePeriods({ segments: [{ url: 'a.ts' }, { url: 'b.ts' }] }), false, 'HLS segments carry no periodIndex');
+  assert.equal(spansMultiplePeriods({ segments: [{ periodIndex: 0 }, { periodIndex: 0.5 }, {}] }), false);
+  assert.equal(spansMultiplePeriods({ segments: [] }), false);
+  assert.equal(spansMultiplePeriods(null), false);
+  assert.equal(spansMultiplePeriods({}), false);
+});
+
+test('DASH build with compatible inits and no dropped period closes a timeline that restarts at zero', async () => {
+  const fixtures = timedPeriodFixtures('restart');
+  installPeriodsFetch(buildPeriodsMpd(TWO_COMPATIBLE_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-restart-nodrop');
+  assert.equal(resp.ok, true, resp.error);
+  assert.equal('excludedDurationSec' in resp, false);
+  const [videoTimes, audioTimes] = [...decodeTimesByTrack(await periodBlobBytes(resp)).values()];
+  assert.deepEqual(videoTimes, [0, GAP_VIDEO_SEGMENT_TICKS]);
+  assert.deepEqual(audioTimes, [0, GAP_AUDIO_SEGMENT_TICKS]);
+});
+
+test('DASH build with compatible inits and an already continuous timeline keeps every byte', async () => {
+  const fixtures = timedPeriodFixtures('restart');
+  fixtures.set('v-m2.m4s', makeTimedMediaChunk(1, 0x33, GAP_VIDEO_SEGMENT_TICKS, GAP_VIDEO_SEGMENT_TICKS));
+  fixtures.set('a-m2.m4s', makeTimedMediaChunk(1, 0x66, GAP_AUDIO_SEGMENT_TICKS, GAP_AUDIO_SEGMENT_TICKS));
+  installPeriodsFetch(buildPeriodsMpd(TWO_COMPATIBLE_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-continuous-nodrop');
+  assert.equal(resp.ok, true, resp.error);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(fixtures, 'v-main-init.mp4', ['v-m1.m4s', 'v-m2.m4s'], 'a-main-init.mp4', ['a-m1.m4s', 'a-m2.m4s'])
+  );
+});
+
+test('DASH build shifts audio by the same seconds as video when the audio period end is off by one AAC frame', async () => {
+  const fixtures = timedPeriodFixtures('restart');
+  // The first audio period ends one AAC frame after the first video period.
+  fixtures.set('a-m1.m4s', makeTimedMediaChunk(1, 0x44, 0, GAP_AUDIO_SEGMENT_TICKS + AAC_FRAME_TICKS));
+  installPeriodsFetch(buildPeriodsMpd(TWO_COMPATIBLE_PERIODS), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-audio-off-by-frame');
+  assert.equal(resp.ok, true, resp.error);
+  const [videoTimes, audioTimes] = [...decodeTimesByTrack(await periodBlobBytes(resp)).values()];
+  assert.deepEqual(videoTimes, [0, GAP_VIDEO_SEGMENT_TICKS], 'video is continuous');
+  // Observed: the audio offset is the video offset converted to seconds (4 s), so the second audio
+  // period starts at 4 s and overlaps the end of the first one by one frame; it is not snapped to it.
+  assert.deepEqual(audioTimes, [0, GAP_AUDIO_SEGMENT_TICKS]);
+});
+
+test('a single-period DASH build is left untouched by the gap closing', async () => {
+  const fixtures = timedPeriodFixtures('restart');
+  installPeriodsFetch(buildPeriodsMpd([TWO_COMPATIBLE_PERIODS[0]]), fixtures);
+  const resp = await dispatchPeriodsBuild('periods-single-period');
+  assert.equal(resp.ok, true, resp.error);
+  assert.deepEqual(
+    await periodBlobBytes(resp),
+    expectedPeriodOutput(fixtures, 'v-main-init.mp4', ['v-m1.m4s'], 'a-main-init.mp4', ['a-m1.m4s'])
+  );
 });
 
 test('DASH audio-only build reports the truncation of the audio playlist', async () => {
@@ -6568,7 +6634,7 @@ test('DASH build does not report an excluded duration under one second', async (
   assert.equal('excludedDurationSec' in resp, false);
 });
 
-test('DASH build skips the filter when one period declares two inits for the same track', async () => {
+test('DASH build neither fetches an init nor filters for a second same-resolution rendition in a period', async () => {
   const fixtures = periodFixtures();
   fixtures.set('w-m1.m4s', makeMediaChunk(1, 0x77));
   fixtures.set('v-extra-init.mp4', makeSignedFmp4Init(1, 'vide', 'hev1-extra'));
@@ -6582,6 +6648,58 @@ test('DASH build skips the filter when one period declares two inits for the sam
   assert.equal('excludedDurationSec' in resp, false);
   assert.equal(log.includes('v-extra-init.mp4'), false, 'no init is fetched to compare');
   assert.equal(log.includes('v-m1.m4s') && log.includes('v-m2.m4s'), true);
+});
+
+test('dropIncompatibleDashPeriods skips the filter for a hand-built track with two inits in one period', async () => {
+  const { dropIncompatibleDashPeriods } = offscreenModule;
+  const initsByUrl = new Map([
+    ['v-main-init.mp4', makeSignedFmp4Init(1, 'vide', 'avc1-main')],
+    ['v-extra-init.mp4', makeSignedFmp4Init(1, 'vide', 'hev1-extra')],
+    ['v-ad-init.mp4', makeSignedFmp4Init(1, 'vide', 'hev1-ad')]
+  ]);
+  const makeTrack = (periodInits) => ({
+    initSegmentUrl: 'v-main-init.mp4',
+    segments: [
+      { url: 'v-m1.m4s', duration: PERIOD_TEST_SEGMENT_SEC, periodIndex: 0 },
+      { url: 'v-m2.m4s', duration: PERIOD_TEST_SEGMENT_SEC, periodIndex: 1 }
+    ],
+    periodInits
+  });
+  const run = async (mediaPlaylist) => {
+    const fetched = [];
+    const result = await dropIncompatibleDashPeriods({
+      mediaPlaylist,
+      audioPlaylist: null,
+      audioOnly: false,
+      signal: new AbortController().signal,
+      fetchInit: async (init) => {
+        fetched.push(init.url);
+        return initsByUrl.get(init.url).slice().buffer;
+      }
+    });
+    return { result, fetched };
+  };
+
+  // Period 0 declares two different inits for the same track: the plan is left as it is.
+  const duplicate = makeTrack([
+    { periodIndex: 0, initSegmentUrl: 'v-main-init.mp4' },
+    { periodIndex: 0, initSegmentUrl: 'v-extra-init.mp4' },
+    { periodIndex: 1, initSegmentUrl: 'v-main-init.mp4' }
+  ]);
+  const guarded = await run(duplicate);
+  assert.equal(guarded.result.mediaPlaylist, duplicate);
+  assert.equal(guarded.result.droppedPeriodCount, 0);
+  assert.equal(guarded.result.excludedDurationSec, 0);
+  assert.deepEqual(guarded.fetched, [], 'no init is fetched to compare');
+
+  // Control: one init per period, the second one incompatible, is filtered, so the guard is what held back.
+  const clean = makeTrack([
+    { periodIndex: 0, initSegmentUrl: 'v-main-init.mp4' },
+    { periodIndex: 1, initSegmentUrl: 'v-ad-init.mp4' }
+  ]);
+  const filtered = await run(clean);
+  assert.equal(filtered.result.droppedPeriodCount, 1);
+  assert.equal(filtered.fetched.length > 0, true);
 });
 
 test('DASH build skips the filter when a period declares no init', async () => {
