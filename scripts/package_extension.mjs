@@ -377,11 +377,34 @@ export function packageExtension(options = {}) {
   };
 }
 
+/**
+ * Parses the command line: `--target <name>`, `--target=<name>` and `--require-git`.
+ * An unknown argument is refused instead of being ignored.
+ * @param {string[]} args Arguments after the script name.
+ * @returns {{ target: string, requireGit: boolean }}
+ */
+export function parseCliArguments(args) {
+  let target = DEFAULT_TARGET;
+  let requireGit = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--require-git') {
+      requireGit = true;
+    } else if (arg === '--target') {
+      target = args[i + 1] ?? '';
+      i++;
+    } else if (arg.startsWith('--target=')) {
+      target = arg.slice('--target='.length);
+    } else {
+      throw new Error(`Unknown argument "${arg}"; expected --target <name>, --target=<name> or --require-git`);
+    }
+  }
+  return { target, requireGit };
+}
+
 if (process.argv[1] && process.argv[1].endsWith('package_extension.mjs')) {
-  const targetIdx = process.argv.indexOf('--target');
-  const target = targetIdx >= 0 ? process.argv[targetIdx + 1] ?? '' : DEFAULT_TARGET;
-  const requireGit = process.argv.includes('--require-git');
   try {
+    const { target, requireGit } = parseCliArguments(process.argv.slice(2));
     packageExtension({ target, requireGit });
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

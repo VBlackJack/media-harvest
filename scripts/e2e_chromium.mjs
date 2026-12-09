@@ -47,8 +47,8 @@
  * The shared download flows end with referer-scope: the master and media playlists are served on
  * 127.0.0.1 while init and segments are absolute URLs on a second listener bound to 127.0.0.2,
  * and every request under /referer/ is refused with 403 unless it carries the page URL as Referer.
- * When 127.0.0.2 cannot be bound the flow is reported as SKIPPED (a visible note, not a pass and
- * not a failure) in the closing summary line.
+ * When 127.0.0.2 cannot be bound the flow is reported as SKIPPED (a visible note, not a pass) in
+ * the closing summary line; in strict mode that skip fails the run.
  *
  * The whole run is capped by E2E_TOTAL_TIMEOUT_MS; on expiry Chrome is killed and the
  * temporary directories are removed before the process exits with a failure.
@@ -91,7 +91,8 @@ const DEVTOOLS_STARTUP_TIMEOUT_MS = 45000;
 const EXTENSION_TARGET_TIMEOUT_MS = 8000;
 const EXTENSION_STARTUP_TIMEOUT_MS = 30000;
 const EXTENSION_PROBE_TIMEOUT_MS = 8000;
-const E2E_TOTAL_TIMEOUT_MS = 360000;
+// Below the 6 minute CI step timeout, so the watchdog reports the failure before the step is killed.
+const E2E_TOTAL_TIMEOUT_MS = 300000;
 const WEBSOCKET_OPEN = 1;
 const EXIT_FLUSH_MS = 200;
 const EXIT_CODE_OK = 0;
@@ -808,6 +809,13 @@ async function executeE2E(state, chromePath, strictMode) {
       closePage: (targetId) => cdp.send('Target.closeTarget', { targetId }).then(() => {}, () => {}),
       log: (line) => console.log(line)
     });
+
+    if (strictMode) {
+      const refererSkip = downloadFlows.skipped.find((entry) => entry.name === 'referer-scope');
+      if (refererSkip) {
+        throw new Error(`STRICT_E2E_FAILED: download flow ${refererSkip.name} was skipped: ${refererSkip.reason}`);
+      }
+    }
 
     const skippedFlowNotes = downloadFlows.skipped.map((entry) => ` SKIPPED download flow ${entry.name}: ${entry.reason}.`).join('');
     console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).${skippedFlowNotes}`);
