@@ -28,6 +28,7 @@ import {
   parseIsoBoxes,
   readHandlerTypeFromTrak,
   readTrackIdFromTrak,
+  rewriteFragmentTrackId,
   splitFmp4InitAndFragments
 } from '../src/shared/fmp4_muxer.js';
 
@@ -351,6 +352,98 @@ test('normalizeFmp4Fragment strips base-data-offset-present and updates trun dat
   );
   assert.equal(hasAudioTrackInInit(makeTypedInit([{ trackId: 1, handlerType: 'vide' }])), false);
   assert.equal(hasAudioTrackInInit(makeTypedInit([{ trackId: 2, handlerType: 'soun' }])), true);
+});
+
+function makeSidx(referenceId, bodyExtra = 12) {
+  const payload = makeFullBoxPayload(0, 4 + bodyExtra);
+  new DataView(payload.buffer).setUint32(4, referenceId, false);
+  payload.fill(0x5a, 8);
+  return buildIsoBox('sidx', [payload]);
+}
+
+function makeSegmentWithSidx(trackId, sidx) {
+  const styp = buildIsoBox('styp', [new Uint8Array([0x6d, 0x73, 0x64, 0x68])]);
+  const media = makeMediaChunk(trackId, 0x77);
+  const out = new Uint8Array(styp.byteLength + sidx.byteLength + media.byteLength);
+  out.set(styp, 0);
+  out.set(sidx, styp.byteLength);
+  out.set(media, styp.byteLength + sidx.byteLength);
+  return out;
+}
+
+function readTfhdAndSidxIds(bytes) {
+  const top = parseIsoBoxes(bytes);
+  const moof = top.find((b) => b.type === 'moof');
+  const traf = parseIsoBoxes(bytes, moof.start + 8, moof.end).find((b) => b.type === 'traf');
+  const tfhd = parseIsoBoxes(bytes, traf.start + 8, traf.end).find((b) => b.type === 'tfhd');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sidx = top.find((b) => b.type === 'sidx');
+  return {
+    tfhd: view.getUint32(tfhd.start + 12, false),
+    sidx: sidx ? view.getUint32(sidx.start + 12, false) : null
+  };
+}
+
+test('rewriteFragmentTrackId renumbers sidx reference_ID together with tfhd and changes nothing else', () => {
+  const segment = makeSegmentWithSidx(1, makeSidx(1));
+  const out = rewriteFragmentTrackId(segment, 2);
+  assert.equal(out.byteLength, segment.byteLength);
+  assert.deepEqual(readTfhdAndSidxIds(out), { tfhd: 2, sidx: 2 });
+
+  const expected = new Uint8Array(segment);
+  const view = new DataView(expected.buffer);
+  const top = parseIsoBoxes(segment);
+  const sidx = top.find((b) => b.type === 'sidx');
+  view.setUint32(sidx.start + 12, 2, false);
+  const moof = top.find((b) => b.type === 'moof');
+  const traf = parseIsoBoxes(segment, moof.start + 8, moof.end).find((b) => b.type === 'traf');
+  const tfhd = parseIsoBoxes(segment, traf.start + 8, traf.end).find((b) => b.type === 'tfhd');
+  view.setUint32(tfhd.start + 12, 2, false);
+  assert.deepEqual(Array.from(out), Array.from(expected));
+});
+
+test('normalizeFmp4Fragment renumbers sidx reference_ID on the base-offset strip path as well', () => {
+  const tfhdBody = new Uint8Array(16);
+  tfhdBody[3] = 0x01;
+  new DataView(tfhdBody.buffer).setUint32(4, 1, false);
+  const traf = buildIsoBox('traf', [buildIsoBox('tfhd', [tfhdBody])]);
+  const moof = buildIsoBox('moof', [traf]);
+  const sidx = makeSidx(1);
+  const raw = new Uint8Array(sidx.byteLength + moof.byteLength);
+  raw.set(sidx, 0);
+  raw.set(moof, sidx.byteLength);
+
+  const out = normalizeFmp4Fragment(raw, 2);
+  assert.deepEqual(readTfhdAndSidxIds(out), { tfhd: 2, sidx: 2 });
+});
+
+test('rewriteFragmentTrackId leaves a sidx with a different reference_ID untouched', () => {
+  const segment = makeSegmentWithSidx(1, makeSidx(9));
+  const out = rewriteFragmentTrackId(segment, 2);
+  assert.deepEqual(readTfhdAndSidxIds(out), { tfhd: 2, sidx: 9 });
+});
+
+test('rewriteFragmentTrackId behaves as before on chunks without sidx', () => {
+  const chunk = makeMediaChunk(1, 0x42);
+  const out = rewriteFragmentTrackId(chunk, 2);
+  assert.equal(out.byteLength, chunk.byteLength);
+  assert.deepEqual(readTfhdAndSidxIds(out), { tfhd: 2, sidx: null });
+});
+
+test('rewriteFragmentTrackId skips a truncated sidx without throwing', () => {
+  const shortPayload = new Uint8Array(6);
+  const truncated = buildIsoBox('sidx', [shortPayload]);
+  const segment = makeSegmentWithSidx(1, truncated);
+  let out;
+  assert.doesNotThrow(() => {
+    out = rewriteFragmentTrackId(segment, 2);
+  });
+  assert.equal(out.byteLength, segment.byteLength);
+  assert.equal(readTfhdAndSidxIds(out).tfhd, 2);
+  assert.deepEqual(
+    Array.from(out.subarray(8, 8 + truncated.byteLength)),
+    Array.from(segment.subarray(8, 8 + truncated.byteLength))
+  );
 });
 
 test('alignFmp4MseFragments trims stale leading fragments when ABR switches mid-playback', () => {

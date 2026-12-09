@@ -40,6 +40,12 @@ const TRUN_DURATION_AND_SIZE_FLAGS = 0x300;
 const SAMPLE_BYTES = 8;
 const TKHD_BODY_BYTES = 80;
 const MDHD_BODY_BYTES = 20;
+const TREX_BODY_BYTES = 24;
+const TREX_DEFAULT_DURATION_OFFSET = 12;
+const TFHD_DEFAULT_DURATION_FLAG = 0x08;
+const DEFAULT_SAMPLE_COUNT = 10;
+const TREX_SAMPLE_TICKS = 2400;
+const TREX_SEGMENT_TICKS = DEFAULT_SAMPLE_COUNT * TREX_SAMPLE_TICKS;
 
 function concat(parts) {
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
@@ -52,7 +58,7 @@ function concat(parts) {
 }
 
 /** Builds a minimal init with one track: tkhd (id), mdhd (timescale) and hdlr. */
-function buildInit(trackId, timescale, handler = 'vide') {
+function buildInit(trackId, timescale, handler = 'vide', trexDuration = undefined) {
   const tkhd = new Uint8Array(TKHD_BODY_BYTES);
   new DataView(tkhd.buffer).setUint32(12, trackId);
   const mdhd = new Uint8Array(MDHD_BODY_BYTES);
@@ -65,12 +71,28 @@ function buildInit(trackId, timescale, handler = 'vide') {
     buildIsoBox('tkhd', [tkhd]),
     buildIsoBox('mdia', [buildIsoBox('mdhd', [mdhd]), buildIsoBox('hdlr', [hdlr])])
   ]);
-  return buildIsoBox('moov', [trak]);
+  if (trexDuration === undefined) {
+    return buildIsoBox('moov', [trak]);
+  }
+  const trex = new Uint8Array(TREX_BODY_BYTES);
+  const trexView = new DataView(trex.buffer);
+  trexView.setUint32(FULL_BOX_BYTES, trackId);
+  trexView.setUint32(TREX_DEFAULT_DURATION_OFFSET, trexDuration);
+  return buildIsoBox('moov', [trak, buildIsoBox('mvex', [buildIsoBox('trex', [trex])])]);
 }
 
-function buildTraf({ trackId, time, duration, version }) {
-  const tfhd = new Uint8Array(FULL_BOX_BYTES + 4);
-  new DataView(tfhd.buffer).setUint32(FULL_BOX_BYTES, trackId);
+/**
+ * `samples` and `noDurations` build a trun that carries no sample durations; `tfhdDefault` adds a
+ * default_sample_duration to the tfhd.
+ */
+function buildTraf({ trackId, time, duration, version, samples = 1, noDurations = false, tfhdDefault = undefined }) {
+  const tfhd = new Uint8Array(FULL_BOX_BYTES + 4 + (tfhdDefault === undefined ? 0 : 4));
+  const tfhdView = new DataView(tfhd.buffer);
+  tfhdView.setUint32(FULL_BOX_BYTES, trackId);
+  if (tfhdDefault !== undefined) {
+    tfhdView.setUint32(0, TFHD_DEFAULT_DURATION_FLAG);
+    tfhdView.setUint32(FULL_BOX_BYTES + 4, tfhdDefault);
+  }
   const tfdt = new Uint8Array(FULL_BOX_BYTES + (version === 1 ? 8 : 4));
   const tfdtView = new DataView(tfdt.buffer);
   tfdtView.setUint32(0, version << 24);
@@ -79,11 +101,15 @@ function buildTraf({ trackId, time, duration, version }) {
   } else {
     tfdtView.setUint32(FULL_BOX_BYTES, time);
   }
-  const trun = new Uint8Array(FULL_BOX_BYTES + 4 + SAMPLE_BYTES);
+  const trun = new Uint8Array(FULL_BOX_BYTES + 4 + (noDurations ? 0 : SAMPLE_BYTES));
   const trunView = new DataView(trun.buffer);
-  trunView.setUint32(0, TRUN_DURATION_AND_SIZE_FLAGS);
-  trunView.setUint32(FULL_BOX_BYTES, 1);
-  trunView.setUint32(FULL_BOX_BYTES + 4, duration);
+  if (noDurations) {
+    trunView.setUint32(FULL_BOX_BYTES, samples);
+  } else {
+    trunView.setUint32(0, TRUN_DURATION_AND_SIZE_FLAGS);
+    trunView.setUint32(FULL_BOX_BYTES, 1);
+    trunView.setUint32(FULL_BOX_BYTES + 4, duration);
+  }
   return buildIsoBox('traf', [buildIsoBox('tfhd', [tfhd]), buildIsoBox('tfdt', [tfdt]), buildIsoBox('trun', [trun])]);
 }
 
@@ -300,6 +326,54 @@ test('invalid inputs are refused without touching anything', () => {
   badIndex[0].periodIndices = [0, 0, 2.5, 2.5, 3, 3];
   badIndex[1].periodIndices = [0, 0, 2.5, 2.5, 3, 3];
   assertRefused(badIndex);
+});
+
+/* ------------------------------------------- durations that only the init segment (trex) knows */
+
+/** One track, two periods of two fragments each, none of them carrying sample durations. */
+function buildTrexTracks({ trexDuration, tfhdDefault, times }) {
+  const segments = times.map((time) => buildSegment([{
+    trackId: VIDEO_TRACK_ID, time, version: 1, samples: DEFAULT_SAMPLE_COUNT, noDurations: true, tfhdDefault
+  }]));
+  return [{ init: buildInit(VIDEO_TRACK_ID, VIDEO_TIMESCALE, 'vide', trexDuration), segments, periodIndices: [0, 0, 1, 1] }];
+}
+
+test('trex durations: periods that are already continuous stay untouched', () => {
+  const tracks = buildTrexTracks({
+    trexDuration: TREX_SAMPLE_TICKS,
+    times: [0, 1, 2, 3].map((n) => n * TREX_SEGMENT_TICKS)
+  });
+  assertRefused(tracks);
+});
+
+test('trex durations: a restarted period starts exactly where the previous one ended', () => {
+  const tracks = buildTrexTracks({
+    trexDuration: TREX_SAMPLE_TICKS,
+    times: [0, TREX_SEGMENT_TICKS, 0, TREX_SEGMENT_TICKS]
+  });
+  assert.deepEqual(closeKeptPeriodGaps(tracks), { applied: true });
+  const starts = tracks[0].segments.map((segment) => readTrafTimings(segment)[0].baseDecodeTime);
+  const firstRunEnd = starts[1] + (DEFAULT_SAMPLE_COUNT * TREX_SAMPLE_TICKS);
+  assert.equal(starts[2], firstRunEnd);
+  assert.equal(starts[3], firstRunEnd + TREX_SEGMENT_TICKS);
+});
+
+test('durations unavailable anywhere leave the bytes untouched', () => {
+  const times = [0, TREX_SEGMENT_TICKS, 0, TREX_SEGMENT_TICKS];
+  assertRefused(buildTrexTracks({ trexDuration: 0, times }));
+  assertRefused(buildTrexTracks({ trexDuration: undefined, times }));
+});
+
+test('the tfhd default duration takes precedence over a different trex default', () => {
+  const tfhdSampleTicks = 1000;
+  const tracks = buildTrexTracks({
+    trexDuration: TREX_SAMPLE_TICKS,
+    tfhdDefault: tfhdSampleTicks,
+    times: [0, DEFAULT_SAMPLE_COUNT * tfhdSampleTicks, 0, DEFAULT_SAMPLE_COUNT * tfhdSampleTicks]
+  });
+  assert.deepEqual(closeKeptPeriodGaps(tracks), { applied: true });
+  const starts = tracks[0].segments.map((segment) => readTrafTimings(segment)[0].baseDecodeTime);
+  assert.equal(starts[2], 2 * DEFAULT_SAMPLE_COUNT * tfhdSampleTicks);
 });
 
 test('the same bytes listed twice are refused so that nothing is shifted twice', () => {

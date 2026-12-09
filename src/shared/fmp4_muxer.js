@@ -26,6 +26,7 @@ const TFHD_BASE_DATA_OFFSET_FLAG = 0x000001;
 const TFHD_DEFAULT_BASE_IS_MOOF_FLAG = 0x020000;
 const TFHD_FLAGS_OFFSET = 9;
 const TFHD_BASE_DATA_OFFSET_POS = 16;
+const SIDX_REFERENCE_ID_OFFSET = 12;
 const MVHD_V0_NEXT_TRACK_OFFSET = 104;
 const MVHD_V1_NEXT_TRACK_OFFSET = 116;
 
@@ -200,8 +201,15 @@ export function normalizeFmp4Fragment(chunkBytes, newTrackId = 0) {
     return rewriteFragmentTrackId(chunkBytes, newTrackId);
   }
 
+  const oldTrackIds = newTrackId > 0 ? collectFragmentTrackIds(chunkBytes, topBoxes) : new Set();
   const rebuiltTopParts = [];
   for (const box of topBoxes) {
+    if (box.type === 'sidx' && newTrackId > 0) {
+      const clonedSidx = new Uint8Array(box.data);
+      rewriteSidxReferenceId(clonedSidx, oldTrackIds, newTrackId);
+      rebuiltTopParts.push(clonedSidx);
+      continue;
+    }
     if (box.type !== 'moof') {
       rebuiltTopParts.push(box.data);
       continue;
@@ -298,6 +306,7 @@ export function normalizeFmp4Fragment(chunkBytes, newTrackId = 0) {
 
 /**
  * Clones a media chunk (moof + mdat) and rewrites every traf/tfhd track_ID in place.
+ * Top-level sidx boxes whose reference_ID matches a replaced track_ID are renumbered too.
  * Preserves moof byte size so trun data_offset values remain exact.
  * @param {Uint8Array} chunkBytes
  * @param {number} newTrackId
@@ -306,6 +315,7 @@ export function normalizeFmp4Fragment(chunkBytes, newTrackId = 0) {
 export function rewriteFragmentTrackId(chunkBytes, newTrackId) {
   const cloned = new Uint8Array(chunkBytes);
   const topBoxes = parseIsoBoxes(cloned);
+  const oldTrackIds = new Set();
 
   for (const box of topBoxes) {
     if (box.type !== 'moof') {
@@ -320,12 +330,64 @@ export function rewriteFragmentTrackId(chunkBytes, newTrackId) {
       const tfhd = trafChildren.find((child) => child.type === 'tfhd');
       if (tfhd && TFHD_TRACK_ID_OFFSET + 4 <= tfhd.data.byteLength) {
         const view = new DataView(cloned.buffer, cloned.byteOffset + tfhd.start, tfhd.data.byteLength);
+        oldTrackIds.add(view.getUint32(TFHD_TRACK_ID_OFFSET, false));
         view.setUint32(TFHD_TRACK_ID_OFFSET, newTrackId, false);
       }
     }
   }
 
+  for (const box of topBoxes) {
+    if (box.type === 'sidx') {
+      rewriteSidxReferenceId(box.data, oldTrackIds, newTrackId);
+    }
+  }
+
   return cloned;
+}
+
+/**
+ * Collects the tfhd track_ID of every traf found in the moof boxes of a media chunk.
+ * @param {Uint8Array} chunkBytes
+ * @param {Array<{ type: string, start: number, end: number }>} topBoxes
+ * @returns {Set<number>}
+ */
+function collectFragmentTrackIds(chunkBytes, topBoxes) {
+  const ids = new Set();
+  const view = new DataView(chunkBytes.buffer, chunkBytes.byteOffset, chunkBytes.byteLength);
+  for (const box of topBoxes) {
+    if (box.type !== 'moof') {
+      continue;
+    }
+    for (const traf of parseIsoBoxes(chunkBytes, box.start + BOX_HEADER_SIZE, box.end)) {
+      if (traf.type !== 'traf') {
+        continue;
+      }
+      const tfhd = parseIsoBoxes(chunkBytes, traf.start + BOX_HEADER_SIZE, traf.end)
+        .find((child) => child.type === 'tfhd');
+      if (tfhd && TFHD_TRACK_ID_OFFSET + 4 <= tfhd.data.byteLength) {
+        ids.add(view.getUint32(tfhd.start + TFHD_TRACK_ID_OFFSET, false));
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Rewrites sidx.reference_ID in place when it equals one of the renumbered track ids.
+ * A truncated sidx or a reference_ID of another value is left untouched.
+ * @param {Uint8Array} sidxBytes Whole sidx box, written through directly.
+ * @param {Set<number>} oldTrackIds
+ * @param {number} newTrackId
+ * @returns {void}
+ */
+function rewriteSidxReferenceId(sidxBytes, oldTrackIds, newTrackId) {
+  if (SIDX_REFERENCE_ID_OFFSET + 4 > sidxBytes.byteLength) {
+    return;
+  }
+  const view = new DataView(sidxBytes.buffer, sidxBytes.byteOffset, sidxBytes.byteLength);
+  if (oldTrackIds.has(view.getUint32(SIDX_REFERENCE_ID_OFFSET, false))) {
+    view.setUint32(SIDX_REFERENCE_ID_OFFSET, newTrackId, false);
+  }
 }
 
 /**

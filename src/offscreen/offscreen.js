@@ -550,7 +550,7 @@ function listDistinctPeriodInits(playlist) {
  *   prefetchedInits: Map<string, ArrayBuffer>
  * }>}
  */
-async function dropIncompatibleDashPeriods({ mediaPlaylist, audioPlaylist, audioOnly, signal, fetchInit }) {
+export async function dropIncompatibleDashPeriods({ mediaPlaylist, audioPlaylist, audioOnly, signal, fetchInit }) {
   const unchanged = () => ({
     mediaPlaylist,
     audioPlaylist,
@@ -1435,7 +1435,27 @@ function hasTruncatedPlaylist(...playlists) {
 }
 
 /**
- * Closes the decode-time gaps left by dropped periods, in place, on the buffers that are muxed next.
+ * Tells whether the segments of a playlist belong to more than one DASH period. HLS playlists carry
+ * no periodIndex, so they never span several periods.
+ * @param {{ segments?: Array<{ periodIndex?: number }> } | null | undefined} playlist
+ * @returns {boolean}
+ */
+export function spansMultiplePeriods(playlist) {
+  if (!playlist || !Array.isArray(playlist.segments)) {
+    return false;
+  }
+  const periods = new Set();
+  for (const segment of playlist.segments) {
+    if (segment && Number.isInteger(segment.periodIndex)) {
+      periods.add(segment.periodIndex);
+    }
+  }
+  return periods.size > 1;
+}
+
+/**
+ * Closes the decode-time gaps between the kept periods (holes left by dropped periods, or a timeline
+ * that restarts in a later period), in place, on the buffers that are muxed next.
  * Every fetched track must be an fMP4 track with an init (a WebM track, a track without init, or a
  * missing buffer leaves everything as it is), because a track left out would lose sync with the
  * shifted ones. The first track given is the primary one.
@@ -1635,9 +1655,11 @@ async function buildStreamBlob(payload) {
       throw new Error(CANCEL_REASON);
     }
 
-    if (periodFilter.droppedPeriodCount > 0 && !extractFromMuxed) {
-      // The kept periods keep their own timestamps: close the holes the dropped ones left, before any
-      // muxing reads the buffers. Anything doubtful leaves the build exactly as it was.
+    const gapReferencePlaylist = videoRequests.length > 0 ? mediaPlaylist : audioPlaylist;
+    if (spansMultiplePeriods(gapReferencePlaylist) && !extractFromMuxed) {
+      // The kept periods keep their own timestamps (holes left by dropped periods, or a timeline that
+      // restarts in a later period): make the decode times continuous, before any muxing reads the
+      // buffers. Anything doubtful leaves the build exactly as it was.
       const gapTracks = [];
       if (videoRequests.length > 0) {
         gapTracks.push({ playlist: mediaPlaylist, buffers: videoBuffers });
