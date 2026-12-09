@@ -4,6 +4,10 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Stream Saver timeline across DASH periods:** a static multi-period DASH download written by the Stream Saver kept each period's own decode times, so the timeline jumped back at every period start (the Stream Saver is the main path for files over 512 MB). It now re-times fMP4 as it writes: each later period continues where the previous one ended, with one shift in seconds per period shared by video and audio, like the standard download, so their alignment is kept even when their period lengths differ; at a boundary the track that did not set the shift can step back by up to one frame. Nothing is re-timed for live manifests, WebM or TS, muxed or unreadable inits, or when video and audio do not list the same periods; single-period downloads are byte-identical. If a fragment cannot be re-timed, re-timing stops for both tracks and the rest is written unmodified, so the download is never aborted. Known limit: fragments the other track already wrote (for that period and possibly later ones) stay shifted, so video and audio can be out of sync over that span.
+- 1200 tests (was 1175): streaming re-timer (shared offset, video or audio first, group stop, zero timescale), and Saver downloads over two and three periods, unequal video and audio period lengths, a live manifest, a period missing from one track, a muxed init and the mixed path.
+
 ## [1.11.1] - 2026-12-09
 
 ### Security

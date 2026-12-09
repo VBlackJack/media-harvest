@@ -373,9 +373,10 @@ function readTrexDefaultDurations(init) {
 /**
  * @param {Uint8Array} init
  * @returns {{ trackId: number, timescale: number, trexDefaults: Map<number, number> } | null} The only
- *   track of a single-track init.
+ *   track of a single-track init; null when the init has several tracks, a zero track id or a zero
+ *   timescale.
  */
-function readSingleTrack(init) {
+export function readSingleTrack(init) {
   const info = readTrackInfo(init);
   if (info.size !== 1) {
     return null;
@@ -528,6 +529,164 @@ export function closeKeptPeriodGaps(tracks) {
     shiftChunkDecodeTimes(entry.segment, entry.map);
   }
   return { applied: true };
+}
+
+/**
+ * Creates the state shared by the re-timers of the tracks of one download (video and audio), so that
+ * every track gets the same shift, in seconds, in a given period. It also carries the point from
+ * which a stopped re-timer stops its sibling.
+ * @returns {{ offsets: Map<number, { ticks: number, timescale: number }>, stoppedFromPeriod: number | null }}
+ */
+export function createPeriodRetimeGroup() {
+  return { offsets: new Map(), stoppedFromPeriod: null };
+}
+
+/**
+ * Creates a streaming re-timer that keeps the decode times of one single-track fMP4 stream increasing
+ * across the periods of a multi-period DASH stream, without seeing the whole stream first. Fragments
+ * are fed in order with their period index. The first fragment of a track in a new period gets the
+ * offset `end of the previous period - its own start`, and every later fragment of that period gets
+ * the same offset, so the period starts where the previous one ended, as closeKeptPeriodGaps does.
+ *
+ * Tracks of one download share a `group`: the first track to reach a period computes the offset (in
+ * its own ticks) and records it with its timescale; the other track converts it to its own timescale,
+ * as closeKeptPeriodGaps does for its secondary tracks. One shared offset in seconds per period keeps
+ * the original alignment of audio and video, even when one rendition is longer than the other or
+ * absent for a while. The track that reaches a period first sets its offset and the other converts it,
+ * so the converting track can step back by up to one frame at a boundary (rounding and unequal frame
+ * durations). The caller must only use a group for tracks that list the same periods in the
+ * same order (this module cannot tell), and only for streams whose init has exactly one track.
+ *
+ * A fragment that cannot be handled (no measurable duration, a shift that does not fit its tfdt, a
+ * period index that goes backwards) stops the re-timer for good: that fragment and every later one
+ * is returned untouched, and a sibling track of the group stops at its next fragment of that period
+ * or a later one (a sibling that already ran ahead keeps the shifted fragments it wrote). Nothing can be
+ * dry-run before the first byte is written, so this is the least bad answer: the download is never
+ * aborted and never corrupted, but from that fragment on the decode times fall back to the
+ * unshifted timeline of the source, which usually means a backward jump in the middle of the file
+ * (inside the period when the stop is mid-period). A shifted fragment is copied first, so the
+ * caller's bytes are never modified; a fragment that needs no shift is returned as the same object.
+ *
+ * The sample durations that the init does not repeat per fragment come from the trex of the init
+ * given to the re-timer (the first period's): sameInitSignature does not compare trex defaults, so a
+ * later period that changes only a default would be mis-measured. This is accepted; a duration that
+ * is unknown stops the re-timer.
+ * @param {{ init?: Uint8Array | null, group?: ReturnType<typeof createPeriodRetimeGroup> }} [options]
+ * @returns {{
+ *   retime: (chunk: Uint8Array, periodIndex: number) => Uint8Array,
+ *   useInit: (init: Uint8Array) => void,
+ *   readonly stopped: boolean
+ * }}
+ */
+export function createPeriodRetimer(options = {}) {
+  const group = options.group || createPeriodRetimeGroup();
+  let trexDefaults = new Map();
+  let timescale = 0;
+  let end = null;
+  let currentPeriod = null;
+  let currentOffset = 0;
+  let stopped = false;
+
+  const useInit = (init) => {
+    if (!(init instanceof Uint8Array)) {
+      return;
+    }
+    trexDefaults = readTrexDefaultDurations(init);
+    const tracks = [...readTrackInfo(init).values()];
+    timescale = tracks.length === 1 ? tracks[0].timescale : 0;
+  };
+  useInit(options.init);
+
+  const stopFrom = (periodIndex) => {
+    stopped = true;
+    group.stoppedFromPeriod = group.stoppedFromPeriod === null
+      ? periodIndex
+      : Math.min(group.stoppedFromPeriod, periodIndex);
+  };
+
+  /**
+   * @param {number} periodIndex
+   * @param {{ trackId: number, baseDecodeTime: number }} first First timing of the fragment.
+   * @returns {number | null} Offset in ticks of this track, or null when it cannot be expressed.
+   */
+  const offsetForPeriod = (periodIndex, first) => {
+    const shared = group.offsets.get(periodIndex);
+    if (shared) {
+      const ticks = shared.timescale > 0 && timescale > 0 && shared.timescale !== timescale
+        ? Math.round((shared.ticks * timescale) / shared.timescale)
+        : shared.ticks;
+      return Number.isSafeInteger(ticks) ? ticks : null;
+    }
+    if (end === null) {
+      return 0;
+    }
+    const ticks = end - first.baseDecodeTime;
+    if (!Number.isSafeInteger(ticks)) {
+      return null;
+    }
+    group.offsets.set(periodIndex, { ticks, timescale });
+    return ticks;
+  };
+
+  const timingsAreUsable = (timings) => timings.every((timing) => (
+    Number.isSafeInteger(timing.baseDecodeTime) && Number.isSafeInteger(timing.duration) &&
+    timing.duration > 0 && Number.isSafeInteger(timing.baseDecodeTime + timing.duration)
+  ));
+
+  return {
+    get stopped() {
+      return stopped;
+    },
+    useInit,
+    retime(chunk, periodIndex) {
+      if (stopped || !(chunk instanceof Uint8Array) || !Number.isSafeInteger(periodIndex)) {
+        return chunk;
+      }
+      if (group.stoppedFromPeriod !== null && periodIndex >= group.stoppedFromPeriod) {
+        stopped = true;
+        return chunk;
+      }
+      const timings = readTrafTimings(chunk, trexDefaults);
+      if (timings.length === 0) {
+        // An init, a sidx or anything without a measurable fragment is not part of the timeline.
+        return chunk;
+      }
+      if (!timingsAreUsable(timings) || (currentPeriod !== null && periodIndex < currentPeriod)) {
+        stopFrom(periodIndex);
+        return chunk;
+      }
+      let offset = currentOffset;
+      if (currentPeriod === null || periodIndex > currentPeriod) {
+        offset = offsetForPeriod(periodIndex, timings[0]);
+        if (offset === null) {
+          stopFrom(periodIndex);
+          return chunk;
+        }
+      }
+      const offsets = new Map(timings.map((timing) => [timing.trackId, offset]));
+      if (!canShiftChunkDecodeTimes(chunk, offsets)) {
+        stopFrom(periodIndex);
+        return chunk;
+      }
+      let out = chunk;
+      if (offset !== 0) {
+        out = chunk.slice();
+        try {
+          shiftChunkDecodeTimes(out, offsets);
+        } catch {
+          stopFrom(periodIndex);
+          return chunk;
+        }
+      }
+      currentPeriod = periodIndex;
+      currentOffset = offset;
+      for (const timing of timings) {
+        const timingEnd = timing.baseDecodeTime + timing.duration + offset;
+        end = Math.max(end ?? timingEnd, timingEnd);
+      }
+      return out;
+    }
+  };
 }
 
 /**
