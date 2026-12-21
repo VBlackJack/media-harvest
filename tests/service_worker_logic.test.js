@@ -4174,3 +4174,31 @@ test('service_worker drops an oversized captured Content-Type and extension but 
   assert.ok(JSON.stringify(entries).length < LIMITS.MAX_CAPTURED_URL_CHARS);
   assert.ok(entries.some((item) => item.url.endsWith('ok.mp4') && item.mimeType === 'video/mp4'));
 });
+
+test('service_worker stores the complete size of a partial response and no size for a manifest', async () => {
+  const receive = (url, statusCode, headers) => {
+    for (const handler of headersReceivedHandlers) {
+      handler({
+        tabId: 612,
+        statusCode,
+        url,
+        responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value }))
+      });
+    }
+  };
+  receive('https://cdn.example.com/range.mp4', 206, {
+    'Content-Type': 'video/mp4',
+    'Content-Length': '12288',
+    'Content-Range': 'bytes 0-12287/5200000'
+  });
+  receive('https://cdn.example.com/master.m3u8', 200, {
+    'Content-Type': 'application/vnd.apple.mpegurl',
+    'Content-Length': '900'
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const stored = sessionStore.get(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}612`);
+  const sizes = Object.fromEntries(stored.map((item) => [item.url, item.sizeBytes]));
+  assert.equal(sizes['https://cdn.example.com/range.mp4'], 5200000);
+  assert.equal(sizes['https://cdn.example.com/master.m3u8'], 0);
+});

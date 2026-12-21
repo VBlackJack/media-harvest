@@ -421,6 +421,12 @@ export const DNR_CCSLD_PATTERN = /^(co|com|net|org|gov|edu|ac|ne|or|go)\.[a-z]{2
 /** HTTP statuses worth retrying on a segment or manifest fetch. */
 export const RETRYABLE_HTTP_STATUSES = Object.freeze([408, 429]);
 
+/** Status of a response that carries only the requested byte range. */
+export const HTTP_STATUS_PARTIAL_CONTENT = 206;
+export const CONTENT_LENGTH_PATTERN = /^\d+/;
+/** Captures the complete size in "bytes first-last/total"; an unknown total ("*") does not match. */
+export const CONTENT_RANGE_TOTAL_PATTERN = /^bytes\s+\d+-\d+\/(\d+)$/i;
+
 export const STORAGE_KEYS = Object.freeze({
   TAB_MEDIA_PREFIX: 'tab_media_',
   TAB_ROUTE_PREFIX: 'tab_route_',

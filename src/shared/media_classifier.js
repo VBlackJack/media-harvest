@@ -16,7 +16,10 @@
 
 import {
   AUDIO_EXTENSIONS,
+  CONTENT_LENGTH_PATTERN,
+  CONTENT_RANGE_TOTAL_PATTERN,
   DEFAULT_FILENAMES,
+  HTTP_STATUS_PARTIAL_CONTENT,
   IMAGE_EXTENSIONS,
   LIMITS,
   MEDIA_SOURCES,
@@ -383,6 +386,20 @@ export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '') {
     // Fall back to page title below
   }
   return pageTitle || DEFAULT_FILENAMES.BASE;
+}
+
+/**
+ * Resolves the size of the whole media from the response headers of one request. A partial response
+ * (206) only announces the length of its range, so the total comes from Content-Range there.
+ * @param {{ statusCode: number, contentLength?: string, contentRange?: string }} headers
+ * @returns {number} A safe non-negative integer, 0 when the size is unknown.
+ */
+export function resolveMediaSizeBytes({ statusCode, contentLength = '', contentRange = '' }) {
+  const raw = statusCode === HTTP_STATUS_PARTIAL_CONTENT
+    ? (CONTENT_RANGE_TOTAL_PATTERN.exec(String(contentRange).trim()) || [])[1]
+    : (CONTENT_LENGTH_PATTERN.exec(String(contentLength).trim()) || [])[0];
+  const size = Number(raw || 0);
+  return Number.isSafeInteger(size) ? size : 0;
 }
 
 /**

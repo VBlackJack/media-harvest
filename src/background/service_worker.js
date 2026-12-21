@@ -66,6 +66,7 @@ import {
   isDownloadableMediaUrl,
   isHttpUrl,
   isMseUrl,
+  resolveMediaSizeBytes,
   sanitizeFilename
 } from '../shared/media_classifier.js';
 import { attachVideoPreviews, extractMediaId } from '../shared/preview_matcher.js';
@@ -816,8 +817,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    const contentLengthRaw = getHeader(details.responseHeaders, 'content-length');
-    const sizeBytes = Number.parseInt(contentLengthRaw, 10) || 0;
+    const sizeBytes = resolveMediaSizeBytes({
+      statusCode: details.statusCode,
+      contentLength: getHeader(details.responseHeaders, 'content-length'),
+      contentRange: getHeader(details.responseHeaders, 'content-range')
+    });
     if (
       classified.type === MEDIA_TYPES.VIDEO &&
       sizeBytes > 0 &&
@@ -848,7 +852,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       isStream: classified.isStream,
       source: MEDIA_SOURCES.NETWORK,
       mimeType,
-      sizeBytes,
+      // The size of a manifest says nothing about the size of the stream it describes.
+      sizeBytes: classified.isStream ? 0 : sizeBytes,
       width: 0,
       height: 0,
       referer: details.documentUrl || details.initiator || '',
