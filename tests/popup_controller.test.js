@@ -3605,3 +3605,22 @@ test('the batch download button explains why streams are left out', async () => 
   const mixed = await createSimpleHarness({ items: [...images, stream] });
   assert.equal(mixed.els.downloadAllBtn.title, 'popup_action_download_all_title');
 });
+
+test('the header and the category pills each take a single tab stop', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const controller = await createSimpleHarness({ items });
+  const { els } = controller;
+  const stops = (buttons) => buttons.filter((btn) => btn.getAttribute('tabindex') === '0').length;
+  const header = [els.refreshBtn, els.reloadTabBtn, els.tabCaptureBtn, els.clearBtn,
+    els.packToggleBtn, els.historyToggleBtn, els.sidePanelBtn, els.optionsBtn];
+
+  assert.equal(stops(header), 1);
+  assert.equal(header.every((btn) => ['0', '-1'].includes(btn.getAttribute('tabindex'))), true);
+  assert.equal(stops(els.filterBtns), 1);
+  assert.equal(pillOf(controller, 'all').getAttribute('tabindex'), '0');
+
+  await pillOf(controller, 'images').dispatchEvent({ type: 'click' });
+  assert.equal(pillOf(controller, 'images').getAttribute('tabindex'), '0', 'the stop follows the active category');
+});

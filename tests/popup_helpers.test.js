@@ -20,6 +20,7 @@ import { ANIMATED_EXPORT_PRESETS, LIMITS, SORT_MODES, UNIT_CONVERSIONS } from '.
 import {
   buildAnimatedExportPayload,
   buildStickerPackItem,
+  createRovingGroup,
   formatBytes,
   describeErrorReason,
   formatDuration,
@@ -464,4 +465,59 @@ test('browser download error codes map to their own messages', () => {
   for (const [code, key] of Object.entries(expected)) {
     assert.equal(localizeError(code, (messageKey) => messageKey), key, code);
   }
+});
+
+function createRovingButton(doc, initialClasses = []) {
+  const classes = new Set(initialClasses);
+  const attrs = new Map();
+  const listeners = new Map();
+  const button = {
+    disabled: false,
+    classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c) },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    focus: () => {
+      doc.activeElement = button;
+      listeners.get('focus')();
+    },
+    press: (key) => {
+      let prevented = false;
+      listeners.get('keydown')({ key, preventDefault: () => { prevented = true; } });
+      return prevented;
+    }
+  };
+  return button;
+}
+
+test('a button group is one tab stop, walked with the arrow keys past unavailable buttons', () => {
+  const doc = {};
+  const buttons = [createRovingButton(doc), createRovingButton(doc, ['hidden']), createRovingButton(doc), createRovingButton(doc)];
+  const [first, hiddenOne, third, last] = buttons;
+  const group = createRovingGroup(buttons);
+  const stops = () => buttons.map((button) => button.getAttribute('tabindex'));
+
+  assert.deepEqual(stops(), ['0', '-1', '-1', '-1']);
+
+  first.focus();
+  assert.equal(first.press('ArrowRight'), true);
+  assert.equal(doc.activeElement, third);
+  assert.deepEqual(stops(), ['-1', '-1', '0', '-1']);
+
+  third.press('End');
+  assert.equal(doc.activeElement, last);
+  last.press('ArrowRight');
+  assert.equal(doc.activeElement, first, 'the walk wraps around');
+  first.press('ArrowLeft');
+  assert.equal(doc.activeElement, last);
+  last.press('Home');
+  assert.equal(doc.activeElement, first);
+  assert.equal(first.press('Tab'), false);
+
+  first.classList.add('hidden');
+  group.sync();
+  assert.deepEqual(stops(), ['-1', '-1', '0', '-1'], 'the stop leaves a hidden button');
+  assert.equal(hiddenOne.getAttribute('tabindex'), '-1');
+  group.sync(last);
+  assert.deepEqual(stops(), ['-1', '-1', '-1', '0']);
 });

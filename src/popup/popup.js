@@ -51,6 +51,7 @@ import {
 import {
   buildAnimatedExportPayload,
   buildStickerPackItem,
+  createRovingGroup,
   formatBytes,
   formatDuration,
   isTabCaptureSupported,
@@ -241,6 +242,17 @@ export function createPopupController(deps = {}) {
   };
 
   const els = collectPopupElements(doc);
+  const headerGroup = createRovingGroup([
+    els.refreshBtn,
+    els.reloadTabBtn,
+    els.tabCaptureBtn,
+    els.clearBtn,
+    els.packToggleBtn,
+    els.historyToggleBtn,
+    els.sidePanelBtn,
+    els.optionsBtn
+  ]);
+  const filterGroup = createRovingGroup(els.filterBtns);
 
   /**
    * Revokes all temporary preview Blob URLs created during popup interaction.
@@ -738,6 +750,7 @@ export function createPopupController(deps = {}) {
       }
       btn.classList.toggle('hidden', empty);
     }
+    filterGroup.sync(els.filterBtns.find((btn) => (btn.dataset.filter || 'all') === state.filter));
   }
 
   /**
@@ -2025,6 +2038,7 @@ export function createPopupController(deps = {}) {
 
     const targetTabId = state.activeTabId;
     els.reloadTabBtn.disabled = true;
+    headerGroup.sync();
     setStatusBanner(translateFn('popup_status_reloading_tab'));
 
     try {
@@ -2895,6 +2909,8 @@ export function createPopupController(deps = {}) {
         els.sidePanelBtn.classList.add('hidden');
       }
     }
+
+    headerGroup.sync();
 
     if (els.optionsBtn) {
       els.optionsBtn.addEventListener('click', () => {

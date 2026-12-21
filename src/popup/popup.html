@@ -27,7 +27,7 @@
       <img class="brand-icon" src="../../assets/icons/icon48.png" alt="">
       <h1 data-i18n="popup_header_title"></h1>
     </div>
-    <div class="topbar-actions">
+    <div class="topbar-actions" role="toolbar" data-i18n-aria="popup_header_title">
       <button id="refreshBtn" class="icon-btn" type="button" data-i18n-title="popup_header_refresh_title" data-i18n-aria="popup_action_refresh">
         <svg class="spin-target" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="9"/>
@@ -86,7 +86,7 @@
     </div>
   </header>
 
-  <nav class="filters" data-i18n-aria="popup_filter_nav_label">
+  <div class="filters" role="toolbar" data-i18n-aria="popup_filter_nav_label">
     <button class="filter-btn active" data-filter="all" type="button" aria-pressed="true">
       <span data-i18n="popup_filter_all"></span>
       <span class="count" id="countAll">0</span>
@@ -111,7 +111,7 @@
       <span data-i18n="popup_filter_subtitles"></span>
       <span class="count" id="countSubtitles">0</span>
     </button>
-  </nav>
+  </div>
 
   <div class="search-sort-bar">
     <input
