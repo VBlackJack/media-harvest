@@ -20,8 +20,9 @@
 
 .mh-site-download-btn {
   position: absolute;
-  top: 10px;
-  right: 40px;
+  /* The offsets are set only when the button sits in a parent larger than its video */
+  top: calc(10px + var(--mh-overlay-top, 0px));
+  right: calc(40px + var(--mh-overlay-right, 0px));
   z-index: 2147483000;
   display: inline-flex;
   align-items: center;
@@ -97,8 +98,8 @@
 
 .mh-site-quality-wrap {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: calc(10px + var(--mh-overlay-top, 0px));
+  right: calc(10px + var(--mh-overlay-right, 0px));
   z-index: 2147483000;
   transition: opacity 0.15s ease;
 }

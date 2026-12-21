@@ -74,7 +74,9 @@ function createSiteHarness({
   videoSrc = 'https://cdn.example.com/video.mp4',
   imageCount = 0,
   sharedContainerTag = 'main',
-  hostPosition = null
+  hostPosition = null,
+  fallbackRects = null,
+  hostRect = null
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -91,6 +93,12 @@ function createSiteHarness({
       this.src = '';
       this.videoWidth = 1280;
       this.videoHeight = 720;
+      const properties = new Map();
+      this.style = {
+        setProperty: (name, value) => properties.set(name, value),
+        removeProperty: (name) => properties.delete(name),
+        getPropertyValue: (name) => properties.get(name) ?? ''
+      };
       this.classList = {
         add: (...names) => {
           const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -163,6 +171,9 @@ function createSiteHarness({
     }
 
     getBoundingClientRect() {
+      if (this.rect) {
+        return { ...this.rect };
+      }
       return { width: rectWidth, height: rectHeight };
     }
 
@@ -220,9 +231,20 @@ function createSiteHarness({
       images.push(img);
       imageHosts.push(imgHost);
     }
+  } else if (fallbackRects) {
+    // No dedicated container matches: the videos only have their bare parent
+    playerHost.rect = hostRect;
+    for (const rect of fallbackRects) {
+      const item = new FakeElement('video');
+      item.currentSrc = `https://cdn.example.com/v${playerHost.children.length}.mp4`;
+      item.strictClosest = true;
+      item.rect = rect;
+      playerHost.appendChild(item);
+    }
   } else {
     playerHost.appendChild(video);
   }
+  const resize = { observed: new Set(), callback: null };
 
   const storageListeners = [];
   const runtimeListeners = [];
@@ -239,6 +261,9 @@ function createSiteHarness({
     querySelectorAll: (sel) => {
       queryCalls += 1;
       if (sel === 'video') {
+        if (fallbackRects) {
+          return playerHost.children.filter((c) => c.tagName === 'VIDEO');
+        }
         return imageCount > 0 ? [] : [video];
       }
       if (imageCount > 0 && sel.startsWith('img[')) {
@@ -276,6 +301,20 @@ function createSiteHarness({
     },
     document: doc,
     MutationObserver: FakeMutationObserver,
+    ResizeObserver: class {
+      constructor(callback) {
+        resize.callback = callback;
+      }
+      observe(el) {
+        resize.observed.add(el);
+      }
+      unobserve(el) {
+        resize.observed.delete(el);
+      }
+      disconnect() {
+        resize.observed.clear();
+      }
+    },
     chrome: {
       i18n: {
         getMessage: (key) => key,
@@ -311,6 +350,8 @@ function createSiteHarness({
   vm.runInNewContext(SITE_OVERLAY_CODE, sandbox, { filename: pathToFileURL(path.join(ROOT, 'src/content/site_overlay.js')).href });
 
   return {
+    FakeElement,
+    resize,
     playerHost,
     imageHosts,
     sentMessages,
@@ -607,4 +648,94 @@ test('site_overlay marks its injected roots, never the page host, so the scanner
   assert.equal(btn.hasAttribute('data-media-harvest-ui'), true);
   assert.equal(wrap.hasAttribute('data-media-harvest-ui'), true);
   assert.equal(harness.playerHost.hasAttribute('data-media-harvest-ui'), false);
+});
+
+const PAGE_RECT = { left: 0, top: 0, width: 1200, height: 900 };
+const UPPER_RECT = { left: 100, top: 50, width: 640, height: 360 };
+const LOWER_RECT = { left: 100, top: 450, width: 480, height: 270 };
+
+function fallbackHarness(rects, extra = {}) {
+  return createSiteHarness({
+    hostname: 'example.com', fallbackRects: rects.map((r) => ({ ...r })), hostRect: { ...PAGE_RECT }, ...extra
+  });
+}
+
+const byClass = (harness, name) => harness.playerHost.children.filter((c) => c.classList.contains(name));
+const videosOf = (harness) => harness.playerHost.children.filter((c) => c.tagName === 'VIDEO');
+const offsetsOf = (el) => [el.style.getPropertyValue('--mh-overlay-top'), el.style.getPropertyValue('--mh-overlay-right')];
+const trustedClick = () => ({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+
+test('site_overlay puts one button inside each video that shares a larger parent', async () => {
+  const harness = fallbackHarness([UPPER_RECT, LOWER_RECT]);
+  const buttons = byClass(harness, 'mh-site-download-btn');
+  const wraps = byClass(harness, 'mh-site-quality-wrap');
+  assert.equal(buttons.length, 2);
+  assert.equal(wraps.length, 2);
+  assert.deepEqual(offsetsOf(buttons[0]), ['50px', '460px']);
+  assert.deepEqual(offsetsOf(wraps[0]), ['50px', '460px']);
+  assert.deepEqual(offsetsOf(buttons[1]), ['450px', '620px']);
+  await buttons[1].dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/v1.mp4');
+
+  harness.fireMutation();
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 2);
+});
+
+test('site_overlay recomputes offsets on resize and keeps the corner when the video fills or is too small', () => {
+  const harness = fallbackHarness([UPPER_RECT]);
+  const [video] = videosOf(harness);
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  assert.ok(harness.resize.observed.has(video));
+  assert.ok(harness.resize.observed.has(harness.playerHost));
+
+  video.rect = { left: 200, top: 80, width: 640, height: 360 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['80px', '360px']);
+
+  video.rect = { ...PAGE_RECT, width: PAGE_RECT.width - 10, height: PAGE_RECT.height - 10 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+
+  video.rect = { left: 100, top: 50, width: 60, height: 30 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+});
+
+test('site_overlay removes the button of a replaced video and equips the new one', async () => {
+  const harness = fallbackHarness([UPPER_RECT]);
+  const [oldVideo] = videosOf(harness);
+  const [oldBtn] = byClass(harness, 'mh-site-download-btn');
+  oldVideo.remove();
+  const next = new harness.FakeElement('video');
+  next.currentSrc = 'https://cdn.example.com/next.mp4';
+  next.strictClosest = true;
+  next.rect = { ...LOWER_RECT };
+  harness.playerHost.appendChild(next);
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: {} } }, 'sync');
+  }
+  const buttons = byClass(harness, 'mh-site-download-btn');
+  assert.equal(buttons.length, 1);
+  assert.notEqual(buttons[0], oldBtn);
+  assert.equal(harness.resize.observed.has(oldVideo), false);
+  assert.ok(harness.resize.observed.has(next));
+  await buttons[0].dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/next.mp4');
+});
+
+test('site_overlay keeps a single button for stacked videos and clears everything when turned off', () => {
+  const harness = fallbackHarness([UPPER_RECT, UPPER_RECT]);
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: { enableGenericVideoOverlay: false } } }, 'sync');
+  }
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 0);
+  assert.equal(harness.resize.observed.size, 0);
+});
+
+test('site_overlay never offsets a button placed in a dedicated player container', () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com' });
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+  assert.equal(harness.resize.observed.size, 0);
 });
