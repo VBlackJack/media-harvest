@@ -209,11 +209,41 @@
     return svg;
   }
 
+  const downloads = OVERLAY_COMMON.createDownloadTracker();
+
+  function clearResetTimer(btn) {
+    clearTimeout(resetTimers.get(btn));
+    resetTimers.delete(btn);
+  }
+
+  /**
+   * Shows a resting label at once: "Started" while the end state is unknown, or the idle label.
+   */
+  function showButtonLabel(btn, labelEl, text) {
+    clearResetTimer(btn);
+    labelEl.textContent = text;
+    btn.title = '';
+    btn.classList.remove('mh-is-cancelable', 'mh-is-error');
+  }
+
+  /**
+   * Builds the callbacks through which the download tracker updates one button.
+   */
+  function createDownloadView(btn, labelEl) {
+    return {
+      started: () => showButtonLabel(btn, labelEl, msg('x_btn_started')),
+      idle: () => showButtonLabel(btn, labelEl, idleLabels.get(btn) || msg('x_btn_download')),
+      done: (note) => flashButtonState(btn, labelEl, msg(note ? 'x_btn_done_partial' : 'x_btn_done'), false, note),
+      failed: (errorCode) => {
+        const errInfo = formatOverlayError(errorCode);
+        flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+      },
+      cancelled: () => flashButtonState(btn, labelEl, msg('x_btn_cancelled'))
+    };
+  }
+
   function flashButtonState(btn, labelEl, text, isError = false, tooltip = '') {
-    const existing = resetTimers.get(btn);
-    if (existing) {
-      clearTimeout(existing);
-    }
+    clearResetTimer(btn);
     labelEl.textContent = text;
     btn.title = tooltip || '';
     btn.classList.remove('mh-is-cancelable');
@@ -230,7 +260,7 @@
   function formatOverlayError(errorCode) {
     const label = OVERLAY_COMMON.formatOverlayError(errorCode, msg);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
-    return { label, isError, tooltip: label };
+    return { label, isError, tooltip: OVERLAY_COMMON.formatOverlayErrorTooltip(errorCode, msg) };
   }
 
   /**
@@ -401,6 +431,7 @@
         continue;
       }
       fallbackEntries.delete(video);
+      downloads.drop(btn);
       btn.remove();
       qualityWrap.remove();
       resizeObserver?.unobserve(video);
@@ -554,6 +585,9 @@
         }
 
         const requestId = `site_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const view = createDownloadView(btn, labelEl);
+        downloads.begin(btn, requestId, view);
+        clearResetTimer(btn);
         pendingRequestIds.set(btn, requestId);
         activeButtonsByRequestId.set(requestId, { btn, labelEl });
         btn.disabled = true;
@@ -590,19 +624,17 @@
           });
 
           if (!response || !response.ok) {
-            const errInfo = formatOverlayError(response && response.error ? response.error : '');
-            flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+            downloads.drop(btn);
+            view.failed(response && response.error ? response.error : '');
             return;
           }
-          const completionNote = OVERLAY_COMMON.formatCompletionNote(response, msg);
-          if (completionNote) {
-            flashButtonState(btn, labelEl, msg('x_btn_done_partial'), false, completionNote);
-          } else {
-            flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          // "ok" only means the browser accepted the download: the end state comes in a later message
+          if (!downloads.started(requestId, OVERLAY_COMMON.formatCompletionNote(response, msg))) {
+            view.idle();
           }
         } catch (err) {
-          const errInfo = formatOverlayError(err && err.message ? err.message : '');
-          flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+          downloads.drop(btn);
+          view.failed(err && err.message ? err.message : '');
         } finally {
           activeButtonsByRequestId.delete(requestId);
           pendingRequestIds.delete(btn);
@@ -746,6 +778,7 @@
     observer.disconnect();
     resizeObserver?.disconnect();
     fallbackEntries.clear();
+    downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();
     }
@@ -761,6 +794,9 @@
   }
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (downloads.receive(message)) {
+      return;
+    }
     if (!message || message.type !== SITE_OVERLAY_CONFIG.PROGRESS_MESSAGE_TYPE || !message.requestId) {
       return;
     }

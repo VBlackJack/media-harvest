@@ -357,6 +357,7 @@ function createSiteHarness({
     sentMessages,
     storageListeners,
     runtimeListeners,
+    lastRequestId: () => sentMessages.at(-1).payload.requestId,
     queryCount: () => queryCalls,
     fireMutation: () => mutationCallback(),
     setResponder: (fn) => {
@@ -603,18 +604,21 @@ test('site_overlay shows the partial label with the note as tooltip on a truncat
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: true }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.equal(btn.title, 'overlay_note_stream_truncated');
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, excludedDurationSec: 42 }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.ok(btn.title.startsWith('popup_status_periods_excluded'));
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: false, excludedDurationSec: 0 }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done');
   assert.equal(btn.title, '');
 });
@@ -738,4 +742,104 @@ test('site_overlay never offsets a button placed in a dedicated player container
   const [btn] = byClass(harness, 'mh-site-download-btn');
   assert.deepEqual(offsetsOf(btn), ['', '']);
   assert.equal(harness.resize.observed.size, 0);
+});
+
+/** Delivers the end state of the last download request, as the background does. */
+function completeLast(harness, state = 'complete', error = '', requestId = harness.lastRequestId()) {
+  for (const listener of harness.runtimeListeners) {
+    listener({ type: 'DOWNLOAD_STATE_CHANGED', downloadId: 1, requestId, state, error });
+  }
+}
+
+const STATE_WAIT_MS = 30000;
+const RESET_WAIT_MS = 2500;
+
+function stateHarness() {
+  const clock = createFakeClock();
+  const harness = createSiteHarness({ timers: clock });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  const label = () => btn.children[1].textContent;
+  harness.setResponder(async () => ({ ok: true, downloadId: 1 }));
+  return { clock, harness, btn, label, click: () => btn.dispatchEvent(trustedClick()) };
+}
+
+test('site_overlay shows Started on ok and Downloaded only when the download completes', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  await click();
+  assert.equal(label(), 'x_btn_started');
+  assert.equal(btn.disabled, false);
+  completeLast(harness, 'in_progress');
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness, 'complete', '', 'someone_else');
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+});
+
+test('site_overlay shows why an interrupted download failed, and a cancelled one', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  const reasons = [
+    ['DOWNLOAD_FORBIDDEN', 'popup_error_download_forbidden'],
+    ['DOWNLOAD_NETWORK_ERROR', 'popup_error_download_network'],
+    ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
+    ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk'],
+    ['DOWNLOAD_FAILED', 'x_btn_error']
+  ];
+  for (const [code, tooltip] of reasons) {
+    await click();
+    completeLast(harness, 'interrupted', code);
+    assert.equal(label(), 'x_btn_error', code);
+    assert.equal(btn.title, tooltip, code);
+    assert.equal(btn.classList.contains('mh-is-error'), true, code);
+  }
+  await click();
+  completeLast(harness, 'cancelled');
+  assert.equal(label(), 'x_btn_cancelled');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: false, error: 'DOWNLOAD_FORBIDDEN' }));
+  await click();
+  assert.equal(label(), 'x_btn_error');
+  assert.equal(btn.title, 'popup_error_download_forbidden');
+});
+
+test('site_overlay applies a state that arrived before the response', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  harness.setResponder(async () => {
+    completeLast(harness, 'interrupted', 'DOWNLOAD_SERVER_ERROR');
+    completeLast(harness, 'in_progress');
+    return { ok: true, downloadId: 1 };
+  });
+  await click();
+  assert.equal(label(), 'x_btn_error');
+  assert.equal(btn.title, 'popup_error_download_server');
+});
+
+test('site_overlay falls back to the idle label when no state arrives, never to Downloaded', async () => {
+  const { clock, harness, label, click } = stateHarness();
+  await click();
+  clock.advance(STATE_WAIT_MS - 1);
+  assert.equal(label(), 'x_btn_started');
+  clock.advance(1);
+  assert.equal(label(), 'x_btn_download');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+});
+
+test('site_overlay drops the previous download on a new click, menu presets included', async () => {
+  const { clock, harness, label, click } = stateHarness();
+  await click();
+  const first = harness.lastRequestId();
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  await wrap.children[1].children[3].dispatchEvent(trustedClick());
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness, 'interrupted', 'DOWNLOAD_FAILED', first);
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+
+  // The flash of an earlier result must not wipe the next download's label
+  await click();
+  clock.advance(RESET_WAIT_MS);
+  assert.equal(label(), 'x_btn_started');
 });

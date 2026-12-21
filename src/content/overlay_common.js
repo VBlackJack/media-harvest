@@ -25,6 +25,19 @@
   const CLOCK_FIELD_WIDTH = 2;
   // dom_scanner.js skips anything under this attribute, so our own icons are never listed as page media
   const OVERLAY_UI_ATTR = 'data-media-harvest-ui';
+  // How long a started download may stay silent before the button goes back to its idle label
+  const STATE_WAIT_MS = 30000;
+  const MAX_TRACKED_DOWNLOADS = 20;
+  // Local copies of MESSAGE_TYPES, DOWNLOAD_STATES and DOWNLOAD_ERROR_CODES (content scripts cannot import)
+  const STATE_MESSAGE_TYPE = 'DOWNLOAD_STATE_CHANGED';
+  const STATE_IN_PROGRESS = 'in_progress';
+  const TERMINAL_STATES = new Set(['complete', 'interrupted', 'cancelled']);
+  const DOWNLOAD_ERROR_TOOLTIP_KEYS = new Map([
+    ['DOWNLOAD_FORBIDDEN', 'popup_error_download_forbidden'],
+    ['DOWNLOAD_NETWORK_ERROR', 'popup_error_download_network'],
+    ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
+    ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk']
+  ]);
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -77,6 +90,118 @@
       default:
         return translateFn('x_btn_error');
     }
+  }
+
+  /**
+   * Returns the tooltip of a failed download: the real reason when one is known, else the button label.
+   * @param {string} errorCode
+   * @param {(key: string, subs?: string[]) => string} [translateFn=msg]
+   * @returns {string}
+   */
+  function formatOverlayErrorTooltip(errorCode, translateFn = msg) {
+    const key = DOWNLOAD_ERROR_TOOLTIP_KEYS.get(errorCode);
+    return key ? translateFn(key) : formatOverlayError(errorCode, translateFn);
+  }
+
+  /**
+   * Follows each button's download from the click to its end state. A state message may arrive before
+   * the response of the click, so it is kept until the response confirms the start.
+   * @returns {{
+   *   begin: (button: Element, requestId: string, view: object) => void,
+   *   started: (requestId: string, note: string) => boolean,
+   *   receive: (message: object) => boolean,
+   *   drop: (button: Element) => void,
+   *   clear: () => void
+   * }} view callbacks: started(), idle(), done(note), failed(errorCode), cancelled()
+   */
+  function createDownloadTracker() {
+    const entries = new Map();
+    const requestIds = new WeakMap();
+
+    function forget(requestId) {
+      const entry = entries.get(requestId);
+      if (!entry) {
+        return;
+      }
+      clearTimeout(entry.timer);
+      entries.delete(requestId);
+      requestIds.delete(entry.button);
+    }
+
+    function apply(requestId, entry, { state, error }) {
+      clearTimeout(entry.timer);
+      if (state === STATE_IN_PROGRESS) {
+        entry.view.started();
+        return;
+      }
+      forget(requestId);
+      if (state === 'complete') {
+        entry.view.done(entry.note);
+      } else if (state === 'interrupted') {
+        entry.view.failed(error || '');
+      } else {
+        entry.view.cancelled();
+      }
+    }
+
+    return Object.freeze({
+      begin(button, requestId, view) {
+        forget(requestIds.get(button));
+        while (entries.size >= MAX_TRACKED_DOWNLOADS) {
+          const [oldestId, oldest] = entries.entries().next().value;
+          if (oldest.confirmed) {
+            oldest.view.idle();
+          }
+          forget(oldestId);
+        }
+        entries.set(requestId, { button, view, note: '', confirmed: false, pending: null, timer: null });
+        requestIds.set(button, requestId);
+      },
+
+      started(requestId, note) {
+        const entry = entries.get(requestId);
+        if (!entry) {
+          return false;
+        }
+        entry.confirmed = true;
+        entry.note = note;
+        entry.view.started();
+        if (entry.pending) {
+          apply(requestId, entry, entry.pending);
+        } else {
+          // The entry stays: a late end state is still shown after the label went back to idle
+          entry.timer = setTimeout(() => entry.view.idle(), STATE_WAIT_MS);
+        }
+        return true;
+      },
+
+      receive(message) {
+        if (!message || message.type !== STATE_MESSAGE_TYPE) {
+          return false;
+        }
+        const entry = entries.get(message.requestId);
+        const { state, error } = message;
+        if (!entry || (state !== STATE_IN_PROGRESS && !TERMINAL_STATES.has(state))) {
+          return false;
+        }
+        if (entry.confirmed) {
+          apply(message.requestId, entry, { state, error });
+        } else if (!entry.pending || TERMINAL_STATES.has(state)) {
+          entry.pending = { state, error };
+        }
+        return true;
+      },
+
+      drop(button) {
+        forget(requestIds.get(button));
+      },
+
+      clear() {
+        for (const requestId of Array.from(entries.keys())) {
+          forget(requestId);
+        }
+      }
+    });
   }
 
   /**
@@ -338,6 +463,8 @@
     msg,
     formatOverlayError,
     formatCompletionNote,
+    formatOverlayErrorTooltip,
+    createDownloadTracker,
     createDownloadIcon,
     createChevronIcon,
     applyOverlayLang,
