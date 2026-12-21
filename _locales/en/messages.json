@@ -61,10 +61,6 @@
     "message": "Copy URL",
     "description": "Tooltip for copy URL button."
   },
-  "popup_action_copied": {
-    "message": "Copied",
-    "description": "Confirmation text after copying a URL."
-  },
   "popup_badge_stream": {
     "message": "HLS",
     "description": "Badge shown on HLS stream items."

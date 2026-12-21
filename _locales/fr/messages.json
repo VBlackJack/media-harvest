@@ -61,10 +61,6 @@
     "message": "Copier l'URL",
     "description": "Infobulle pour copier l'URL."
   },
-  "popup_action_copied": {
-    "message": "Copié",
-    "description": "Confirmation après copie de l'URL."
-  },
   "popup_badge_stream": {
     "message": "HLS",
     "description": "Badge pour les flux HLS."
