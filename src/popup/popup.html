@@ -28,25 +28,25 @@
       <h1 data-i18n="popup_header_title"></h1>
     </div>
     <div class="topbar-actions">
-      <button id="refreshBtn" class="action-chip" type="button" data-i18n-title="popup_header_refresh_title">
-        <svg class="spin-target" aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+      <button id="refreshBtn" class="icon-btn" type="button" data-i18n-title="popup_header_refresh_title" data-i18n-aria="popup_action_refresh">
+        <svg class="spin-target" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="4.5"/>
+          <line x1="12" y1="12" x2="18.4" y2="5.6"/>
+        </svg>
+      </button>
+      <button id="reloadTabBtn" class="icon-btn" type="button" data-i18n-title="popup_action_reload_tab_title" data-i18n-aria="popup_action_reload_tab">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
           <polyline points="21 3 21 9 15 9"/>
         </svg>
-        <span data-i18n="popup_action_refresh"></span>
       </button>
-      <button id="reloadTabBtn" class="action-chip" type="button" data-i18n-title="popup_action_reload_tab_title">
-        <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="1 4 1 10 7 10"/>
-          <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
+      <button id="tabCaptureBtn" class="icon-btn action-capture" type="button" data-i18n-title="popup_action_capture_tab_title" data-i18n-aria="popup_action_capture_tab">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="3.5" fill="currentColor"/>
         </svg>
-        <span data-i18n="popup_action_reload_tab"></span>
-      </button>
-      <button id="tabCaptureBtn" class="action-chip action-capture" type="button" data-i18n-title="popup_action_capture_tab_title">
-        <svg aria-hidden="true" viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
-          <circle cx="12" cy="12" r="5"/>
-        </svg>
-        <span id="tabCaptureLabel" data-i18n="popup_action_capture_tab"></span>
+        <span id="tabCaptureLabel" class="capture-label" data-i18n="popup_action_capture_tab"></span>
       </button>
       <button id="clearBtn" class="icon-btn" type="button" data-i18n-title="popup_header_clear_title" data-i18n-aria="popup_header_clear_title">
         <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">

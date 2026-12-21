@@ -2134,10 +2134,13 @@ export function createPopupController(deps = {}) {
         isRecording ? 'popup_action_stop_capture_title' : 'popup_action_capture_tab_title'
       );
     }
+    const label = translateFn(isRecording ? 'popup_action_stop_capture' : 'popup_action_capture_tab');
+    if (els.tabCaptureBtn) {
+      // The label is only visible while recording: the accessible name must follow it.
+      els.tabCaptureBtn.setAttribute('aria-label', label);
+    }
     if (els.tabCaptureLabel) {
-      els.tabCaptureLabel.textContent = translateFn(
-        isRecording ? 'popup_action_stop_capture' : 'popup_action_capture_tab'
-      );
+      els.tabCaptureLabel.textContent = label;
     }
   }
 

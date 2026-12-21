@@ -136,7 +136,6 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
@@ -158,17 +157,18 @@ input:focus-visible {
 
 .brand h1 {
   margin: 0;
+  overflow: hidden;
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 4px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .action-chip {
@@ -221,8 +221,14 @@ input:focus-visible {
   cursor: pointer;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--surface-hover);
+}
+
+.icon-btn:disabled,
+.icon-btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .icon-btn.is-copied {
@@ -874,9 +880,47 @@ input:focus-visible {
 }
 
 .action-capture.is-recording {
+  width: auto;
+  gap: 4px;
+  padding: 0 7px;
   border-color: var(--danger);
   color: var(--danger-text);
   background: var(--recording-bg);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Only the recording state spells its label out; the button stays named for assistive tech. */
+.action-capture:not(.is-recording) .capture-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.action-capture:not(.is-recording) {
+  position: relative;
+}
+
+/* Narrow popups and the stop label need the room of the visible title; it stays readable to assistive tech. */
+@media (max-width: 389px) {
+  .brand h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+}
+
+.topbar:has(.action-capture.is-recording) .brand h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
 }
 
 .lightbox-img {

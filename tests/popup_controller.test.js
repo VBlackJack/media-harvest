@@ -3458,3 +3458,28 @@ test('open drawers keep their height and leave the media list usable', async () 
   assert.match(rule('.history-drawer'), /flex-shrink: 0;/);
   assert.match(rule('.media-list'), /min-height: [1-9]\d+px;/);
 });
+
+test('the header holds eight icon buttons, each with a tooltip and an accessible name', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
+  const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
+  const buttons = [...header.matchAll(/<button\b[^>]*>/g)].map((match) => match[0]);
+
+  assert.deepEqual(
+    buttons.map((tag) => tag.match(/id="(\w+)"/)[1]),
+    ['refreshBtn', 'reloadTabBtn', 'tabCaptureBtn', 'clearBtn', 'packToggleBtn', 'historyToggleBtn', 'sidePanelBtn', 'optionsBtn']
+  );
+  for (const tag of buttons) {
+    assert.match(tag, /class="icon-btn[ "]/, tag);
+    assert.match(tag, /data-i18n-title="\w+"/, tag);
+    assert.match(tag, /data-i18n-aria="\w+"/, tag);
+  }
+});
+
+test('the tab capture button is named after what it does in both states', async () => {
+  const controller = await createSimpleHarness({ items: [] });
+  const { els } = controller;
+
+  await controller.toggleTabCapture();
+  assert.equal(els.tabCaptureBtn.getAttribute('aria-label'), els.tabCaptureLabel.textContent);
+});
