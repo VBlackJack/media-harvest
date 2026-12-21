@@ -2385,6 +2385,32 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Closes one of the drawers, keeping focus, the toggle state and its armed confirmation in step.
+   * @param {HTMLElement | null} drawer
+   * @param {HTMLElement | null} toggle
+   * @param {{ resetClearConfirm?: Function }} controller
+   * @returns {boolean} false when the drawer was not open
+   */
+  function closeDrawer(drawer, toggle, controller) {
+    if (!drawer || drawer.classList.contains('hidden')) {
+      return false;
+    }
+    moveFocusOutOf(drawer, toggle);
+    drawer.classList.add('hidden');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.classList.remove('is-active');
+    }
+    if (typeof controller.resetClearConfirm === 'function') {
+      controller.resetClearConfirm();
+    }
+    return true;
+  }
+
+  const closePackDrawer = () => closeDrawer(els.packDrawer, els.packToggleBtn, packCtrl);
+  const closeHistoryDrawer = () => closeDrawer(els.historyDrawer, els.historyToggleBtn, historyCtrl);
+
+  /**
    * Handles global keyboard navigation: Escape closes previews, dismisses batch confirmations,
    * or clears/blurs the search input; Slash focuses the search bar.
    * @param {KeyboardEvent} event
@@ -2420,28 +2446,7 @@ export function createPopupController(deps = {}) {
         closeLightbox();
         return;
       }
-      if (els.packDrawer && !els.packDrawer.classList.contains('hidden')) {
-        moveFocusOutOf(els.packDrawer, els.packToggleBtn);
-        els.packDrawer.classList.add('hidden');
-        if (els.packToggleBtn) {
-          els.packToggleBtn.setAttribute('aria-expanded', 'false');
-          els.packToggleBtn.classList.remove('is-active');
-        }
-        if (typeof packCtrl.resetClearConfirm === 'function') {
-          packCtrl.resetClearConfirm();
-        }
-        return;
-      }
-      if (els.historyDrawer && !els.historyDrawer.classList.contains('hidden')) {
-        moveFocusOutOf(els.historyDrawer, els.historyToggleBtn);
-        els.historyDrawer.classList.add('hidden');
-        if (els.historyToggleBtn) {
-          els.historyToggleBtn.setAttribute('aria-expanded', 'false');
-          els.historyToggleBtn.classList.remove('is-active');
-        }
-        if (typeof historyCtrl.resetClearConfirm === 'function') {
-          historyCtrl.resetClearConfirm();
-        }
+      if (closePackDrawer() || closeHistoryDrawer()) {
         return;
       }
       if (state.pendingClearConfirm) {
@@ -2834,8 +2839,23 @@ export function createPopupController(deps = {}) {
       }
     }
     historyCtrl.bindHistoryEvents();
+    // Only one drawer at a time: two of them would leave no room for the media list.
+    if (els.historyToggleBtn && els.historyDrawer) {
+      // Registered after the history controller, so the drawer already shows its new state here.
+      els.historyToggleBtn.addEventListener('click', () => {
+        if (!els.historyDrawer.classList.contains('hidden')) {
+          closePackDrawer();
+        }
+      });
+    }
     if (els.packToggleBtn) {
-      els.packToggleBtn.addEventListener('click', () => packCtrl.toggleDrawer());
+      els.packToggleBtn.addEventListener('click', () => {
+        const opening = Boolean(els.packDrawer && els.packDrawer.classList.contains('hidden'));
+        if (opening) {
+          closeHistoryDrawer();
+        }
+        return packCtrl.toggleDrawer();
+      });
     }
     if (els.packClearBtn) {
       els.packClearBtn.addEventListener('click', () => packCtrl.clearPack());

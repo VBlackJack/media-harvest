@@ -255,6 +255,11 @@ function createFakePopupDocument() {
   makeTracked('button', 'tabCaptureBtn');
   makeTracked('span', 'tabCaptureLabel');
   makeTracked('button', 'clearBtn');
+  makeTracked('button', 'packToggleBtn');
+  makeTracked('section', 'packDrawer', ['hidden']);
+  makeTracked('button', 'packClearBtn');
+  makeTracked('ul', 'packList');
+  makeTracked('p', 'packEmpty');
   makeTracked('button', 'historyToggleBtn');
   makeTracked('section', 'historyDrawer', ['hidden']);
   makeTracked('button', 'historyClearBtn');
@@ -3409,4 +3414,47 @@ test('a subtitle download carries the page address and tab id for protected play
       { referer: 'https://player.example.com/embed', tabId: 21 }
     ]
   );
+});
+
+test('opening one drawer closes the other and disarms its clear confirmation', async () => {
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.GET_STICKER_PACK) {
+        return { ok: true, items: [{ url: 'https://cdn.example.com/a.gif', filename: 'a.gif' }] };
+      }
+      if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+        return { ok: true, history: [{ url: 'https://cdn.example.com/a.gif', filename: 'a.gif' }] };
+      }
+      return undefined;
+    }
+  });
+  const { els } = controller;
+
+  await els.packToggleBtn.dispatchEvent({ type: 'click' });
+  await els.packClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.packClearBtn.classList.contains('btn-danger'), true);
+
+  await els.historyToggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.historyDrawer.classList.contains('hidden'), false);
+  assert.equal(els.packDrawer.classList.contains('hidden'), true);
+  assert.equal(els.packToggleBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(els.packClearBtn.classList.contains('btn-danger'), false);
+
+  await els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.historyClearBtn.classList.contains('btn-danger'), true);
+
+  await els.packToggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.packDrawer.classList.contains('hidden'), false);
+  assert.equal(els.historyDrawer.classList.contains('hidden'), true);
+  assert.equal(els.historyToggleBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(els.historyClearBtn.classList.contains('btn-danger'), false);
+});
+
+test('open drawers keep their height and leave the media list usable', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  const rule = (selector) => css.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))[1];
+  assert.match(rule('.history-drawer'), /flex-shrink: 0;/);
+  assert.match(rule('.media-list'), /min-height: [1-9]\d+px;/);
 });
