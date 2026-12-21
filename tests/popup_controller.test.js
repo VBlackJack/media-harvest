@@ -3382,3 +3382,31 @@ test('the Load more button is removed when a filter empties the list', async () 
   assert.ok(controller.els.mediaList.querySelector('.empty-state'), 'the empty state is shown');
   assert.equal(findLoadMore(), undefined, 'Load more does not stay next to the empty state');
 });
+
+test('a subtitle download carries the page address and tab id for protected playlists', async () => {
+  const sent = [];
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      sent.push(msg);
+      return undefined;
+    }
+  });
+  const item = { url: 'https://cdn.example.com/v/master.m3u8', type: 'stream', isStream: true, suggestedFilename: 'v.mp4' };
+
+  await controller.triggerSubtitleDownload({ item }, 'https://cdn.example.com/v/en.m3u8', 'vtt');
+  await controller.triggerSubtitleDownload(
+    { item: { ...item, referer: 'https://player.example.com/embed' } },
+    'https://cdn.example.com/v/en.m3u8',
+    'srt'
+  );
+
+  const payloads = sent.filter((msg) => msg.type === MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE).map((msg) => msg.payload);
+  assert.deepEqual(
+    payloads.map(({ referer, tabId }) => ({ referer, tabId })),
+    [
+      { referer: 'https://example.com/page', tabId: 21 },
+      { referer: 'https://player.example.com/embed', tabId: 21 }
+    ]
+  );
+});

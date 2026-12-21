@@ -1172,6 +1172,9 @@ export function createPopupController(deps = {}) {
           subtitleUrl,
           subtitleFormat: fmt,
           filename: stem,
+          // Protected playlists only answer to the page that embeds them.
+          referer: entry.item.referer || state.activeTabUrl || '',
+          tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1,
           allowFolders: isFolderFilenameTemplate(state.settings.filenameTemplate),
           saveAs: Boolean(state.settings.promptSaveAs)
         }
