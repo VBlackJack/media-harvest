@@ -36,6 +36,7 @@ import {
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
+import { isHttpUrl } from '../shared/media_classifier.js';
 import { isFolderFilenameTemplate, loadSettings, normalizeSettings } from '../shared/settings.js';
 import {
   applyStreamMetadata,
@@ -190,6 +191,7 @@ export function createPopupController(deps = {}) {
   // Nodes reused across renders so keyboard focus survives the debounced re-renders.
   let loadMoreBtn = null;
   let emptyResetBtn = null;
+  let emptyReloadBtn = null;
   // Index of the first card to focus after "Load more" revealed new cards, or -1.
   let focusCardIndexAfterRender = -1;
 
@@ -1081,6 +1083,11 @@ export function createPopupController(deps = {}) {
     applyActiveFilterUi();
     applyImageFiltersUi();
     persistPopupUiState();
+    // The render below removes the focused Reset button.
+    const allBtn = els.filterBtns.find((btn) => btn.dataset.filter === 'all');
+    if (allBtn && typeof allBtn.focus === 'function') {
+      allBtn.focus();
+    }
     hideBatchConfirm();
     renderList();
   }
@@ -1628,6 +1635,26 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Builds the empty state shortcut to the header "Reload tab" action.
+   * @returns {HTMLButtonElement}
+   */
+  function createEmptyReloadButton() {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-compact empty-reload-btn';
+    button.textContent = translateFn('popup_action_reload_tab');
+    button.title = translateFn('popup_action_reload_tab_title');
+    button.addEventListener('click', () => {
+      // The header button is disabled while a reload is already under way.
+      if (!els.reloadTabBtn.disabled) {
+        return reloadActiveTabAndCapture();
+      }
+      return undefined;
+    });
+    return button;
+  }
+
+  /**
    * Updates banners and reconciles the media card list without destroying active card state.
    */
   function renderList() {
@@ -1704,12 +1731,19 @@ export function createPopupController(deps = {}) {
         }
       } else {
         emptyResetBtn = null;
-        const emptyMsg = doc.createElement('span');
-        emptyMsg.textContent = emptyMsgText;
-        const emptyHint = doc.createElement('span');
-        emptyHint.className = 'empty-state-hint';
-        emptyHint.textContent = translateFn('popup_status_empty_hint');
-        empty.replaceChildren(emptyMsg, emptyHint);
+        // Reloading cannot help on a browser page, which the extension never reads.
+        const canReload = isHttpUrl(state.activeTabUrl);
+        if (canReload && emptyReloadBtn && emptyReloadBtn.parentNode === empty) {
+          empty.children[0].textContent = emptyMsgText;
+        } else {
+          const emptyMsg = doc.createElement('span');
+          emptyMsg.textContent = emptyMsgText;
+          const emptyHint = doc.createElement('span');
+          emptyHint.className = 'empty-state-hint';
+          emptyHint.textContent = translateFn('popup_status_empty_hint');
+          emptyReloadBtn = canReload ? createEmptyReloadButton() : null;
+          empty.replaceChildren(...[emptyMsg, emptyHint, emptyReloadBtn].filter(Boolean));
+        }
       }
       if (!existingEmpty) {
         els.mediaList.appendChild(empty);
@@ -1718,6 +1752,8 @@ export function createPopupController(deps = {}) {
     }
 
     if (existingEmpty) {
+      moveFocusOutOf(emptyReloadBtn, els.searchInput);
+      emptyReloadBtn = null;
       existingEmpty.remove();
     }
 

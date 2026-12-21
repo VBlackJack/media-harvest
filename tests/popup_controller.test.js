@@ -817,9 +817,10 @@ test('popup controller handles keyboard shortcuts, clear confirmation, and empty
   // Empty state displays both base message and playback guidance hint
   const emptyState = controller.els.mediaList.children.find((c) => c.classList.contains('empty-state'));
   assert.ok(emptyState);
-  assert.equal(emptyState.children.length, 2);
+  assert.equal(emptyState.children.length, 3);
   assert.equal(emptyState.children[0].textContent, 'popup_status_empty');
   assert.equal(emptyState.children[1].textContent, 'popup_status_empty_hint');
+  assert.equal(emptyState.children[2].textContent, 'popup_action_reload_tab');
 });
 
 test('popup controller manages SVG filter, gallery grid persistence, and image conversion', async () => {
@@ -3623,4 +3624,55 @@ test('the header and the category pills each take a single tab stop', async () =
 
   await pillOf(controller, 'images').dispatchEvent({ type: 'click' });
   assert.equal(pillOf(controller, 'images').getAttribute('tabindex'), '0', 'the stop follows the active category');
+});
+
+test('the empty state reload button does what the header reload button does', async () => {
+  const sent = [];
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      sent.push(msg);
+      return undefined;
+    }
+  });
+  const empty = () => controller.els.mediaList.querySelector('.empty-state');
+  const button = empty().children[2];
+
+  controller.renderList();
+  assert.equal(empty().children[2], button, 'the same node survives a re-render, so it keeps the focus');
+
+  await button.dispatchEvent({ type: 'click' });
+  assert.deepEqual(
+    sent.filter((msg) => msg.type === MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB).map((msg) => msg.tabId),
+    [21]
+  );
+});
+
+test('the empty state offers no reload on a page reloading cannot help', async () => {
+  const controller = await createSimpleHarness({
+    items: [],
+    chromeExtra: { tabs: { query: async () => [{ id: 4, url: 'chrome://extensions/' }] } }
+  });
+  const empty = controller.els.mediaList.querySelector('.empty-state');
+  assert.equal(empty.children.length, 2);
+});
+
+test('Reset filters hands the focus to All instead of dropping it with the button', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom', suggestedFilename: 'a.jpg' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const all = pillOf(controller, 'all');
+  all.focus = () => {
+    fakeDocument.activeElement = all;
+  };
+  controller.state.searchQuery = 'nothing matches this';
+  controller.renderList();
+  const reset = controller.els.mediaList.querySelector('.empty-state').children[1];
+  fakeDocument.activeElement = reset;
+
+  await reset.dispatchEvent({ type: 'click' });
+  // A boolean check: diffing two fake nodes on failure takes minutes.
+  assert.ok(fakeDocument.activeElement === all);
 });
