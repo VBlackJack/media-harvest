@@ -193,6 +193,7 @@
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
+      OVERLAY_COMMON.markOverlayUi(btn);
       btn.type = 'button';
       btn.className = OVERLAY_CONFIG.BUTTON_CLASS;
       const labelEl = document.createElement('span');
@@ -276,6 +277,7 @@
 
       const qualityWrap = document.createElement('div');
       qualityWrap.className = OVERLAY_CONFIG.QUALITY_WRAP_CLASS;
+      OVERLAY_COMMON.markOverlayUi(qualityWrap);
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';

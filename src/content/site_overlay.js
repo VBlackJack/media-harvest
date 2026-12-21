@@ -394,6 +394,7 @@
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
+      OVERLAY_COMMON.markOverlayUi(btn);
       btn.type = 'button';
       btn.className = SITE_OVERLAY_CONFIG.BUTTON_CLASS;
       const idleLabel = isAnimatedImage ? msg('overlay_gif_btn_download') : msg('x_btn_download');
@@ -492,6 +493,7 @@
 
       const qualityWrap = document.createElement('div');
       qualityWrap.className = SITE_OVERLAY_CONFIG.QUALITY_WRAP_CLASS;
+      OVERLAY_COMMON.markOverlayUi(qualityWrap);
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';

@@ -566,3 +566,13 @@ test('x_overlay shows the partial label with the note as tooltip on a truncated 
   assert.equal(btn.children[1].textContent, 'x_btn_done');
   assert.equal(btn.title, '');
 });
+
+test('x_overlay marks its injected roots, never the action bar, so the scanner skips its icons', async () => {
+  const harness = createDomHarness();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+  const wrap = harness.body.querySelectorAll('.mh-x-quality-wrap')[0];
+  assert.equal(btn.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(wrap.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(harness.actionBar.hasAttribute('data-media-harvest-ui'), false);
+});

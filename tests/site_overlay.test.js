@@ -599,3 +599,12 @@ test('site_overlay adds the position class only to a static host and removes bot
   const unknown = createSiteHarness();
   assert.ok(unknown.playerHost.classList.contains('mh-site-overlay-host-positioned'));
 });
+
+test('site_overlay marks its injected roots, never the page host, so the scanner skips its icons', () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com' });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  assert.equal(btn.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(wrap.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(harness.playerHost.hasAttribute('data-media-harvest-ui'), false);
+});

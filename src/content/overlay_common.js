@@ -23,6 +23,8 @@
   const SECONDS_PER_MINUTE = 60;
   const SECONDS_PER_HOUR = 3600;
   const CLOCK_FIELD_WIDTH = 2;
+  // dom_scanner.js skips anything under this attribute, so our own icons are never listed as page media
+  const OVERLAY_UI_ATTR = 'data-media-harvest-ui';
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -129,6 +131,17 @@
     } catch {
       // Ignore invalidated extension context errors
     }
+    return element;
+  }
+
+  /**
+   * Marks a root node injected by the extension. Never call it on a page element: the scanner would
+   * then skip that element's own media too.
+   * @param {Element} element
+   * @returns {Element}
+   */
+  function markOverlayUi(element) {
+    element.setAttribute(OVERLAY_UI_ATTR, 'true');
     return element;
   }
 
@@ -328,6 +341,7 @@
     createDownloadIcon,
     createChevronIcon,
     applyOverlayLang,
+    markOverlayUi,
     bindQualityMenu,
     closeAllMenus,
     isHostDisabledInSettings
