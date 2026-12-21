@@ -241,3 +241,85 @@ test('a history cleared during a download stays cleared', async () => {
   await h.tracker.handleChanged(changed(7, 'complete'));
   assert.equal(localStore.has(STORAGE_KEYS.DOWNLOAD_HISTORY), false);
 });
+
+const RETRY = Object.freeze({ url: 'https://cdn.example.com/a.mp4', referer: 'https://example.com/' });
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+/** Harness whose second attempt is settled by hand. */
+function createRetryHarness(options = {}) {
+  const attempts = [];
+  const erased = [];
+  const h = createHarness({
+    store: options.store,
+    deps: {
+      retryForbidden: (record) => new Promise((resolve, reject) => attempts.push({ record, resolve, reject }))
+    }
+  });
+  h.deps.downloads.erase = async ({ id }) => erased.push(id);
+  return { ...h, attempts, erased };
+}
+
+async function refuse(h) {
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, retry: RETRY });
+  h.items.set(7, { state: 'interrupted', error: 'SERVER_FORBIDDEN' });
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'SERVER_FORBIDDEN'));
+}
+
+test('a refused download is retried once and announces nothing while the retry runs', async () => {
+  const h = createRetryHarness();
+  await refuse(h);
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'SERVER_FORBIDDEN'));
+  await h.tracker.reconcile(7);
+  await h.tracker.handleErased(7);
+  assert.equal(h.attempts.length, 1);
+  assert.deepEqual(h.attempts[0].record.retry, RETRY);
+  assert.equal(h.messages.length, 0);
+  assert.equal(h.patches.length, 0);
+  assert.equal(h.store.has(trackKey(7)), true);
+
+  h.items.set(8, { state: 'in_progress' });
+  h.attempts[0].resolve(8);
+  await settle();
+  assert.deepEqual(h.erased, [7]);
+  assert.deepEqual(h.patches, [{ id: 'h1', state: DOWNLOAD_STATES.IN_PROGRESS, ok: true, error: '', downloadId: 8 }]);
+  assert.deepEqual(h.messages.map((m) => [m.downloadId, m.state, m.requestId]), [[8, DOWNLOAD_STATES.IN_PROGRESS, 'req-1']]);
+  assert.equal(h.store.has(trackKey(7)), false);
+  assert.equal(h.store.get(trackKey(8)).retry, null);
+});
+
+test('a failed retry announces the first refusal', async () => {
+  const h = createRetryHarness();
+  await refuse(h);
+  h.attempts[0].reject(new Error('STREAM_TOO_LARGE'));
+  await settle();
+  assert.deepEqual(h.messages.map((m) => [m.state, m.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+  assert.deepEqual(h.patches.map((p) => [p.state, p.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+  assert.deepEqual(h.erased, []);
+});
+
+test('cancelling the retry removes the history entry', async () => {
+  const h = createRetryHarness();
+  await refuse(h);
+  h.attempts[0].reject(new Error('DOWNLOAD_CANCELLED'));
+  await settle();
+  assert.deepEqual(h.removed, ['h1']);
+  assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.CANCELLED]);
+});
+
+test('a retry lost with its worker is reported as the refusal', async () => {
+  const first = createRetryHarness();
+  await refuse(first);
+  const second = createRetryHarness({ store: first.store });
+  await second.tracker.reconcileEntry({ id: 'h1', downloadId: 7, timestamp: Date.now() });
+  assert.deepEqual(second.messages.map((m) => [m.state, m.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+  assert.equal(second.attempts.length, 0);
+});
+
+test('a private download is never retried', async () => {
+  const h = createRetryHarness();
+  h.items.set(7, { state: 'interrupted', error: 'SERVER_FORBIDDEN' });
+  await h.tracker.follow(7, { ...DETAILS, incognito: true, retry: RETRY });
+  assert.equal(h.attempts.length, 0);
+  assert.equal(h.messages.at(-1).error, DOWNLOAD_ERROR_CODES.FORBIDDEN);
+});

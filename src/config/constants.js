@@ -290,6 +290,8 @@ export const LIMITS = Object.freeze({
   MAX_TRACKED_DOWNLOADS: 100,
   /** A browser item starting this long after a history entry was written is another download. */
   DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
+  /** Shortest delay between two progress messages of a single file fetch. */
+  FILE_FETCH_PROGRESS_INTERVAL_MS: 500,
   MAX_STICKER_PACK_ITEMS: 200,
   WHATSAPP_PACK_MAX_ITEMS: 30,
   WHATSAPP_TRAY_ICON_PX: 96,
@@ -479,6 +481,12 @@ export const DOWNLOAD_STATES = Object.freeze({
 
 /** Interrupt reasons of chrome.downloads that mean the download was abandoned, not that it failed. */
 export const BROWSER_DOWNLOAD_CANCEL_REASONS = Object.freeze(['USER_CANCELED', 'USER_SHUTDOWN']);
+
+/** Interrupt reason of a download the server refused, typically by hotlink protection. */
+export const BROWSER_DOWNLOAD_FORBIDDEN_REASON = 'SERVER_FORBIDDEN';
+
+/** A file request answered with this content type is a refusal page, not the file. */
+export const HTML_MIME_TYPE = 'text/html';
 
 /** Rejection of downloads.download when the user closes the Save As dialog. */
 export const USER_CANCELLED_DOWNLOAD_PATTERN = /download cancell?ed/i;

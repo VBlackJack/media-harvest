@@ -21,6 +21,8 @@ import {
   DEFAULT_FILENAMES,
   HLS_SUBTITLE_CONSTANTS,
   IMAGE_CONVERT_FORMATS,
+  DOWNLOAD_ERROR_CODES,
+  HTML_MIME_TYPE,
   LIMITS,
   LIVE_RECORD_END_REASONS,
   LIVE_SPOOL_ROLES,
@@ -3149,6 +3151,52 @@ function handleMseBlobMessage(message, sender = null) {
 }
 
 /**
+ * Fetches one file as it is and exposes it as a Blob URL. Used when the browser's own download was
+ * refused: a fetch from here runs under the Referer rule of the job.
+ * @param {{ requestId: string, url: string }} payload
+ * @returns {Promise<{ blobUrl: string, byteLength: number }>}
+ */
+async function buildFileBlob({ requestId, url }) {
+  if (!isHttpUrl(url)) {
+    throw new Error('INVALID_URL');
+  }
+  const buildController = new AbortController();
+  activeBuildControllers.set(requestId, buildController);
+  let contentType = '';
+  let lastProgressAt = 0;
+  try {
+    const buf = await fetchWithManagedTimeout(url, {
+      responseMode: 'buffer',
+      cancelSignal: buildController.signal,
+      maxBytes: LIMITS.MAX_HLS_BUFFER_BYTES,
+      retries: LIMITS.SEGMENT_FETCH_RETRIES,
+      onResponse: (response) => {
+        if (response.url && !isHttpUrl(response.url)) {
+          throw new Error('INVALID_URL');
+        }
+        contentType = response.headers?.get('content-type') || '';
+        if (contentType.split(';')[0].trim().toLowerCase() === HTML_MIME_TYPE) {
+          throw new Error(DOWNLOAD_ERROR_CODES.FORBIDDEN);
+        }
+      },
+      onChunk: (receivedBytes) => {
+        if (Date.now() - lastProgressAt >= LIMITS.FILE_FETCH_PROGRESS_INTERVAL_MS) {
+          lastProgressAt = Date.now();
+          notifyProgress(requestId, url, 0, 0, { bytes: receivedBytes });
+        }
+      }
+    });
+    const blob = new Blob([buf], { type: contentType });
+    const blobUrl = URL.createObjectURL(blob);
+    activeBlobUrls.add(blobUrl);
+    return { blobUrl, byteLength: blob.size };
+  } finally {
+    buildController.abort(BUILD_FINISHED_REASON);
+    activeBuildControllers.delete(requestId);
+  }
+}
+
+/**
  * Fetches a direct HTTP media URL and decodes its audio track to PCM WAV or compact Ogg/Opus.
  * @param {{ targetUrl: string, audioFormat?: string, requestId: string }} payload
  * @returns {Promise<{ blobUrl: string, outputExtension: string, byteLength: number }>}
@@ -4171,6 +4219,13 @@ export function dispatchOffscreenMessage(message, sender, sendResponse) {
     })
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, 'NO_AUDIO_TRACK') }));
+    return true;
+  }
+
+  if (message.type === MESSAGE_TYPES.OFFSCREEN_BUILD_FILE_BLOB) {
+    buildFileBlob({ requestId: message.requestId, url: message.url })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((err) => sendResponse({ ok: false, error: toErrorCode(err, DOWNLOAD_ERROR_CODES.GENERIC) }));
     return true;
   }
 

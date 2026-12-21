@@ -4385,3 +4385,58 @@ test('service_worker answers START_BATCH_QUEUE once running, refuses a second on
     delete globalThis.chrome.tabs.get;
   }
 });
+
+/** Runs a direct download the server refuses, with the offscreen answer of the second attempt. */
+async function runForbiddenDownload(fetchAnswer, payload = {}) {
+  const originalSearch = globalThis.chrome.downloads.search;
+  const erased = [];
+  globalThis.chrome.downloads.erase = async ({ id }) => erased.push(id);
+  // The first download is refused; the one saved from the Blob URL completes.
+  globalThis.chrome.downloads.search = async ({ id }) => [id === 1
+    ? { id, state: 'interrupted', error: 'SERVER_FORBIDDEN' }
+    : { id, state: 'complete' }];
+  offscreenResponder = async (msg) => (msg.type === MESSAGE_TYPES.OFFSCREEN_BUILD_FILE_BLOB ? fetchAnswer : { ok: true });
+  try {
+    const resp = await downloadClip({ referer: 'https://example.com/watch', ...payload });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const states = runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED);
+    const fetches = offscreenMessages.filter((m) => m.type === MESSAGE_TYPES.OFFSCREEN_BUILD_FILE_BLOB);
+    return { resp, states, fetches, erased };
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+    delete globalThis.chrome.downloads.erase;
+  }
+}
+
+test('service_worker saves a refused file through the offscreen fetch under the same history entry', async () => {
+  const run = await runForbiddenDownload({ ok: true, blobUrl: 'blob:chrome-extension://id/file' });
+  assert.equal(run.resp.ok, true);
+  assert.equal('retry' in run.resp, false);
+  assert.equal(run.fetches.length, 1);
+  assert.equal(run.fetches[0].requestId, 'req-track');
+  assert.equal(downloads.length, 2);
+  assert.equal(downloads[1].url, 'blob:chrome-extension://id/file');
+  assert.equal(downloads[1].filename, downloads[0].filename);
+  assert.deepEqual(run.erased, [1]);
+  assert.equal(readHistory().length, 1);
+  assert.deepEqual([readHistory()[0].state, readHistory()[0].downloadId], [DOWNLOAD_STATES.COMPLETE, 2]);
+  assert.deepEqual(run.states.map((m) => m.state), [DOWNLOAD_STATES.IN_PROGRESS, DOWNLOAD_STATES.COMPLETE]);
+});
+
+test('service_worker reports the refusal when the second attempt fails too', async () => {
+  const run = await runForbiddenDownload({ ok: false, error: 'HTTP 500' });
+  assert.equal(downloads.length, 1);
+  assert.deepEqual(run.states.map((m) => [m.state, m.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+  assert.equal(readHistory()[0].error, DOWNLOAD_ERROR_CODES.FORBIDDEN);
+  assert.equal(runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_FINISHED && !m.ok).length, 0);
+});
+
+test('service_worker does not fetch a refused file without a referer or after a Save As choice', async () => {
+  for (const payload of [{ referer: '' }, { saveAs: true }]) {
+    downloads.length = 0;
+    offscreenMessages.length = 0;
+    const run = await runForbiddenDownload({ ok: true, blobUrl: 'blob:chrome-extension://id/file' }, payload);
+    assert.equal(run.fetches.length, 0, JSON.stringify(payload));
+    assert.equal(readHistory()[0].state, DOWNLOAD_STATES.INTERRUPTED);
+  }
+});

@@ -968,3 +968,27 @@ test('firefox stateful session-rules mock is atomic and rejects a duplicate id l
     await dnr.updateSessionRules({ removeRuleIds: [probeId] });
   }
 });
+
+test('firefox reports a refused direct download without any second attempt', async () => {
+  const originalSearch = globalThis.chrome.downloads.search;
+  globalThis.chrome.downloads.search = async ({ id }) => [{ id, state: 'interrupted', error: 'SERVER_FORBIDDEN' }];
+  const originalSendMessage = globalThis.chrome.runtime.sendMessage;
+  const states = [];
+  globalThis.chrome.runtime.sendMessage = async (message) => {
+    states.push(message);
+  };
+  try {
+    const { responses } = await deliver({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', referer: 'https://example.com/' }
+    });
+    assert.equal(responses[0].ok, true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(downloads.length, 1);
+    const announced = states.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED);
+    assert.deepEqual(announced.map((m) => [m.state, m.error]), [['interrupted', 'DOWNLOAD_FORBIDDEN']]);
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+    globalThis.chrome.runtime.sendMessage = originalSendMessage;
+  }
+});

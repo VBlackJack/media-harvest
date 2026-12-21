@@ -39,6 +39,7 @@ import {
   FIREFOX_BACKGROUND_PAGE_PATH,
   OFFSCREEN_DOCUMENT_PATH,
   OFFSCREEN_MESSAGE_TARGET,
+  OFFSCREEN_TRANSPORT_MODES,
   STORAGE_KEYS,
   STREAM_SAVER_PATH,
   SUBTITLE_EXTENSIONS,
@@ -210,7 +211,8 @@ const downloadTracker = createDownloadTracker({
   downloads: chrome.downloads,
   updateHistory: updateDownloadHistoryEntry,
   removeHistory: removeDownloadHistoryEntry,
-  notify: notifyDownloadState
+  notify: notifyDownloadState,
+  retryForbidden: (record) => downloadThroughExtensionFetch(record)
 });
 
 /** Requests whose caller follows the download itself, so the pipeline must not follow it too. */
@@ -1730,7 +1732,8 @@ async function requestDownload(options, plainFilename, folder) {
  * @param {object} payload
  * @param {string} rawStem
  * @param {string} requestId
- * @returns {Promise<{ downloadId: number, requestId: string }>}
+ * @returns {Promise<{ downloadId: number, requestId: string, retry: object | null }>} retry describes
+ *   the second attempt open to a refused download, or null.
  */
 async function startDirectDownload(payload, rawStem, requestId) {
   const settings = await loadSettings();
@@ -1760,7 +1763,23 @@ async function startDirectDownload(payload, rawStem, requestId) {
     if (ruleId !== null) {
       await attachDownloadDnrRule(downloadId, ruleId);
     }
-    return { downloadId, requestId };
+    // Chromium only: its Referer rules reach a fetch of the extension, never chrome.downloads.
+    // A Save As choice cannot be replayed without asking again, so it is not retried.
+    const canRetry = offscreenTransport.mode === OFFSCREEN_TRANSPORT_MODES.DOCUMENT
+      && isHttpUrl(payload.url)
+      && isHttpUrl(payload.referer)
+      && !payload.saveAs;
+    const retry = canRetry
+      ? {
+          url: payload.url,
+          referer: payload.referer,
+          rawStem,
+          fallbackExt: providedExt || fallbackExt,
+          allowFolders,
+          downloadCategory
+        }
+      : null;
+    return { downloadId, requestId, retry };
   } catch (err) {
     if (ruleId !== null) {
       await removeTemporaryRefererRule(ruleId);
@@ -1865,7 +1884,8 @@ async function executeOffscreenBlobDownload({
   mediaType = '',
   relatedUrls = [],
   buildOffscreenMessage,
-  runOffscreenBuild
+  runOffscreenBuild,
+  announceFailure = true
 }) {
   const releaseBuildKeepAlive = offscreenTransport.holdKeepAlive();
   const buildState = {
@@ -1991,12 +2011,14 @@ async function executeOffscreenBlobDownload({
     if (blobUrl) {
       await revokeOffscreenBlob(blobUrl);
     }
-    notifyStreamFinished(
-      requestId,
-      targetUrl,
-      false,
-      err && err.message ? err.message : 'HLS_ERROR'
-    );
+    if (announceFailure) {
+      notifyStreamFinished(
+        requestId,
+        targetUrl,
+        false,
+        err && err.message ? err.message : 'HLS_ERROR'
+      );
+    }
     throw err;
   } finally {
     const wasLiveRecord = Boolean(buildState.isLiveRecord);
@@ -2007,6 +2029,40 @@ async function executeOffscreenBlobDownload({
       refreshTabBadge(tabId).catch(() => {});
     }
     enqueueOffscreenOp(() => maybeCloseOffscreenDocument()).catch(() => {});
+  }
+}
+
+/**
+ * Second attempt of a direct download the server refused: the file is fetched through the offscreen
+ * document, under the Referer rule, and saved from a Blob URL.
+ * @param {{ requestId: string, tabId: number, retry: object }} record Tracked record of the refused download.
+ * @returns {Promise<number>} Id of the new download.
+ */
+async function downloadThroughExtensionFetch({ requestId, tabId, retry }) {
+  callerFollowedRequests.add(requestId);
+  try {
+    const result = await executeOffscreenBlobDownload({
+      requestId,
+      targetUrl: retry.url,
+      rawStem: retry.rawStem,
+      fallbackExt: retry.fallbackExt,
+      saveAs: false,
+      allowFolders: retry.allowFolders,
+      tabId,
+      referer: retry.referer,
+      downloadCategory: retry.downloadCategory,
+      // The tracker reports the first refusal instead of whatever this attempt ran into.
+      announceFailure: false,
+      buildOffscreenMessage: () => ({
+        target: OFFSCREEN_MESSAGE_TARGET,
+        type: MESSAGE_TYPES.OFFSCREEN_BUILD_FILE_BLOB,
+        requestId,
+        url: retry.url
+      })
+    });
+    return result.downloadId;
+  } finally {
+    callerFollowedRequests.delete(requestId);
   }
 }
 
@@ -3141,7 +3197,8 @@ async function handleDownloadMedia(payload, senderTab) {
     callerFollowedRequests.delete(requestId);
   }
 
-  const downloadId = typeof result.downloadId === 'number' ? result.downloadId : null;
+  const { retry = null, ...response } = result;
+  const downloadId = typeof response.downloadId === 'number' ? response.downloadId : null;
   const historyId = incognito ? '' : await recordDownloadHistory({
     ...historyBase,
     ok: true,
@@ -3151,13 +3208,14 @@ async function handleDownloadMedia(payload, senderTab) {
   if (downloadId !== null) {
     const originTabId = typeof payload.tabId === 'number' ? payload.tabId : (senderTab?.id ?? -1);
     await downloadTracker.follow(downloadId, {
-      requestId: result.requestId,
+      requestId: response.requestId,
       tabId: originTabId,
       historyId,
-      incognito
+      incognito,
+      retry
     });
   }
-  return result;
+  return response;
 }
 
 /**

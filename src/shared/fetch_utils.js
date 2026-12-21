@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { LIMITS } from '../config/constants.js';
+import { DOWNLOAD_ERROR_CODES, LIMITS } from '../config/constants.js';
 import { extractUrlExtension, isHttpUrl } from './media_classifier.js';
 
 export const CANCEL_REASON = 'DOWNLOAD_CANCELLED';
@@ -111,7 +111,8 @@ export async function runWithConcurrency(items, concurrency, worker) {
  * @param {Response} response
  * @param {{ bytes: number } | undefined} byteTracker
  * @param {number} maxBytes
- * @param {(() => void) | undefined} [touch] Called after every received chunk so the caller can reset an idle timer.
+ * @param {((receivedBytes: number) => void) | undefined} [touch] Called after every received chunk, with the
+ *   number of bytes received so far, so the caller can reset an idle timer or report progress.
  * @returns {Promise<ArrayBuffer>}
  */
 async function readBoundedBuffer(response, byteTracker, maxBytes, touch) {
@@ -169,7 +170,7 @@ async function readBoundedBuffer(response, byteTracker, maxBytes, touch) {
         }
         actualBytes += value.byteLength;
         if (typeof touch === 'function') {
-          touch();
+          touch(actualBytes);
         }
         if (actualBytes > reservedBytes) {
           const extra = actualBytes - reservedBytes;
@@ -211,7 +212,8 @@ export function isRetryableFetchError(err) {
     msg === 'INVALID_URL' ||
     msg === CANCEL_REASON ||
     msg === 'BUILD_ABORTED' ||
-    msg === 'STREAM_TOO_LARGE'
+    msg === 'STREAM_TOO_LARGE' ||
+    msg === DOWNLOAD_ERROR_CODES.FORBIDDEN
   ) {
     return false;
   }
@@ -269,7 +271,9 @@ async function executeSingleFetchAttempt(url, options) {
     headers,
     cancelSignal,
     byteTracker,
-    maxBytes
+    maxBytes,
+    onResponse,
+    onChunk
   } = options;
 
   if (cancelSignal && cancelSignal.aborted) {
@@ -308,6 +312,15 @@ async function executeSingleFetchAttempt(url, options) {
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
+    if (onResponse) {
+      try {
+        onResponse(response);
+      } catch (refusal) {
+        // The body of a refused response must not be downloaded.
+        controller.abort();
+        throw refusal;
+      }
+    }
     // Headers arrived: restart the clock so the body gets a fresh idle window.
     // Without a stream reader (arrayBuffer fallback) this remains a total deadline.
     armTimer();
@@ -324,7 +337,13 @@ async function executeSingleFetchAttempt(url, options) {
       return text;
     }
 
-    const buffer = await readBoundedBuffer(response, byteTracker, maxBytes, armTimer);
+    const onBodyChunk = (receivedBytes) => {
+      armTimer();
+      if (onChunk) {
+        onChunk(receivedBytes);
+      }
+    };
+    const buffer = await readBoundedBuffer(response, byteTracker, maxBytes, onBodyChunk);
     if (responseMode === 'bufferWithStatus') {
       return { status: response.status, buffer };
     }
@@ -358,8 +377,11 @@ async function executeSingleFetchAttempt(url, options) {
  *   byteTracker?: { bytes: number },
  *   maxBytes?: number,
  *   retries?: number,
- *   retryDelayMs?: number
- * }} [options]
+ *   retryDelayMs?: number,
+ *   onResponse?: (response: Response) => void,
+ *   onChunk?: (receivedBytes: number) => void
+ * }} [options] onResponse sees a successful response before its body and may throw to refuse it;
+ *   onChunk reports the progress of a binary body.
  * @returns {Promise<string | ArrayBuffer | { status: number, buffer: ArrayBuffer }>}
  */
 export async function fetchWithManagedTimeout(url, options = {}) {
@@ -377,7 +399,9 @@ export async function fetchWithManagedTimeout(url, options = {}) {
       ? LIMITS.MAX_TEXT_FETCH_BYTES
       : LIMITS.MAX_HLS_BUFFER_BYTES,
     retries = 0,
-    retryDelayMs = LIMITS.SEGMENT_RETRY_DELAY_MS
+    retryDelayMs = LIMITS.SEGMENT_RETRY_DELAY_MS,
+    onResponse,
+    onChunk
   } = options;
 
   const maxAttempts = 1 + Math.max(0, Math.floor(Number(retries) || 0));
@@ -391,7 +415,9 @@ export async function fetchWithManagedTimeout(url, options = {}) {
         headers,
         cancelSignal,
         byteTracker,
-        maxBytes
+        maxBytes,
+        onResponse,
+        onChunk
       });
     } catch (err) {
       lastError = err;
