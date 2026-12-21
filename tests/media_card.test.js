@@ -1189,3 +1189,28 @@ test('card labels use the named locale keys and the thumbnail fallback shows the
   }, context);
   assert.equal(subtitle.thumbEl.textContent, 'popup_media_type_subtitle');
 });
+
+test('a stream variant bitrate is shown in kb/s', () => {
+  const context = {
+    documentRef: createFakeDoc(),
+    translateFn: (key, subs) => (subs ? `${key}:${subs.join(',')}` : key),
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS
+  };
+  const entry = createMediaCard({
+    url: 'https://cdn.example.com/rate/master.m3u8',
+    type: 'stream',
+    ext: 'm3u8',
+    isStream: true,
+    source: 'network',
+    suggestedFilename: 'rate.mp4'
+  }, context);
+  applyStreamMetadata(entry, {
+    encrypted: false,
+    isDynamic: false,
+    variants: [{ url: 'https://cdn.example.com/rate/720.m3u8', resolution: '1280x720', bandwidth: 2800000 }],
+    audioTracks: [],
+    subtitles: []
+  }, context);
+  assert.equal(entry.qualitySelect.options[0].textContent, '1280x720 popup_unit_kbps:2800');
+});
