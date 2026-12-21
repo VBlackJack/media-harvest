@@ -432,6 +432,8 @@ export const STORAGE_KEYS = Object.freeze({
   USER_SETTINGS: 'user_settings',
   POPUP_UI_STATE: 'popup_ui_state',
   DOWNLOAD_HISTORY: 'download_history',
+  /** Session storage, one key per tracked download. */
+  DOWNLOAD_TRACK_PREFIX: 'download_track_',
   STICKER_PACK: 'sticker_pack_items'
 });
 
@@ -454,6 +456,31 @@ export const OFFSCREEN_TRANSPORT_MODES = Object.freeze({
 });
 export const STREAM_SAVER_PATH = 'src/saver/stream_saver.html';
 
+/** Lifecycle of a tracked browser download. */
+export const DOWNLOAD_STATES = Object.freeze({
+  IN_PROGRESS: 'in_progress',
+  COMPLETE: 'complete',
+  INTERRUPTED: 'interrupted',
+  CANCELLED: 'cancelled',
+  UNKNOWN: 'unknown'
+});
+
+/** Internal error codes of a browser download that did not complete. */
+export const DOWNLOAD_ERROR_CODES = Object.freeze({
+  FORBIDDEN: 'DOWNLOAD_FORBIDDEN',
+  NETWORK: 'DOWNLOAD_NETWORK_ERROR',
+  SERVER: 'DOWNLOAD_SERVER_ERROR',
+  DISK: 'DOWNLOAD_DISK_ERROR',
+  GENERIC: 'DOWNLOAD_FAILED'
+});
+
+/**
+ * Runtime message names. Shapes of the download tracking messages:
+ * - DOWNLOAD_STATE_CHANGED { downloadId: number, requestId: string, state: DOWNLOAD_STATES value, error: string }
+ *   (never a URL or a file name, because of private windows)
+ * - SHOW_DOWNLOAD { downloadId } -> { ok, error? }
+ * - OFFSCREEN_BUILD_FILE_BLOB { requestId, url }
+ */
 export const MESSAGE_TYPES = Object.freeze({
   GET_MEDIA_FOR_TAB: 'GET_MEDIA_FOR_TAB',
   CLEAR_MEDIA_FOR_TAB: 'CLEAR_MEDIA_FOR_TAB',
@@ -510,7 +537,10 @@ export const MESSAGE_TYPES = Object.freeze({
   UPDATE_STICKER_PACK_ITEM: 'UPDATE_STICKER_PACK_ITEM',
   REMOVE_FROM_STICKER_PACK: 'REMOVE_FROM_STICKER_PACK',
   CLEAR_STICKER_PACK: 'CLEAR_STICKER_PACK',
-  STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED'
+  STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED',
+  DOWNLOAD_STATE_CHANGED: 'DOWNLOAD_STATE_CHANGED',
+  SHOW_DOWNLOAD: 'SHOW_DOWNLOAD',
+  OFFSCREEN_BUILD_FILE_BLOB: 'OFFSCREEN_BUILD_FILE_BLOB'
 });
 
 export const ANIMATED_EXPORT_PRESETS = Object.freeze({

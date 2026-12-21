@@ -48,7 +48,7 @@
     "description": "Button label to download a single media item."
   },
   "popup_action_download_all": {
-    "message": "Download direct ($COUNT$)",
+    "message": "Download $COUNT$ files",
     "description": "Button label to batch download visible direct media items.",
     "placeholders": {
       "count": {
@@ -334,6 +334,22 @@
   "options_status_reset": {
     "message": "Defaults restored.",
     "description": "Confirmation when settings are reset."
+  },
+  "options_section_downloads": {
+    "message": "Downloads",
+    "description": "Title of the downloads section of the options page."
+  },
+  "options_section_images_audio": {
+    "message": "Images and audio",
+    "description": "Title of the images and audio section of the options page."
+  },
+  "options_section_streams": {
+    "message": "Streams and capture",
+    "description": "Title of the streams and capture section of the options page."
+  },
+  "options_section_overlays": {
+    "message": "Buttons on web pages",
+    "description": "Title of the in-page buttons section of the options page."
   },
   "options_error_save_failed": {
     "message": "Unable to save settings.",
@@ -924,6 +940,38 @@
   "popup_action_clear_selection": {
     "message": "Clear selection",
     "description": "Button to clear all selected checkboxes across the popup."
+  },
+  "popup_selection_count_one": {
+    "message": "1 selected",
+    "description": "Number of selected items, singular."
+  },
+  "popup_selection_count_other": {
+    "message": "$COUNT$ selected",
+    "description": "Number of selected items, plural.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_card_more": {
+    "message": "More actions",
+    "description": "Button that opens the secondary actions of a media card."
+  },
+  "popup_card_more_named": {
+    "message": "More actions for $NAME$",
+    "description": "Accessible name of the more-actions button, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_download_all_title": {
+    "message": "Streams are downloaded one by one, from their card.",
+    "description": "Tooltip of the batch download button."
   },
   "popup_badge_aes128": {
     "message": "AES-128",
@@ -1849,6 +1897,84 @@
       }
     }
   },
+  "popup_error_download_forbidden": {
+    "message": "The site refused this file (access denied).",
+    "description": "Error shown when the server denies access to a downloaded file."
+  },
+  "popup_error_download_network": {
+    "message": "The connection was lost during the download.",
+    "description": "Error shown when a download is interrupted by a network failure."
+  },
+  "popup_error_download_server": {
+    "message": "The server could not deliver this file.",
+    "description": "Error shown when the server fails to deliver a downloaded file."
+  },
+  "popup_error_download_disk": {
+    "message": "The file could not be written (disk full or folder not writable).",
+    "description": "Error shown when a download cannot be written to disk."
+  },
+  "popup_error_file_missing": {
+    "message": "This file is no longer on the disk.",
+    "description": "Error shown when a downloaded file has since been moved or deleted."
+  },
+  "popup_history_status_in_progress": {
+    "message": "Downloading...",
+    "description": "History status of a download still running."
+  },
+  "popup_history_status_unknown": {
+    "message": "Outcome unknown",
+    "description": "History status of a download whose result could not be determined."
+  },
+  "popup_history_show": {
+    "message": "Show in folder",
+    "description": "Button that reveals a downloaded file in its folder."
+  },
+  "popup_history_show_named": {
+    "message": "Show $NAME$ in its folder",
+    "description": "Accessible name of the show-in-folder button, including the file name.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_download_done": {
+    "message": "Downloaded: $NAME$",
+    "description": "Status shown when a download has completed.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_card_state_in_progress": {
+    "message": "Downloading...",
+    "description": "State shown on a media card while its file downloads."
+  },
+  "popup_card_state_done": {
+    "message": "Downloaded",
+    "description": "State shown on a media card once its file is downloaded."
+  },
+  "popup_status_batch_background": {
+    "message": "Starting downloads ($DONE$/$TOTAL$)... You can close this window.",
+    "description": "Progress of a batch that continues in the background.",
+    "placeholders": {
+      "done": {
+        "content": "$1",
+        "example": "2"
+      },
+      "total": {
+        "content": "$2",
+        "example": "8"
+      }
+    }
+  },
+  "popup_progress_label": {
+    "message": "Download progress",
+    "description": "Accessible name of a download progress bar."
+  },
   "popup_media_type_image": {
     "message": "Image",
     "description": "Media type label shown on a thumbnail without a preview."
@@ -1930,6 +2056,10 @@
   "x_btn_done_partial": {
     "message": "Saved, incomplete",
     "description": "Inline button label after a download that completed but left part of the stream out."
+  },
+  "x_btn_started": {
+    "message": "Started",
+    "description": "Inline button label once a download has been started."
   },
   "overlay_note_stream_truncated": {
     "message": "The stream was too long and was saved only in part.",

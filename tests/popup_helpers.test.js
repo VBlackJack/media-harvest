@@ -452,3 +452,16 @@ test('companion host error codes map to actionable keys instead of the generic m
   assert.equal(localizeError('INVALID_PRESET', translate), 'popup_error_invalid_preset');
   assert.equal(describeErrorReason('YTDLP_NOT_FOUND', translate), 'popup_error_ytdlp_not_found');
 });
+
+test('browser download error codes map to their own messages', () => {
+  const expected = {
+    DOWNLOAD_FORBIDDEN: 'popup_error_download_forbidden',
+    DOWNLOAD_NETWORK_ERROR: 'popup_error_download_network',
+    DOWNLOAD_SERVER_ERROR: 'popup_error_download_server',
+    DOWNLOAD_DISK_ERROR: 'popup_error_download_disk',
+    DOWNLOAD_FILE_MISSING: 'popup_error_file_missing'
+  };
+  for (const [code, key] of Object.entries(expected)) {
+    assert.equal(localizeError(code, (messageKey) => messageKey), key, code);
+  }
+});

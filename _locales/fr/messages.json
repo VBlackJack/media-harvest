@@ -48,7 +48,7 @@
     "description": "Bouton de téléchargement unitaire."
   },
   "popup_action_download_all": {
-    "message": "Télécharger les fichiers directs ($COUNT$)",
+    "message": "Télécharger $COUNT$ fichiers",
     "description": "Bouton pour télécharger tous les éléments directs visibles.",
     "placeholders": {
       "count": {
@@ -334,6 +334,22 @@
   "options_status_reset": {
     "message": "Paramètres par défaut restaurés.",
     "description": "Confirmation après réinitialisation."
+  },
+  "options_section_downloads": {
+    "message": "Téléchargements",
+    "description": "Titre de la section des téléchargements dans les options."
+  },
+  "options_section_images_audio": {
+    "message": "Images et audio",
+    "description": "Titre de la section images et audio dans les options."
+  },
+  "options_section_streams": {
+    "message": "Flux et capture",
+    "description": "Titre de la section flux et capture dans les options."
+  },
+  "options_section_overlays": {
+    "message": "Boutons sur les pages web",
+    "description": "Titre de la section des boutons intégrés aux pages dans les options."
   },
   "options_error_save_failed": {
     "message": "Impossible d'enregistrer les paramètres.",
@@ -924,6 +940,38 @@
   "popup_action_clear_selection": {
     "message": "Effacer la sélection",
     "description": "Bouton pour effacer toute la sélection de cases à cocher du popup."
+  },
+  "popup_selection_count_one": {
+    "message": "1 sélectionné",
+    "description": "Nombre d'éléments sélectionnés, au singulier."
+  },
+  "popup_selection_count_other": {
+    "message": "$COUNT$ sélectionnés",
+    "description": "Nombre d'éléments sélectionnés, au pluriel.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_card_more": {
+    "message": "Plus d'actions",
+    "description": "Bouton qui ouvre les actions secondaires d'une carte média."
+  },
+  "popup_card_more_named": {
+    "message": "Plus d'actions pour $NAME$",
+    "description": "Nom accessible du bouton d'actions supplémentaires, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_action_download_all_title": {
+    "message": "Les flux se téléchargent un par un, depuis leur carte.",
+    "description": "Info-bulle du bouton de téléchargement groupé."
   },
   "popup_badge_aes128": {
     "message": "AES-128",
@@ -1849,6 +1897,84 @@
       }
     }
   },
+  "popup_error_download_forbidden": {
+    "message": "Le site a refusé ce fichier (accès interdit).",
+    "description": "Erreur affichée quand le serveur refuse l'accès au fichier téléchargé."
+  },
+  "popup_error_download_network": {
+    "message": "La connexion a été perdue pendant le téléchargement.",
+    "description": "Erreur affichée quand un téléchargement est interrompu par une panne réseau."
+  },
+  "popup_error_download_server": {
+    "message": "Le serveur n'a pas pu fournir ce fichier.",
+    "description": "Erreur affichée quand le serveur ne fournit pas le fichier."
+  },
+  "popup_error_download_disk": {
+    "message": "Impossible d'écrire le fichier (disque plein ou dossier protégé).",
+    "description": "Erreur affichée quand le fichier téléchargé ne peut pas être écrit."
+  },
+  "popup_error_file_missing": {
+    "message": "Ce fichier n'est plus sur le disque.",
+    "description": "Erreur affichée quand le fichier téléchargé a été déplacé ou supprimé."
+  },
+  "popup_history_status_in_progress": {
+    "message": "En cours...",
+    "description": "Statut d'historique d'un téléchargement en cours."
+  },
+  "popup_history_status_unknown": {
+    "message": "Résultat inconnu",
+    "description": "Statut d'historique d'un téléchargement dont le résultat n'a pas pu être déterminé."
+  },
+  "popup_history_show": {
+    "message": "Afficher dans le dossier",
+    "description": "Bouton qui montre le fichier téléchargé dans son dossier."
+  },
+  "popup_history_show_named": {
+    "message": "Afficher $NAME$ dans son dossier",
+    "description": "Nom accessible du bouton d'affichage dans le dossier, avec le nom du fichier.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_download_done": {
+    "message": "Téléchargé : $NAME$",
+    "description": "Statut affiché quand un téléchargement est terminé.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_card_state_in_progress": {
+    "message": "Téléchargement en cours...",
+    "description": "État affiché sur la carte d'un média pendant son téléchargement."
+  },
+  "popup_card_state_done": {
+    "message": "Téléchargé",
+    "description": "État affiché sur la carte d'un média une fois le fichier téléchargé."
+  },
+  "popup_status_batch_background": {
+    "message": "Lancement des téléchargements ($DONE$/$TOTAL$)... Vous pouvez fermer cette fenêtre.",
+    "description": "Progression d'un lot qui continue en arrière-plan.",
+    "placeholders": {
+      "done": {
+        "content": "$1",
+        "example": "2"
+      },
+      "total": {
+        "content": "$2",
+        "example": "8"
+      }
+    }
+  },
+  "popup_progress_label": {
+    "message": "Progression du téléchargement",
+    "description": "Nom accessible d'une barre de progression de téléchargement."
+  },
   "popup_media_type_image": {
     "message": "Image",
     "description": "Libellé du type de média affiché sur une vignette sans aperçu."
@@ -1930,6 +2056,10 @@
   "x_btn_done_partial": {
     "message": "Enregistré, incomplet",
     "description": "Libellé du bouton intégré après un téléchargement terminé dont une partie du flux a été omise."
+  },
+  "x_btn_started": {
+    "message": "Lancé",
+    "description": "Libellé du bouton intégré une fois le téléchargement lancé."
   },
   "overlay_note_stream_truncated": {
     "message": "Le flux était trop long et n'a été enregistré qu'en partie.",
