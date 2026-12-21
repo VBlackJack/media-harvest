@@ -97,6 +97,8 @@ export function collectPopupElements(doc) {
     imageConvertSelect: doc.getElementById('imageConvertSelect'),
     zipRenameSelect: doc.getElementById('zipRenameSelect'),
     selectionBar: doc.getElementById('selectionBar'),
+    selectionActions: doc.getElementById('selectionActions'),
+    selectionCount: doc.getElementById('selectionCount'),
     selectAllBtn: doc.getElementById('selectAllBtn'),
     clearSelectionBtn: doc.getElementById('clearSelectionBtn'),
     downloadSelectedBtn: doc.getElementById('downloadSelectedBtn'),
@@ -814,6 +816,33 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Shows or hides the controls that act on a selection, moving the focus off any that disappears.
+   * @param {boolean} visible
+   * @param {HTMLElement | null} fallback
+   */
+  function toggleSelectionActions(visible, fallback) {
+    const controls = [
+      els.selectionCount,
+      els.clearSelectionBtn,
+      els.zipRenameSelect,
+      els.downloadSelectedBtn,
+      els.downloadZipBtn
+    ].filter(Boolean);
+    if (!visible) {
+      for (const control of controls) {
+        moveFocusOutOf(control, fallback);
+      }
+      moveFocusOutOf(els.selectionActions, fallback);
+    }
+    for (const control of controls) {
+      control.classList.toggle('hidden', !visible);
+    }
+    if (els.selectionActions) {
+      els.selectionActions.classList.toggle('hidden', !visible);
+    }
+  }
+
+  /**
    * Renders the selection bar and its buttons.
    * @param {Array<object>} visible
    */
@@ -829,6 +858,7 @@ export function createPopupController(deps = {}) {
     const selectableVisible = visible.filter(isItemSelectable);
     if (state.batchRunning || state.pendingBatchItems || selectableVisible.length === 0) {
       moveFocusOutOf(els.selectionBar, els.searchInput);
+      toggleSelectionActions(false, els.searchInput);
       els.selectionBar.classList.add('hidden');
       return;
     }
@@ -855,14 +885,19 @@ export function createPopupController(deps = {}) {
       );
       els.downloadZipBtn.disabled = selectedZipTargets.length === 0 || Boolean(state.activeZipRequestId);
     }
+    if (els.selectionCount) {
+      els.selectionCount.textContent = selectedTargets.length === 1
+        ? translateFn('popup_selection_count_one')
+        : translateFn('popup_selection_count_other', [String(selectedTargets.length)]);
+    }
+    toggleSelectionActions(state.selectedUrls.size > 0, els.selectAllBtn);
     if (els.zipRenameSelect) {
       const hasZipSelectable = selectableVisible.some((item) => !item.isStream && !item.isMse);
-      els.zipRenameSelect.classList.toggle('hidden', !hasZipSelectable);
+      if (!hasZipSelectable) {
+        els.zipRenameSelect.classList.add('hidden');
+      }
       els.zipRenameSelect.disabled = Boolean(state.batchRunning || state.activeZipRequestId);
       els.zipRenameSelect.value = state.zipRenameMode || ZIP_RENAME_MODES.ORIGINAL;
-    }
-    if (els.clearSelectionBtn) {
-      els.clearSelectionBtn.classList.toggle('hidden', state.selectedUrls.size === 0);
     }
   }
 
@@ -899,6 +934,9 @@ export function createPopupController(deps = {}) {
 
     if (directVisible.length > 1) {
       els.downloadAllBtn.textContent = translateFn('popup_action_download_all', [String(directVisible.length)]);
+      els.downloadAllBtn.title = visible.length > directVisible.length
+        ? translateFn('popup_action_download_all_title')
+        : '';
       els.downloadAllBtn.classList.remove('hidden');
     } else {
       els.downloadAllBtn.classList.add('hidden');

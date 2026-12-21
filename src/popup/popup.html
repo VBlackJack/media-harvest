@@ -163,22 +163,27 @@
   <div id="statusAnnouncer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <div class="toolbar">
-    <div id="selectionBar" class="toolbar-row hidden">
-      <button id="selectAllBtn" class="btn btn-secondary btn-compact" type="button"></button>
-      <button id="clearSelectionBtn" class="btn btn-secondary btn-compact hidden" type="button" data-i18n="popup_action_clear_selection"></button>
+    <div class="toolbar-row">
+      <div id="selectionBar" class="selection-lead hidden">
+        <button id="selectAllBtn" class="btn btn-secondary btn-compact" type="button"></button>
+      </div>
       <select id="imageConvertSelect" class="sort-select hidden" data-i18n-aria="popup_image_format_label">
         <option value="original" data-i18n="popup_image_format_original"></option>
         <option value="png" data-i18n="popup_image_format_png"></option>
         <option value="jpg" data-i18n="popup_image_format_jpg"></option>
       </select>
-      <select id="zipRenameSelect" class="sort-select" data-i18n-aria="popup_zip_rename_label">
+      <button id="downloadAllBtn" class="btn btn-secondary btn-compact hidden" type="button"></button>
+    </div>
+    <div id="selectionActions" class="toolbar-row hidden">
+      <span id="selectionCount" class="selection-count hidden"></span>
+      <button id="clearSelectionBtn" class="btn btn-secondary btn-compact hidden" type="button" data-i18n="popup_action_clear_selection"></button>
+      <select id="zipRenameSelect" class="sort-select hidden" data-i18n-aria="popup_zip_rename_label">
         <option value="original" data-i18n="popup_zip_rename_original"></option>
         <option value="sequential" data-i18n="popup_zip_rename_sequential"></option>
       </select>
-      <button id="downloadSelectedBtn" class="btn btn-primary btn-compact" type="button" disabled></button>
-      <button id="downloadZipBtn" class="btn btn-secondary btn-compact" type="button" disabled></button>
+      <button id="downloadSelectedBtn" class="btn btn-primary btn-compact hidden" type="button" disabled></button>
+      <button id="downloadZipBtn" class="btn btn-secondary btn-compact hidden" type="button" disabled></button>
     </div>
-    <button id="downloadAllBtn" class="btn btn-secondary hidden" type="button"></button>
     <button id="companionPageBtn" class="btn btn-secondary hidden" type="button" data-i18n="popup_action_companion_page"></button>
     <button id="stopBatchBtn" class="btn btn-cancel btn-full hidden" type="button" data-i18n="popup_action_stop_batch"></button>
     <button id="cancelZipBtn" class="btn btn-cancel btn-full hidden" type="button" data-i18n="popup_action_cancel_zip"></button>

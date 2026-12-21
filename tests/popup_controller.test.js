@@ -221,6 +221,8 @@ function createFakePopupDocument() {
   makeTracked('select', 'zipRenameSelect', ['hidden']);
   makeTracked('div', 'selectionBar', ['hidden']);
   makeTracked('button', 'selectAllBtn');
+  makeTracked('div', 'selectionActions', ['hidden']);
+  makeTracked('span', 'selectionCount');
   makeTracked('button', 'clearSelectionBtn', ['hidden']);
   makeTracked('button', 'downloadSelectedBtn');
   makeTracked('button', 'downloadZipBtn');
@@ -3556,4 +3558,50 @@ test('no category pill is hidden while the first load is pending', async () => {
   release();
   await starting;
   assert.deepEqual(hiddenPills(controller), ['videos', 'images', 'svg', 'audio', 'subtitles']);
+});
+
+test('selection actions only appear once something is selected', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
+    { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const { els } = controller;
+  const contextual = ['selectionActions', 'selectionCount', 'clearSelectionBtn', 'zipRenameSelect', 'downloadSelectedBtn', 'downloadZipBtn'];
+  const hidden = () => contextual.filter((name) => els[name].classList.contains('hidden'));
+
+  assert.equal(els.selectionBar.classList.contains('hidden'), false);
+  assert.deepEqual(hidden(), contextual);
+  assert.equal(els.imageConvertSelect.classList.contains('hidden'), false);
+
+  await els.selectAllBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(hidden(), []);
+  assert.equal(els.selectionCount.textContent, 'popup_selection_count_other:2');
+
+  const first = controller.state.cardsByUrl.get(items[0].url);
+  first.selectCheckbox.checked = false;
+  await first.selectCheckbox.dispatchEvent({ type: 'change' });
+  assert.equal(els.selectionCount.textContent, 'popup_selection_count_one');
+
+  els.selectAllBtn.focus = () => {
+    fakeDocument.activeElement = els.selectAllBtn;
+  };
+  fakeDocument.activeElement = els.clearSelectionBtn;
+  await els.clearSelectionBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(hidden(), contextual);
+  assert.equal(fakeDocument.activeElement, els.selectAllBtn);
+});
+
+test('the batch download button explains why streams are left out', async () => {
+  const images = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
+    { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const stream = { url: 'https://cdn.example.com/s.m3u8', type: 'stream', ext: 'm3u8', isStream: true, source: 'network' };
+
+  const plain = await createSimpleHarness({ items: images });
+  assert.equal(plain.els.downloadAllBtn.title, '');
+  const mixed = await createSimpleHarness({ items: [...images, stream] });
+  assert.equal(mixed.els.downloadAllBtn.title, 'popup_action_download_all_title');
 });

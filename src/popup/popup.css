@@ -358,7 +358,7 @@ input:focus-visible {
 }
 
 .toolbar {
-  padding: 8px 12px 0;
+  padding: 6px 12px 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -367,11 +367,44 @@ input:focus-visible {
 .toolbar-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 
-.toolbar-row > .btn {
-  flex: 1;
+/* A row whose controls are all hidden must not leave its gap behind. */
+.toolbar-row:not(:has(> :not(.hidden))) {
+  display: none;
+}
+
+.toolbar .btn-compact {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.toolbar .sort-select {
+  min-height: 28px;
+}
+
+.selection-lead {
+  display: flex;
+}
+
+.selection-count {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#imageConvertSelect {
+  flex: 1 1 0;
+  min-width: 84px;
+}
+
+#downloadAllBtn,
+#downloadSelectedBtn,
+#downloadZipBtn {
+  flex: 1 1 auto;
 }
 
 .batch-confirm {
@@ -759,8 +792,8 @@ input:focus-visible {
 }
 
 .image-filters-bar .sort-select {
-  flex: 1 1 84px;
-  min-width: 80px;
+  flex: 1 1 0;
+  min-width: 0;
   font-size: 11px;
 }
 
