@@ -220,6 +220,8 @@ export function createPopupController(deps = {}) {
     refreshDebounceTimer: null,
     loadGeneration: 0,
     lastLoadError: false,
+    // Until a load has settled the counts are unknown, so no category is hidden.
+    firstLoadSettled: false,
     hasActiveBuildSnapshot: false,
     activeBuildsByUrl: new Map(),
     localPendingRequestIds: new Set(),
@@ -705,6 +707,34 @@ export function createPopupController(deps = {}) {
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
     }
+    updateFilterVisibility();
+  }
+
+  /**
+   * Hides the category pills that would open an empty list, keeping "all" and the active one.
+   * A pill that disappears under the focus hands it to "all".
+   */
+  function updateFilterVisibility() {
+    const counters = {
+      videos: els.countVideos,
+      images: els.countImages,
+      svg: els.countSvg,
+      audio: els.countAudio,
+      subtitles: els.countSubtitles
+    };
+    const allBtn = els.filterBtns.find((btn) => btn.dataset.filter === 'all') || null;
+    for (const btn of els.filterBtns) {
+      const filter = btn.dataset.filter || 'all';
+      const counter = counters[filter];
+      const empty = state.firstLoadSettled
+        && filter !== state.filter
+        && Boolean(counter)
+        && counter.textContent === '0';
+      if (empty) {
+        moveFocusOutOf(btn, allBtn);
+      }
+      btn.classList.toggle('hidden', empty);
+    }
   }
 
   /**
@@ -899,6 +929,7 @@ export function createPopupController(deps = {}) {
         state.items.filter((i) => i.type === MEDIA_TYPES.SUBTITLE).length
       );
     }
+    updateFilterVisibility();
   }
 
   /**
@@ -1832,6 +1863,7 @@ export function createPopupController(deps = {}) {
           setStatusBanner('');
         }
       }
+      state.firstLoadSettled = true;
       updateCounts();
       renderList();
     } catch (err) {
@@ -1840,6 +1872,7 @@ export function createPopupController(deps = {}) {
       }
       state.items = [];
       state.lastLoadError = true;
+      state.firstLoadSettled = true;
       updateCounts();
       renderList();
       setStatusBanner(localizeError(err.message, translateFn), true);

@@ -3483,3 +3483,77 @@ test('the tab capture button is named after what it does in both states', async 
   await controller.toggleTabCapture();
   assert.equal(els.tabCaptureBtn.getAttribute('aria-label'), els.tabCaptureLabel.textContent);
 });
+
+const pillOf = (controller, filter) => controller.els.filterBtns.find((btn) => btn.dataset.filter === filter);
+const hiddenPills = (controller) => controller.els.filterBtns
+  .filter((btn) => btn.classList.contains('hidden'))
+  .map((btn) => btn.dataset.filter);
+
+test('category pills with nothing to show are hidden, except All and the active one', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const controller = await createSimpleHarness({ items });
+  assert.deepEqual(hiddenPills(controller), ['videos', 'svg', 'audio', 'subtitles']);
+
+  controller.state.filter = 'audio';
+  controller.state.items = items;
+  await pillOf(controller, 'audio').dispatchEvent({ type: 'click' });
+  assert.equal(pillOf(controller, 'audio').classList.contains('hidden'), false, 'the active pill stays');
+});
+
+test('a focused pill that disappears hands the focus to All', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.mp3', type: 'audio', ext: 'mp3', isStream: false, source: 'dom' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const audio = pillOf(controller, 'audio');
+  const all = pillOf(controller, 'all');
+  all.focus = () => {
+    fakeDocument.activeElement = all;
+  };
+  fakeDocument.activeElement = audio;
+
+  items.length = 0;
+  await controller.loadActiveTabMedia({ showLoading: false });
+
+  assert.equal(audio.classList.contains('hidden'), true);
+  assert.equal(fakeDocument.activeElement, all);
+});
+
+test('no category pill is hidden while the first load is pending', async () => {
+  const doc = createFakePopupDocument();
+  let release;
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 3, url: 'https://example.com/' }] },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+            return { ok: true, items: [], hasBlobVideo: false };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k) => k,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  const starting = controller.init();
+  while (!release) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(hiddenPills(controller), []);
+  release();
+  await starting;
+  assert.deepEqual(hiddenPills(controller), ['videos', 'images', 'svg', 'audio', 'subtitles']);
+});
