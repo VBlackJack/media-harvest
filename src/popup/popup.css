@@ -704,6 +704,13 @@ input:focus-visible {
   padding: 0 6px;
 }
 
+/* A stream with three selectors takes two lines: keep them low so three cards still fit. */
+.card-extra .quality-select {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  font-size: 11px;
+}
+
 .card-extra:not(:has(> :not(.hidden))) {
   display: none;
 }
