@@ -43,6 +43,7 @@ import {
   disarmCancelConfirm,
   markInspectionFailed,
   refreshAudioExtractButton,
+  refreshMoreButton,
   renderBadges,
   updateCardEntry,
   updateStreamLimitWarning
@@ -1446,6 +1447,7 @@ export function createPopupController(deps = {}) {
         entry.companionBtn.classList.toggle('hidden', !state.companionAvailable);
       }
       refreshAudioExtractButton(entry, cardContext);
+      refreshMoreButton(entry);
     }
   }
 
