@@ -977,6 +977,52 @@ input:focus-visible {
   position: relative;
 }
 
+/* The narrowest side panel: tighter card actions and toolbar, so neither wraps. */
+@media (max-width: 389px) {
+  .media-row {
+    gap: 6px;
+  }
+
+  .media-list:not(.is-grid) .thumb {
+    width: 60px;
+    height: 48px;
+  }
+
+  .card-actions {
+    gap: 3px;
+  }
+
+  .card-actions .btn {
+    padding: 0 7px;
+  }
+
+  .card-actions .action-chip {
+    padding: 0 4px;
+  }
+
+  .card-actions .more-btn {
+    width: 26px;
+  }
+
+  .toolbar .btn-compact,
+  .toolbar .sort-select {
+    padding-right: 3px;
+    padding-left: 3px;
+    font-size: 10.5px;
+  }
+
+  .toolbar #imageConvertSelect {
+    flex: 1 1 84px;
+    padding-right: 0;
+    padding-left: 0;
+  }
+
+  /* The format select takes the spare width, its label is the longest to clip. */
+  .toolbar #downloadAllBtn {
+    flex: 0 0 auto;
+  }
+}
+
 /* Narrow popups and the stop label need the room of the visible title; it stays readable to assistive tech. */
 @media (max-width: 389px) {
   .brand h1 {
