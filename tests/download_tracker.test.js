@@ -1,0 +1,243 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDownloadTracker, mapDownloadError } from '../src/background/download_tracker.js';
+import {
+  clearDownloadHistory,
+  getDownloadHistory,
+  recordDownloadHistory,
+  removeDownloadHistoryEntry,
+  updateDownloadHistoryEntry
+} from '../src/background/download_history.js';
+import { DOWNLOAD_ERROR_CODES, DOWNLOAD_STATES, LIMITS, STORAGE_KEYS } from '../src/config/constants.js';
+
+const localStore = new Map();
+globalThis.chrome = {
+  storage: {
+    local: {
+      get: async (key) => (localStore.has(key) ? { [key]: localStore.get(key) } : {}),
+      set: async (entries) => Object.entries(entries).forEach(([k, v]) => localStore.set(k, v)),
+      remove: async (key) => localStore.delete(key)
+    }
+  }
+};
+
+const trackKey = (id) => `${STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX}${id}`;
+
+/** Fake session storage, browser list and history around one tracker. */
+function createHarness(options = {}) {
+  const store = options.store || new Map();
+  const items = new Map();
+  const patches = [];
+  const removed = [];
+  const messages = [];
+  const deps = {
+    session: {
+      get: async (key) => {
+        if (typeof key === 'string') {
+          return store.has(key) ? { [key]: structuredClone(store.get(key)) } : {};
+        }
+        return Object.fromEntries(store);
+      },
+      set: async (entries) => Object.entries(entries).forEach(([k, v]) => store.set(k, structuredClone(v))),
+      remove: async (key) => store.delete(key)
+    },
+    downloads: { search: async ({ id }) => (items.has(id) ? [{ id, ...items.get(id) }] : []) },
+    updateHistory: async (id, patch) => patches.push({ id, ...patch }),
+    removeHistory: async (id) => removed.push(id),
+    notify: (message, tabId) => messages.push({ ...message, tabId }),
+    ...options.deps
+  };
+  return { tracker: createDownloadTracker(deps), store, items, patches, removed, messages, deps };
+}
+
+const DETAILS = Object.freeze({ requestId: 'req-1', tabId: 3, historyId: 'h1' });
+const changed = (id, current, reason) => ({
+  id,
+  state: { current },
+  ...(reason ? { error: { current: reason } } : {})
+});
+
+test('mapDownloadError maps the browser interrupt reasons', () => {
+  const cases = {
+    SERVER_FORBIDDEN: DOWNLOAD_ERROR_CODES.FORBIDDEN,
+    SERVER_UNAUTHORIZED: DOWNLOAD_ERROR_CODES.FORBIDDEN,
+    NETWORK_TIMEOUT: DOWNLOAD_ERROR_CODES.NETWORK,
+    SERVER_BAD_CONTENT: DOWNLOAD_ERROR_CODES.SERVER,
+    FILE_NO_SPACE: DOWNLOAD_ERROR_CODES.DISK,
+    CRASH: DOWNLOAD_ERROR_CODES.GENERIC
+  };
+  for (const [reason, code] of Object.entries(cases)) {
+    assert.equal(mapDownloadError(reason), code, reason);
+  }
+  assert.equal(mapDownloadError(undefined), DOWNLOAD_ERROR_CODES.GENERIC);
+});
+
+test('a download that ended before its record was stored is still settled', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'complete' });
+  await h.tracker.handleChanged(changed(7, 'complete'));
+  assert.equal(h.messages.length, 0);
+
+  await h.tracker.follow(7, DETAILS);
+
+  assert.deepEqual(h.patches, [{ id: 'h1', state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' }]);
+  assert.equal(h.store.has(trackKey(7)), false);
+  assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.COMPLETE]);
+});
+
+test('two terminal events settle a download once', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await Promise.all([
+    h.tracker.handleChanged(changed(7, 'complete')),
+    h.tracker.handleChanged(changed(7, 'complete'))
+  ]);
+  assert.equal(h.patches.length, 1);
+  assert.equal(h.messages.length, 1);
+});
+
+test('an interrupted download that is resumed ends complete, in order', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await Promise.all([
+    h.tracker.handleChanged(changed(7, 'interrupted', 'NETWORK_FAILED')),
+    h.tracker.handleChanged(changed(7, 'interrupted', 'NETWORK_FAILED')),
+    h.tracker.handleChanged(changed(7, 'in_progress')),
+    h.tracker.handleChanged(changed(7, 'complete'))
+  ]);
+  assert.deepEqual(h.patches.map((p) => p.state), [
+    DOWNLOAD_STATES.INTERRUPTED,
+    DOWNLOAD_STATES.IN_PROGRESS,
+    DOWNLOAD_STATES.COMPLETE
+  ]);
+  assert.equal(h.store.has(trackKey(7)), false);
+});
+
+test('a cancelled download removes its history entry', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, { state: 'interrupted', error: 'USER_CANCELED' });
+  await h.tracker.handleChanged(changed(7, 'interrupted'));
+  assert.deepEqual(h.removed, ['h1']);
+  assert.equal(h.messages.at(-1).state, DOWNLOAD_STATES.CANCELLED);
+  assert.equal(h.store.has(trackKey(7)), false);
+});
+
+test('a new tracker instance picks up the records a stopped worker left', async () => {
+  const first = createHarness();
+  first.items.set(7, { state: 'in_progress' });
+  await first.tracker.follow(7, DETAILS);
+
+  const second = createHarness({ store: first.store });
+  await second.tracker.handleChanged(changed(7, 'complete'));
+
+  assert.deepEqual(second.patches.map((p) => [p.id, p.state]), [['h1', DOWNLOAD_STATES.COMPLETE]]);
+  assert.deepEqual(second.messages.map((m) => [m.requestId, m.tabId]), [['req-1', 3]]);
+});
+
+test('a failed session write does not lose the download', async () => {
+  const h = createHarness();
+  h.deps.session.set = async () => {
+    throw new Error('QUOTA_BYTES quota exceeded');
+  };
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await h.tracker.handleChanged(changed(7, 'complete'));
+  assert.equal(h.patches.at(-1).state, DOWNLOAD_STATES.COMPLETE);
+});
+
+test('the oldest records are dropped above the cap', async () => {
+  const h = createHarness({ deps: { maxTracked: 2 } });
+  for (const id of [1, 2, 3]) {
+    h.items.set(id, { state: 'in_progress' });
+    await h.tracker.follow(id, DETAILS);
+  }
+  assert.deepEqual([...h.store.keys()], [trackKey(2), trackKey(3)]);
+  await h.tracker.handleChanged(changed(1, 'complete'));
+  assert.equal(h.patches.length, 0);
+});
+
+test('an erased download is no longer followed', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await h.tracker.handleErased(7);
+  assert.equal(h.store.has(trackKey(7)), false);
+});
+
+test('reconcileEntry never invents a completion', async () => {
+  const h = createHarness();
+  const now = Date.now();
+  h.items.set(2, {
+    state: 'complete',
+    startTime: new Date(now + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS * 2).toISOString()
+  });
+  h.items.set(3, { state: 'interrupted', error: 'FILE_FAILED' });
+  h.items.set(4, { state: 'in_progress' });
+  for (const [id, downloadId] of [['gone', 1], ['reused', 2], ['disk', 3], ['running', 4]]) {
+    await h.tracker.reconcileEntry({ id, downloadId, timestamp: now });
+  }
+  assert.deepEqual(h.patches.map((p) => [p.id, p.state]), [
+    ['gone', DOWNLOAD_STATES.UNKNOWN],
+    ['reused', DOWNLOAD_STATES.UNKNOWN],
+    ['disk', DOWNLOAD_STATES.INTERRUPTED]
+  ]);
+});
+
+test('history entries get an id, can be patched and removed, and keep the retry fields', async () => {
+  localStore.clear();
+  const id = await recordDownloadHistory({
+    url: 'https://cdn.example.com/a.svg',
+    filename: 'a.png',
+    ok: true,
+    state: DOWNLOAD_STATES.IN_PROGRESS,
+    downloadId: 4,
+    convertTo: 'png',
+    rasterSizePx: 512,
+    svgSymbolId: 'icon'
+  });
+  const [entry] = await getDownloadHistory();
+  assert.equal(entry.id, id);
+  assert.deepEqual(
+    [entry.state, entry.downloadId, entry.convertTo, entry.rasterSizePx, entry.svgSymbolId],
+    [DOWNLOAD_STATES.IN_PROGRESS, 4, 'png', 512, 'icon']
+  );
+
+  await updateDownloadHistoryEntry(id, { state: DOWNLOAD_STATES.COMPLETE });
+  assert.equal((await getDownloadHistory())[0].state, DOWNLOAD_STATES.COMPLETE);
+
+  await removeDownloadHistoryEntry(id);
+  assert.equal((await getDownloadHistory()).length, 0);
+});
+
+test('a history cleared during a download stays cleared', async () => {
+  localStore.clear();
+  const h = createHarness({
+    deps: { updateHistory: updateDownloadHistoryEntry, removeHistory: removeDownloadHistoryEntry }
+  });
+  const historyId = await recordDownloadHistory({ url: 'https://cdn.example.com/a.mp4', ok: true });
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, historyId });
+  await clearDownloadHistory();
+  await h.tracker.handleChanged(changed(7, 'complete'));
+  assert.equal(localStore.has(STORAGE_KEYS.DOWNLOAD_HISTORY), false);
+});

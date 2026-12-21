@@ -284,6 +284,10 @@ export const LIMITS = Object.freeze({
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
   MAX_DOWNLOAD_HISTORY: 15,
+  /** Session records of followed downloads kept at once; the oldest are dropped above it. */
+  MAX_TRACKED_DOWNLOADS: 100,
+  /** A browser item starting this long after a history entry was written is another download. */
+  DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
   MAX_STICKER_PACK_ITEMS: 200,
   WHATSAPP_PACK_MAX_ITEMS: 30,
   WHATSAPP_TRAY_ICON_PX: 96,
@@ -470,6 +474,15 @@ export const DOWNLOAD_STATES = Object.freeze({
   CANCELLED: 'cancelled',
   UNKNOWN: 'unknown'
 });
+
+/** Interrupt reasons of chrome.downloads that mean the download was abandoned, not that it failed. */
+export const BROWSER_DOWNLOAD_CANCEL_REASONS = Object.freeze(['USER_CANCELED', 'USER_SHUTDOWN']);
+
+/** Rejection of downloads.download when the user closes the Save As dialog. */
+export const USER_CANCELLED_DOWNLOAD_PATTERN = /download cancell?ed/i;
+
+/** Answer to SHOW_DOWNLOAD when the file is no longer there. */
+export const DOWNLOAD_FILE_MISSING_ERROR = 'DOWNLOAD_FILE_MISSING';
 
 /** Internal error codes of a browser download that did not complete. */
 export const DOWNLOAD_ERROR_CODES = Object.freeze({

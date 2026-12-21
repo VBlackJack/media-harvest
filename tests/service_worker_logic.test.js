@@ -16,7 +16,7 @@
 
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { BADGE_CONFIG, FILENAME_TEMPLATES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { BADGE_CONFIG, DOWNLOAD_ERROR_CODES, DOWNLOAD_STATES, FILENAME_TEMPLATES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
@@ -50,6 +50,8 @@ const dnrUpdates = [];
 // Live session rules, kept in step with updateSessionRules like the browser does.
 const dnrLiveRules = new Map();
 const tabMessages = [];
+// Download state messages are kept apart, so tabMessages only lists the requests sent to page scripts.
+const tabStateMessages = [];
 const nativeMessages = [];
 const runtimeBroadcasts = [];
 const nativePorts = [];
@@ -124,6 +126,10 @@ globalThis.chrome = {
     onUpdated: { addListener: () => {} },
     onRemoved: { addListener: () => {} },
     sendMessage: async (tabId, msg, opts) => {
+      if (msg.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
+        tabStateMessages.push({ tabId, msg });
+        return undefined;
+      }
       tabMessages.push({ tabId, msg, opts });
       return { ok: true, blobUrl: 'blob:chrome-extension://id/mse1', outputExtension: 'mp4' };
     }
@@ -246,6 +252,8 @@ beforeEach(() => {
   syncStore.clear();
   downloads.length = 0;
   cancelledDownloads.length = 0;
+  tabStateMessages.length = 0;
+  localStore.delete(STORAGE_KEYS.DOWNLOAD_HISTORY);
   offscreenMessages.length = 0;
   offscreenCallLog.length = 0;
   createDocumentArgs.length = 0;
@@ -1800,6 +1808,9 @@ async function runMseAnimatedScenario(tabResponder, run) {
     return { ok: true };
   };
   globalThis.chrome.tabs.sendMessage = async (tabId, msg, opts) => {
+    if (msg.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
+      return originalSendMessage(tabId, msg, opts);
+    }
     tabMessages.push({ tabId, msg, opts });
     return tabResponder(tabId, msg, opts);
   };
@@ -4201,4 +4212,138 @@ test('service_worker stores the complete size of a partial response and no size 
   const sizes = Object.fromEntries(stored.map((item) => [item.url, item.sizeBytes]));
   assert.equal(sizes['https://cdn.example.com/range.mp4'], 5200000);
   assert.equal(sizes['https://cdn.example.com/master.m3u8'], 0);
+});
+
+/** Fires a browser download change on every registered listener and lets the chains settle. */
+async function fireDownloadChanged(delta) {
+  for (const listener of downloadChangedHandlers) {
+    listener(delta);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+const readHistory = () => localStore.get(STORAGE_KEYS.DOWNLOAD_HISTORY) || [];
+
+const downloadClip = (payload = {}, sender = {}) => dispatchRuntimeMessage({
+  type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+  payload: { url: 'https://cdn.example.com/media/clip.mp4', filename: 'clip.mp4', requestId: 'req-track', ...payload }
+}, sender);
+
+test('service_worker records a download in progress and follows it to an interruption', async () => {
+  downloadSearchState = 'in_progress';
+  const resp = await downloadClip({ tabId: 9, convertTo: '' });
+  assert.equal(resp.ok, true);
+  assert.equal(readHistory()[0].state, DOWNLOAD_STATES.IN_PROGRESS);
+  assert.equal(readHistory()[0].downloadId, resp.downloadId);
+  assert.equal(readHistory()[0].ok, true);
+
+  await fireDownloadChanged({ id: resp.downloadId, state: { current: 'interrupted' }, error: { current: 'NETWORK_FAILED' } });
+
+  assert.equal(readHistory()[0].state, DOWNLOAD_STATES.INTERRUPTED);
+  assert.equal(readHistory()[0].ok, false);
+  assert.equal(readHistory()[0].error, DOWNLOAD_ERROR_CODES.NETWORK);
+  const expected = {
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: resp.downloadId,
+    requestId: 'req-track',
+    state: DOWNLOAD_STATES.INTERRUPTED,
+    error: DOWNLOAD_ERROR_CODES.NETWORK
+  };
+  assert.deepEqual(runtimeBroadcasts.filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED), [expected]);
+  assert.deepEqual(tabStateMessages, [{ tabId: 9, msg: expected }]);
+});
+
+test('service_worker stores nothing identifying for a private download', async () => {
+  downloadSearchState = 'in_progress';
+  const resp = await downloadClip({ referer: 'https://private.example.com/page' }, {
+    id: 'test-ext-id',
+    url: 'chrome-extension://test-ext-id/src/popup/popup.html',
+    tab: { id: 5, incognito: true }
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(readHistory().length, 0);
+  const record = sessionStore.get(`${STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX}${resp.downloadId}`);
+  assert.equal(record.historyId, '');
+  assert.equal(record.retry, null);
+  assert.doesNotMatch(JSON.stringify(record), /example\.com|clip/);
+});
+
+test('service_worker follows an offscreen download without creating a history entry', async () => {
+  downloadSearchState = 'in_progress';
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/subs/fr.m3u8', requestId: 'req-sub', tabId: 31 }
+  });
+  assert.equal(resp.ok, true);
+  await fireDownloadChanged({ id: resp.downloadId, state: { current: 'complete' } });
+  assert.equal(readHistory().length, 0);
+  assert.deepEqual(tabStateMessages.map((m) => [m.tabId, m.msg.requestId, m.msg.state]), [[31, 'req-sub', DOWNLOAD_STATES.COMPLETE]]);
+});
+
+test('service_worker reconciles entries in progress before listing the history', async () => {
+  localStore.set(STORAGE_KEYS.DOWNLOAD_HISTORY, [
+    { id: 'a', state: DOWNLOAD_STATES.IN_PROGRESS, downloadId: 41, ok: true, timestamp: Date.now() },
+    { id: 'b', state: DOWNLOAD_STATES.IN_PROGRESS, downloadId: null, ok: true, timestamp: Date.now() },
+    { id: 'legacy', ok: true, timestamp: 1 }
+  ]);
+  downloadSearchState = 'complete';
+  const resp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  assert.equal(resp.ok, true);
+  assert.deepEqual(resp.history.map((entry) => entry.state), [DOWNLOAD_STATES.COMPLETE, DOWNLOAD_STATES.UNKNOWN, undefined]);
+});
+
+test('service_worker SHOW_DOWNLOAD reveals an existing file and reports a missing one', async () => {
+  const originalSearch = globalThis.chrome.downloads.search;
+  const shown = [];
+  globalThis.chrome.downloads.show = async (id) => shown.push(id);
+  try {
+    const show = (downloadId, sender) => dispatchRuntimeMessage({ type: MESSAGE_TYPES.SHOW_DOWNLOAD, downloadId }, sender);
+    assert.deepEqual(await show(4), { ok: true });
+    globalThis.chrome.downloads.search = async () => [{ id: 4, exists: false }];
+    assert.deepEqual(await show(4), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
+    globalThis.chrome.downloads.search = async () => [];
+    assert.deepEqual(await show(4), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
+    assert.deepEqual(await show('4'), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
+    const fromPage = await show(4, { id: 'test-ext-id', url: 'https://example.com/', tab: { id: 1 } });
+    assert.equal(fromPage.error, 'FORBIDDEN_SENDER');
+    assert.deepEqual(shown, [4]);
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+    delete globalThis.chrome.downloads.show;
+  }
+});
+
+test('service_worker treats a closed Save As dialog as a cancellation, not a failure', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  globalThis.chrome.downloads.download = async () => {
+    throw new Error('Download canceled by the user');
+  };
+  try {
+    const resp = await downloadClip({ saveAs: true });
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'DOWNLOAD_CANCELLED');
+    assert.equal(readHistory().length, 0);
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+});
+
+test('service_worker routes subtitle progress to the tab the popup names', async () => {
+  let release;
+  offscreenResponder = (msg) => (msg.type === MESSAGE_TYPES.OFFSCREEN_BUILD_SUBTITLE_BLOB
+    ? new Promise((resolve) => { release = resolve; })
+    : Promise.resolve({ ok: true }));
+  const pending = dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/subs/fr.m3u8', requestId: 'req-sub-tab', tabId: 33 }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const before = tabMessages.length;
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_ACTIVE_BUILDS });
+  for (const handler of messageHandlers) {
+    handler({ type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: 'req-sub-tab', done: 1, total: 2 }, {}, () => {});
+  }
+  release({ ok: true, blobUrl: 'blob:chrome-extension://id/sub-tab', outputExtension: 'vtt' });
+  await pending;
+  assert.equal(tabMessages[before].tabId, 33);
 });

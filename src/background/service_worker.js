@@ -24,6 +24,8 @@ import {
   DEFAULT_FILENAMES,
   DOM_SCANNER_SCRIPT_PATH,
   DOWNLOAD_CATEGORIES,
+  DOWNLOAD_FILE_MISSING_ERROR,
+  DOWNLOAD_STATES,
   GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
   IMAGE_EXTENSIONS,
@@ -40,6 +42,7 @@ import {
   STORAGE_KEYS,
   STREAM_SAVER_PATH,
   SUBTITLE_EXTENSIONS,
+  USER_CANCELLED_DOWNLOAD_PATTERN,
   VIDEO_EXTENSIONS,
   X_INTEGRATION,
   ZIP_RENAME_MODES
@@ -99,8 +102,11 @@ import {
 import {
   clearDownloadHistory,
   getDownloadHistory,
-  recordDownloadHistory
+  recordDownloadHistory,
+  removeDownloadHistoryEntry,
+  updateDownloadHistoryEntry
 } from './download_history.js';
+import { createDownloadTracker } from './download_tracker.js';
 import {
   addToStickerPack,
   clearStickerPack,
@@ -181,6 +187,33 @@ const backgroundBatchQueue = createBackgroundBatchQueue({
   executeItem: (item) => handleDownloadMedia(item),
   cancelRequest: (reqId) => cancelDownloadBuild(reqId)
 });
+
+/**
+ * Sends a download state message to the extension pages and to the originating tab: content scripts
+ * never receive runtime.sendMessage.
+ * @param {object} message
+ * @param {number} tabId
+ * @returns {void}
+ */
+function notifyDownloadState(message, tabId) {
+  chrome.runtime.sendMessage(message).catch(() => {
+    // Popup is not open
+  });
+  if (tabId >= 0 && chrome.tabs && typeof chrome.tabs.sendMessage === 'function') {
+    Promise.resolve(chrome.tabs.sendMessage(tabId, message)).catch(() => {});
+  }
+}
+
+const downloadTracker = createDownloadTracker({
+  session: chrome.storage.session,
+  downloads: chrome.downloads,
+  updateHistory: updateDownloadHistoryEntry,
+  removeHistory: removeDownloadHistoryEntry,
+  notify: notifyDownloadState
+});
+
+/** Requests whose caller follows the download itself, so the pipeline must not follow it too. */
+const callerFollowedRequests = new Set();
 
 pruneOrphanedSessionDnrRules().catch(() => {});
 
@@ -1046,6 +1079,16 @@ chrome.downloads.onChanged.addListener((delta) => {
   cleanupDownloadBlob(delta.id).catch(() => {});
 });
 
+chrome.downloads.onChanged.addListener((delta) => {
+  downloadTracker.handleChanged(delta);
+});
+
+if (chrome.downloads.onErased) {
+  chrome.downloads.onErased.addListener((downloadId) => {
+    downloadTracker.handleErased(downloadId);
+  });
+}
+
 /**
  * Injects or reuses the DOM media scanner across all frames in a tab and merges results.
  * @param {number} tabId
@@ -1636,13 +1679,32 @@ async function stopLiveRecording(requestId) {
 /**
  * Calls chrome.downloads.download with the category folder applied to the sanitized filename.
  * When a folder was applied and Chrome rejects the request (or returns no id), retries once
- * with the plain filename so a rejected folder never loses the download.
+ * with the plain filename so a rejected folder never loses the download. A closed Save As dialog is
+ * reported as DOWNLOAD_CANCELLED, like any other cancellation.
  * @param {{ url: string, saveAs: boolean }} options
  * @param {string} plainFilename Sanitized filename without any category folder.
  * @param {string} folder Category folder, or '' for none.
  * @returns {Promise<number | undefined>}
  */
 async function downloadWithFolderFallback(options, plainFilename, folder) {
+  try {
+    return await requestDownload(options, plainFilename, folder);
+  } catch (err) {
+    if (USER_CANCELLED_DOWNLOAD_PATTERN.test((err && err.message) || '')) {
+      throw new Error('DOWNLOAD_CANCELLED');
+    }
+    throw err;
+  }
+}
+
+/**
+ * The download call of downloadWithFolderFallback, with its single retry without the folder.
+ * @param {{ url: string, saveAs: boolean }} options
+ * @param {string} plainFilename
+ * @param {string} folder
+ * @returns {Promise<number | undefined>}
+ */
+async function requestDownload(options, plainFilename, folder) {
   const filename = applyDownloadFolder(plainFilename, folder);
   if (filename === plainFilename) {
     return chrome.downloads.download({ ...options, filename });
@@ -1908,6 +1970,9 @@ async function executeOffscreenBlobDownload({
     const liveEndReason = sanitizeLiveEndReason(result.liveEndReason);
     const completionExtras = sanitizeCompletionExtras(result);
     notifyStreamFinished(requestId, targetUrl, true, '', liveEndReason, completionExtras);
+    if (!callerFollowedRequests.has(requestId)) {
+      await downloadTracker.follow(downloadId, { requestId, tabId });
+    }
     return {
       downloadId,
       requestId,
@@ -2083,7 +2148,8 @@ function resolveSuggestedFilenameStem(rawFilename, fallbackUrl) {
 
 /**
  * Downloads an HLS subtitle track (merging segmented WebVTT manifests in offscreen) via Chrome downloads.
- * @param {{ subtitleUrl: string, filename?: string, saveAs?: boolean, allowFolders?: boolean, requestId?: string }} payload
+ * @param {{ subtitleUrl: string, filename?: string, saveAs?: boolean, allowFolders?: boolean, requestId?: string,
+ *   referer?: string, tabId?: number }} payload
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
 async function handleDownloadHlsSubtitle(payload) {
@@ -2104,7 +2170,7 @@ async function handleDownloadHlsSubtitle(payload) {
     fallbackExt: payload.subtitleFormat === 'srt' ? 'srt' : DEFAULT_FILENAMES.SUBTITLE_EXT,
     saveAs: Boolean(payload.saveAs),
     allowFolders: Boolean(payload.allowFolders),
-    tabId: -1,
+    tabId: typeof payload.tabId === 'number' ? payload.tabId : -1,
     downloadCategory: DOWNLOAD_CATEGORIES.SUBTITLE,
     buildOffscreenMessage: (settings) => ({
       target: OFFSCREEN_MESSAGE_TARGET,
@@ -3024,27 +3090,78 @@ async function handleDownloadMedia(payload, senderTab) {
     audioOnly: Boolean(payload.audioOnly),
     qualityPreference: typeof payload.qualityPreference === 'string' ? payload.qualityPreference : '',
     mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
-    downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : ''
+    downloadCategory: VALID_DOWNLOAD_CATEGORIES.has(payload.downloadCategory) ? payload.downloadCategory : '',
+    convertTo: typeof payload.convertTo === 'string' ? payload.convertTo : '',
+    rasterSizePx: Number.isFinite(payload.rasterSizePx) ? payload.rasterSizePx : 0,
+    svgSymbolId: typeof payload.svgSymbolId === 'string' ? payload.svgSymbolId : ''
   };
 
   const incognito = await isIncognitoOrigin(payload, senderTab);
 
+  let result;
+  callerFollowedRequests.add(requestId);
   try {
-    const result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget);
-    if (!incognito) {
-      await recordDownloadHistory({ ...historyBase, ok: true });
-    }
-    return result;
+    result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget);
   } catch (err) {
     if (!incognito && (!err || err.message !== 'DOWNLOAD_CANCELLED')) {
       await recordDownloadHistory({
         ...historyBase,
         ok: false,
+        state: DOWNLOAD_STATES.INTERRUPTED,
         error: err && err.message ? err.message : 'DOWNLOAD_FAILED'
       });
     }
     throw err;
+  } finally {
+    callerFollowedRequests.delete(requestId);
   }
+
+  const downloadId = typeof result.downloadId === 'number' ? result.downloadId : null;
+  const historyId = incognito ? '' : await recordDownloadHistory({
+    ...historyBase,
+    ok: true,
+    state: downloadId === null ? DOWNLOAD_STATES.UNKNOWN : DOWNLOAD_STATES.IN_PROGRESS,
+    downloadId
+  });
+  if (downloadId !== null) {
+    const originTabId = typeof payload.tabId === 'number' ? payload.tabId : (senderTab?.id ?? -1);
+    await downloadTracker.follow(downloadId, {
+      requestId: result.requestId,
+      tabId: originTabId,
+      historyId,
+      incognito
+    });
+  }
+  return result;
+}
+
+/**
+ * Brings the history entries still marked in progress up to date before they are listed.
+ * @returns {Promise<Array<object>>}
+ */
+async function listDownloadHistory() {
+  const pending = (await getDownloadHistory()).filter((entry) => entry.state === DOWNLOAD_STATES.IN_PROGRESS);
+  for (const entry of pending) {
+    // One unreadable item must not hide the whole history.
+    await downloadTracker.reconcileEntry(entry).catch(() => {});
+  }
+  return getDownloadHistory();
+}
+
+/**
+ * Reveals a downloaded file in the system file manager.
+ * @param {unknown} downloadId
+ * @returns {Promise<{ ok: boolean, error?: string }>}
+ */
+async function showDownloadedFile(downloadId) {
+  if (Number.isInteger(downloadId)) {
+    const [item] = await chrome.downloads.search({ id: downloadId });
+    if (item && item.exists !== false) {
+      await chrome.downloads.show(downloadId);
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: DOWNLOAD_FILE_MISSING_ERROR };
 }
 
 /**
@@ -3326,8 +3443,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
-    getDownloadHistory()
+    listDownloadHistory()
       .then((history) => sendResponse({ ok: true, history }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  // Extension pages only: the sender gate above refuses content scripts.
+  if (message.type === MESSAGE_TYPES.SHOW_DOWNLOAD) {
+    showDownloadedFile(message.downloadId)
+      .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }

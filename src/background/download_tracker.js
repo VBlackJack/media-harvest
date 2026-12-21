@@ -1,0 +1,317 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import {
+  BROWSER_DOWNLOAD_CANCEL_REASONS,
+  DOWNLOAD_ERROR_CODES,
+  DOWNLOAD_STATES,
+  LIMITS,
+  MESSAGE_TYPES,
+  STORAGE_KEYS
+} from '../config/constants.js';
+
+const CANCEL_REASONS = new Set(BROWSER_DOWNLOAD_CANCEL_REASONS);
+const BROWSER_STATES = new Set([
+  DOWNLOAD_STATES.IN_PROGRESS,
+  DOWNLOAD_STATES.COMPLETE,
+  DOWNLOAD_STATES.INTERRUPTED
+]);
+
+/**
+ * Maps the interrupt reason of a browser download to an internal error code.
+ * @param {unknown} reason chrome.downloads InterruptReason value.
+ * @returns {string} A DOWNLOAD_ERROR_CODES value.
+ */
+export function mapDownloadError(reason) {
+  const value = typeof reason === 'string' ? reason : '';
+  if (value === 'SERVER_FORBIDDEN' || value === 'SERVER_UNAUTHORIZED') {
+    return DOWNLOAD_ERROR_CODES.FORBIDDEN;
+  }
+  if (value.startsWith('NETWORK_')) {
+    return DOWNLOAD_ERROR_CODES.NETWORK;
+  }
+  if (value.startsWith('SERVER_')) {
+    return DOWNLOAD_ERROR_CODES.SERVER;
+  }
+  if (value.startsWith('FILE_')) {
+    return DOWNLOAD_ERROR_CODES.DISK;
+  }
+  return DOWNLOAD_ERROR_CODES.GENERIC;
+}
+
+/**
+ * Builds the history patch and message state of a browser download item seen outside the tracker.
+ * @param {{ state?: string, error?: string }} item
+ * @returns {{ cancelled: boolean, patch: { state: string, ok: boolean, error: string } | null }}
+ */
+function describeBrowserItem(item) {
+  if (item.state === DOWNLOAD_STATES.COMPLETE) {
+    return { cancelled: false, patch: { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' } };
+  }
+  if (item.state !== DOWNLOAD_STATES.INTERRUPTED) {
+    return { cancelled: false, patch: null };
+  }
+  if (CANCEL_REASONS.has(item.error)) {
+    return { cancelled: true, patch: null };
+  }
+  return {
+    cancelled: false,
+    patch: { state: DOWNLOAD_STATES.INTERRUPTED, ok: false, error: mapDownloadError(item.error) }
+  };
+}
+
+/**
+ * Follows browser downloads to their real end: keeps one session record per download id (so a worker
+ * restart loses nothing), mirrors the outcome into the history and notifies the UI.
+ * Every operation on one id runs on its own chain, and none of them ever rejects the chain.
+ * A record is { requestId, tabId, historyId, incognito, retry }; for a private origin historyId and
+ * retry are dropped here, so nothing identifying can reach the session storage.
+ * @param {{
+ *   session: { get: Function, set: Function, remove: Function, getKeys?: Function },
+ *   downloads: { search: Function },
+ *   updateHistory: (id: string, patch: object) => Promise<void>,
+ *   removeHistory: (id: string) => Promise<void>,
+ *   notify: (message: object, tabId: number) => void,
+ *   maxTracked?: number
+ * }} deps
+ */
+export function createDownloadTracker(deps) {
+  const { session, downloads, updateHistory, removeHistory, notify } = deps;
+  const maxTracked = typeof deps.maxTracked === 'number' ? deps.maxTracked : LIMITS.MAX_TRACKED_DOWNLOADS;
+  /** Mirror of the session records: keeps tracking alive when a session write fails (full quota). */
+  const memory = new Map();
+  const chains = new Map();
+
+  const storageKey = (downloadId) => `${STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX}${downloadId}`;
+
+  function enqueue(downloadId, task) {
+    const next = (chains.get(downloadId) || Promise.resolve())
+      .then(task)
+      .catch(() => {})
+      .finally(() => {
+        if (chains.get(downloadId) === next) {
+          chains.delete(downloadId);
+        }
+      });
+    chains.set(downloadId, next);
+    return next;
+  }
+
+  async function read(downloadId) {
+    if (memory.has(downloadId)) {
+      return memory.get(downloadId);
+    }
+    const key = storageKey(downloadId);
+    const stored = await session.get(key);
+    return stored[key] || null;
+  }
+
+  async function write(downloadId, record) {
+    memory.set(downloadId, record);
+    await session.set({ [storageKey(downloadId)]: record }).catch(() => {});
+  }
+
+  async function drop(downloadId) {
+    memory.delete(downloadId);
+    await session.remove(storageKey(downloadId)).catch(() => {});
+  }
+
+  function announce(downloadId, record, state, error = '') {
+    notify({
+      type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+      downloadId,
+      requestId: record.requestId,
+      state,
+      error
+    }, record.tabId);
+  }
+
+  async function searchItem(downloadId) {
+    const found = await downloads.search({ id: downloadId });
+    return (Array.isArray(found) && found[0]) || null;
+  }
+
+  async function patchHistory(record, patch) {
+    if (record.historyId) {
+      await updateHistory(record.historyId, patch);
+    }
+  }
+
+  async function forgetHistory(record) {
+    if (record.historyId) {
+      await removeHistory(record.historyId);
+    }
+  }
+
+  /** Applies one observed browser state to a tracked record. Repeating a state changes nothing. */
+  async function apply(downloadId, record, browserState, reason) {
+    if (browserState === DOWNLOAD_STATES.COMPLETE) {
+      await drop(downloadId);
+      await patchHistory(record, { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' });
+      announce(downloadId, record, DOWNLOAD_STATES.COMPLETE);
+      return;
+    }
+    if (browserState === DOWNLOAD_STATES.IN_PROGRESS) {
+      if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+        await write(downloadId, { ...record, state: browserState, error: '' });
+        await patchHistory(record, { state: browserState, ok: true, error: '' });
+        announce(downloadId, record, browserState);
+      }
+      return;
+    }
+    if (CANCEL_REASONS.has(reason)) {
+      await drop(downloadId);
+      await forgetHistory(record);
+      announce(downloadId, record, DOWNLOAD_STATES.CANCELLED);
+      return;
+    }
+    const error = mapDownloadError(reason);
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED && record.error === error) {
+      return;
+    }
+    // Not dropped: the user can resume an interrupted download from the browser.
+    await write(downloadId, { ...record, state: DOWNLOAD_STATES.INTERRUPTED, error });
+    await patchHistory(record, { state: DOWNLOAD_STATES.INTERRUPTED, ok: false, error });
+    announce(downloadId, record, DOWNLOAD_STATES.INTERRUPTED, error);
+  }
+
+  async function evictOverflow() {
+    const keys = typeof session.getKeys === 'function'
+      ? await session.getKeys()
+      : Object.keys(await session.get(null));
+    const tracked = keys.filter((key) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX));
+    if (tracked.length <= maxTracked) {
+      return;
+    }
+    const stored = await session.get(null);
+    const oldestFirst = tracked
+      .map((key) => ({
+        id: Number(key.slice(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX.length)),
+        createdAt: (stored[key] && stored[key].createdAt) || 0
+      }))
+      .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+    for (const entry of oldestFirst.slice(0, tracked.length - maxTracked)) {
+      await drop(entry.id);
+    }
+  }
+
+  /** Re-reads the browser item of a tracked download; a vanished item ends as UNKNOWN. */
+  function reconcile(downloadId) {
+    return enqueue(downloadId, async () => {
+      const record = await read(downloadId);
+      if (!record) {
+        return;
+      }
+      const item = await searchItem(downloadId);
+      if (!item) {
+        await drop(downloadId);
+        await patchHistory(record, { state: DOWNLOAD_STATES.UNKNOWN });
+        announce(downloadId, record, DOWNLOAD_STATES.UNKNOWN);
+        return;
+      }
+      if (BROWSER_STATES.has(item.state)) {
+        await apply(downloadId, record, item.state, item.error);
+      }
+    });
+  }
+
+  /**
+   * Starts following a download, then reads its current state once: it may have ended before the
+   * record existed, and that change event is gone.
+   * @param {number} downloadId
+   * @param {{ requestId: string, tabId: number, historyId?: string, incognito?: boolean, retry?: object | null }} details
+   * @returns {Promise<void>}
+   */
+  async function follow(downloadId, { requestId, tabId, historyId = '', incognito = false, retry = null }) {
+    await enqueue(downloadId, async () => {
+      await write(downloadId, {
+        requestId,
+        tabId,
+        historyId: incognito ? '' : historyId,
+        incognito,
+        retry: incognito ? null : retry,
+        state: DOWNLOAD_STATES.IN_PROGRESS,
+        error: '',
+        createdAt: Date.now()
+      });
+      await evictOverflow();
+    });
+    await reconcile(downloadId);
+  }
+
+  /**
+   * Handles a chrome.downloads.onChanged delta.
+   * @param {{ id: number, state?: { current?: string }, error?: { current?: string } }} delta
+   * @returns {Promise<void>}
+   */
+  function handleChanged(delta) {
+    const state = delta && delta.state && delta.state.current;
+    if (!BROWSER_STATES.has(state)) {
+      return Promise.resolve();
+    }
+    return enqueue(delta.id, async () => {
+      const record = await read(delta.id);
+      if (!record) {
+        return;
+      }
+      let reason = delta.error && delta.error.current;
+      if (state === DOWNLOAD_STATES.INTERRUPTED && !reason) {
+        const item = await searchItem(delta.id);
+        reason = item && item.error;
+      }
+      await apply(delta.id, record, state, reason);
+    });
+  }
+
+  /**
+   * Stops following a download the user removed from the browser list.
+   * @param {number} downloadId
+   * @returns {Promise<void>}
+   */
+  function handleErased(downloadId) {
+    return enqueue(downloadId, () => drop(downloadId));
+  }
+
+  /**
+   * Brings a history entry still marked in progress up to date. Never assumes completion: a download
+   * the browser no longer knows ends as UNKNOWN. Firefox reuses ids after a restart, so an item that
+   * started well after the entry was written is another download.
+   * @param {{ id: string, downloadId?: number | null, timestamp: number }} entry
+   * @returns {Promise<void>}
+   */
+  async function reconcileEntry(entry) {
+    const hasId = typeof entry.downloadId === 'number';
+    const record = hasId ? await read(entry.downloadId) : null;
+    if (record && record.historyId === entry.id) {
+      await reconcile(entry.downloadId);
+      return;
+    }
+    const item = hasId ? await searchItem(entry.downloadId) : null;
+    const startedAt = item && item.startTime ? Date.parse(item.startTime) : Number.NaN;
+    if (!item || startedAt > entry.timestamp + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS) {
+      await updateHistory(entry.id, { state: DOWNLOAD_STATES.UNKNOWN });
+      return;
+    }
+    const { cancelled, patch } = describeBrowserItem(item);
+    if (cancelled) {
+      await removeHistory(entry.id);
+    } else if (patch) {
+      await updateHistory(entry.id, patch);
+    }
+  }
+
+  return { follow, handleChanged, handleErased, reconcile, reconcileEntry };
+}
