@@ -4347,3 +4347,41 @@ test('service_worker routes subtitle progress to the tab the popup names', async
   await pending;
   assert.equal(tabMessages[before].tabId, 33);
 });
+
+test('service_worker answers START_BATCH_QUEUE once running, refuses a second one and keeps private items out of history', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  globalThis.chrome.tabs.get = async (tabId) => ({ id: tabId, incognito: tabId === 66 });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.chrome.downloads.download = async (opts) => {
+    await gate;
+    return originalDownload(opts);
+  };
+  try {
+    const item = { url: 'https://cdn.example.com/media/private.mp4', filename: 'private.mp4', requestId: 'b1', tabId: 66 };
+    const started = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.START_BATCH_QUEUE, items: [item] });
+    assert.equal(started.ok, true);
+    assert.equal(started.running, true);
+    assert.equal(started.activeRequestId, 'b1');
+    // The private window closes before its item is recorded.
+    delete globalThis.chrome.tabs.get;
+
+    const second = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.START_BATCH_QUEUE, items: [item] });
+    assert.deepEqual([second.ok, second.error], [false, 'BATCH_ALREADY_RUNNING']);
+    const invalid = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.START_BATCH_QUEUE, items: 'x' });
+    assert.equal(invalid.ok, false);
+
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const state = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
+    assert.equal(state.running, false);
+    assert.equal(state.startedCount, 1);
+    assert.equal(readHistory().length, 0);
+  } finally {
+    release();
+    globalThis.chrome.downloads.download = originalDownload;
+    delete globalThis.chrome.tabs.get;
+  }
+});

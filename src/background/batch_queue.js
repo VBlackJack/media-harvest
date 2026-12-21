@@ -18,11 +18,13 @@ import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
 
 /**
  * Creates a Service Worker-hosted resilient batch download queue that continues
- * executing even if the popup closes mid-batch.
+ * executing even if the popup closes mid-batch. The queue lives in memory only: when the worker is
+ * killed, the items not started yet are lost. The keep-alive hold only lowers that risk.
  * @param {{
  *   executeItem: (item: object) => Promise<{ downloadId?: number, requestId?: string }>,
  *   cancelRequest?: (requestId: string) => Promise<void>,
  *   notifyProgress?: (snapshot: object) => void,
+ *   holdKeepAlive?: () => () => void,
  *   delayMs?: number
  * }} deps
  */
@@ -39,6 +41,7 @@ export function createBackgroundBatchQueue(deps) {
           }).catch(() => {});
         }
       };
+  const holdKeepAlive = typeof deps.holdKeepAlive === 'function' ? deps.holdKeepAlive : () => () => {};
   const delayMs = typeof deps.delayMs === 'number' ? deps.delayMs : LIMITS.BATCH_DOWNLOAD_DELAY_MS;
 
   const state = {
@@ -55,6 +58,7 @@ export function createBackgroundBatchQueue(deps) {
   function getSnapshot() {
     return {
       running: state.running,
+      activeRequestId: state.activeRequestId,
       total: state.total,
       completed: state.completed,
       startedCount: state.startedCount,
@@ -77,11 +81,14 @@ export function createBackgroundBatchQueue(deps) {
   }
 
   async function start(items) {
-    const queue = Array.isArray(items) ? items.filter(Boolean) : [];
+    const queue = Array.isArray(items)
+      ? items.filter(Boolean).slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS)
+      : [];
     if (state.running) {
       return { ok: false, error: 'BATCH_ALREADY_RUNNING', ...getSnapshot() };
     }
     if (queue.length === 0) {
+      notifyProgress(getSnapshot());
       return { ok: true, ...getSnapshot() };
     }
 
@@ -93,7 +100,7 @@ export function createBackgroundBatchQueue(deps) {
     state.startedCount = 0;
     state.failedCount = 0;
     state.lastError = '';
-    notifyProgress(getSnapshot());
+    const releaseKeepAlive = holdKeepAlive();
 
     try {
       for (let idx = 0; idx < queue.length; idx += 1) {
@@ -103,6 +110,7 @@ export function createBackgroundBatchQueue(deps) {
         const item = queue[idx];
         const reqId = item.requestId || `bgbatch_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
         state.activeRequestId = reqId;
+        notifyProgress(getSnapshot());
         try {
           await executeItem({ ...item, requestId: reqId });
           state.startedCount += 1;
@@ -124,6 +132,7 @@ export function createBackgroundBatchQueue(deps) {
     } finally {
       state.running = false;
       state.activeRequestId = '';
+      releaseKeepAlive();
       notifyProgress(getSnapshot());
     }
 

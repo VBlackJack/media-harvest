@@ -184,8 +184,9 @@ const offscreenTransport = createOffscreenTransport({
 offscreenTransport.registerBridgeListener();
 
 const backgroundBatchQueue = createBackgroundBatchQueue({
-  executeItem: (item) => handleDownloadMedia(item),
-  cancelRequest: (reqId) => cancelDownloadBuild(reqId)
+  executeItem: (item) => handleDownloadMedia(item, item.privateOrigin ? { incognito: true } : undefined),
+  cancelRequest: (reqId) => cancelDownloadBuild(reqId),
+  holdKeepAlive: () => offscreenTransport.holdKeepAlive()
 });
 
 /**
@@ -3062,6 +3063,30 @@ async function isIncognitoOrigin(payload, senderTab) {
 }
 
 /**
+ * Starts the background batch queue and answers as soon as it runs. The private-window flag of every
+ * item is resolved now: its tab may be closed by the time the queue reaches it.
+ * @param {unknown} items DOWNLOAD_MEDIA payloads.
+ * @returns {Promise<object>}
+ */
+async function startBatchQueue(items) {
+  if (!Array.isArray(items)) {
+    return { ok: false, error: 'INVALID_URL' };
+  }
+  const resolved = await Promise.all(
+    items.filter(Boolean).slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS).map(async (item) => ({
+      ...item,
+      privateOrigin: await isIncognitoOrigin(item)
+    }))
+  );
+  // Checked with no await before start(), so a second request cannot slip in between.
+  if (backgroundBatchQueue.getSnapshot().running) {
+    return { ok: false, error: 'BATCH_ALREADY_RUNNING' };
+  }
+  backgroundBatchQueue.start(resolved).catch(() => {});
+  return { ok: true, ...backgroundBatchQueue.getSnapshot() };
+}
+
+/**
  * Starts a download either directly, via image conversion, via MSE export, or via HLS/DASH offscreen assembly.
  * @param {{ url: string, playlistUrl?: string, isStream?: boolean, isMse?: boolean, convertTo?: string, filename?: string, saveAs?: boolean, requestId?: string }} payload
  * @returns {Promise<{ downloadId: number, requestId: string }>}
@@ -3465,7 +3490,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === MESSAGE_TYPES.START_BATCH_QUEUE) {
-    backgroundBatchQueue.start(message.items)
+    startBatchQueue(message.items)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

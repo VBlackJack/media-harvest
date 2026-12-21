@@ -179,6 +179,8 @@ export const LIMITS = Object.freeze({
   DOWNLOAD_FOLDER_MAX_LENGTH: 64,
   DOWNLOAD_FOLDER_MAX_DEPTH: 3,
   MAX_CAPTURED_PER_TAB: 120,
+  /** One batch cannot queue more items than a tab can have captured. Keep equal to MAX_CAPTURED_PER_TAB. */
+  MAX_BATCH_QUEUE_ITEMS: 120,
   MIN_IMAGE_DIMENSION_PX: 64,
   MIN_IMAGE_DIMENSION_MIN_PX: 0,
   MIN_IMAGE_DIMENSION_MAX_PX: 2000,
