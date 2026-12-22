@@ -47,7 +47,7 @@ For streams exceeding browser memory limits (`512` MB) or complex platform forma
 
 - **Windows (PowerShell):**
   ```powershell
-  .\companion\install_companion.ps1 -ExtensionId <YOUR_EXTENSION_ID>
+  powershell -ExecutionPolicy Bypass -File .\companion\install_companion.ps1 -ExtensionId <YOUR_EXTENSION_ID>
   ```
 - **Linux / macOS (Bash):**
   ```bash
@@ -60,7 +60,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 **Updating the companion:** the `companion/` files are not part of the extension package, so after updating the extension, update them from the repository. **Check status** in Options compares the installed host version with the extension: below `1.2.0`, companion downloads are blocked with a "companion too old" error; below `1.4.0`, only a warning is shown and downloads still work, but two videos with the same name can give a single file.
 
-- **Windows:** replace the files in the `companion/` folder you installed from, or run `.\companion\install_companion.ps1 -ExtensionId <YOUR_EXTENSION_ID>` again from the new folder.
+- **Windows:** replace the files in the `companion/` folder you installed from, or run `powershell -ExecutionPolicy Bypass -File .\companion\install_companion.ps1 -ExtensionId <YOUR_EXTENSION_ID>` again from the new folder.
 - **Linux / macOS:** replace the files, then re-run `bash ./companion/install_companion.sh <YOUR_EXTENSION_ID>`.
 
 ## Shortcuts & Controls

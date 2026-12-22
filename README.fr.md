@@ -47,7 +47,7 @@ Pour les vidéos dépassant la limite mémoire navigateur (`512` Mo) ou les form
 
 - **Windows (PowerShell) :**
   ```powershell
-  .\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>
+  powershell -ExecutionPolicy Bypass -File .\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>
   ```
 - **Linux / macOS (Bash) :**
   ```bash
@@ -60,7 +60,7 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 
 **Mettre à jour le compagnon :** les fichiers de `companion/` ne font pas partie du paquet de l'extension : après une mise à jour de l'extension, il faut les mettre à jour depuis le dépôt. **Tester la connexion** dans les Options compare la version de l'hôte installé avec l'extension : en dessous de `1.2.0`, les téléchargements compagnon sont bloqués avec une erreur "compagnon trop ancien" ; en dessous de `1.4.0`, seul un avertissement s'affiche et les téléchargements continuent de fonctionner, mais deux vidéos de même nom peuvent ne donner qu'un seul fichier.
 
-- **Windows :** remplacer les fichiers du dossier `companion/` depuis lequel vous avez installé, ou relancer `.\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>` depuis le nouveau dossier.
+- **Windows :** remplacer les fichiers du dossier `companion/` depuis lequel vous avez installé, ou relancer `powershell -ExecutionPolicy Bypass -File .\companion\install_companion.ps1 -ExtensionId <ID_DE_L_EXTENSION>` depuis le nouveau dossier.
 - **Linux / macOS :** remplacer les fichiers, puis relancer `bash ./companion/install_companion.sh <ID_DE_L_EXTENSION>`.
 
 ## Raccourcis et contrôles
