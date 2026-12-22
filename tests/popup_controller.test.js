@@ -4528,6 +4528,53 @@ test('an image in its second attempt can be cancelled, and the button goes at th
   assert.equal(entry.downloadBtn.disabled, false);
 });
 
+test('a reopened popup releases the card of a second attempt that fails', async () => {
+  const { controller, card, receive, banner, seen } = await createStateHarness({ builds: [photoBuild] });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.downloadBtn.disabled, true);
+
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, {
+    requestId: 'req-again', state: 'interrupted', error: 'DOWNLOAD_FORBIDDEN'
+  });
+  assert.equal(entry.progressEl.className, 'error-line');
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), true);
+  assert.equal(controller.state.activeBuildsByUrl.size, 0);
+  assert.equal(banner(), '', 'the card on screen carries the failure alone');
+  assert.equal(seen().length, 1);
+});
+
+test('a reopened popup shows the completion of a second attempt, and ignores unknown requests', async () => {
+  const { card, receive, banner } = await createStateHarness({ builds: [photoBuild] });
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: 'req-elsewhere', state: 'interrupted', error: 'X' });
+  assert.equal(banner(), '');
+
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: 'req-again', state: 'complete' });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(banner(), 'popup_status_download_done:photo.jpg');
+});
+
+test('a second attempt failing on a card that is filtered out or not rendered is named in the banner', async () => {
+  const expected = 'popup_status_download_failed_named:clip.mp4,popup_error_download_forbidden';
+  const failure = { requestId: 'req-clip', state: 'interrupted', error: 'DOWNLOAD_FORBIDDEN' };
+  const builds = [{ requestId: 'req-clip', url: STATE_CLIP.url }];
+
+  const filtered = await createStateHarness({ builds });
+  filtered.card(STATE_CLIP.url).card.classList.add('hidden');
+  filtered.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, failure);
+  assert.equal(filtered.banner(), expected);
+  assert.equal(filtered.controller.state.activeBuildsByUrl.size, 0);
+
+  const unrendered = await createStateHarness({ builds, renderPageSize: 1 });
+  assert.equal(unrendered.card(STATE_CLIP.url), undefined);
+  unrendered.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, failure);
+  assert.equal(unrendered.banner(), expected);
+  assert.equal(unrendered.controller.state.activeBuildsByUrl.size, 0);
+});
+
 test('failures kept by the background are written on their card until it is downloaded again', async () => {
   const { controller, card, banner, seen } = await createStateHarness({
     recentFailures: [{ requestId: 'f1', url: STATE_PHOTO.url, name: 'photo.jpg', error: 'DOWNLOAD_FORBIDDEN' }]

@@ -1162,7 +1162,7 @@ export function createPopupController(deps = {}) {
    */
   function renderDownloadOutcome(entry, record) {
     const { progressEl, downloadBtn } = entry;
-    const silent = Boolean(record.batch);
+    const silent = Boolean(record.batch || record.silent);
     hideProgressBar(entry);
     if (record.state !== DOWNLOAD_STATES.IN_PROGRESS && entry.activeRequestId
       && entry.activeRequestId === entry.trackedRequestId) {
@@ -1210,6 +1210,8 @@ export function createPopupController(deps = {}) {
       // The answer to the download request is still on its way.
       if (state.localPendingRequestIds.has(requestId)) {
         outcomes.hold(message);
+      } else if (message.state !== DOWNLOAD_STATES.IN_PROGRESS) {
+        settleUnrecordedDownload(message);
       }
       return;
     }
@@ -1237,6 +1239,69 @@ export function createPopupController(deps = {}) {
       }
     }
     showTrackedOutcome(requestId, record);
+  }
+
+  /**
+   * Ends a download this popup did not start itself (it was reopened meanwhile), known only through
+   * the build its progress messages described.
+   * @param {{ requestId: string, state: string, error?: string, downloadId?: number }} message
+   */
+  function settleUnrecordedDownload(message) {
+    const { requestId } = message;
+    let buildUrl = '';
+    for (const [url, build] of state.activeBuildsByUrl) {
+      if (build.requestId === requestId) {
+        buildUrl = url;
+        state.activeBuildsByUrl.delete(url);
+      }
+    }
+    const entry = findCardEntryForBuild(requestId, buildUrl);
+    const url = entry ? entry.item.url : buildUrl;
+    // Nothing on screen ever mentioned this request: there is nothing to report.
+    if (!url) {
+      return;
+    }
+    const item = entry ? entry.item : state.items.find((candidate) => candidate.url === url);
+    const record = {
+      url,
+      name: (item && item.suggestedFilename) || '',
+      hasNote: false,
+      downloadId: message.downloadId,
+      state: message.state,
+      error: message.error || '',
+      // A running batch speaks for its own files.
+      silent: state.batchRunning && isBatchRequestId(requestId)
+    };
+    outcomes.track(requestId, record);
+    resetProgressAnnouncement(requestId);
+    if (entry) {
+      entry.activeRequestId = requestId;
+      entry.trackedRequestId = requestId;
+      showTrackedOutcome(requestId, record);
+      return;
+    }
+    if (record.silent) {
+      return;
+    }
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+      showFailureBanner(record);
+    } else if (record.state === DOWNLOAD_STATES.CANCELLED) {
+      setStatusBanner(translateFn('popup_status_download_cancelled'));
+    } else if (record.state === DOWNLOAD_STATES.COMPLETE && record.name) {
+      announceDownloaded(record);
+    }
+  }
+
+  /**
+   * Says in the banner that a file failed, naming it when its name is known.
+   * @param {{ name: string, error: string }} record
+   */
+  function showFailureBanner(record) {
+    const reason = localizeError(record.error, translateFn);
+    setStatusBanner(record.name
+      ? translateFn('popup_status_download_failed_named', [leafName(record.name), reason])
+      : reason, true);
+    markFailuresSeen();
   }
 
   /** Tells the background that the user has been shown the failures of this tab. */
@@ -1311,13 +1376,10 @@ export function createPopupController(deps = {}) {
     const unseen = !followed || state.lightboxEntry || entry.card.classList.contains('hidden');
     // A batch speaks for its files only while its progress or its summary is what the banner shows.
     const { batch } = record;
-    const alone = !batch || batch !== currentBatch
-      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText);
+    const alone = !record.silent && (!batch || batch !== currentBatch
+      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText));
     if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
-      setStatusBanner(translateFn('popup_status_download_failed_named', [
-        leafName(record.name),
-        localizeError(record.error, translateFn)
-      ]), true);
+      showFailureBanner(record);
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
         setStatusBanner('');
