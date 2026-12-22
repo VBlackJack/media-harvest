@@ -4816,3 +4816,90 @@ test('failures of a private window have no id and are each counted', async () =>
   await later.done;
   assert.equal(banner(), 'popup_status_recent_failures_one');
 });
+
+const STREAM_ITEM = {
+  url: 'https://cdn.example.com/master.m3u8', type: 'stream', isStream: true, source: 'network', suggestedFilename: 'show.mp4'
+};
+const STREAM_FAILURE = { requestId: 's1', url: STREAM_ITEM.url, name: 'show.mp4', error: 'HTTP 403' };
+const STREAM_REASON = 'popup_error_http_status:403';
+
+/** A popup on one stream, whose inspection answers when the test says so. */
+async function createStreamHarness({ recentFailures } = {}) {
+  let answer = null;
+  const harness = await createStateHarness({
+    items: [STREAM_ITEM],
+    recentFailures,
+    respond: (msg) => (msg.type === MESSAGE_TYPES.INSPECT_HLS
+      ? new Promise((resolve) => { answer = resolve; })
+      : null)
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const inspect = async (variant = {}) => {
+    await settle();
+    answer({ ok: true, variants: [{ url: STREAM_ITEM.url, ...variant }] });
+    await settle();
+  };
+  const entry = harness.card(STREAM_ITEM.url);
+  const line = () => (entry.progressEl.classList.contains('hidden') ? '' : entry.progressEl.textContent);
+  return { ...harness, entry, inspect, line };
+}
+
+const OVER_CAP = { estimatedBytes: LIMITS.MAX_HLS_BUFFER_BYTES + 1 };
+const capWarning = `popup_warning_exceeds_limit:${Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB)}`;
+
+test('a kept failure survives the inspection of its stream', async () => {
+  const { inspect, line } = await createStreamHarness({ recentFailures: [STREAM_FAILURE] });
+  await inspect();
+  assert.equal(line(), STREAM_REASON);
+});
+
+test('a failure arriving after the inspection stays through a silent refresh', async () => {
+  let failures;
+  let answer = null;
+  const { controller, card } = await createStateHarness({
+    items: [STREAM_ITEM],
+    media: (msg, response) => ({ ...response, recentFailures: failures }),
+    respond: (msg) => (msg.type === MESSAGE_TYPES.INSPECT_HLS
+      ? new Promise((resolve) => { answer = resolve; })
+      : null)
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  answer({ ok: true, variants: [{ url: STREAM_ITEM.url, ...OVER_CAP }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  failures = [STREAM_FAILURE];
+  await controller.loadActiveTabMedia({ showLoading: false });
+  assert.equal(card(STREAM_ITEM.url).progressEl.textContent, STREAM_REASON);
+  // Picking another quality redraws the size warning, which must not take the line.
+  await card(STREAM_ITEM.url).qualitySelect.dispatchEvent({ type: 'change' });
+  assert.equal(card(STREAM_ITEM.url).progressEl.textContent, STREAM_REASON);
+  failures = [];
+  await controller.loadActiveTabMedia({ showLoading: false });
+  assert.equal(card(STREAM_ITEM.url).progressEl.textContent, STREAM_REASON);
+});
+
+test('a failure comes before the size warning of a stream, which returns with the next attempt', async () => {
+  const { controller, entry, inspect, line } = await createStreamHarness({ recentFailures: [STREAM_FAILURE] });
+  await inspect(OVER_CAP);
+  assert.equal(line(), STREAM_REASON);
+  await controller.loadActiveTabMedia({ showLoading: false });
+  assert.equal(line(), STREAM_REASON);
+
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: 'req-new', url: STREAM_ITEM.url, done: 1, total: 4
+  });
+  assert.equal(line(), 'popup_status_hls_segments:1,4');
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: 'req-new', url: STREAM_ITEM.url, ok: true
+  });
+  assert.equal(line(), capWarning);
+  assert.equal(entry.showingOutcome, false);
+});
+
+test('the state of a followed download survives the inspection and a later refresh of an oversized stream', async () => {
+  const { controller, entry, inspect, line } = await createStreamHarness();
+  await controller.triggerDownload(entry, STREAM_ITEM.url);
+  await inspect(OVER_CAP);
+  assert.equal(line(), 'popup_card_state_in_progress');
+  await controller.loadActiveTabMedia({ showLoading: false });
+  assert.equal(line(), 'popup_card_state_in_progress');
+});

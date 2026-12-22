@@ -1090,6 +1090,7 @@ export function createPopupController(deps = {}) {
     }
     entry.activeRequestId = build.requestId;
     entry.showingCapWarning = false;
+    entry.showingOutcome = false;
     entry.downloadBtn.disabled = true;
     // Every running build can be cancelled, including the second attempt of an image or a file.
     if (entry.cancelBtn) {
@@ -1169,6 +1170,8 @@ export function createPopupController(deps = {}) {
       downloadBtn.disabled = false;
     }
     progressEl.classList.remove('hidden');
+    entry.showingCapWarning = false;
+    entry.showingOutcome = record.state !== DOWNLOAD_STATES.CANCELLED && record.state !== DOWNLOAD_STATES.UNKNOWN;
     const saving = record.state === DOWNLOAD_STATES.IN_PROGRESS || record.state === DOWNLOAD_STATES.COMPLETE;
     if (saving && record.note) {
       // The banner speaks for the whole batch, so the card carries the caveat of its file.
@@ -1333,12 +1336,16 @@ export function createPopupController(deps = {}) {
     if (failure.tabId !== state.activeTabId) {
       if (entry.showsRecentFailure) {
         entry.showsRecentFailure = false;
+        entry.showingOutcome = false;
         entry.progressEl.classList.add('hidden');
         entry.progressEl.textContent = '';
+        updateStreamLimitWarning(entry, cardContext);
       }
       return;
     }
     entry.showsRecentFailure = true;
+    entry.showingCapWarning = false;
+    entry.showingOutcome = true;
     entry.progressEl.className = 'error-line';
     entry.progressEl.textContent = localizeError(failure.error, translateFn);
     entry.progressEl.classList.remove('hidden');
@@ -1504,6 +1511,7 @@ export function createPopupController(deps = {}) {
     entry.activeRequestId = requestId;
     entry.trackedRequestId = '';
     entry.showingCapWarning = false;
+    entry.showingOutcome = false;
     state.localPendingRequestIds.add(requestId);
     state.recentFailures.delete(item.url);
     setStatusBanner('');
@@ -1578,6 +1586,7 @@ export function createPopupController(deps = {}) {
       }
     } catch (err) {
       failed = true;
+      entry.showingOutcome = true;
       if (err && err.message === 'DOWNLOAD_CANCELLED') {
         progressEl.className = 'progress-line';
         progressEl.textContent = localizeError(err.message, translateFn);
@@ -2602,10 +2611,11 @@ export function createPopupController(deps = {}) {
         batch: currentBatch
       });
       const entry = state.cardsByUrl.get(url);
-      const hadFailure = state.recentFailures.delete(url);
+      state.recentFailures.delete(url);
       if (entry) {
         entry.trackedRequestId = requestId;
-        if (hadFailure) {
+        if (entry.showingOutcome) {
+          entry.showingOutcome = false;
           entry.progressEl.classList.add('hidden');
           entry.progressEl.textContent = '';
         }
@@ -3168,16 +3178,21 @@ export function createPopupController(deps = {}) {
         renderDownloadOutcome(entry, tracked);
       } else if (message.ok) {
         entry.progressEl.classList.add('hidden');
+        entry.showingOutcome = false;
         if (!fromBatch) {
           showDownloadSuccessStatus(message);
         }
         updateStreamLimitWarning(entry, cardContext);
         if (tracked && tracked.note) {
+          entry.showingCapWarning = false;
+          entry.showingOutcome = true;
           entry.progressEl.className = 'progress-line is-warning';
           entry.progressEl.textContent = tracked.note;
           entry.progressEl.classList.remove('hidden');
         }
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
+        entry.showingCapWarning = false;
+        entry.showingOutcome = true;
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
@@ -3185,6 +3200,8 @@ export function createPopupController(deps = {}) {
           setStatusBanner(translateFn('popup_status_download_cancelled'));
         }
       } else {
+        entry.showingCapWarning = false;
+        entry.showingOutcome = true;
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
