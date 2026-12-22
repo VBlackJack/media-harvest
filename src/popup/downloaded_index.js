@@ -1,0 +1,87 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { DOWNLOAD_STATES, LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../config/constants.js';
+
+/**
+ * Lists when each address was last saved, from the browser's completed downloads and from the history,
+ * which alone knows the address behind an assembled file. A converted or audio-only copy is not the file.
+ * @param {object[]} downloads Items of chrome.downloads.search.
+ * @param {object[]} history Entries of the download history.
+ * @returns {Map<string, number>} Address to the time of its latest download.
+ */
+function indexDownloads(downloads, history) {
+  const index = new Map();
+  const add = (url, time) => {
+    if (url && time > (index.get(url) || 0)) {
+      index.set(url, time);
+    }
+  };
+  for (const item of downloads) {
+    // The address asked for, not finalUrl: a card holds the address before any redirect.
+    if (item.state === DOWNLOAD_STATES.COMPLETE && !item.incognito) {
+      add(item.url, Date.parse(item.endTime || item.startTime));
+    }
+  }
+  for (const entry of history) {
+    if (entry.state === DOWNLOAD_STATES.COMPLETE && !entry.audioOnly && !entry.convertTo) {
+      add(entry.url, entry.timestamp);
+    }
+  }
+  return index;
+}
+
+/**
+ * Reads what has already been downloaded. Never rejects: a source that fails or is missing adds nothing.
+ * @param {object} chromeApi
+ * @returns {Promise<{ index: Map<string, number>, clearedAt: number }>}
+ */
+export async function readDownloaded(chromeApi) {
+  const attempt = async (read, fallback) => {
+    try {
+      return (await read()) || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const [downloads, history, stored] = await Promise.all([
+    attempt(() => chromeApi.downloads.search({
+      state: DOWNLOAD_STATES.COMPLETE,
+      orderBy: ['-startTime'],
+      limit: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS
+    }), []),
+    attempt(async () => (await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY })).history, []),
+    attempt(() => chromeApi.storage.local.get(STORAGE_KEYS.DOWNLOADED_CLEARED_AT), {})
+  ]);
+  return {
+    index: indexDownloads(downloads, history),
+    clearedAt: Number(stored[STORAGE_KEYS.DOWNLOADED_CLEARED_AT]) || 0
+  };
+}
+
+/**
+ * Keeps the time of a history clear, so the marks it removed do not come back.
+ * @param {object} chromeApi
+ * @param {number} time
+ * @returns {Promise<void>}
+ */
+export async function saveClearedAt(chromeApi, time) {
+  try {
+    await chromeApi.storage.local.set({ [STORAGE_KEYS.DOWNLOADED_CLEARED_AT]: time });
+  } catch {
+    // Without storage the marks are only gone until the popup closes.
+  }
+}

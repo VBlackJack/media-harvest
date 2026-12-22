@@ -1,0 +1,82 @@
+/*
+ * Copyright 2026 Julien Bombled
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DOWNLOAD_STATES, LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../src/config/constants.js';
+import { readDownloaded, saveClearedAt } from '../src/popup/downloaded_index.js';
+
+const item = (url, extra = {}) => ({
+  url, state: 'complete', incognito: false, endTime: '2026-10-01T10:00:00.000Z', ...extra
+});
+const entry = (url, extra = {}) => ({ url, state: DOWNLOAD_STATES.COMPLETE, timestamp: 1000, ...extra });
+
+function fakeApi({ downloads = [], history = [], stored = {}, calls = [] } = {}) {
+  return {
+    downloads: { search: async (query) => { calls.push(['search', query]); return downloads; } },
+    runtime: { sendMessage: async (message) => { calls.push(['send', message.type]); return { ok: true, history }; } },
+    storage: { local: { get: async () => stored, set: async (values) => { calls.push(['set', values]); } } }
+  };
+}
+
+test('downloaded index lists completed normal downloads by the address asked for', async () => {
+  const calls = [];
+  const { index } = await readDownloaded(fakeApi({
+    calls,
+    downloads: [
+      item('https://a.test/x.jpg', { finalUrl: 'https://cdn.test/x.jpg' }),
+      item('https://a.test/x.jpg', { endTime: '2026-09-01T10:00:00.000Z' }),
+      item('https://a.test/private.jpg', { incognito: true }),
+      item('https://a.test/failed.jpg', { state: 'interrupted' }),
+      item('https://a.test/running.jpg', { state: 'in_progress' })
+    ]
+  }));
+  assert.deepEqual([...index], [['https://a.test/x.jpg', Date.parse('2026-10-01T10:00:00.000Z')]]);
+  assert.deepEqual(calls.filter(([kind]) => kind === 'search').map(([, query]) => query), [
+    { state: 'complete', orderBy: ['-startTime'], limit: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS }
+  ]);
+  assert.deepEqual(calls.filter(([kind]) => kind === 'send'), [['send', MESSAGE_TYPES.GET_DOWNLOAD_HISTORY]]);
+});
+
+test('downloaded index takes complete history entries, never a converted or audio-only copy', async () => {
+  const { index } = await readDownloaded(fakeApi({
+    history: [
+      entry('https://a.test/master.m3u8', { isStream: true }),
+      entry('https://a.test/clip.mp4', { audioOnly: true }),
+      entry('https://a.test/pic.webp', { convertTo: 'png' }),
+      entry('https://a.test/a.mp4', { state: DOWNLOAD_STATES.UNKNOWN }),
+      entry('https://a.test/b.mp4', { state: DOWNLOAD_STATES.IN_PROGRESS }),
+      entry('https://a.test/c.mp4', { state: DOWNLOAD_STATES.CANCELLED }),
+      entry('https://a.test/d.mp4', { state: DOWNLOAD_STATES.INTERRUPTED })
+    ]
+  }));
+  assert.deepEqual([...index.keys()], ['https://a.test/master.m3u8']);
+});
+
+test('downloaded index survives a failing or missing source and reads the clear time', async () => {
+  const api = fakeApi({ history: [entry('https://a.test/h.mp4')], stored: { [STORAGE_KEYS.DOWNLOADED_CLEARED_AT]: 42 } });
+  delete api.downloads;
+  const partial = await readDownloaded(api);
+  assert.deepEqual([...partial.index.keys()], ['https://a.test/h.mp4']);
+  assert.equal(partial.clearedAt, 42);
+  const broken = async () => { throw new Error('boom'); };
+  const none = await readDownloaded({
+    downloads: { search: broken }, runtime: { sendMessage: broken }, storage: { local: { get: broken, set: broken } }
+  });
+  assert.deepEqual([...none.index], []);
+  assert.equal(none.clearedAt, 0);
+  await saveClearedAt({ storage: { local: { set: broken } } }, 7);
+});

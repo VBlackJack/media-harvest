@@ -487,6 +487,20 @@
     "message": "Video only (WebM)",
     "description": "Warning badge shown when a WebM DASH stream excludes separate audio tracks."
   },
+  "popup_badge_downloaded": {
+    "message": "Downloaded",
+    "description": "Badge on a card whose file was downloaded before."
+  },
+  "popup_badge_downloaded_on": {
+    "message": "Already downloaded on $DATE$",
+    "description": "Tooltip and accessible text of the Downloaded badge.",
+    "placeholders": {
+      "date": {
+        "content": "$1",
+        "example": "22/12/2026"
+      }
+    }
+  },
   "popup_badge_exceeds_limit": {
     "message": "Exceeds $LIMIT_MB$ MB cap",
     "description": "Warning badge when estimated stream size exceeds the offscreen assembly limit.",

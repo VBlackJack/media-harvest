@@ -223,6 +223,28 @@ function createBadge(label, variant = 'default', doc = document) {
 }
 
 /**
+ * Creates the badge of a file saved before. The date is in the tooltip, and read in place of the short label.
+ * @param {number} downloadedAt
+ * @param {object} context
+ * @returns {HTMLSpanElement}
+ */
+function createDownloadedBadge(downloadedAt, context) {
+  const { doc, translate } = resolveCardDeps(context);
+  const fullText = translate('popup_badge_downloaded_on', [context.formatDate(downloadedAt)]);
+  const badge = createBadge('', 'default', doc);
+  badge.classList.add('badge-downloaded');
+  badge.title = fullText;
+  const label = doc.createElement('span');
+  label.setAttribute('aria-hidden', 'true');
+  label.textContent = translate('popup_badge_downloaded');
+  const spoken = doc.createElement('span');
+  spoken.className = 'visually-hidden';
+  spoken.textContent = fullText;
+  badge.append(label, spoken);
+  return badge;
+}
+
+/**
  * Resolves the currently selected variant descriptor for a stream card.
  * @param {object | null} meta
  * @param {object | null} entry
@@ -311,6 +333,12 @@ export function renderBadges(badgesEl, item, entry = null, context = {}) {
     ) {
       badgesEl.appendChild(createBadge(translate('popup_badge_video_only'), 'warning', doc));
     }
+  }
+  // A live stream records something new each time; until a stream is inspected, it may be one.
+  const mayBeLive = item.canRecordLive || (item.isStream && (!meta || meta.isDynamic));
+  const downloadedAt = context.getDownloadedAt ? context.getDownloadedAt(item.url) : 0;
+  if (downloadedAt && !mayBeLive) {
+    badgesEl.appendChild(createDownloadedBadge(downloadedAt, context));
   }
 }
 

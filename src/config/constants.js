@@ -314,6 +314,8 @@ export const LIMITS = Object.freeze({
   MAX_DOWNLOAD_HISTORY: 15,
   /** Entries of running downloads kept beside them. */
   MAX_RUNNING_DOWNLOAD_HISTORY: 30,
+  /** Most recent completed browser downloads the popup reads to mark the files already saved. */
+  MAX_DOWNLOADED_SEARCH_RESULTS: 1000,
   /** Recent failed downloads kept per tab until a popup shows them. */
   MAX_TAB_FAILURES: 10,
   /**
@@ -485,6 +487,8 @@ export const STORAGE_KEYS = Object.freeze({
   USER_SETTINGS: 'user_settings',
   POPUP_UI_STATE: 'popup_ui_state',
   DOWNLOAD_HISTORY: 'download_history',
+  /** When the history was last cleared: older downloads are no longer marked on the cards. */
+  DOWNLOADED_CLEARED_AT: 'downloaded_cleared_at',
   /** Session storage, one key per tracked download. */
   DOWNLOAD_TRACK_PREFIX: 'download_track_',
   /** Session storage, one key per tab: failed downloads no popup has shown yet. */
