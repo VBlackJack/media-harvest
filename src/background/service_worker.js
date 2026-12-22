@@ -1527,6 +1527,17 @@ function buildMseAnimatedPayload(item, filename, presetId, settings, requestId, 
 }
 
 /**
+ * Every video of a post shares handle_id: the later ones need their position to stay distinct.
+ * @param {{ videoIndex?: unknown, videoCount?: unknown }} payload
+ * @returns {string} "_<index>" for a valid position after the first, else an empty string
+ */
+function tweetVideoSuffix({ videoIndex, videoCount }) {
+  const isPosition = (value) => Number.isInteger(value) && value >= 1 && value <= X_INTEGRATION.MAX_VIDEOS_PER_POST;
+  const isLater = isPosition(videoIndex) && isPosition(videoCount) && videoIndex > 1 && videoIndex <= videoCount;
+  return isLater ? `_${videoIndex}` : '';
+}
+
+/**
  * Resolves and downloads the video matching an inline X post click.
  * @param {number} tabId
  * @param {{ mediaId?: string, directSrc?: string, authorHandle?: string, tweetId?: string }} payload
@@ -1598,15 +1609,8 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     ? findSiblingStreamAudioUrl(chosen, allCandidatesForMatch)
     : findCompanionAudioUrl(chosen.url, networkItems);
 
-  // Every video of a post shares handle_id: the later ones need their position to stay distinct
-  const MAX_VIDEOS_PER_POST = 16;
-  const isVideoPosition = (value) => Number.isInteger(value) && value >= 1 && value <= MAX_VIDEOS_PER_POST;
-  const { videoIndex, videoCount } = payload;
-  const indexSuffix = isVideoPosition(videoIndex) && isVideoPosition(videoCount) && videoIndex > 1 && videoIndex <= videoCount
-    ? `_${videoIndex}`
-    : '';
   const baseStem = payload.authorHandle && payload.tweetId
-    ? `${payload.authorHandle}_${payload.tweetId}${indexSuffix}`
+    ? `${payload.authorHandle}_${payload.tweetId}${tweetVideoSuffix(payload)}`
     : deriveFilenameStem(chosen.url, '', pageUrl);
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,

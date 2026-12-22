@@ -789,7 +789,9 @@ export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],
   TWEET_PATH_PATTERN: /^\/([A-Za-z0-9_]+)\/status\/(\d+)/,
   GIF_THUMB_PATTERN: /tweet_video_thumb\/([A-Za-z0-9_-]+)/i,
-  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/'
+  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/',
+  // Upper bound accepted for the position a content script reports for a video in its post
+  MAX_VIDEOS_PER_POST: 16
 });
 
 export const DEFAULT_FILENAMES = Object.freeze({
