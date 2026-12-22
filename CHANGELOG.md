@@ -16,6 +16,14 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Pack and History drawers crushed:** they shrank to 31 and 22 pixels at normal popup size. Only one is open at a time now.
 - **Popup dead ends:** the empty page offers Reload tab, focus is kept when the filters are reset, and closing a Save As dialog counts as a cancellation, not an error.
 - **Duplicate locale key:** a key defined twice in both locale files was removed, and a guard now refuses duplicates.
+- **Failures with the popup closed went unnoticed:** measured on a stream refused with 403 while the popup was closed: the icon still showed its media count and the reopened popup said nothing. The icon now shows a red "!", and the failure appears on its card, or in one message when the file is not listed, the next time the popup opens. Nothing is stored about a private window beyond the fact that a download failed.
+- **Reopened popup out of step:** a download started before the popup was closed now ends on its card (or by name) instead of staying "in progress".
+- **Batch summary:** cancelled files are no longer counted as failures, incomplete files (cut at a cap, missing segments) are counted and keep their warning on their card, and Stop also reaches the file that is being prepared.
+- **Second attempts could not be cancelled:** every running build now has a working Cancel button, and a cancelled one no longer saves its file.
+- **Page buttons after a worker restart:** a button on X or on another site now learns the end of its download even when the background worker was restarted in between.
+- **Download history:** running downloads no longer push finished ones out of the list, and a download id that the browser reuses after a restart is not taken for an older download.
+- **Recoloured SVG in a batch or a ZIP:** the new colours are saved, as with a single download.
+- **Lightbox and pack drawer:** the lightbox shows the progress and the failure of the file it displays, and the controls of the pack drawer are named after their item for screen readers.
 - **Firefox pause and side panel:** pausing a download is not a cancellation, and a paused assembled download can resume. The side panel button is hidden inside the side panel.
 
 ### Added

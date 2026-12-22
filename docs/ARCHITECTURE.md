@@ -57,6 +57,7 @@ Media Harvest is a Manifest V3 Chrome extension (with an experimental Firefox bu
   - `tab_route_<tabId>` - Normalized route key (`origin + pathname`) used to clear stale captures across SPA/navigation changes.
   - `tab_mse_<tabId>` - Tracked MSE stream metadata per tab, keyed by frame and `mseId`. When the list is read, and after an MSE export failure, each frame holding items is probed with `MSE_LIST_STREAMS` (`FRAME_PROBE_TIMEOUT_MS`): items of a frame that no longer answers (removed, or navigated to a page without the bridge) or no longer lists them (reloaded) are dropped; a frame that times out or answers nothing usable keeps its items.
   - `tab_referer_<tabId>` - Tab origin/referer metadata used for authenticated media fetches.
+  - `tab_failures_<tabId>` - Failed downloads of the tab that no popup has shown yet (`requestId`, `url`, `name`, `error`; at most `LIMITS.MAX_TAB_FAILURES`, `10`). It drives the red "!" badge. `GET_MEDIA_FOR_TAB` hands them over once, in `recentFailures`, and removes them; navigation, tab close and `FAILURES_SEEN` clear them too. For a private window the three text fields are left empty.
   - `dnr_download_<downloadId>` - Persisted temporary DNR rule IDs scoped to active downloads for cleanup after service worker suspension.
   - `dnr_saver_tab_<tabId>` - Persisted temporary DNR rule IDs scoped to Stream Saver tabs for orphan cleanup on tab close or startup.
   - `download_blob_<downloadId>` - Maps active Chrome download IDs to offscreen Blob URLs so `chrome.downloads.onChanged` reliably revokes Blob URLs (and cleans up OPFS temp files) even if the MV3 service worker restarts. A paused download is not over: it keeps its Blob URL and can resume.
@@ -65,7 +66,7 @@ Media Harvest is a Manifest V3 Chrome extension (with an experimental Firefox bu
 - `chrome.storage.sync`:
   - `user_settings` - User configuration (`DEFAULT_SETTINGS`).
 - `chrome.storage.local`:
-  - `download_history` - Recent download history capped at `LIMITS.MAX_DOWNLOAD_HISTORY` (`15` items). Besides the fields needed for a retry (including `convertTo`, `rasterSizePx` and `svgSymbolId`), an entry holds its `state` (`in_progress`, `complete`, `interrupted`, `cancelled`, `unknown`), its `downloadId` and `downloadIdSetAt`: Firefox reuses download ids after a restart, so an item started well after that moment is another download. A cancelled download is removed from the history. Entries still `in_progress` are checked against the browser when the history is listed.
+  - `download_history` - Recent download history capped at `LIMITS.MAX_DOWNLOAD_HISTORY` (`15`) finished items, plus `LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY` (`30`) running ones. Besides the fields needed for a retry (including `convertTo`, `rasterSizePx` and `svgSymbolId`), an entry holds its `state` (`in_progress`, `complete`, `interrupted`, `cancelled`, `unknown`), its `downloadId` and `downloadIdSetAt`: Firefox reuses download ids after a restart, so an item started well after that moment is another download. A cancelled download is removed from the history. Entries still `in_progress` are checked against the browser when the history is listed.
   - `sticker_pack_items` - Persistent cross-tab Sticker & GIF Pack items capped at `LIMITS.MAX_STICKER_PACK_ITEMS`.
   - `popup_ui_state` - Persisted popup filter, sort, and image-filter preferences.
 - Serialization queues in `service_worker.js`:
@@ -78,7 +79,7 @@ Media Harvest is a Manifest V3 Chrome extension (with an experimental Firefox bu
 
 All message type constants are defined in `src/config/constants.js` (`MESSAGE_TYPES`):
 
-- Popup -> Service Worker: `GET_MEDIA_FOR_TAB`, `CLEAR_MEDIA_FOR_TAB`, `INSPECT_HLS`, `DOWNLOAD_MEDIA`, `DOWNLOAD_HLS_SUBTITLE`, `EXPORT_BATCH_ZIP`, `EXPORT_ANIMATED_MEDIA`, `EXPORT_STICKER_PACK`, `GET_STICKER_PACK`, `ADD_TO_STICKER_PACK`, `UPDATE_STICKER_PACK_ITEM`, `REMOVE_FROM_STICKER_PACK`, `CLEAR_STICKER_PACK`, `START_BATCH_QUEUE`, `CANCEL_BATCH_QUEUE`, `GET_BATCH_QUEUE_STATE`, `OPEN_STREAM_SAVER`, `START_TAB_CAPTURE`, `STOP_TAB_CAPTURE`, `STOP_LIVE_RECORD`, `CANCEL_DOWNLOAD`, `GET_ACTIVE_BUILDS`, `GET_DOWNLOAD_HISTORY`, `CLEAR_DOWNLOAD_HISTORY`, `SHOW_DOWNLOAD`, `CHECK_COMPANION`, `DOWNLOAD_WITH_COMPANION`, `CANCEL_COMPANION_DOWNLOAD`.
+- Popup -> Service Worker: `GET_MEDIA_FOR_TAB`, `CLEAR_MEDIA_FOR_TAB`, `INSPECT_HLS`, `DOWNLOAD_MEDIA`, `DOWNLOAD_HLS_SUBTITLE`, `EXPORT_BATCH_ZIP`, `EXPORT_ANIMATED_MEDIA`, `EXPORT_STICKER_PACK`, `GET_STICKER_PACK`, `ADD_TO_STICKER_PACK`, `UPDATE_STICKER_PACK_ITEM`, `REMOVE_FROM_STICKER_PACK`, `CLEAR_STICKER_PACK`, `START_BATCH_QUEUE`, `CANCEL_BATCH_QUEUE`, `GET_BATCH_QUEUE_STATE`, `OPEN_STREAM_SAVER`, `START_TAB_CAPTURE`, `STOP_TAB_CAPTURE`, `STOP_LIVE_RECORD`, `CANCEL_DOWNLOAD`, `GET_ACTIVE_BUILDS`, `GET_DOWNLOAD_HISTORY`, `CLEAR_DOWNLOAD_HISTORY`, `FAILURES_SEEN` (`{ tabId }`: an open popup has shown the failures of this tab), `SHOW_DOWNLOAD`, `CHECK_COMPANION`, `DOWNLOAD_WITH_COMPANION`, `CANCEL_COMPANION_DOWNLOAD`.
 - Content Script -> Service Worker: `DOWNLOAD_TWEET_VIDEO`, `DOWNLOAD_SITE_VIDEO`, `MSE_STREAM_UPDATED`, `MSE_STREAMS_REMOVED` (ids the frame announced, scoped to the sender tab and frame), `CANCEL_DOWNLOAD`.
 - Service Worker -> Content Script (per frame): `MSE_LIST_STREAMS` (ids the frame's bridge can still export).
 - Service Worker <-> Content Bridge: `EXPORT_MSE_STREAM` (tab frame export trigger).
@@ -87,7 +88,7 @@ All message type constants are defined in `src/config/constants.js` (`MESSAGE_TY
 - `DOWNLOAD_STATE_CHANGED` `{ downloadId, requestId, state, error }`: Service Worker -> extension pages and the originating tab (`tabs.sendMessage`). It never carries a URL or a file name, because of private windows.
 - `SHOW_DOWNLOAD` `{ historyId }` -> `{ ok, error? }`: reveals the file of a history entry; `DOWNLOAD_FILE_MISSING` when it is gone.
 - `OFFSCREEN_BUILD_FILE_BLOB` `{ requestId, url }` -> `{ ok, blobUrl, byteLength }` or `{ ok: false, error }`.
-- `START_BATCH_QUEUE` `{ items }` (`DOWNLOAD_MEDIA` payloads, at most `LIMITS.MAX_BATCH_QUEUE_ITEMS`, `500`): answers as soon as the queue runs, with its state, or `BATCH_ALREADY_RUNNING` / `INVALID_URL`. `CANCEL_BATCH_QUEUE` and `GET_BATCH_QUEUE_STATE` answer with the same state: `running`, `activeRequestId`, `total`, `completed`, `startedCount`, `failedCount`, `lastError`, `aborted`. `BATCH_QUEUE_PROGRESS` carries it too.
+- `START_BATCH_QUEUE` `{ items }` (`DOWNLOAD_MEDIA` payloads, at most `LIMITS.MAX_BATCH_QUEUE_ITEMS`, `500`): answers as soon as the queue runs, with its state, or `BATCH_ALREADY_RUNNING` / `INVALID_URL`. `CANCEL_BATCH_QUEUE` and `GET_BATCH_QUEUE_STATE` answer with the same state: `running`, `activeRequestId`, `total`, `completed`, `startedCount`, `failedCount`, `cancelledCount`, `partialCount` (files saved incomplete, also counted as started), `lastError`, `aborted`. `BATCH_QUEUE_PROGRESS` carries it too.
 
 ## Second Attempt of a Refused Download
 
