@@ -464,8 +464,9 @@ async function readStoredTabMedia(tabId) {
 
 /**
  * Reads both captured lists from inside the tab's write chain, so that everything queued before the
- * call is in them. Past the bound, reads storage as it is plus the pending entries: a video that is
- * still not there is then late rather than absent.
+ * call is in them. Past the bound, reads storage as it is: a video that is not there is then late rather
+ * than absent. The pending entries are left out, as they may belong to the page before or after a
+ * navigation that is still queued.
  * @param {number} tabId
  * @returns {Promise<{ networkItems: Array<object>, mseItems: Array<object>, missingError: string }>}
  */
@@ -483,13 +484,7 @@ async function readQueuedTabMedia(tabId) {
     if (inTime) {
       return inTime;
     }
-    const pending = [...(pendingNetworkEntries.get(tabId) || [])];
-    const stored = await readStoredTabMedia(tabId);
-    return {
-      ...stored,
-      networkItems: withPendingEntries(stored.networkItems, pending),
-      missingError: 'FETCH_TIMEOUT'
-    };
+    return { ...(await readStoredTabMedia(tabId)), missingError: 'FETCH_TIMEOUT' };
   } finally {
     clearTimeout(timer);
   }
@@ -1831,9 +1826,10 @@ function resolveTweetSourceVideo({ directSrc, posterUrl }) {
  * @param {number} tabId
  * @param {string | undefined} mediaId
  * @param {boolean} hasSourceVideo The click names a video by itself.
+ * @param {string | undefined} blobUrl Player address a stored MSE capture can answer alone, if any.
  * @returns {Promise<{ networkItems: Array<object>, mseItems: Array<object>, missingError: string }>}
  */
-async function readTweetMedia(tabId, mediaId, hasSourceVideo) {
+async function readTweetMedia(tabId, mediaId, hasSourceVideo, blobUrl) {
   // Taken before the read: an entry written in between would be in neither.
   const pending = [...(pendingNetworkEntries.get(tabId) || [])];
   const stored = await readStoredTabMedia(tabId);
@@ -1843,7 +1839,8 @@ async function readTweetMedia(tabId, mediaId, hasSourceVideo) {
       return { ...stored, networkItems };
     }
   }
-  return hasSourceVideo ? stored : readQueuedTabMedia(tabId);
+  const hasStoredMse = Boolean(blobUrl) && stored.mseItems.some((item) => item?.blobUrl === blobUrl);
+  return hasSourceVideo || hasStoredMse ? stored : readQueuedTabMedia(tabId);
 }
 
 /**
@@ -1857,15 +1854,16 @@ async function readTweetMedia(tabId, mediaId, hasSourceVideo) {
 async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab = undefined) {
   const settings = await loadSettings();
   const sourceVideo = resolveTweetSourceVideo(payload);
-  const { networkItems, mseItems, missingError } = await readTweetMedia(tabId, payload.mediaId, Boolean(sourceVideo));
+  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
+    ? payload.animatedPreset
+    : '';
+  const { networkItems, mseItems, missingError } = await readTweetMedia(
+    tabId, payload.mediaId, Boolean(sourceVideo), animatedPreset ? '' : payload.blobUrl
+  );
   const videoCandidates = networkItems.filter(isPostVideoCandidate);
   const allCandidatesForMatch = networkItems.filter(
     (item) => item.type === MEDIA_TYPES.STREAM || item.type === MEDIA_TYPES.VIDEO
   );
-
-  const animatedPreset = typeof payload.animatedPreset === 'string' && Object.hasOwn(ANIMATED_PRESET_SPECS, payload.animatedPreset)
-    ? payload.animatedPreset
-    : '';
 
   let chosen = null;
   if (payload.mediaId) {

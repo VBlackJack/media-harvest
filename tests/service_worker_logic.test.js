@@ -5796,22 +5796,56 @@ test('service_worker click answers FETCH_TIMEOUT when a capture write never sett
   }
 });
 
-test('service_worker click past the bound uses a pending capture', async (t) => {
-  const gate = gateTabWrites(9007);
+/**
+ * Runs a site click against a write that never settles, past the bound of the queued read.
+ * @param {import('node:test').TestContext} t
+ * @param {number} tabId
+ * @param {{ before?: () => void, during?: () => void }} steps What happens before and after the click.
+ * @returns {Promise<object | null>} The answer to the click.
+ */
+async function clickSitePastBound(t, tabId, { before, during }) {
+  const gate = gateTabWrites(tabId);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    captureResponse(9007, 'https://cdn.example.com/slow/master.m3u8');
-    const click = clickSite(9007, { requestId: 'site_slow' });
+    before?.();
+    const click = clickSite(tabId, { requestId: `site_late_${tabId}` });
     await flushTurns();
+    during?.();
     t.mock.timers.tick(LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS);
     await flushTurns();
-    assert.equal(click.response?.ok, true);
-    assert.equal(builtPlaylist('site_slow'), 'https://cdn.example.com/slow/master.m3u8');
+    return click.response;
   } finally {
     t.mock.timers.reset();
     gate.restore();
     await flushTurns();
   }
+}
+
+const navigateTab = (tabId) => beforeRequestHandlers.forEach((handler) => handler({
+  tabId, type: 'main_frame', url: 'https://example.com/page-b'
+}));
+
+test('service_worker click past the bound never takes a capture of the previous page', async (t) => {
+  const response = await clickSitePastBound(t, 9007, {
+    before: () => {
+      captureResponse(9007, 'https://cdn.example.com/page-a/master.m3u8');
+      navigateTab(9007);
+    }
+  });
+  assert.equal(response?.error, 'FETCH_TIMEOUT');
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker click past the bound never takes a capture of the next page', async (t) => {
+  const response = await clickSitePastBound(t, 9010, {
+    before: () => captureResponse(9010, 'https://pbs.twimg.com/media/page-a.jpg'),
+    during: () => {
+      navigateTab(9010);
+      captureResponse(9010, 'https://cdn.example.com/page-b/master.m3u8');
+    }
+  });
+  assert.equal(response?.error, 'FETCH_TIMEOUT');
+  assert.equal(downloads.length, 0);
 });
 
 test('service_worker click with nothing captured and nothing queued answers PLAY_FIRST at once', async () => {
@@ -5843,4 +5877,29 @@ test('service_worker click that its own source decides does not wait for queued 
     gate.restore();
     await flushTurns();
   }
+});
+
+test('service_worker X click on a stored MSE capture does not wait for queued captures', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}9011`, [
+    { url: 'mse://own', isMse: true, mseId: 'own', frameId: 0, type: 'video', ext: 'mp4', blobUrl: 'blob:https://x.com/own' }
+  ]);
+  const gate = gateTabWrites(9011);
+  try {
+    captureResponse(9011, 'https://pbs.twimg.com/media/queued.jpg');
+    const click = clickTweet(9011, { requestId: 'x_mse', blobUrl: 'blob:https://x.com/own' });
+    await flushTurns();
+    assert.equal(click.response?.ok, true);
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});
+
+test('service_worker forgets a waiting capture once it is stored', async () => {
+  captureResponse(9012, tweetMaster('5012'));
+  await flushTurns();
+  assert.equal(sessionStore.has(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}9012`), true);
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB, tabId: 9012 });
+  const resp = await clickTweet(9012, { requestId: 'x_forgotten', mediaId: '5012' }).done;
+  assert.equal(resp.error, 'PLAY_FIRST');
 });
