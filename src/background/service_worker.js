@@ -1527,11 +1527,18 @@ function buildMseAnimatedPayload(item, filename, presetId, settings, requestId, 
 }
 
 /**
- * Every video of a post shares handle_id: the later ones need their position to stay distinct.
- * @param {{ videoIndex?: unknown, videoCount?: unknown }} payload
- * @returns {string} "_<index>" for a valid position after the first, else an empty string
+ * Every video of a post shares handle_id: the later ones need a suffix of their own to stay distinct.
+ * The position in the post serves when the page gives it, else the identity of the media.
+ * @param {{ videoIndex?: unknown, videoCount?: unknown, isPositionUnknown?: unknown, mediaId?: unknown }} payload
+ * @param {{ url: string, mseId?: string }} chosen
+ * @returns {string} "_<position or media id>", or an empty string for the first or only video
  */
-function tweetVideoSuffix({ videoIndex, videoCount }) {
+function tweetVideoSuffix({ videoIndex, videoCount, isPositionUnknown, mediaId }, chosen) {
+  if (isPositionUnknown === true) {
+    const identity = (typeof mediaId === 'string' && mediaId)
+      || extractMediaId(chosen.url) || chosen.mseId || deriveFilenameStem(chosen.url);
+    return `_${identity}`;
+  }
   const isPosition = (value) => Number.isInteger(value) && value >= 1 && value <= X_INTEGRATION.MAX_VIDEOS_PER_POST;
   const isLater = isPosition(videoIndex) && isPosition(videoCount) && videoIndex > 1 && videoIndex <= videoCount;
   return isLater ? `_${videoIndex}` : '';
@@ -1589,11 +1596,14 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
-  if (!chosen && videoCandidates.length > 0) {
+  // A captured stream is not tied to the clicked element: in a post with several videos it may be another one
+  if (!chosen && videoCandidates.length > 0 && payload.hasSeveralVideos !== true) {
     const rankedAll = rankVideoCandidates(videoCandidates);
     const distinctIds = new Set(rankedAll.map((item) => extractMediaId(item.url)).filter(Boolean));
     if (rankedAll.length === 1 || (!payload.mediaId && distinctIds.size === 1)) {
-      chosen = rankedAll[0];
+      const candidateId = extractMediaId(rankedAll[0].url);
+      const isOtherMedia = Boolean(payload.mediaId && candidateId && candidateId !== payload.mediaId);
+      chosen = isOtherMedia ? null : rankedAll[0];
     }
   }
   // Animated exports prefer any HTTP source above; the page's MSE capture is the last resort.
@@ -1610,7 +1620,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     : findCompanionAudioUrl(chosen.url, networkItems);
 
   const baseStem = payload.authorHandle && payload.tweetId
-    ? `${payload.authorHandle}_${payload.tweetId}${tweetVideoSuffix(payload)}`
+    ? `${payload.authorHandle}_${payload.tweetId}${tweetVideoSuffix(payload, chosen)}`
     : deriveFilenameStem(chosen.url, '', pageUrl);
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,

@@ -18,6 +18,8 @@
   const OVERLAY_CONFIG = Object.freeze({
     TWEET_SELECTOR: 'article[data-testid="tweet"]',
     VIDEO_SELECTOR: 'video',
+    // One per photo or video of a post
+    MEDIA_SLOT_SELECTOR: '[data-testid="tweetPhoto"]',
     ACTION_GROUP_SELECTOR: '[role="group"]',
     STATUS_LINK_SELECTOR: 'a[href*="/status/"]',
     BUTTON_ATTR: 'data-media-harvest-attached',
@@ -135,6 +137,46 @@
     };
   }
 
+  // Media ids of the videos seen in each post: the page unmounts videos, the post still holds them
+  const seenVideoIds = new Map();
+
+  /**
+   * Records the videos currently mounted in a post.
+   * @param {Element} article
+   * @param {Element[]} videos
+   * @returns {number} how many videos the post is known to hold
+   */
+  function rememberVideos(article, videos) {
+    let known = videos.length;
+    for (const video of videos) {
+      const { tweetId, mediaId } = extractTweetMetadata(article, video);
+      if (tweetId && mediaId) {
+        const ids = seenVideoIds.get(tweetId) || new Set();
+        seenVideoIds.set(tweetId, ids.add(mediaId));
+        known = Math.max(known, ids.size);
+      }
+    }
+    return known;
+  }
+
+  /**
+   * Describes which video of its post is being downloaded, without relying on what is mounted.
+   * @param {Element} article
+   * @param {Element} video
+   * @param {number} known videos the post is known to hold
+   * @returns {{ hasSeveralVideos?: boolean, videoIndex?: number, videoCount?: number, isPositionUnknown?: boolean }}
+   */
+  function describeVideoPosition(article, video, known) {
+    const slots = findDirectTweetElements(article, OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR);
+    const position = slots.indexOf(video.closest(OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR)) + 1;
+    const several = known > 1 ? { hasSeveralVideos: true } : {};
+    // Fewer slots than known videos: the page dropped some, so a position would shift
+    if (position > 0 && slots.length >= known) {
+      return { ...several, videoIndex: position, videoCount: slots.length };
+    }
+    return known > 1 ? { ...several, isPositionUnknown: true } : several;
+  }
+
   const resetTimers = new WeakMap();
   // Pending request ids live in script memory so the page cannot read or forge them
   const pendingRequestIds = new WeakMap();
@@ -226,10 +268,11 @@
       return;
     }
     for (const article of document.querySelectorAll(OVERLAY_CONFIG.TWEET_SELECTOR)) {
-      const video = findDirectTweetElement(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
-      if (!video) {
+      const mounted = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+      if (mounted.length === 0) {
         continue;
       }
+      rememberVideos(article, mounted);
       const actionBar = findDirectTweetElement(article, OVERLAY_CONFIG.ACTION_GROUP_SELECTOR);
       if (!actionBar || actionBar.hasAttribute(OVERLAY_CONFIG.BUTTON_ATTR)) {
         continue;
@@ -281,8 +324,7 @@
           const payload = extractTweetMetadata(article, currentVideo);
           payload.requestId = requestId;
           if (currentVideo) {
-            payload.videoIndex = videos.indexOf(currentVideo) + 1;
-            payload.videoCount = videos.length;
+            Object.assign(payload, describeVideoPosition(article, currentVideo, rememberVideos(article, videos)));
           }
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;
