@@ -668,6 +668,153 @@ assert len(seen) >= 5 and all(stdin == subprocess.DEVNULL for _, stdin in seen),
 `, 'PY_STDIN_OK');
 });
 
+// Stubs for jobs that do not end well: the child writes its files, then fails, hangs or is cancelled.
+const INTERRUPTED_STUBS = `
+import queue, threading
+
+JOB = [['one.mp4', 7], ['two.mp4', 5], ['two.f137.mp4', 4], ['two.f251-1.webm', 3], ['two.temp.mp4', 2],
+       ['three.mp4.part', 1]]
+FAIL = 'sys.exit(1)\\n'
+HANG = 'time.sleep(60)\\n'
+
+def page_files(job, tail):
+    code = ('import json, os, sys, time\\n'
+            'for name, size in json.loads(sys.argv[2]):\\n'
+            '    with open(os.path.join(sys.argv[1], name), "wb") as handle:\\n'
+            '        handle.write(b"x" * size)\\n'
+            'print("ready", flush=True)\\n') + tail
+    mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [
+        sys.executable, '-u', '-c', code, str(out_dir), json.dumps(job)]
+
+def cancelled(kind, filename=''):
+    control = queue.Queue()
+
+    def send_once_written():
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not list(work_dir.glob('.mh_stage_*/*.part')):
+            time.sleep(0.05)
+        control.put((kind, {'action': 'cancel'} if kind == 'msg' else None))
+
+    threading.Thread(target=send_once_written, daemon=True).start()
+    out = io.BytesIO()
+    mod.stream_download({'url': 'https://example.com/v', 'filename': filename}, stream=out, control_queue=control)
+    return out.getvalue()
+
+def clear():
+    for path in work_dir.iterdir():
+        path.unlink()
+`;
+
+function runInterruptedScenario(t, body, marker) {
+  runStagingScenario(t, `${INTERRUPTED_STUBS}${body}`, marker);
+}
+
+test('companion host publishes the finished videos of a job that fails or times out', (t) => {
+  runInterruptedScenario(t, `
+page_files(JOB, FAIL)
+assert one_shot(filename='') == {'ok': False, 'error': 'COMPANION_FAILED'}
+assert sizes() == {'one.mp4': 7, 'two.mp4': 5} and listing() == ['one.mp4', 'two.mp4'], listing()
+assert streamed(filename='') == {'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}
+assert listing() == ['one.mp4', 'one_1.mp4', 'two.mp4', 'two_1.mp4'], listing()
+
+clear()
+page_files([['media.mp4', 6], ['media.f137.mp4', 4]], FAIL)
+assert one_shot()['error'] == 'COMPANION_FAILED'
+assert streamed()['error'] == 'COMPANION_FAILED'
+assert listing() == ['name.mp4', 'name_1.mp4'], listing()
+
+clear()
+page_files(JOB, HANG)
+msgs, _ = run_stream({'url': 'https://example.com/v'}, timeout_seconds=5)
+assert msgs[-1] == {'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, msgs
+assert listing() == ['one.mp4', 'two.mp4'], listing()
+clear()
+mod.DOWNLOAD_IDLE_TIMEOUT_SECONDS = 5
+assert one_shot(filename='') == {'ok': False, 'error': 'COMPANION_TIMEOUT'}
+assert listing() == ['one.mp4', 'two.mp4'], listing()
+`, 'PY_SALVAGE_FAILURE_OK');
+});
+
+test('companion host keeps the finished videos of a cancelled page job, and nothing of a cancelled named one', (t) => {
+  runInterruptedScenario(t, `
+alive = []
+procs = []
+real_popen, real_replace = mod.subprocess.Popen, os.replace
+
+class Tracked(real_popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        procs.append(self)
+
+def replace(source, target):
+    alive.append(procs[0].poll() is None)
+    real_replace(source, target)
+
+mod.subprocess.Popen = Tracked
+os.replace = replace
+page_files(JOB, HANG)
+assert b'CANCELLED' in cancelled('msg')
+mod.subprocess.Popen, os.replace = real_popen, real_replace
+assert alive == [False, False], alive
+assert listing() == ['one.mp4', 'two.mp4'], listing()
+
+clear()
+assert cancelled('eof') == b''
+assert listing() == ['one.mp4', 'two.mp4'], listing()
+
+clear()
+page_files([['media.mp4', 6], ['media.mp4.part', 1]], HANG)
+assert b'CANCELLED' in cancelled('msg', 'name.mp4')
+assert cancelled('eof', 'name.mp4') == b''
+assert listing() == [], listing()
+`, 'PY_SALVAGE_CANCEL_OK');
+});
+
+test('companion host names the videos of a page job each by their own title', (t) => {
+  runStagingScenario(t, `
+job = [['_1.mp4', 4], ['_2.mp4', 9], ['_2.en.vtt', 1], ['_2.final.mp4', 3]]
+stub = [['My_page' + name, size] for name, size in job]
+code = ('import json, os, sys\\n'
+        'for name, size in json.loads(sys.argv[2]):\\n'
+        '    open(os.path.join(sys.argv[1], name), "wb").write(b"x" * size)\\n')
+mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [sys.executable, '-c', code, str(out_dir), json.dumps(stub)]
+(work_dir / 'My_page_1.mp4').write_bytes(b'old')
+response = one_shot(filename='')
+assert response['outputFile'] == str(work_dir / 'My_page_2.mp4'), response
+assert listing() == ['My_page_1.mp4', 'My_page_1_1.mp4', 'My_page_2.en.vtt', 'My_page_2.final.mp4',
+                     'My_page_2.mp4'], listing()
+assert (work_dir / 'My_page_1_1.mp4').stat().st_size == 4
+`, 'PY_PAGE_NAMES_OK');
+});
+
+test('companion host limits names by bytes and always answers when publishing fails', (t) => {
+  runStagingScenario(t, `
+wide = chr(0x6f22) * 120
+stem = mod.sanitize_output_stem(wide)
+assert stem == chr(0x6f22) * 66, len(stem)
+assert mod.sanitize_output_stem('a' + chr(0xd800) + 'b.mp4') == 'ab'
+
+# The final name holds the stem, the counter and the longest suffix.
+reserved = mod._reserve_targets(work_dir, chr(0x6f22) * 90, ['.' + 'e' * 40 + '.vtt'])
+name = reserved[0].name
+assert len(name.encode('utf-8')) <= 255 - len('_10000') and name.startswith(chr(0x6f22) * 60), name
+reserved[0].unlink()
+
+stub_files([['mp4', 3]])
+response = streamed('a' + chr(0xd800) + 'b.mp4')
+assert response['ok'] is True and response['outputFile'] == str(work_dir / 'ab.mp4'), response
+
+def broken(*args):
+    raise UnicodeEncodeError('utf-8', 'x', 0, 1, 'surrogates not allowed')
+
+mod._reserve_targets = broken
+for run in (one_shot, streamed):
+    response = run('lost.mp4')
+    assert response['ok'] is False and response['error'] == 'COMPANION_FAILED', response
+assert len(list(work_dir.glob('.mh_stage_*/media.mp4'))) == 2, listing()
+`, 'PY_NAME_BYTES_OK');
+});
+
 test('companion host takes the next name when another host releases it at the same moment', (t) => {
   runStagingScenario(t, `
 real_open = os.open
