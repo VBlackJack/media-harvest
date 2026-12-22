@@ -53,6 +53,23 @@ export async function writeTabFailures(tabId, failures) {
 }
 
 /**
+ * Removes one failure per id. An empty id stands for one private failure, which has no other name.
+ * @param {Array<{ requestId: string }>} failures
+ * @param {string[]} requestIds
+ * @returns {Array<object>}
+ */
+export function withoutFailures(failures, requestIds) {
+  const remaining = [...failures];
+  for (const requestId of requestIds) {
+    const index = remaining.findIndex((entry) => entry.requestId === requestId);
+    if (index >= 0) {
+      remaining.splice(index, 1);
+    }
+  }
+  return remaining;
+}
+
+/**
  * Adds a failure, replacing the one of the same request. Entries without a request id are private and
  * cannot be told apart, so each one is kept.
  * @param {Array<{ requestId: string }>} failures

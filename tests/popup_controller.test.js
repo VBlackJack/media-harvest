@@ -4469,10 +4469,11 @@ const STATE_CLIP = { url: 'https://cdn.example.com/clip.mp4', type: 'video', sou
 /** A popup opened on a tab whose background holds the given items, builds, failures and queue. */
 async function createStateHarness({
   items = [STATE_PHOTO, STATE_CLIP], builds = [], recentFailures, queue, respond, renderPageSize,
-  activeTab = () => 12, media
+  activeTab = () => 12, media, visibility
 } = {}) {
   const sent = [];
   const doc = createFakePopupDocument();
+  doc.visibilityState = visibility;
   const controller = createPopupController({
     documentRef: doc,
     windowRef: { addEventListener: () => {} },
@@ -4635,7 +4636,8 @@ test('a failure shown live is reported as seen', async () => {
     respond: (msg) => (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA ? { ok: false, error: 'HTTP 403' } : null)
   });
   await refused.controller.triggerDownload(refused.card(STATE_PHOTO.url), STATE_PHOTO.url);
-  assert.deepEqual(refused.seen(), [{ type: MESSAGE_TYPES.FAILURES_SEEN, tabId: 12 }]);
+  const { requestId } = refused.sent.find((msg) => msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA).payload;
+  assert.deepEqual(refused.seen(), [{ type: MESSAGE_TYPES.FAILURES_SEEN, tabId: 12, requestIds: [requestId] }]);
 
   const finished = await createStateHarness({ builds: [photoBuild] });
   finished.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
@@ -4902,4 +4904,134 @@ test('the state of a followed download survives the inspection and a later refre
   assert.equal(line(), 'popup_card_state_in_progress');
   await controller.loadActiveTabMedia({ showLoading: false });
   assert.equal(line(), 'popup_card_state_in_progress');
+});
+
+const seenIds = (harness) => harness.seen().flatMap((msg) => msg.requestIds || []);
+
+test('only the failure the popup could put on screen is reported as seen', async () => {
+  const hidden = await createStateHarness();
+  hidden.card(STATE_PHOTO.url).card.classList.add('hidden');
+  hidden.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-x', url: STATE_PHOTO.url, ok: false, error: 'HTTP 403'
+  });
+  assert.equal(hidden.banner(), 'popup_status_download_failed_named:photo.jpg,popup_error_http_status:403');
+  assert.deepEqual(seenIds(hidden), ['req-x']);
+
+  const unknown = await createStateHarness();
+  unknown.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-y', url: 'https://cdn.example.com/elsewhere.mp4', ok: false, error: 'HTTP 403'
+  });
+  unknown.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: 'req-z', state: 'interrupted', error: 'X' });
+  assert.equal(unknown.banner(), '');
+  assert.deepEqual(unknown.seen(), []);
+});
+
+test('a ZIP or tab capture failure shown in the banner is reported as seen', async () => {
+  const refuse = (type) => (msg) => (msg.type === type ? { ok: false, error: 'HTTP 403' } : null);
+  const requestOf = (harness, type) => harness.sent.find((msg) => msg.type === type).payload.requestId;
+
+  const zip = await createStateHarness({ respond: refuse(MESSAGE_TYPES.EXPORT_BATCH_ZIP) });
+  await zip.controller.executeBatchZip(zip.controller.state.items);
+  assert.deepEqual(seenIds(zip), [requestOf(zip, MESSAGE_TYPES.EXPORT_BATCH_ZIP)]);
+
+  const capture = await createStateHarness({ respond: refuse(MESSAGE_TYPES.START_TAB_CAPTURE) });
+  await capture.controller.toggleTabCapture();
+  assert.deepEqual(seenIds(capture), [requestOf(capture, MESSAGE_TYPES.START_TAB_CAPTURE)]);
+
+  const requestId = 'cap_reopened';
+  const reopened = await createStateHarness({ builds: [{ requestId, isTabCapture: true, done: 1, total: 0 }] });
+  reopened.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, { requestId, ok: false, error: 'HTTP 403' });
+  assert.equal(reopened.banner(), STREAM_REASON);
+  assert.deepEqual(seenIds(reopened), [requestId]);
+});
+
+test('a kept failure does not come back once the same address succeeded elsewhere', async () => {
+  const { controller, card, receive } = await createStateHarness({ recentFailures: [PHOTO_FAILURE] });
+  receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, { requestId: 'retry_1', url: STATE_PHOTO.url, ok: true });
+  await controller.loadActiveTabMedia({ showLoading: false });
+  controller.renderList();
+  assert.notEqual(card(STATE_PHOTO.url).progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(controller.state.recentFailures.size, 0);
+
+  // An archive names the address of its first file, which it did not download on its own.
+  const zipped = await createStateHarness({ recentFailures: [PHOTO_FAILURE] });
+  zipped.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, { requestId: 'zip_1', url: STATE_PHOTO.url, ok: true });
+  assert.equal(zipped.controller.state.recentFailures.size, 1);
+});
+
+test('a batch file without a card that is refused late is reported as seen with the summary', async () => {
+  const { controller, receive, sent, seen } = await createStateHarness({
+    renderPageSize: 1,
+    respond: (msg) => (msg.type === MESSAGE_TYPES.START_BATCH_QUEUE
+      ? { ok: true, running: true, total: 2, completed: 0 }
+      : null)
+  });
+  await controller.executeBatchDownloads(controller.state.items);
+  const [first, second] = sent.find((msg) => msg.type === MESSAGE_TYPES.START_BATCH_QUEUE).items;
+  const progress = (extra) => receive(MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, {
+    running: true, total: 2, completed: 0, startedCount: 0, failedCount: 0, ...extra
+  });
+  progress({ activeRequestId: first.requestId });
+  progress({ completed: 1, startedCount: 1, activeRequestId: second.requestId });
+  progress({ completed: 2, startedCount: 2, running: false });
+  assert.equal(seen().length, 0);
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, {
+    requestId: second.requestId, state: 'interrupted', error: 'DOWNLOAD_FORBIDDEN'
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(seen().some((msg) => msg.requestIds && msg.requestIds.includes(second.requestId)));
+});
+
+test('the lightbox live region is written only when its text changes, at the announced steps', async () => {
+  const { controller, card, receive } = await createStateHarness({ builds: [photoBuild] });
+  controller.openLightbox(card(STATE_PHOTO.url));
+  const region = controller.els.lightboxStatus;
+  let text = region.textContent;
+  const writes = [];
+  Object.defineProperty(region, 'textContent', {
+    get: () => text,
+    set: (value) => {
+      text = value;
+      writes.push(value);
+    }
+  });
+  const tick = (done) => receive(MESSAGE_TYPES.DOWNLOAD_PROGRESS, {
+    requestId: 'req-again', url: STATE_PHOTO.url, done, total: 100
+  });
+  tick(1);
+  tick(1);
+  tick(2);
+  assert.equal(writes.length, 1);
+  tick(50);
+  assert.equal(writes.length, 2);
+});
+
+test('a batch file without a card can fail, resume and fail again in a reopened popup', async () => {
+  const requestId = 'batch_1';
+  const { receive } = await createStateHarness({
+    renderPageSize: 1, queue: { running: true, total: 2, completed: 0 }
+  });
+  receive(MESSAGE_TYPES.DOWNLOAD_PROGRESS, { requestId, url: STATE_CLIP.url, done: 1, total: 4 });
+  const change = (state, error) => receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId, state, error });
+  change('interrupted', 'DOWNLOAD_FORBIDDEN');
+  change('in_progress');
+  assert.doesNotThrow(() => change('interrupted', 'DOWNLOAD_FORBIDDEN'));
+});
+
+test('a new quality choice after a completed download brings the size warning back', async () => {
+  const { controller, entry, inspect, line } = await createStreamHarness();
+  await inspect(OVER_CAP);
+  await controller.triggerDownload(entry, STREAM_ITEM.url);
+  controller.handleRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, requestId: entry.trackedRequestId, state: 'complete' });
+  assert.equal(line(), 'popup_card_state_done');
+  await entry.qualitySelect.dispatchEvent({ type: 'change' });
+  assert.equal(line(), capWarning);
+});
+
+test('a popup page nobody is looking at does not report a failure as seen', async () => {
+  const harness = await createStateHarness({ visibility: 'hidden' });
+  harness.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-x', url: STATE_PHOTO.url, ok: false, error: 'HTTP 403'
+  });
+  assert.deepEqual(harness.seen(), []);
 });

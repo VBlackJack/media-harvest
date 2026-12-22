@@ -173,6 +173,9 @@ export function collectPopupElements(doc) {
   };
 }
 
+/** Requests of the ZIP and sticker pack exports, as this popup names them. */
+const ARCHIVE_REQUEST_PREFIXES = ['zip_', 'pack_'];
+
 /** Several late failures of a batch rewrite its summary, and announce it, once. */
 const BATCH_SUMMARY_COALESCE_MS = 150;
 
@@ -266,6 +269,8 @@ export function createPopupController(deps = {}) {
     activeBuildsByUrl: new Map(),
     recentFailures: new Map(),
     knownFailureIds: new Set(),
+    seenFailureIds: new Set(),
+    activeTabPrivate: false,
     // Failures received and not shown yet, by tab: the background hands each of them out only once.
     heldFailuresByTab: new Map(),
     shownLoadGeneration: 0,
@@ -403,17 +408,29 @@ export function createPopupController(deps = {}) {
    * @param {string} text
    */
   function announceProgress(key, percent, text) {
+    if (isNewMilestone(key, percent)) {
+      announceStatus(text);
+    }
+  }
+
+  /**
+   * Whether a progress value enters a milestone bucket not reached yet under this key.
+   * @param {string} key
+   * @param {number} percent
+   * @returns {boolean}
+   */
+  function isNewMilestone(key, percent) {
     if (!key) {
-      return;
+      return false;
     }
     const bucket = Number.isFinite(percent)
       ? Math.floor(Math.max(0, Math.min(100, percent)) / LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT)
       : 0;
     if (announcedProgressBuckets.get(key) === bucket) {
-      return;
+      return false;
     }
     announcedProgressBuckets.set(key, bucket);
-    announceStatus(text);
+    return true;
   }
 
   /**
@@ -422,6 +439,7 @@ export function createPopupController(deps = {}) {
    */
   function resetProgressAnnouncement(key) {
     announcedProgressBuckets.delete(key);
+    announcedProgressBuckets.delete(`lightbox_${key}`);
   }
 
   /**
@@ -500,7 +518,7 @@ export function createPopupController(deps = {}) {
   const historyCtrl = createHistoryController({
     doc,
     els,
-    sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
+    sendMessage: sendForDrawer,
     translateFn,
     setStatusBanner
   });
@@ -519,7 +537,7 @@ export function createPopupController(deps = {}) {
   const packCtrl = createPackController({
     doc,
     els,
-    sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
+    sendMessage: sendForDrawer,
     translateFn,
     setStatusBanner,
     onPackChanged: refreshPackCardButtons
@@ -1088,6 +1106,7 @@ export function createPopupController(deps = {}) {
     if (!entry || !build || !build.requestId) {
       return;
     }
+    state.recentFailures.delete(entry.item.url);
     entry.activeRequestId = build.requestId;
     entry.showingCapWarning = false;
     entry.showingOutcome = false;
@@ -1111,7 +1130,7 @@ export function createPopupController(deps = {}) {
     entry.progressEl.classList.remove('hidden');
     setProgressBar(entry, build.isLiveRecord ? Number.NaN : progressPercent(build.done, build.total));
     announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
-    mirrorCardToLightbox(entry);
+    mirrorCardToLightbox(entry, { key: build.requestId, percent: progressPercent(build.done, build.total) });
   }
 
   /**
@@ -1172,6 +1191,10 @@ export function createPopupController(deps = {}) {
     progressEl.classList.remove('hidden');
     entry.showingCapWarning = false;
     entry.showingOutcome = record.state !== DOWNLOAD_STATES.CANCELLED && record.state !== DOWNLOAD_STATES.UNKNOWN;
+    entry.outcomeOver = record.state === DOWNLOAD_STATES.COMPLETE;
+    if (record.state === DOWNLOAD_STATES.COMPLETE) {
+      state.recentFailures.delete(entry.item.url);
+    }
     const saving = record.state === DOWNLOAD_STATES.IN_PROGRESS || record.state === DOWNLOAD_STATES.COMPLETE;
     if (saving && record.note) {
       // The banner speaks for the whole batch, so the card carries the caveat of its file.
@@ -1186,7 +1209,6 @@ export function createPopupController(deps = {}) {
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
-      markFailuresSeen();
     } else {
       progressEl.classList.add('hidden');
       progressEl.textContent = '';
@@ -1292,7 +1314,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
-      showFailureBanner(record);
+      reportFailure({ requestId, name: record.name, error: record.error });
     } else if (record.state === DOWNLOAD_STATES.CANCELLED) {
       setStatusBanner(translateFn('popup_status_download_cancelled'));
     } else if (record.state === DOWNLOAD_STATES.COMPLETE && record.name) {
@@ -1306,21 +1328,98 @@ export function createPopupController(deps = {}) {
    */
   function showFailureBanner(record) {
     const reason = localizeError(record.error, translateFn);
-    setStatusBanner(record.name
-      ? translateFn('popup_status_download_failed_named', [leafName(record.name), reason])
-      : reason, true);
-    markFailuresSeen();
+    setStatusBanner(translateFn('popup_status_download_failed_named', [leafName(record.name), reason]), true);
   }
 
-  /** Tells the background that the user has been shown the failures of this tab. */
-  function markFailuresSeen() {
-    if (typeof state.activeTabId !== 'number') {
+  /**
+   * Tells the background which failures the user has been shown, so that only those are forgotten.
+   * @param {string[]} requestIds
+   */
+  function markFailuresSeen(requestIds) {
+    const fresh = requestIds.filter((requestId) => requestId && !state.seenFailureIds.has(requestId));
+    // A popup page left in a background tab shows nothing to anyone.
+    if (typeof state.activeTabId !== 'number' || fresh.length === 0 || doc.visibilityState === 'hidden') {
       return;
+    }
+    for (const requestId of fresh) {
+      state.seenFailureIds.add(requestId);
     }
     Promise.resolve(chromeApi.runtime.sendMessage({
       type: MESSAGE_TYPES.FAILURES_SEEN,
-      tabId: state.activeTabId
+      tabId: state.activeTabId,
+      // The background keeps a private failure without its id: an empty one stands for it.
+      requestIds: fresh.slice(-LIMITS.MAX_TAB_FAILURES).map((id) => (state.activeTabPrivate ? '' : id))
     })).catch(() => {});
+  }
+
+  /**
+   * Whether the card of a file is on screen to carry its status.
+   * @param {object | null | undefined} entry
+   * @returns {boolean}
+   */
+  function isCardShown(entry) {
+    return Boolean(entry) && !entry.card.classList.contains('hidden');
+  }
+
+  /**
+   * Whether a request built one file out of several: no card stands for it.
+   * @param {string | undefined} requestId
+   * @returns {boolean}
+   */
+  function isArchiveRequestId(requestId) {
+    return ARCHIVE_REQUEST_PREFIXES.some((prefix) => String(requestId).startsWith(prefix));
+  }
+
+  /**
+   * Shows a failure of a single request where the user can see it, and only then marks it seen: on
+   * its card when that is on screen, else in the banner under the file name. With neither, it stays
+   * kept for a later opening.
+   * @param {{ requestId: string, entry?: object | null, name?: string, error: string }} failure
+   */
+  function reportFailure({ requestId, entry, name, error }) {
+    if (!isCardShown(entry)) {
+      if (!name) {
+        return;
+      }
+      showFailureBanner({ name, error });
+    }
+    markFailuresSeen([requestId]);
+  }
+
+  /**
+   * Passes a request of a drawer to the background. The drawer says itself why it failed.
+   * @param {{ type: string, payload?: { requestId?: string, url?: string } }} message
+   * @returns {Promise<object>}
+   */
+  async function sendForDrawer(message) {
+    const response = await chromeApi.runtime.sendMessage(message);
+    const { requestId, url } = message.payload || {};
+    if (response && !response.ok && requestId && !isCancelledErrorCode(response.error)) {
+      markFailuresSeen([requestId]);
+    } else if (response && response.ok && message.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+      forgetRecentFailure(url);
+    }
+    return response;
+  }
+
+  /**
+   * Drops the kept failure of a file that a newer attempt has taken over.
+   * @param {string} url
+   */
+  function forgetRecentFailure(url) {
+    if (!state.recentFailures.delete(url)) {
+      return;
+    }
+    const entry = state.cardsByUrl.get(url);
+    if (entry && entry.showsRecentFailure) {
+      entry.showsRecentFailure = false;
+      if (!entry.activeRequestId && !entry.trackedRequestId) {
+        entry.showingOutcome = false;
+        entry.progressEl.classList.add('hidden');
+        entry.progressEl.textContent = '';
+        updateStreamLimitWarning(entry, cardContext);
+      }
+    }
   }
 
   /**
@@ -1346,6 +1445,7 @@ export function createPopupController(deps = {}) {
     entry.showsRecentFailure = true;
     entry.showingCapWarning = false;
     entry.showingOutcome = true;
+    entry.outcomeOver = false;
     entry.progressEl.className = 'error-line';
     entry.progressEl.textContent = localizeError(failure.error, translateFn);
     entry.progressEl.classList.remove('hidden');
@@ -1413,12 +1513,22 @@ export function createPopupController(deps = {}) {
   /**
    * Repeats a card's status line inside the lightbox, which hides the card while open on it.
    * @param {object} entry
+   * @param {{ key: string, percent: number }} [progress] Set for a progress tick.
    */
-  function mirrorCardToLightbox(entry) {
+  function mirrorCardToLightbox(entry, progress) {
     const { progressEl } = entry;
-    if (state.lightboxEntry === entry && !progressEl.classList.contains('hidden')) {
-      lightbox.showLightboxStatus(progressEl.textContent, progressEl.classList.contains('error-line'));
+    if (state.lightboxEntry !== entry || progressEl.classList.contains('hidden')) {
+      return;
     }
+    const shown = els.lightboxStatus ? els.lightboxStatus.textContent : '';
+    if (shown === progressEl.textContent) {
+      return;
+    }
+    // A live region: progress is written at the same milestones as it is announced.
+    if (progress && !isNewMilestone(`lightbox_${progress.key}`, progress.percent) && shown) {
+      return;
+    }
+    lightbox.showLightboxStatus(progressEl.textContent, progressEl.classList.contains('error-line'));
   }
 
   /**
@@ -1438,9 +1548,22 @@ export function createPopupController(deps = {}) {
     const { batch } = record;
     const alone = !record.silent && (!batch || batch !== currentBatch
       || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText));
-    if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
-      showFailureBanner(record);
-    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
+    if (record.state !== DOWNLOAD_STATES.INTERRUPTED) {
+      return;
+    }
+    if (alone && unseen) {
+      // A file without a name cannot be told apart: it stays kept for a later opening.
+      if (record.name) {
+        showFailureBanner(record);
+        markFailuresSeen([requestId]);
+      }
+      return;
+    }
+    if (followed && isCardShown(entry)) {
+      markFailuresSeen([requestId]);
+    }
+    // A batch file may have no card at all.
+    if (!record.batch && entry) {
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
         setStatusBanner('');
       }
@@ -1587,6 +1710,7 @@ export function createPopupController(deps = {}) {
     } catch (err) {
       failed = true;
       entry.showingOutcome = true;
+      entry.outcomeOver = Boolean(err) && err.message === 'DOWNLOAD_CANCELLED';
       if (err && err.message === 'DOWNLOAD_CANCELLED') {
         progressEl.className = 'progress-line';
         progressEl.textContent = localizeError(err.message, translateFn);
@@ -1597,7 +1721,7 @@ export function createPopupController(deps = {}) {
         progressEl.textContent = localizeError(err.message, translateFn);
         progressEl.classList.remove('hidden');
         announceStatus(progressEl.textContent);
-        markFailuresSeen();
+        reportFailure({ requestId, entry, name: item.suggestedFilename, error: err.message });
       }
       mirrorCardToLightbox(entry);
     } finally {
@@ -1668,10 +1792,12 @@ export function createPopupController(deps = {}) {
     // A direct subtitle file (VTT to SRT) involves no HLS playlist: keep the status neutral.
     const isDirectSubtitle = entry.item.type === MEDIA_TYPES.SUBTITLE && !entry.item.isStream;
     setStatusBanner(translateFn(isDirectSubtitle ? 'popup_status_preparing' : 'popup_status_hls_preparing'));
+    const requestId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await sendForDrawer({
         type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
         payload: {
+          requestId,
           subtitleUrl,
           subtitleFormat: fmt,
           filename: stem,
@@ -1923,7 +2049,7 @@ export function createPopupController(deps = {}) {
     }
     setStatusBanner(translateFn('popup_status_converting_animated'));
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await sendForDrawer({
         type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
         payload
       });
@@ -2312,6 +2438,7 @@ export function createPopupController(deps = {}) {
       state.activeTabId = tab.id;
       state.activeTabUrl = tab.url || '';
       state.activeTabTitle = tab.title || '';
+      state.activeTabPrivate = Boolean(tab.incognito);
 
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
@@ -2596,6 +2723,7 @@ export function createPopupController(deps = {}) {
       cancelledCount: 0,
       partialCount: 0,
       failures: new Map(),
+      failedIds: new Set(),
       summary: null,
       bannerText: '',
       rewriteTimer: null
@@ -2645,6 +2773,7 @@ export function createPopupController(deps = {}) {
           // Already counted by the queue, so it is not added to the late failures.
           record.state = DOWNLOAD_STATES.INTERRUPTED;
           record.error = snapshot.lastError;
+          batch.failedIds.add(finishedId);
           showTrackedOutcome(finishedId, record);
         } else if (snapshot.cancelledCount > batch.cancelledCount) {
           record.state = DOWNLOAD_STATES.CANCELLED;
@@ -2664,10 +2793,11 @@ export function createPopupController(deps = {}) {
    * @param {object} summary
    */
   function publishBatchSummary(summary) {
-    if (summary.failedCount > 0) {
-      markFailuresSeen();
-    }
     const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
+    // A summary that counts failures has shown them, whether or not their files have a card.
+    if (currentBatch && (late.length > 0 || (!summary.aborted && summary.failedCount > 0))) {
+      markFailuresSeen([...currentBatch.failedIds, ...currentBatch.failures.keys()]);
+    }
     if (late.length === 0) {
       setStatusBanner(...describeBatchOutcome(summary, translateFn));
     } else {
@@ -2872,6 +3002,7 @@ export function createPopupController(deps = {}) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       } else {
         setStatusBanner(localizeError(err && err.message, translateFn), true);
+        markFailuresSeen([requestId]);
       }
       return null;
     } finally {
@@ -2978,6 +3109,7 @@ export function createPopupController(deps = {}) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       } else {
         setStatusBanner(localizeError(err && err.message, translateFn), true);
+        markFailuresSeen([requestId]);
       }
       return null;
     } finally {
@@ -3083,7 +3215,10 @@ export function createPopupController(deps = {}) {
         progressPercent(message.done, message.total),
         entry.progressEl.textContent
       );
-      mirrorCardToLightbox(entry);
+      mirrorCardToLightbox(entry, {
+        key: message.requestId || entry.activeRequestId,
+        percent: progressPercent(message.done, message.total)
+      });
       return;
     }
 
@@ -3147,12 +3282,26 @@ export function createPopupController(deps = {}) {
           setStatusBanner(translateFn('popup_status_download_cancelled'));
         } else {
           setStatusBanner(localizeError(message.error, translateFn), true);
+          markFailuresSeen([message.requestId]);
         }
         return;
       }
-      const entry = findCardEntryForBuild(message.requestId, tracked ? tracked.url : message.url);
-      if (!message.ok && message.error !== 'DOWNLOAD_CANCELLED') {
-        markFailuresSeen();
+      const finishedUrl = tracked ? tracked.url : message.url;
+      if (message.ok && finishedUrl && !isArchiveRequestId(message.requestId)) {
+        forgetRecentFailure(finishedUrl);
+      }
+      const entry = findCardEntryForBuild(message.requestId, finishedUrl);
+      const archive = isArchiveRequestId(message.requestId);
+      const failed = !message.ok && message.error !== 'DOWNLOAD_CANCELLED';
+      // A running batch speaks for its files: a failure without a card waits for its summary.
+      if (failed && !archive && (isCardShown(entry) || !(fromBatch && state.batchRunning))) {
+        const item = entry ? entry.item : state.items.find((candidate) => candidate.url === finishedUrl);
+        reportFailure({
+          requestId: message.requestId,
+          entry,
+          name: (tracked && tracked.name) || (item && item.suggestedFilename) || '',
+          error: message.error
+        });
       }
       if (!entry) {
         return;
@@ -3186,6 +3335,7 @@ export function createPopupController(deps = {}) {
         if (tracked && tracked.note) {
           entry.showingCapWarning = false;
           entry.showingOutcome = true;
+          entry.outcomeOver = true;
           entry.progressEl.className = 'progress-line is-warning';
           entry.progressEl.textContent = tracked.note;
           entry.progressEl.classList.remove('hidden');
@@ -3193,15 +3343,20 @@ export function createPopupController(deps = {}) {
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.showingCapWarning = false;
         entry.showingOutcome = true;
+        entry.outcomeOver = true;
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
         if (!fromBatch) {
           setStatusBanner(translateFn('popup_status_download_cancelled'));
         }
+      } else if (archive) {
+        // The card only carried the progress of the archive; its failure is not the file's.
+        entry.progressEl.classList.add('hidden');
       } else {
         entry.showingCapWarning = false;
         entry.showingOutcome = true;
+        entry.outcomeOver = false;
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');

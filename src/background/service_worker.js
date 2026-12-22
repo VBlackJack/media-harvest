@@ -110,7 +110,7 @@ import {
   updateDownloadHistoryEntry
 } from './download_history.js';
 import { createDownloadTracker, findHistoryDownload, isPaused } from './download_tracker.js';
-import { readTabFailures, tabFailuresKey, withFailure, writeTabFailures } from './tab_failures.js';
+import { readTabFailures, tabFailuresKey, withFailure, withoutFailures, writeTabFailures } from './tab_failures.js';
 import {
   addToStickerPack,
   clearStickerPack,
@@ -188,7 +188,10 @@ const offscreenTransport = createOffscreenTransport({
 offscreenTransport.registerBridgeListener();
 
 const backgroundBatchQueue = createBackgroundBatchQueue({
-  executeItem: (item) => handleDownloadMedia(item, item.privateOrigin ? { incognito: true } : undefined),
+  executeItem: (item) => handleDownloadMedia(
+    item,
+    typeof item.privateOrigin === 'boolean' ? { incognito: item.privateOrigin } : undefined
+  ),
   cancelRequest: (reqId) => cancelDownloadBuild(reqId),
   holdKeepAlive: () => offscreenTransport.holdKeepAlive()
 });
@@ -234,8 +237,11 @@ const downloadTracker = createDownloadTracker({
   }
 });
 
-/** Requests whose caller follows the download itself, so the pipeline must not follow it too. */
-const callerFollowedRequests = new Set();
+/**
+ * Requests whose caller follows the download itself, so the pipeline must not follow it too. Each
+ * holds what the caller already knows: the private flag, and the address and name of a failure.
+ */
+const callerFollowedRequests = new Map();
 
 pruneOrphanedSessionDnrRules().catch(() => {});
 // Not awaited: the start of the worker must not depend on it.
@@ -536,6 +542,30 @@ function forgetTabFailures(tabId, isSettled) {
   return enqueueTabWrite(tabId, async () => {
     const failures = await readTabFailures(tabId);
     const remaining = failures.filter((failure) => !isSettled(failure));
+    if (remaining.length !== failures.length) {
+      await writeTabFailures(tabId, remaining);
+      await refreshTabBadge(tabId);
+    }
+  }).catch(() => {});
+}
+
+/**
+ * Forgets the failures a page says it has shown. A list that is empty, too long or not made of
+ * strings removes nothing.
+ * @param {number} tabId
+ * @param {unknown} requestIds
+ * @returns {Promise<void>}
+ */
+function forgetShownFailures(tabId, requestIds) {
+  if (
+    !Array.isArray(requestIds) || requestIds.length === 0 || requestIds.length > LIMITS.MAX_TAB_FAILURES
+    || !requestIds.every((requestId) => typeof requestId === 'string')
+  ) {
+    return Promise.resolve();
+  }
+  return enqueueTabWrite(tabId, async () => {
+    const failures = await readTabFailures(tabId);
+    const remaining = withoutFailures(failures, requestIds);
     if (remaining.length !== failures.length) {
       await writeTabFailures(tabId, remaining);
       await refreshTabBadge(tabId);
@@ -2022,8 +2052,15 @@ async function executeOffscreenBlobDownload({
   relatedUrls = [],
   buildOffscreenMessage,
   runOffscreenBuild,
-  announceFailure = true
+  announceFailure = true,
+  isArchive = false
 }) {
+  const caller = callerFollowedRequests.get(requestId);
+  // Asked before the build: a private tab closed meanwhile could no longer be told apart.
+  const originLookup = caller ? Promise.resolve(caller.privateOrigin) : isIncognitoOrigin({ tabId });
+  // An archive is made of several files: nothing kept about it stands under one of their addresses.
+  // Its build still names one, which is where a reopened popup offers to cancel it.
+  const reportedUrl = isArchive ? '' : targetUrl;
   const releaseBuildKeepAlive = offscreenTransport.holdKeepAlive();
   const buildState = {
     cancelled: false,
@@ -2132,8 +2169,9 @@ async function executeOffscreenBlobDownload({
       await downloadTracker.follow(downloadId, {
         requestId,
         tabId,
-        incognito: await isIncognitoOrigin({ tabId }),
-        url: boundCapturedSecondaryUrl(targetUrl),
+        // A tab that could not be read may have been private: nothing is kept about it.
+        incognito: (await originLookup) !== false,
+        url: boundCapturedSecondaryUrl(reportedUrl),
         name: boundCapturedText(finalFilename)
       });
     }
@@ -2156,11 +2194,16 @@ async function executeOffscreenBlobDownload({
     }
     if (announceFailure) {
       const error = err && err.message ? err.message : 'HLS_ERROR';
-      notifyStreamFinished(requestId, targetUrl, false, error);
-      // A caller that follows the download records its failure itself.
-      if (!callerFollowedRequests.has(requestId)) {
-        await recordTabFailure(tabId, { requestId, url: targetUrl, name: `${rawStem}.${fallbackExt}`, error });
+      // Recorded before it is told: a page that shows it must find it there to mark it seen.
+      await recordTabFailure(
+        tabId,
+        { requestId, url: reportedUrl, name: `${rawStem}.${fallbackExt}`, ...caller?.failure, error },
+        (await originLookup) !== false
+      );
+      if (err && typeof err === 'object') {
+        err.failureRecorded = true;
       }
+      notifyStreamFinished(requestId, targetUrl, false, error);
     }
     throw err;
   } finally {
@@ -2182,7 +2225,8 @@ async function executeOffscreenBlobDownload({
  * @returns {Promise<number>} Id of the new download.
  */
 async function downloadThroughExtensionFetch({ requestId, tabId, retry }) {
-  callerFollowedRequests.add(requestId);
+  // Only a download of a normal window keeps what a second attempt needs.
+  callerFollowedRequests.set(requestId, { privateOrigin: false });
   try {
     const result = await executeOffscreenBlobDownload({
       requestId,
@@ -3066,6 +3110,7 @@ async function handleExportStickerPack(payload) {
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl,
+    isArchive: true,
     rawStem,
     fallbackExt: exportWastickers ? DEFAULT_FILENAMES.WASTICKERS_EXT : DEFAULT_FILENAMES.ZIP_EXT,
     saveAs: Boolean(payload && payload.saveAs),
@@ -3129,6 +3174,7 @@ async function handleExportBatchZip(payload) {
   return executeOffscreenBlobDownload({
     requestId,
     targetUrl,
+    isArchive: true,
     rawStem,
     fallbackExt: DEFAULT_FILENAMES.ZIP_EXT,
     downloadCategory: archiveCategory,
@@ -3241,11 +3287,12 @@ async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, pri
 }
 
 /**
- * Returns true when the download originates from an incognito tab, so it is not written to history.
- * Uses the sender tab when known, else looks the payload tab id up; unknown means false.
+ * Tells whether the download originates from an incognito tab. Uses the sender tab when known, else
+ * looks the payload tab id up; a download tied to no tab is not private.
  * @param {{ tabId?: unknown }} payload
  * @param {{ incognito?: unknown } | undefined} senderTab
- * @returns {Promise<boolean>}
+ * @returns {Promise<boolean | null>} null when the tab can no longer be read: whoever stores
+ *   something must then treat it as private.
  */
 async function isIncognitoOrigin(payload, senderTab) {
   if (senderTab && typeof senderTab.incognito === 'boolean') {
@@ -3259,7 +3306,7 @@ async function isIncognitoOrigin(payload, senderTab) {
     const tab = await chrome.tabs.get(tabId);
     return Boolean(tab && tab.incognito === true);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -3346,11 +3393,18 @@ async function handleDownloadMedia(rawPayload, senderTab) {
     svgSymbolId: typeof payload.svgSymbolId === 'string' ? payload.svgSymbolId : ''
   };
 
-  const incognito = await isIncognitoOrigin(payload, senderTab);
+  const originFlag = await isIncognitoOrigin(payload, senderTab);
+  // Only a known private origin downloads privately and stays out of the history.
+  const incognito = originFlag === true;
+  // An unreadable tab may have been private: no address or name of it goes to session storage.
+  const unreadable = originFlag === null;
   const originTabId = typeof payload.tabId === 'number' ? payload.tabId : (senderTab?.id ?? -1);
 
   let result;
-  callerFollowedRequests.add(requestId);
+  callerFollowedRequests.set(requestId, {
+    privateOrigin: incognito || unreadable,
+    failure: { url: payload.url, name: historyBase.filename }
+  });
   try {
     result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, incognito);
   } catch (err) {
@@ -3363,11 +3417,14 @@ async function handleDownloadMedia(rawPayload, senderTab) {
         error
       });
     }
-    await recordTabFailure(
-      originTabId,
-      { requestId, url: payload.url, name: historyBase.filename, error },
-      incognito
-    );
+    // A failed build has already recorded it, before telling anyone.
+    if (!(err && err.failureRecorded)) {
+      await recordTabFailure(
+        originTabId,
+        { requestId, url: payload.url, name: historyBase.filename, error },
+        incognito || unreadable
+      );
+    }
     throw err;
   } finally {
     callerFollowedRequests.delete(requestId);
@@ -3387,10 +3444,10 @@ async function handleDownloadMedia(rawPayload, senderTab) {
       tabId: originTabId,
       historyId,
       incognito,
-      retry,
+      retry: unreadable ? null : retry,
       // An inline data: address can weigh megabytes, in a session quota the whole extension shares.
-      url: boundCapturedSecondaryUrl(payload.url),
-      name: boundCapturedText(historyBase.filename)
+      url: unreadable ? '' : boundCapturedSecondaryUrl(payload.url),
+      name: unreadable ? '' : boundCapturedText(historyBase.filename)
     });
   }
   return response;
@@ -3543,8 +3600,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'NO_ACTIVE_TAB' });
       return false;
     }
-    takeTabFailures(message.tabId)
-      .then(() => refreshTabBadge(message.tabId))
+    forgetShownFailures(message.tabId, message.requestIds)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

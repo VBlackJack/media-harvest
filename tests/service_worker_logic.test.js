@@ -4830,7 +4830,7 @@ test('service_worker records a failed build once, with or without a download to 
 
 test('service_worker FAILURES_SEEN clears the failures for extension pages only', async () => {
   await withRefusingDownloads('NETWORK_DOWN', () => download('dl-seen'));
-  const seen = { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB };
+  const seen = { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: ['dl-seen'] };
 
   const refused = await dispatchRuntimeMessage(seen, { id: 'test-ext-id', tab: { id: 1 }, url: 'https://example.com/' });
   assert.equal(refused.ok, false);
@@ -4901,4 +4901,112 @@ test('service_worker clears the badge when the only failed download is cancelled
 
   assert.deepEqual(storedFailures(), []);
   assert.equal(badgeText, '');
+});
+
+const listedFailures = () => storedFailures().map((f) => [f.requestId, f.url, f.name]);
+
+test('service_worker keeps a failed archive under its own name, not the address of its first file', async () => {
+  offscreenResponder = async () => ({ ok: false, error: 'ZIP_FAILED' });
+  const items = [{ url: 'https://cdn.example.com/a.jpg', filename: 'a.jpg', ext: 'jpg' }];
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+    payload: { items, filename: 'gallery', tabId: FAILURE_TAB, requestId: 'zip_a' }
+  }, extensionPage());
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+    payload: { items, packName: 'stickers', presetId: 'gif', tabId: FAILURE_TAB, requestId: 'pack_a' }
+  }, extensionPage());
+
+  assert.deepEqual(listedFailures(), [['pack_a', '', 'stickers.zip'], ['zip_a', '', 'gallery.zip']]);
+});
+
+test('service_worker forgets only the failures a page says it showed', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    await download('dl-1');
+    await download('dl-2');
+  });
+  const seen = (requestIds) => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds }, extensionPage()
+  );
+  const tooMany = Array.from({ length: LIMITS.MAX_TAB_FAILURES + 1 }, () => 'dl-1');
+  for (const invalid of [undefined, [], 'dl-1', ['dl-1', 7], tooMany]) {
+    await seen(invalid);
+  }
+  assert.equal(storedFailures().length, 2);
+
+  await seen(['dl-1']);
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-2']);
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+});
+
+test('service_worker records a failed build before telling about it, even when storage is slow or broken', async () => {
+  const { session } = globalThis.chrome.storage;
+  const originalSet = session.set;
+  const originalSend = globalThis.chrome.runtime.sendMessage;
+  const known = [];
+  session.set = async (value) => {
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    return originalSet(value);
+  };
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.type === MESSAGE_TYPES.DOWNLOAD_FINISHED && !msg.ok) {
+      known.push([msg.requestId, storedFailures().filter((f) => f.requestId === msg.requestId).length]);
+    }
+    return originalSend(msg);
+  };
+  offscreenResponder = async () => ({ ok: false, error: 'HLS_ERROR' });
+  const fail = async (suffix) => {
+    await download(`dl-${suffix}`, { url: `https://cdn.example.com/${suffix}.m3u8`, isStream: true });
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+      payload: { subtitleUrl: 'https://cdn.example.com/subs.vtt', tabId: FAILURE_TAB, requestId: `sub-${suffix}` }
+    }, extensionPage());
+  };
+  try {
+    await fail('slow');
+    assert.deepEqual(known, [['dl-slow', 1], ['sub-slow', 1]]);
+    assert.equal(storedFailures().length, 2);
+
+    known.length = 0;
+    sessionSetFailure = new Error('QUOTA_BYTES');
+    await fail('broken');
+    assert.deepEqual(known, [['dl-broken', 0], ['sub-broken', 0]]);
+  } finally {
+    session.set = originalSet;
+    globalThis.chrome.runtime.sendMessage = originalSend;
+  }
+});
+
+test('service_worker keeps no address of a file whose tab may have been private', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  const gone = async () => {
+    throw new Error('No tab with id');
+  };
+  const tracked = () => [...sessionStore.entries()]
+    .filter(([key]) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX))
+    .map(([, record]) => [record.url, record.name]);
+  downloadSearchState = 'in_progress';
+  const subtitle = () => dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/secret.vtt', tabId: FAILURE_TAB }
+  }, extensionPage());
+  try {
+    // Private when the build starts, closed while it runs.
+    globalThis.chrome.tabs.get = async (id) => ({ id, incognito: true });
+    offscreenResponder = async () => {
+      globalThis.chrome.tabs.get = gone;
+      return { ok: true, blobUrl: 'blob:chrome-extension://id/1' };
+    };
+    await subtitle();
+    assert.deepEqual(tracked(), [['', '']]);
+
+    // Never readable.
+    sessionStore.clear();
+    globalThis.chrome.tabs.get = gone;
+    await subtitle();
+    await download('dl-unread');
+    assert.deepEqual(tracked(), [['', ''], ['', '']]);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
 });

@@ -1038,6 +1038,8 @@ export function createMediaCard(item, context = {}) {
     showingCapWarning: false,
     // The status line tells what became of a download: stream information does not replace it.
     showingOutcome: false,
+    // That outcome is a finished or cancelled download, which a new quality choice leaves behind.
+    outcomeOver: false,
     hlsHydrated: false
   };
 
@@ -1055,6 +1057,10 @@ export function createMediaCard(item, context = {}) {
       populateAudioSelector(entry, streamMeta, doc, translate);
     }
     renderBadges(entry.badgesEl, entry.item, entry, context);
+    if (entry.outcomeOver) {
+      entry.outcomeOver = false;
+      entry.showingOutcome = false;
+    }
     updateStreamLimitWarning(entry, context);
     refreshAudioExtractButton(entry, context);
     refreshPreview(entry);
