@@ -323,11 +323,16 @@ function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH)
  * @returns {string}
  */
 function toComparableAddress(text) {
-  return decodeSegment(String(text || '').trim())
+  const address = decodeSegment(String(text || '').trim())
     .toLowerCase()
     .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
-    .replace(/^www\./, '')
-    .replace(/\/+$/, '');
+    .replace(/^www\./, '');
+  // Walked back by hand: a pattern anchored at the end rereads a run of slashes from each of them.
+  let end = address.length;
+  while (address[end - 1] === '/') {
+    end -= 1;
+  }
+  return address.slice(0, end);
 }
 
 /**
@@ -337,10 +342,16 @@ function toComparableAddress(text) {
  * @returns {string} Empty when the title names nothing.
  */
 export function buildPageFolderName(title, pageAddresses = []) {
-  const own = String(title || '').replace(FILENAME_RULES.PAGE_TITLE_PREFIX_PATTERN, '').trim();
+  const whole = String(title || '');
+  const isCut = whole.length > LIMITS.MAX_PAGE_TITLE_LENGTH;
+  const own = whole.slice(0, LIMITS.MAX_PAGE_TITLE_LENGTH)
+    .replace(FILENAME_RULES.PAGE_TITLE_PREFIX_PATTERN, '')
+    .trim();
   const comparable = toComparableAddress(own);
-  const isAddress = /^https?:\/\//i.test(own)
-    || pageAddresses.some((address) => address && toComparableAddress(address) === comparable);
+  const isAddress = /^https?:\/\//i.test(own) || pageAddresses.some((address) => {
+    const other = address ? toComparableAddress(address) : '';
+    return Boolean(other) && (isCut ? other.startsWith(comparable) : other === comparable);
+  });
   if (!comparable || isAddress) {
     return '';
   }

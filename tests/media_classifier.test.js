@@ -531,6 +531,19 @@ test('sanitizeFilename handles a long run of dots in linear time', () => {
   assert.ok(Date.now() - started < 4000);
 });
 
+test('buildPageFolderName handles a title and an address full of slashes in linear time', () => {
+  const slashes = `${'/'.repeat(100000)}x`;
+  const started = Date.now();
+  buildPageFolderName(slashes, [`https://example.com/${slashes}`]);
+  // Linear work takes milliseconds and a quadratic scan many seconds: the bound is very wide.
+  assert.ok(Date.now() - started < 4000);
+});
+
+test('buildPageFolderName knows a long title for the address it was cut from', () => {
+  const address = `example.com/${'segment/'.repeat(100)}end`;
+  assert.equal(buildPageFolderName(address, [`https://${address}`]), '');
+});
+
 test('buildPageFolderName removes counters and play markers and cleans the rest', () => {
   for (const prefix of ['(3) ', '(12+) ', '(128) ', '[2] ', '\u25B6 ', '\u25B6\uFE0F (4) ']) {
     assert.equal(buildPageFolderName(`${prefix}Holiday photos`), 'Holiday_photos', JSON.stringify(prefix));

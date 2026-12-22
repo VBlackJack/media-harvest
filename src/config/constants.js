@@ -210,6 +210,8 @@ export const LIMITS = Object.freeze({
   MAX_FILENAME_LENGTH: 96,
   /** Page folder of the title template: short enough to leave the file name its room in a path. */
   MAX_PAGE_FOLDER_LENGTH: 60,
+  /** How much of a page title is read to name its folder: a page may give one of any length. */
+  MAX_PAGE_TITLE_LENGTH: 512,
   /** Linux file systems refuse a name above 255 bytes; the margin covers a browser suffix such as " (1)". */
   MAX_FILENAME_LEAF_BYTES: 240,
   HLS_FETCH_CONCURRENCY: 4,

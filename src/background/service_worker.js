@@ -1417,7 +1417,7 @@ async function collectMediaForTab(tabId, tabUrl) {
     domResult.rejectedImageUrls
   );
   // One folder for the whole list, and never the title of an embedded frame.
-  const pageFolder = buildPageFolderName(domResult.topFrameTitle, [tabUrl]);
+  const pageFolder = resolvePageFolder(settings, domResult.topFrameTitle, [tabUrl]);
   const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
     const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
       ? { ...entry, ext: readImageFormatExtension(entry.url) }
@@ -1790,7 +1790,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url,
-    pageFolder: buildPageFolderName(senderTab?.title, [pageUrl, senderTab?.url])
+    pageFolder: resolvePageFolder(settings, senderTab?.title, [pageUrl, senderTab?.url])
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
     allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
@@ -1894,6 +1894,19 @@ async function stopLiveRecording(requestId) {
       requestId
     }).catch(() => {})
   ]);
+}
+
+/**
+ * The page folder of a name, worked out only for the template that has one.
+ * @param {{ filenameTemplate?: string }} settings
+ * @param {string | undefined} title
+ * @param {Array<string | undefined>} pageAddresses
+ * @returns {string}
+ */
+function resolvePageFolder(settings, title, pageAddresses) {
+  return settings.filenameTemplate === FILENAME_TEMPLATES.TITLE_FOLDER
+    ? buildPageFolderName(title, pageAddresses)
+    : '';
 }
 
 /**
@@ -2567,7 +2580,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', sen
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url,
-    pageFolder: buildPageFolderName(senderTab?.title, [pageUrl, senderTab?.url])
+    pageFolder: resolvePageFolder(settings, senderTab?.title, [pageUrl, senderTab?.url])
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
     allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
@@ -2747,7 +2760,7 @@ async function handleStartTabCapture(payload) {
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: rawTitle,
     pageUrl: tabUrl,
-    pageFolder: buildPageFolderName(payload.title, [tabUrl])
+    pageFolder: resolvePageFolder(settings, payload.title, [tabUrl])
   });
 
   return executeOffscreenBlobDownload({
