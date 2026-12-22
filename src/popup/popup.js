@@ -2363,7 +2363,7 @@ export function createPopupController(deps = {}) {
       state,
       chromeApi,
       translateFn,
-      setStatusBanner,
+      setStatusBanner: setBatchBanner,
       hideBatchConfirm,
       renderList,
       isFolderFilenameTemplate,
@@ -2378,7 +2378,7 @@ export function createPopupController(deps = {}) {
    * @returns {object}
    */
   function batchSnapshotDeps(snapshot) {
-    return { snapshot, state, translateFn, setStatusBanner, renderList, onSummary: publishBatchSummary };
+    return { snapshot, state, translateFn, setStatusBanner: setBatchBanner, renderList, onSummary: publishBatchSummary };
   }
 
   /**
@@ -2531,6 +2531,18 @@ export function createPopupController(deps = {}) {
     applyBatchSnapshot(batchSnapshotDeps(lost
       ? { ...response, startedCount: currentBatch.startedCount, failedCount: currentBatch.failedCount }
       : response));
+  }
+
+  /**
+   * The queue reports twice per file: an unchanged text is not rewritten, so it is not read again.
+   * @param {string} text
+   * @param {boolean} [isError]
+   * @param {object} [options]
+   */
+  function setBatchBanner(text, isError, options) {
+    if (!text || els.statusBanner.textContent !== text) {
+      setStatusBanner(text, isError, options);
+    }
   }
 
   /**

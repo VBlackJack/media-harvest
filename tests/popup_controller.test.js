@@ -4365,3 +4365,10 @@ test('Stop releases the controls when the queue died with its worker', async () 
   assert.equal(controller.state.batchRunning, false);
   assert.equal(els.statusBanner.textContent, 'popup_status_download_cancelled');
 });
+
+test('a batch progress text is written once per file', async () => {
+  const { banners, run } = await createBatchOutcomeHarness();
+  await run();
+  const progress = banners.filter((text) => text.startsWith('popup_status_batch_progress'));
+  assert.deepEqual(progress, ['1,3', '2,3', '3,3'].map((step) => `popup_status_batch_progress:${step}`));
+});
