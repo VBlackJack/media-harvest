@@ -183,7 +183,7 @@ spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.strin
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-shutil.which = lambda name: sys.executable if name == 'yt-dlp' else ''
+shutil.which = lambda name, *args, **kwargs: sys.executable if name == 'yt-dlp' else ''
 work_dir = Path(tempfile.mkdtemp(prefix='mh_timeout_test_'))
 mod.resolve_output_dir = lambda base_dir=None: work_dir
 
@@ -568,11 +568,11 @@ mod.MOVE_RETRY_SECONDS = 0
 real_replace = os.replace
 failures = [2]
 
-def flaky(source, target):
+def flaky(source, target, *args, **kwargs):
     if failures[0] > 0:
         failures[0] -= 1
         raise PermissionError('held')
-    real_replace(source, target)
+    real_replace(source, target, *args, **kwargs)
 
 os.replace = flaky
 stub_files([['mp4', 5]])
@@ -594,10 +594,10 @@ for path in staged:
     for entry in path.iterdir():
         os.utime(entry, (old, old))
     os.utime(path, (old, old))
-def still_held(source, target):
+def still_held(source, target, *args, **kwargs):
     if Path(source).parent in staged:
         raise PermissionError('held')
-    real_replace(source, target)
+    real_replace(source, target, *args, **kwargs)
 
 os.replace = still_held
 stub_files([['mp4', 1]])
@@ -666,9 +666,9 @@ import subprocess
 seen = []
 
 class Recording(subprocess.Popen):
-    def __init__(self, args, **kwargs):
-        seen.append((args[0], kwargs.get('stdin')))
-        super().__init__(args, **kwargs)
+    def __init__(self, *args, **kwargs):
+        seen.append((args[0][0], kwargs.get('stdin')))
+        super().__init__(*args, **kwargs)
 
 subprocess.Popen = Recording
 mod.query_ytdlp_version(sys.executable)
@@ -761,9 +761,9 @@ class Tracked(real_popen):
         super().__init__(*args, **kwargs)
         procs.append(self)
 
-def replace(source, target):
+def replace(source, target, *args, **kwargs):
     alive.append(procs[0].poll() is None)
-    real_replace(source, target)
+    real_replace(source, target, *args, **kwargs)
 
 mod.subprocess.Popen = Tracked
 os.replace = replace
@@ -837,12 +837,12 @@ test('companion host takes the next name when another host releases it at the sa
 real_open = os.open
 raced = []
 
-def racing_open(path, flags, *args):
+def racing_open(path, flags, *args, **kwargs):
     # The other host held the name when we tried it, and has released it right after.
     if flags & os.O_EXCL and not raced:
         raced.append(path)
         raise FileExistsError(path)
-    return real_open(path, flags, *args)
+    return real_open(path, flags, *args, **kwargs)
 
 os.open = racing_open
 reserved = mod._reserve_targets(work_dir, 'name', ['.mp4'])
@@ -964,7 +964,7 @@ test('companion host never publishes a cancelled folder it could not remove at o
 real_rmtree = shutil.rmtree
 mod.STAGING_REMOVE_RETRY_SECONDS = 0
 page_files([['media.mp4', 6], ['media.mp4.part', 1]], HANG)
-shutil.rmtree = lambda path, **kwargs: None
+shutil.rmtree = lambda *args, **kwargs: None
 assert b'CANCELLED' in cancelled('msg', 'name.mp4')
 [folder] = work_dir.glob('.mh_stage_*')
 old = time.time() - 25 * 60 * 60
