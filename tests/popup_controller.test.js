@@ -4155,6 +4155,8 @@ test('the success banner names the file the browser really saved', async () => {
       return [{ filename: 'C:\\Users\\me\\Downloads\\photo (1).jpg' }];
     }
   });
+  // The search of the list load is not the one under test.
+  searched.length = 0;
   await controller.triggerDownload(entry, entry.item.url);
   stateChanged('complete', { downloadId: 6 });
   await new Promise((resolve) => setTimeout(resolve, 0));
