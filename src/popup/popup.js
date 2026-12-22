@@ -1123,7 +1123,10 @@ export function createPopupController(deps = {}) {
     const { progressEl, downloadBtn } = entry;
     const silent = Boolean(record.batch);
     hideProgressBar(entry);
-    downloadBtn.disabled = record.state === DOWNLOAD_STATES.IN_PROGRESS;
+    // A paused download or a missed message must not block the button; a running build still does.
+    if (!entry.activeRequestId) {
+      downloadBtn.disabled = false;
+    }
     progressEl.classList.remove('hidden');
     if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
       progressEl.className = 'progress-line';

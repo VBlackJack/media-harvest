@@ -3831,7 +3831,7 @@ test('a download stays "in progress" until the browser says it completed', async
   const { controller, entry, stateChanged } = await createOutcomeHarness();
   await controller.triggerDownload(entry, entry.item.url);
   assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
-  assert.equal(entry.downloadBtn.disabled, true);
+  assert.equal(entry.downloadBtn.disabled, false);
 
   stateChanged('complete');
   assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
@@ -4184,6 +4184,7 @@ test('batch cards show each file as in progress, downloaded or refused without a
   const { banner, run, card, change } = await createBatchOutcomeHarness(['https://cdn.example.com/c.jpg']);
   await run();
   assert.equal(card(0).progressEl.textContent, 'popup_card_state_in_progress');
+  assert.equal(card(0).downloadBtn.disabled, false);
   assert.equal(card(2).progressEl.className, 'error-line');
   assert.equal(card(2).progressEl.textContent, 'popup_error_download_forbidden');
   const summary = banner.textContent;
