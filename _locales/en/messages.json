@@ -784,12 +784,12 @@
     "description": "Toggle in options to enable universal MediaSource buffer capture."
   },
   "options_companion_title": {
-    "message": "Optional Windows Companion (yt-dlp + ffmpeg)",
+    "message": "Optional local companion (yt-dlp + ffmpeg)",
     "description": "Section title for Native Messaging companion integration."
   },
   "options_companion_desc": {
     "message": "Adds native yt-dlp + ffmpeg support for heavy (>512 MB), encrypted/DRM-free multi-codec, or adaptive streams.",
-    "description": "Description of the optional Windows Native Messaging companion."
+    "description": "Description of the optional local Native Messaging companion."
   },
   "options_companion_check": {
     "message": "Check status",
@@ -907,7 +907,7 @@
   },
   "options_action_copy_cmd": {
     "message": "Copy install command",
-    "description": "Button to copy the PowerShell companion installation command to the clipboard."
+    "description": "Button to copy the companion installation command to the clipboard."
   },
   "options_enable_companion_cookies_hint": {
     "message": "Off by default. When on, yt-dlp reads your browser's whole cookie store (Chrome, Edge or Firefox, all sites) for each companion download. The cookies stay on this computer, between the browser, yt-dlp and the site you download from.",

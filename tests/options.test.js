@@ -576,6 +576,14 @@ test('options companion cookies hint states that the whole browser cookie store 
   }
 });
 
+test('options companion section does not present the companion as Windows only', () => {
+  for (const lang of ['en', 'fr']) {
+    const title = readMessage(lang, 'options_companion_title');
+    assert.doesNotMatch(title, /Windows/, lang);
+    assert.match(title, /yt-dlp \+ ffmpeg/, lang);
+  }
+});
+
 // Structural guard of options.html: every setting stays in the form, under a titled section, and the
 // save bar stays where a sticky bar can reach the whole page.
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);
