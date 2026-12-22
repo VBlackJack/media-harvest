@@ -2097,11 +2097,12 @@ async function executeOffscreenBlobDownload({
   buildOffscreenMessage,
   runOffscreenBuild,
   announceFailure = true,
-  isArchive = false
+  isArchive = false,
+  privateOrigin = false
 }) {
   const caller = callerFollowedRequests.get(requestId);
   // Asked before the build: a private tab closed meanwhile could no longer be told apart.
-  const originLookup = caller ? Promise.resolve(caller.privateOrigin) : isIncognitoOrigin({ tabId });
+  const originLookup = caller ? Promise.resolve(caller.privateOrigin) : isIncognitoOrigin({ tabId, privateOrigin });
   // An archive is made of several files: nothing kept about it stands under one of their addresses.
   // Its build still names one, which is where a reopened popup offers to cancel it.
   const reportedUrl = isArchive ? '' : targetUrl;
@@ -2451,6 +2452,7 @@ async function handleDownloadHlsSubtitle(payload) {
     : generateRequestId(REQUEST_ID_PREFIXES.SUBTITLE);
 
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl: payload.subtitleUrl,
     referer: typeof payload.referer === 'string' ? payload.referer : '',
@@ -2735,6 +2737,7 @@ async function handleStartTabCapture(payload) {
   });
 
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl: tabUrl,
     rawStem: templatedStem,
@@ -2873,6 +2876,7 @@ async function startMseAnimatedExport(payload, { presetId, fitMode, spec }) {
   const codecMime = typeof payload.videoMime === 'string' ? payload.videoMime : '';
 
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl: payload.url,
     rawStem,
@@ -2958,6 +2962,7 @@ async function handleExportAnimatedMedia(payload) {
   const requestId = resolveAnimatedRequestId(payload);
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, payload.url, spec.ext);
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl: payload.url,
     rawStem,
@@ -3153,6 +3158,7 @@ async function handleExportStickerPack(payload) {
   });
   const hasMseItems = items.some((item) => item.isMse === true);
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl,
     isArchive: true,
@@ -3217,6 +3223,7 @@ async function handleExportBatchZip(payload) {
   const rawStem = resolveDownloadStem(payload.filename || DEFAULT_FILENAMES.BASE, targetUrl, DEFAULT_FILENAMES.ZIP_EXT);
   const archiveCategory = resolveArchiveCategory(items.map(resolveZipItemCategory));
   return executeOffscreenBlobDownload({
+    privateOrigin: payload.privateOrigin === true,
     requestId,
     targetUrl,
     isArchive: true,
@@ -3340,6 +3347,11 @@ async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, pri
  *   something must then treat it as private.
  */
 async function isIncognitoOrigin(payload, senderTab) {
+  // A page listed from a private window says so: its tab may be closed by now. A payload can only
+  // ask for more privacy, never for less.
+  if (payload && payload.privateOrigin === true) {
+    return true;
+  }
   if (senderTab && typeof senderTab.incognito === 'boolean') {
     return senderTab.incognito;
   }
@@ -3595,6 +3607,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const builds = Array.from(activeBuilds.entries()).map(([requestId, build]) => ({
       requestId,
       url: build.url,
+      tabId: build.tabId,
       done: build.done,
       total: build.total,
       isLiveRecord: Boolean(build.isLiveRecord),
@@ -3623,8 +3636,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
     collectMediaForTab(message.tabId, message.tabUrl)
-      .then((data) => sendResponse({ ok: true, ...data }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .then(async (data) => sendResponse({
+        ok: true,
+        // Sent back with every download started from this list: the tab may be closed by then.
+        privateOrigin: (await isIncognitoOrigin({ tabId: message.tabId })) === true,
+        ...data
+      }))
+      .catch(async (err) => {
+        // A tab now on a page that cannot be scanned still has what failed on it.
+        const recentFailures = err.message === 'RESTRICTED_PAGE' ? await listTabFailures(message.tabId) : [];
+        sendResponse({ ok: false, error: err.message, ...(recentFailures.length > 0 ? { recentFailures } : {}) });
+      });
     return true;
   }
 
