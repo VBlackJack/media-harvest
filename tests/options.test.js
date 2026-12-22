@@ -17,7 +17,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DEFAULT_SETTINGS, DOWNLOAD_FOLDER_SETTING_KEYS, LIMITS } from '../src/config/constants.js';
+import {
+  DEFAULT_SETTINGS,
+  DOWNLOAD_FOLDER_SETTING_KEYS,
+  LIMITS,
+  PROJECT_REPOSITORY_URL
+} from '../src/config/constants.js';
 import { createOptionsController } from '../src/options/options.js';
 
 const FOLDER_KEYS = Object.values(DOWNLOAD_FOLDER_SETTING_KEYS);
@@ -96,6 +101,8 @@ function createFakeDocument() {
     ['resetConfirmBtn', createFakeElement()],
     ['resetCancelBtn', createFakeElement()],
     ['companionCmd', createFakeElement({ text: '' })],
+    ['companionInstallHint', createFakeElement()],
+    ['companionRepoLink', createFakeElement()],
     ['copyCompanionCmdBtn', createFakeElement()],
     ['openShortcutsBtn', createFakeElement()]
   ]);
@@ -388,12 +395,21 @@ test('options companion check shows the update warning even when yt-dlp is missi
   const doc = createFakeDocument();
   const { controller } = createController(doc, { sendMessageFn: async () => status });
   await controller.init();
-  assert.equal(controller.els.companionStatus.textContent, 'options_companion_not_connected');
+  assert.equal(controller.els.companionStatus.textContent, 'popup_error_ytdlp_not_found');
   assert.equal(controller.els.companionUpdate.classList.contains('hidden'), false);
 
   status = { ok: true, available: true, hostVersion: '1.3.0', outdated: false, updateRecommended: false };
   await controller.checkCompanion();
   assert.equal(controller.els.companionUpdate.classList.contains('hidden'), true);
+});
+
+test('options companion status keeps the not-connected text for an absent host', async () => {
+  const { controller } = createController(createFakeDocument(), {
+    sendMessageFn: async () => ({ ok: true, available: false, error: 'COMPANION_UNAVAILABLE' })
+  });
+  await controller.init();
+  assert.equal(controller.els.companionStatus.textContent, 'options_companion_not_connected');
+  assert.equal(controller.els.companionStatus.classList.contains('is-connected'), false);
 });
 
 test('options shows the load error (not the save error) when loading settings fails', async () => {
@@ -453,12 +469,60 @@ test('options companion command passes the extension id on Chromium and none on 
   await chromium.controller.init();
   assert.equal(
     chromium.controller.els.companionCmd.textContent,
-    `.\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+    `powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
   );
 
   const firefox = createController(createFakeDocument(), { chromeRuntimeId: FIREFOX_ID });
   await firefox.controller.init();
-  assert.equal(firefox.controller.els.companionCmd.textContent, '.\\companion\\install_companion.ps1');
+  assert.equal(firefox.controller.els.companionCmd.textContent, 'powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1');
+});
+
+test('options companion install command and hint fit the operating system', async () => {
+  const unixCases = [
+    ['linux', CHROME_ID, `bash ./companion/install_companion.sh ${CHROME_ID}`],
+    ['mac', CHROME_ID, `bash ./companion/install_companion.sh ${CHROME_ID}`],
+    ['openbsd', FIREFOX_ID, 'bash ./companion/install_companion.sh']
+  ];
+  for (const [os, chromeRuntimeId, command] of unixCases) {
+    let copied = '';
+    const { controller } = createController(createFakeDocument(), {
+      chromeRuntimeId,
+      getPlatformInfoFn: async () => ({ os }),
+      writeClipboardFn: async (text) => { copied = text; }
+    });
+    await controller.init();
+    assert.equal(controller.els.companionCmd.textContent, command, os);
+    assert.equal(controller.els.companionInstallHint.textContent, 'options_companion_install_hint_unix', os);
+    await controller.handleCopyCompanionCmd();
+    assert.equal(copied, command, os);
+  }
+});
+
+test('options companion install command stays PowerShell on Windows and on an unknown platform', async () => {
+  const lookups = [
+    async () => ({ os: 'win' }),
+    async () => ({ os: 'cros' }),
+    async () => { throw new Error('UNAVAILABLE'); }
+  ];
+  for (const getPlatformInfoFn of lookups) {
+    const { controller } = createController(createFakeDocument(), { getPlatformInfoFn });
+    await controller.init();
+    assert.equal(
+      controller.els.companionCmd.textContent,
+      `powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+    );
+    assert.equal(controller.els.companionInstallHint.textContent, '', 'the Windows hint from the markup stays');
+  }
+});
+
+test('options page links the repository that holds the companion files', async () => {
+  const { controller } = createController(createFakeDocument());
+  await controller.init();
+  assert.equal(controller.els.companionRepoLink.getAttribute('href'), PROJECT_REPOSITORY_URL);
+
+  const { byId } = readOptionsMarkup();
+  assert.equal(byId('companionRepoLink').attrs.rel, 'noopener noreferrer');
+  assert.equal(byId('companionRepoLink').attrs.target, '_blank');
 });
 
 test('options Unix update steps drop the extension id argument on Firefox', async () => {
@@ -496,6 +560,52 @@ test('options Reset after a failed load clears the load failure and unblocks Sav
   const savesBefore = state.saveCalls;
   await controller.handleSubmit({ preventDefault() {} });
   assert.equal(state.saveCalls, savesBefore + 1, 'Save works again after a successful Reset');
+});
+
+function readMessage(lang, key) {
+  const url = new URL(`../_locales/${lang}/messages.json`, import.meta.url);
+  return JSON.parse(readFileSync(url, 'utf8'))[key]?.message || '';
+}
+
+test('options companion cookies hint states that the whole browser cookie store is read, off by default', () => {
+  assert.equal(DEFAULT_SETTINGS.enableCompanionCookies, false);
+  assert.match(readMessage('en', 'options_enable_companion_cookies_hint'), /^Off by default\b.*\bwhole cookie store\b/);
+  assert.match(readMessage('fr', 'options_enable_companion_cookies_hint'), /^Désactivé par défaut\b.*tous les cookies/);
+  for (const lang of ['en', 'fr']) {
+    assert.doesNotMatch(readMessage(lang, 'options_enable_companion_cookies_hint'), /active tab|onglet actif uniquement|uniquement les cookies/);
+  }
+});
+
+test('options companion section does not present the companion as Windows only', () => {
+  for (const lang of ['en', 'fr']) {
+    const title = readMessage(lang, 'options_companion_title');
+    assert.doesNotMatch(title, /Windows/, lang);
+    assert.match(title, /yt-dlp \+ ffmpeg/, lang);
+  }
+});
+
+test('options generic overlay label says embedded frames get no button', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  const overlay = manifest.content_scripts.find((entry) => entry.js.includes('src/content/site_overlay.js'));
+  assert.ok(!overlay.all_frames, 'the label below assumes the button script runs in the top frame only');
+  assert.match(readMessage('en', 'options_enable_generic_overlay'), /not in embedded frames/);
+  assert.match(readMessage('fr', 'options_enable_generic_overlay'), /pas dans les cadres intégrés/);
+});
+
+test('options MSE capture hint states the memory caps of the page hook and how long videos are kept', () => {
+  const hook = readFileSync(new URL('../src/content/mse_hook.js', import.meta.url), 'utf8');
+  const readCapMb = (name) => hook.match(new RegExp(`\\b${name}: (\\d+) \\* 1024 \\* 1024`))[1];
+  const perVideo = readCapMb('DEFAULT_BUFFER_CAP_BYTES');
+  const perFrame = readCapMb('GLOBAL_BUFFER_CAP_BYTES');
+  for (const [lang, unit, memory] of [['en', 'MB', /memory/], ['fr', 'Mo', /mémoire/]]) {
+    const hint = readMessage(lang, 'options_enable_mse_capture_hint');
+    assert.ok(hint.includes(`${perVideo} ${unit}`), `${lang} per video cap`);
+    assert.ok(hint.includes(`${perFrame} ${unit}`), `${lang} per frame cap`);
+    assert.match(hint, memory, lang);
+  }
+  const { byId } = readOptionsMarkup();
+  assert.equal(byId('enableMseCapture').attrs['aria-describedby'], 'mseCaptureHint');
+  assert.equal(byId('mseCaptureHint').attrs['data-i18n'], 'options_enable_mse_capture_hint');
 });
 
 // Structural guard of options.html: every setting stays in the form, under a titled section, and the

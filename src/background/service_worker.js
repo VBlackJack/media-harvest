@@ -28,7 +28,11 @@ import {
   DOWNLOAD_STATES,
   GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
+  FALLBACK_IMAGE_EXTENSION,
   IMAGE_EXTENSIONS,
+  LAZY_IMAGE_SRC_ATTRIBUTES,
+  LAZY_IMAGE_SRCSET_ATTRIBUTES,
+  LAZY_SOURCE_SRCSET_ATTRIBUTES,
   LIMITS,
   LIVE_RECORD_END_REASONS,
   MEDIA_SOURCES,
@@ -67,11 +71,15 @@ import {
   classifyMedia,
   classifyMseMime,
   deduplicateMedia,
+  cleanMediaTitle,
   deriveFilenameStem,
   isDownloadableMediaUrl,
   isHttpUrl,
   isMseUrl,
+  pruneDomCoveredImages,
+  readImageFormatExtension,
   resolveMediaSizeBytes,
+  resolveNamingTitle,
   sanitizeFilename
 } from '../shared/media_classifier.js';
 import { attachVideoPreviews, extractMediaId } from '../shared/preview_matcher.js';
@@ -1263,7 +1271,8 @@ async function scanTabDom(tabId, tabUrl, settings) {
     pageUrl: tabUrl,
     hasBlobVideo: false,
     videoElements: [],
-    items: []
+    items: [],
+    rejectedImageUrls: []
   };
 
   try {
@@ -1284,6 +1293,11 @@ async function scanTabDom(tabId, tabUrl, settings) {
       maxScanCanvases: LIMITS.MAX_SCAN_CANVASES,
       maxScanCanvasPixels: LIMITS.MAX_SCAN_CANVAS_PIXELS,
       maxScanCanvasAttempts: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS,
+      maxAlternateUrls: LIMITS.MAX_ALTERNATE_URLS_PER_IMAGE,
+      maxRejectedImageUrls: LIMITS.MAX_REJECTED_IMAGE_URLS,
+      lazyImageSrcAttributes: LAZY_IMAGE_SRC_ATTRIBUTES,
+      lazyImageSrcsetAttributes: LAZY_IMAGE_SRCSET_ATTRIBUTES,
+      lazySourceSrcsetAttributes: LAZY_SOURCE_SRCSET_ATTRIBUTES,
       maxSvgItems: LIMITS.MAX_SVG_ITEMS,
       minSvgDimensionPx: LIMITS.MIN_SVG_DIMENSION_PX,
       minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH,
@@ -1334,6 +1348,10 @@ async function scanTabDom(tabId, tabUrl, settings) {
         }
         if (Array.isArray(res.videoElements)) {
           domResult.videoElements.push(...res.videoElements);
+        }
+        if (Array.isArray(res.rejectedImageUrls)) {
+          const room = LIMITS.MAX_REJECTED_IMAGE_URLS - domResult.rejectedImageUrls.length;
+          domResult.rejectedImageUrls.push(...res.rejectedImageUrls.slice(0, room));
         }
         if (Array.isArray(res.items)) {
           const frameReferer = res.pageUrl || tabUrl;
@@ -1387,20 +1405,27 @@ async function collectMediaForTab(tabId, tabUrl) {
       };
     });
 
-  const merged = attachVideoPreviews(
+  const listed = pruneDomCoveredImages(
     deduplicateMedia([...networkItems, ...mseItems, ...normalizedDomItems]),
-    domResult.videoElements || []
-  ).map((item) => {
+    normalizedDomItems,
+    domResult.rejectedImageUrls
+  );
+  const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
+    const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
+      ? { ...entry, ext: readImageFormatExtension(entry.url) }
+      : entry;
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
-      : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl);
+      : deriveFilenameStem(item.url, resolveNamingTitle(item.title, domResult.pageTitle), tabUrl, { mediaType: item.type });
     const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
       stem: baseStem,
       pageUrl: tabUrl
     });
+    // A guessed extension only names the file: stored on the item, it would skip a requested conversion.
+    const nameExt = item.ext || (item.type === MEDIA_TYPES.IMAGE ? FALLBACK_IMAGE_EXTENSION : '');
     return {
       ...item,
-      suggestedFilename: sanitizeFilename(templatedStem, item.ext, {
+      suggestedFilename: sanitizeFilename(templatedStem, nameExt, {
         allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
       })
     };
@@ -1657,6 +1682,24 @@ function buildMseAnimatedPayload(item, filename, presetId, settings, requestId, 
 }
 
 /**
+ * Every video of a post shares handle_id: the later ones need a suffix of their own to stay distinct.
+ * The position in the post serves when the page gives it, else the identity of the media.
+ * @param {{ videoIndex?: unknown, videoCount?: unknown, isPositionUnknown?: unknown, mediaId?: unknown }} payload
+ * @param {{ url: string, mseId?: string }} chosen
+ * @returns {string} "_<position or media id>", or an empty string for the first or only video
+ */
+function tweetVideoSuffix({ videoIndex, videoCount, isPositionUnknown, mediaId }, chosen) {
+  if (isPositionUnknown === true) {
+    const identity = (typeof mediaId === 'string' && mediaId)
+      || extractMediaId(chosen.url) || chosen.mseId || deriveFilenameStem(chosen.url);
+    return `_${identity}`;
+  }
+  const isPosition = (value) => Number.isInteger(value) && value >= 1 && value <= X_INTEGRATION.MAX_VIDEOS_PER_POST;
+  const isLater = isPosition(videoIndex) && isPosition(videoCount) && videoIndex > 1 && videoIndex <= videoCount;
+  return isLater ? `_${videoIndex}` : '';
+}
+
+/**
  * Resolves and downloads the video matching an inline X post click.
  * @param {number} tabId
  * @param {{ mediaId?: string, directSrc?: string, authorHandle?: string, tweetId?: string }} payload
@@ -1709,11 +1752,14 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
     const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
-  if (!chosen && videoCandidates.length > 0) {
+  // A captured stream is not tied to the clicked element: in a post with several videos it may be another one
+  if (!chosen && videoCandidates.length > 0 && payload.hasSeveralVideos !== true) {
     const rankedAll = rankVideoCandidates(videoCandidates);
     const distinctIds = new Set(rankedAll.map((item) => extractMediaId(item.url)).filter(Boolean));
     if (rankedAll.length === 1 || (!payload.mediaId && distinctIds.size === 1)) {
-      chosen = rankedAll[0];
+      const candidateId = extractMediaId(rankedAll[0].url);
+      const isOtherMedia = Boolean(payload.mediaId && candidateId && candidateId !== payload.mediaId);
+      chosen = isOtherMedia ? null : rankedAll[0];
     }
   }
   // Animated exports prefer any HTTP source above; the page's MSE capture is the last resort.
@@ -1730,8 +1776,8 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
     : findCompanionAudioUrl(chosen.url, networkItems);
 
   const baseStem = payload.authorHandle && payload.tweetId
-    ? `${payload.authorHandle}_${payload.tweetId}`
-    : deriveFilenameStem(chosen.url, '', pageUrl);
+    ? `${payload.authorHandle}_${payload.tweetId}${tweetVideoSuffix(payload, chosen)}`
+    : deriveFilenameStem(chosen.url, '', pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2502,8 +2548,8 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', sen
         ? findSiblingStreamAudioUrl(chosen, networkItems)
         : findCompanionAudioUrl(chosen.url, networkItems));
 
-  const baseStem = (payload.title && payload.title.trim())
-    || deriveFilenameStem(chosen.url, chosen.title || '', pageUrl);
+  const baseStem = cleanMediaTitle(payload.title)
+    || deriveFilenameStem(chosen.url, cleanMediaTitle(chosen.title), pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2680,7 +2726,8 @@ async function handleStartTabCapture(payload) {
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
     : generateRequestId(REQUEST_ID_PREFIXES.CAPTURE);
-  const rawTitle = (payload && typeof payload.title === 'string' && payload.title.trim()) || deriveFilenameStem(tabUrl, '');
+  const rawTitle = (payload && typeof payload.title === 'string' && cleanMediaTitle(payload.title))
+    || deriveFilenameStem(tabUrl, '');
   const settings = await loadSettings().catch(() => ({}));
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: rawTitle,

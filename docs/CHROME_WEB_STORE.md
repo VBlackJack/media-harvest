@@ -37,6 +37,7 @@ Media Harvest is a Manifest V3 browser utility for inspecting and saving media a
 
 - **Zero Telemetry / Zero External Servers:** Media Harvest collects, stores, and transmits no analytics, browsing history, crash telemetry, or usage data to any developer-controlled server.
 - **Local Storage Only:** Transient media URLs remain in `chrome.storage.session`; popup filter/view preferences, recent download history, and cross-tab sticker pack items use `chrome.storage.local`; extension settings sync exclusively through the user's Chrome Sync profile (`chrome.storage.sync`).
+- **Cookies (opt-in, off by default):** the extension reads no cookies itself. When the user turns the option on, it sends the local companion only the browser's name, and `yt-dlp` then reads that browser's whole cookie store (`--cookies-from-browser`) for companion downloads. `yt-dlp` runs on the user's computer and sends a site only that site's own cookies.
 
 ## Permission Justifications
 
@@ -50,4 +51,5 @@ Media Harvest is a Manifest V3 browser utility for inspecting and saving media a
 | `tabCapture` | Captures video and audio of the currently focused tab via `chrome.tabCapture.getMediaStreamId` strictly when the user clicks **Capture tab**. |
 | `sidePanel` | Allows docking the Media Harvest panel persistently next to the active web page in Chrome's Side Panel. |
 | `declarativeNetRequest` | Installs short-lived session rules scoped solely to user-initiated inspection/download requests that require matching `Referer` / `Origin` headers on strict CDNs, cleaning them up immediately afterward. |
-| `nativeMessaging` | Optional bridge to the user-installed `com.mediaharvest.companion` local `yt-dlp` + `ffmpeg` host when invoked explicitly from a card or toolbar action. |
+| `nativeMessaging` | Optional bridge to the user-installed `com.mediaharvest.companion` local `yt-dlp` + `ffmpeg` host. The popup (or Side Panel) and the options page ping it each time they open, only to know whether it is installed and which versions it reports. A URL is sent to it only on an explicit download action. |
+| Content scripts on `<all_urls>` | `mse_hook.js` (page world) and `mse_bridge.js` run in every frame of every page from document start: while MSE capture is enabled (default), the hook keeps a copy in page memory of the media bytes the page's player appends to `MediaSource`. `overlay_common.js` with `site_overlay.js` add the download button to the top frame of every site except X/Twitter, where `x_overlay.js` does it. |

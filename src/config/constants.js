@@ -17,6 +17,9 @@
 /** Host permission patterns the popup checks and requests when site access is missing. */
 export const HOST_ACCESS_ORIGINS = Object.freeze(['<all_urls>']);
 
+/** Public repository of the project: the companion files are not part of the packaged extension. */
+export const PROJECT_REPOSITORY_URL = 'https://github.com/VBlackJack/media-harvest';
+
 export const MEDIA_TYPES = Object.freeze({
   VIDEO: 'video',
   STREAM: 'stream',
@@ -38,6 +41,24 @@ export const VIDEO_EXTENSIONS = Object.freeze([
   'mkv',
   'ogv'
 ]);
+
+/** Query parameters by which image services name the served format, in order of precedence. */
+export const IMAGE_FORMAT_QUERY_PARAMS = Object.freeze(['format', 'fm', 'fmt']);
+
+/** Format names that are saved under another extension. */
+export const IMAGE_EXTENSION_ALIASES = Object.freeze({ jpeg: 'jpg' });
+
+/** Extension of an image that names none anywhere. */
+export const FALLBACK_IMAGE_EXTENSION = 'jpg';
+
+/** Attributes of an <img> in which script lazy loaders keep the real address. */
+export const LAZY_IMAGE_SRC_ATTRIBUTES = Object.freeze(['data-src', 'data-original', 'data-lazy-src']);
+
+/** Same for the candidate list of an <img>. */
+export const LAZY_IMAGE_SRCSET_ATTRIBUTES = Object.freeze(['data-srcset', 'data-lazy-srcset']);
+
+/** Same for the candidate list of a <source> inside a <picture>. */
+export const LAZY_SOURCE_SRCSET_ATTRIBUTES = Object.freeze(['data-srcset']);
 
 export const STREAM_EXTENSIONS = Object.freeze([
   'm3u8',
@@ -187,6 +208,8 @@ export const LIMITS = Object.freeze({
   MIN_IMAGE_BYTES: 1024,
   MIN_VIDEO_BYTES: 1024,
   MAX_FILENAME_LENGTH: 96,
+  /** Linux file systems refuse a name above 255 bytes; the margin covers a browser suffix such as " (1)". */
+  MAX_FILENAME_LEAF_BYTES: 240,
   HLS_FETCH_CONCURRENCY: 4,
   MIN_HLS_CONCURRENCY: 1,
   MAX_HLS_CONCURRENCY: 8,
@@ -361,6 +384,10 @@ export const LIMITS = Object.freeze({
   MAX_SCAN_CANVAS_ATTEMPTS: 32,
   /** DOM scan: canvases with more pixels than this are not serialized. */
   MAX_SCAN_CANVAS_PIXELS: 4096 * 4096,
+  /** DOM scan: most other declared addresses remembered for one image card. */
+  MAX_ALTERNATE_URLS_PER_IMAGE: 16,
+  /** DOM scan: most addresses reported as rejected for their displayed size, per frame and in total. */
+  MAX_REJECTED_IMAGE_URLS: 500,
   /** Offscreen: MSE captures held at once (assemblies still receiving chunks plus staged animated sources). */
   MAX_CONCURRENT_MSE_ASSEMBLIES: 8,
   /** Animated export: how long one video seek may take before the frame is taken as is. */
@@ -776,8 +803,8 @@ export const NATIVE_HOST = Object.freeze({
   NAME: 'com.mediaharvest.companion',
   // Hosts below MIN_HOST_VERSION are blocked (1.1.0 ignores animated presets and returns the raw video).
   MIN_HOST_VERSION: '1.2.0',
-  // Hosts below RECOMMENDED_HOST_VERSION only trigger a warning in Options (1.3.0 resolves the real Downloads folder).
-  RECOMMENDED_HOST_VERSION: '1.3.0',
+  // Hosts below RECOMMENDED_HOST_VERSION only trigger a warning in Options (1.4.0 never overwrites or skips a file of the same name).
+  RECOMMENDED_HOST_VERSION: '1.4.0',
   // How long a successful host status stays valid before the next download pings the host again.
   STATUS_CACHE_TTL_MS: 5 * 60 * 1000,
   ACTION_PING: 'ping',
@@ -802,7 +829,9 @@ export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],
   TWEET_PATH_PATTERN: /^\/([A-Za-z0-9_]+)\/status\/(\d+)/,
   GIF_THUMB_PATTERN: /tweet_video_thumb\/([A-Za-z0-9_-]+)/i,
-  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/'
+  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/',
+  // Upper bound accepted for the position a content script reports for a video in its post
+  MAX_VIDEOS_PER_POST: 16
 });
 
 export const DEFAULT_FILENAMES = Object.freeze({
@@ -830,6 +859,43 @@ export const DEFAULT_FILENAMES = Object.freeze({
   WASTICKERS_TITLE_FILE: 'title.txt',
   WASTICKERS_AUTHOR_FILE: 'author.txt',
   WASTICKERS_DEFAULT_AUTHOR: 'MediaHarvest'
+});
+
+export const FILENAME_RULES = Object.freeze({
+  /** Shorter URL stems say nothing about the media. */
+  MIN_STEM_LENGTH: 3,
+  /** Width of a short number placed after the title ("Title_01"). */
+  SHORT_NUMBER_PAD: 2,
+  HEX_HASH_PATTERN: /^[0-9a-f]{16,}$/i,
+  UUID_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  SHORT_NUMBER_PATTERN: /^\d{1,2}$/,
+  /** A quality that says so itself ("999p", "1920x1080"); a bare number needs VIDEO_HEIGHTS. */
+  EXPLICIT_QUALITY_PATTERN: /^(?:\d{3,4}p|\d{3,4}x\d{3,4})$/i,
+  BARE_NUMBER_PATTERN: /^\d{3,4}$/,
+  /** Bare numbers read as a quality; any other one ("001", "2024") numbers an episode or a year. */
+  VIDEO_HEIGHTS: Object.freeze([
+    '144', '240', '270', '288', '360', '404', '432', '480', '486', '540', '576', '720', '900', '1080', '1440',
+    '2160', '4320'
+  ]),
+  /** Title plus its suffix: leaves room for a host or date prefix, and for 3-byte scripts in the byte cap. */
+  MAX_TITLE_WITH_SUFFIX_LENGTH: 72,
+  /** Unread counter some sites put before the page title; "(500) Days of Summer" is not one. */
+  NOTIFICATION_COUNTER_PATTERN: /^\(\d{1,2}\+?\)\s+/,
+  /** Endpoint names whose real file name may sit in the query string. */
+  ENDPOINT_WORDS: Object.freeze(['image', 'img', 'photo', 'file', 'download', 'media']),
+  ENDPOINT_NAME_PARAMS: Object.freeze(['url', 'src', 'file', 'filename']),
+  /** Names a player or a packager gives to a video, whatever it shows. */
+  GENERIC_VIDEO_WORDS: Object.freeze([
+    'master', 'index', 'playlist', 'manifest', 'chunklist', 'chunk', 'media', 'video', 'stream', 'source',
+    'output', 'main', 'default', 'videoplayback', 'movie', 'play', 'file', 'prog_index'
+  ]),
+  CHUNKLIST_VARIANT_PATTERN: /^chunklist_/i,
+  /** Link texts that name an action or a format rather than the media (whole text, any case). */
+  ACTION_LABELS: Object.freeze([
+    'download', 'télécharger', 'play', 'lire', 'watch', 'regarder', 'view', 'voir', 'open', 'ouvrir',
+    'save', 'enregistrer', 'link', 'lien', 'here', 'ici', 'click here', 'cliquez ici',
+    'sd', 'hd', 'full hd', 'fhd', 'uhd', '4k', 'mp4', 'webm', 'mkv', 'mp3', 'm4a', 'jpg', 'png', 'gif'
+  ])
 });
 
 export const ZIP_COMPRESSIBLE_EXTENSIONS = Object.freeze([

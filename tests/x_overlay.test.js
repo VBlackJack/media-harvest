@@ -187,6 +187,9 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
     if (selector === 'article[data-testid="tweet"]') {
       return el.tagName === 'ARTICLE' && el.getAttribute('data-testid') === 'tweet';
     }
+    if (selector === '[data-testid="tweetPhoto"]') {
+      return el.getAttribute('data-testid') === 'tweetPhoto';
+    }
     if (selector === 'video') {
       return el.tagName === 'VIDEO';
     }
@@ -242,6 +245,13 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
 
   article.append(statusLink, video, actionBar);
   body.appendChild(article);
+  const addVideo = (parent, { src, ...state }) => {
+    const extra = new FakeElement('video');
+    extra.setAttribute('src', src);
+    Object.assign(extra, state);
+    parent.appendChild(extra);
+    return extra;
+  };
 
   const storageListeners = [];
   const runtimeMessageListeners = [];
@@ -311,6 +321,11 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
   vm.runInNewContext(OVERLAY_CODE, context, { filename: pathToFileURL(path.join(ROOT, 'src/content/x_overlay.js')).href });
   return {
     body,
+    article,
+    video,
+    addVideo,
+    FakeElement,
+    context,
     actionBar,
     sentMessages,
     lastRequestId: () => lastRequestId,
@@ -635,4 +650,112 @@ test('x_overlay buffers an early state and returns to idle when none arrives', a
   assert.equal(label(), 'x_btn_started');
   clock.advance(30000);
   assert.equal(label(), 'x_btn_download');
+});
+
+test('x_overlay sends the video of the post the user is on, with its position', async () => {
+  const harness = createDomHarness();
+  await new Promise((resolve) => setImmediate(resolve));
+  const [btn] = harness.body.querySelectorAll('.mh-x-download-btn');
+  const slot = () => {
+    const element = new harness.FakeElement('div');
+    element.setAttribute('data-testid', 'tweetPhoto');
+    harness.article.appendChild(element);
+    return element;
+  };
+  harness.video.remove();
+  slot().appendChild(harness.video);
+  const second = harness.addVideo(slot(), { src: 'https://video.twimg.com/second.mp4' });
+  // A quoted post's video never counts, even when it is the one playing
+  const quoted = new harness.FakeElement('article');
+  quoted.setAttribute('data-testid', 'tweet');
+  harness.article.appendChild(quoted);
+  harness.addVideo(quoted, { src: 'https://video.twimg.com/quoted.mp4', paused: false });
+  const sent = () => {
+    const { directSrc, videoIndex, videoCount } = harness.sentMessages.at(-1).payload;
+    return [directSrc, videoIndex, videoCount];
+  };
+
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/clip.mp4', 1, 2]);
+
+  harness.context.window = { innerWidth: 1000, innerHeight: 800 };
+  harness.video.getBoundingClientRect = () => ({ left: 0, top: -500, width: 600, height: 400 });
+  second.getBoundingClientRect = () => ({ left: 0, top: 100, width: 600, height: 400 });
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/second.mp4', 2, 2]);
+
+  harness.video.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 400 });
+  harness.video.paused = false;
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/clip.mp4', 1, 2]);
+});
+
+const ID_ONE = '1111111111111111111';
+const ID_TWO = '2222222222222222222';
+const videoSource = (id) => `https://video.twimg.com/ext_tw_video/${id}/pu/vid/a.mp4`;
+
+/** A post with two videos, the second one playing; with media slots when asked. */
+async function twoVideoPost({ slots }) {
+  const harness = createDomHarness({ videoConfig: { poster: '', src: videoSource(ID_ONE) } });
+  const holder = () => {
+    if (!slots) {
+      return harness.article;
+    }
+    const element = new harness.FakeElement('div');
+    element.setAttribute('data-testid', 'tweetPhoto');
+    harness.article.appendChild(element);
+    return element;
+  };
+  if (slots) {
+    harness.video.remove();
+    holder().appendChild(harness.video);
+  }
+  const secondHolder = holder();
+  const second = harness.addVideo(secondHolder, { src: videoSource(ID_TWO), paused: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  const [btn] = harness.body.querySelectorAll('.mh-x-download-btn');
+  const click = async () => {
+    await btn.trigger('click');
+    const { mediaId, hasSeveralVideos, videoIndex, videoCount, isPositionUnknown } = harness.sentMessages.at(-1).payload;
+    return { mediaId, hasSeveralVideos, videoIndex, videoCount, isPositionUnknown };
+  };
+  return { harness, second, secondHolder, click };
+}
+
+test('x_overlay keeps the position of a video when the others are unmounted', async () => {
+  const { harness, click } = await twoVideoPost({ slots: true });
+  const expected = { mediaId: ID_TWO, hasSeveralVideos: true, videoIndex: 2, videoCount: 2, isPositionUnknown: undefined };
+  assert.deepEqual(await click(), expected);
+  harness.video.remove();
+  assert.deepEqual(await click(), expected);
+});
+
+test('x_overlay names by media when the page gives no stable position', async () => {
+  const unknown = {
+    mediaId: ID_TWO, hasSeveralVideos: true, videoIndex: undefined, videoCount: undefined, isPositionUnknown: true
+  };
+  const bare = await twoVideoPost({ slots: false });
+  assert.deepEqual(await bare.click(), unknown);
+  bare.harness.video.remove();
+  assert.deepEqual(await bare.click(), unknown);
+
+  // The slot of the first video goes with it: the remaining one must not become the first
+  const dropped = await twoVideoPost({ slots: true });
+  dropped.harness.video.parentNode.remove();
+  assert.deepEqual(await dropped.click(), unknown);
+});
+
+test('x_overlay names by media once a slot of the post has gone', async () => {
+  const { harness, click } = await twoVideoPost({ slots: true });
+  const photo = new harness.FakeElement('div');
+  photo.setAttribute('data-testid', 'tweetPhoto');
+  harness.article.children.unshift(photo);
+  photo.parentNode = harness.article;
+  assert.deepEqual(await click(), {
+    mediaId: ID_TWO, hasSeveralVideos: true, videoIndex: 3, videoCount: 3, isPositionUnknown: undefined
+  });
+  photo.remove();
+  assert.deepEqual(await click(), {
+    mediaId: ID_TWO, hasSeveralVideos: true, videoIndex: undefined, videoCount: undefined, isPositionUnknown: true
+  });
 });

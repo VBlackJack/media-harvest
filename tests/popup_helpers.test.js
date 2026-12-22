@@ -521,3 +521,19 @@ test('a button group is one tab stop, walked with the arrow keys past unavailabl
   group.sync(last);
   assert.deepEqual(stops(), ['-1', '-1', '-1', '0']);
 });
+
+test('popup export payloads take the name of a listed card from suggestedFilename', () => {
+  const cases = [
+    ['clip.mp4', 'clip'],
+    ['example.com/clip.mp4', 'example.com/clip'],
+    ['Mr._Bean.v2.webm', 'Mr._Bean.v2'],
+    ['photo.bin', 'photo']
+  ];
+  const item = { url: 'https://cdn.example.com/clip.mp4', type: 'video' };
+  for (const [suggestedFilename, stem] of cases) {
+    const payload = buildAnimatedExportPayload({ ...item, suggestedFilename }, ANIMATED_EXPORT_OPTIONS);
+    assert.equal(payload.filename, stem, suggestedFilename);
+    const packItem = buildStickerPackItem({ ...item, suggestedFilename }, { referer: '', pageTitle: '', tabId: 1 });
+    assert.equal(packItem.filename, suggestedFilename);
+  }
+});

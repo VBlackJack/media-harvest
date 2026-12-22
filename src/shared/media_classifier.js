@@ -19,8 +19,11 @@ import {
   CONTENT_LENGTH_PATTERN,
   CONTENT_RANGE_TOTAL_PATTERN,
   DEFAULT_FILENAMES,
+  FILENAME_RULES,
   HTTP_STATUS_PARTIAL_CONTENT,
+  IMAGE_EXTENSION_ALIASES,
   IMAGE_EXTENSIONS,
+  IMAGE_FORMAT_QUERY_PARAMS,
   LIMITS,
   MEDIA_SOURCES,
   MEDIA_TYPES,
@@ -59,6 +62,12 @@ const SUBTITLE_MIME_SET = new Set(SUBTITLE_MIME_TYPES);
 const SUBTITLE_EXT_SET = new Set(SUBTITLE_EXTENSIONS);
 const NON_MEDIA_MIME_SET = new Set(NON_MEDIA_MIME_TYPES);
 const STREAM_EXT_SET = new Set(STREAM_EXTENSIONS);
+
+const ENDPOINT_WORD_SET = new Set(FILENAME_RULES.ENDPOINT_WORDS);
+const GENERIC_VIDEO_WORD_SET = new Set(FILENAME_RULES.GENERIC_VIDEO_WORDS);
+const ACTION_LABEL_SET = new Set(FILENAME_RULES.ACTION_LABELS);
+const VIDEO_HEIGHT_SET = new Set(FILENAME_RULES.VIDEO_HEIGHTS);
+const UTF8_ENCODER = new TextEncoder();
 
 const RASTER_DATA_URI_EXT_MAP = Object.freeze({
   png: 'png',
@@ -257,8 +266,40 @@ export function classifyMedia(rawUrl, mimeHeader = '') {
   return null;
 }
 
-// Separators, Windows-forbidden characters, '~' (Chrome rejects it), control characters, DEL and Unicode format characters such as ZWJ
-const UNSAFE_PATH_CHARS_PATTERN = /[<>:"/\\|?*~\x00-\x1f\x7f\p{Cf}]/gu;
+// Separators, Windows-forbidden characters, '~' (Chrome rejects it), control characters (C0, DEL, C1),
+// noncharacters and Unicode format characters such as ZWJ
+const UNSAFE_PATH_CHARS_PATTERN = /[<>:"/\\|?*~\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/gu;
+
+/**
+ * Removes the separators, dots and spaces a cut can leave at the ends of a segment.
+ * @param {string} segment
+ * @returns {string}
+ */
+function trimSegmentEnds(segment) {
+  return segment.replace(/^_+/, '').replace(/[_.\s]+$/, '');
+}
+
+/**
+ * Shortens a base name so that it fits in a UTF-8 byte budget, never inside a code point.
+ * @param {string} base
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function truncateToUtf8Bytes(base, maxBytes) {
+  if (UTF8_ENCODER.encode(base).length <= maxBytes) {
+    return base;
+  }
+  let used = 0;
+  let kept = '';
+  for (const codePoint of base) {
+    used += UTF8_ENCODER.encode(codePoint).length;
+    if (used > maxBytes) {
+      break;
+    }
+    kept += codePoint;
+  }
+  return trimSegmentEnds(kept);
+}
 
 /**
  * Sanitizes a single path segment for safe cross-platform Chrome download paths.
@@ -270,9 +311,9 @@ function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH)
   const normalized = String(rawSegment || '')
     .replace(UNSAFE_PATH_CHARS_PATTERN, '_')
     .replace(/^[.\s]+/, '')
-    .replace(/[\s_]+/g, '_')
-    .replace(/\.+$/g, '');
-  const cleaned = truncateWithoutSplittingSurrogates(normalized, maxLength).replace(/^_+|_+$/g, '');
+    .replace(/[\s_]+/g, '_');
+  // Trailing dots go with the trim after the cut: a `\.+$` pass before it is quadratic on a long run of dots.
+  const cleaned = trimSegmentEnds(truncateWithoutSplittingSurrogates(normalized, maxLength));
   return isWindowsReservedName(cleaned) ? truncateWithoutSplittingSurrogates(`_${cleaned}`, maxLength) : cleaned;
 }
 
@@ -310,7 +351,10 @@ export function sanitizeFilename(rawName, fallbackExt = DEFAULT_FILENAMES.FALLBA
   const cleanedBase = sanitizePathSegment(leafSegment, LIMITS.MAX_FILENAME_LENGTH);
   const base = cleanedBase || DEFAULT_FILENAMES.BASE;
   const suffix = `.${safeExt}`;
-  const finalLeaf = base.toLowerCase().endsWith(suffix) ? base : `${base}${suffix}`;
+  const stem = base.toLowerCase().endsWith(suffix) ? base.slice(0, -suffix.length) : base;
+  const fittedStem = truncateToUtf8Bytes(stem, LIMITS.MAX_FILENAME_LEAF_BYTES - suffix.length);
+  // An untouched name keeps the casing of the extension it already carries.
+  const finalLeaf = fittedStem === stem && stem !== base ? base : `${fittedStem || DEFAULT_FILENAMES.BASE}${suffix}`;
   return `${folderPrefix}${finalLeaf}`;
 }
 
@@ -348,13 +392,126 @@ export function classifyMseMime(mimeHeader) {
 }
 
 /**
+ * Tells whether a whole text names a video quality.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isQualityText(text) {
+  return FILENAME_RULES.EXPLICIT_QUALITY_PATTERN.test(text) || VIDEO_HEIGHT_SET.has(text);
+}
+
+/**
+ * Builds "<title>_<suffix>". The title is cut first, so that the suffix that tells files apart
+ * survives the length caps applied later.
+ * @param {string} title
+ * @param {string} suffix
+ * @returns {string}
+ */
+function joinTitleSuffix(title, suffix) {
+  const room = FILENAME_RULES.MAX_TITLE_WITH_SUFFIX_LENGTH - suffix.length - 1;
+  const head = title.length > room ? trimSegmentEnds(truncateWithoutSplittingSurrogates(title, room)) : title;
+  return `${head}_${suffix}`;
+}
+
+/**
+ * Cleans a page or item title before it is used as a file name.
+ * @param {string | undefined} title
+ * @returns {string}
+ */
+export function cleanMediaTitle(title) {
+  return String(title || '').trim().replace(FILENAME_RULES.NOTIFICATION_COUNTER_PATTERN, '');
+}
+
+/**
+ * Picks the title that names a media: the item's own, unless it is only the text of an action or
+ * quality link, else the page's.
+ * @param {string | undefined} itemTitle
+ * @param {string | undefined} pageTitle
+ * @returns {string}
+ */
+export function resolveNamingTitle(itemTitle, pageTitle) {
+  const own = cleanMediaTitle(itemTitle);
+  const label = own.normalize('NFC').toLowerCase();
+  const isLinkText = ACTION_LABEL_SET.has(label) || isQualityText(label);
+  return own && !isLinkText ? own : cleanMediaTitle(pageTitle);
+}
+
+/**
+ * Percent-decodes a URL path segment once; an invalid sequence keeps the raw text.
+ * @param {string} segment
+ * @returns {string}
+ */
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/**
+ * Turns decoded text into a bare name: what follows the last separator (a decoded separator must
+ * never create a folder), without its extension.
+ * @param {string} decoded
+ * @returns {string}
+ */
+function toStem(decoded) {
+  const leaf = decoded.normalize('NFC').split(/[/\\]/).pop();
+  const dotIndex = leaf.lastIndexOf('.');
+  return dotIndex > 0 ? leaf.slice(0, dotIndex) : leaf;
+}
+
+/**
+ * Looks for the real file name of an endpoint such as "/image?url=...".
+ * @param {URLSearchParams} params
+ * @returns {string} A usable stem, or an empty string.
+ */
+function findQueryStem(params) {
+  for (const name of FILENAME_RULES.ENDPOINT_NAME_PARAMS) {
+    const value = params.get(name) || '';
+    // A full address carries an encoded path and its own query; any other value is already plain text.
+    const stem = toStem(isHttpUrl(value)
+      ? decodeSegment(new URL(value.trim()).pathname.split('/').filter(Boolean).pop() || '')
+      : value.split(/[?#]/)[0]);
+    if (stem && !ENDPOINT_WORD_SET.has(stem.toLowerCase()) && !FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
+      return stem;
+    }
+  }
+  return '';
+}
+
+/**
+ * Applies the rules that only a video or a stream follows: technical names give the title, while a
+ * quality or a number keeps itself after the title so that variants and episodes stay apart.
+ * @param {string} stem
+ * @param {string} title
+ * @returns {string} The replacement name, or an empty string to keep the stem.
+ */
+function nameVideoStem(stem, title) {
+  const word = stem.toLowerCase();
+  if (GENERIC_VIDEO_WORD_SET.has(word)
+    || FILENAME_RULES.CHUNKLIST_VARIANT_PATTERN.test(stem)
+    || FILENAME_RULES.UUID_PATTERN.test(stem)) {
+    return title;
+  }
+  if (VIDEO_HEIGHT_SET.has(stem)) {
+    return joinTitleSuffix(title, `${stem}p`);
+  }
+  if (isQualityText(stem) || FILENAME_RULES.BARE_NUMBER_PATTERN.test(stem)) {
+    return joinTitleSuffix(title, stem);
+  }
+  return '';
+}
+
+/**
  * Derives a readable filename stem from a URL, page context (e.g. X status), or page title.
  * @param {string} rawUrl
  * @param {string} [pageTitle='']
  * @param {string} [pageUrl='']
+ * @param {{ mediaType?: string }} [options] One of MEDIA_TYPES, when the caller knows it.
  * @returns {string}
  */
-export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '') {
+export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '', { mediaType } = {}) {
   if (pageUrl) {
     try {
       const parsedPage = new URL(pageUrl);
@@ -373,19 +530,36 @@ export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '') {
     return pageTitle || DEFAULT_FILENAMES.BASE;
   }
 
+  let stem = '';
   try {
     const parsed = new URL(rawUrl);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    const last = segments[segments.length - 1] || '';
-    const dotIndex = last.lastIndexOf('.');
-    const urlStem = dotIndex > 0 ? last.slice(0, dotIndex) : last;
-    if (urlStem && urlStem.length >= 3 && !/^[0-9a-f]{16,}$/i.test(urlStem)) {
-      return urlStem;
+    stem = toStem(decodeSegment(parsed.pathname.split('/').filter(Boolean).pop() || ''));
+    if (ENDPOINT_WORD_SET.has(stem.toLowerCase())) {
+      stem = findQueryStem(parsed.searchParams) || stem;
     }
   } catch {
-    // Fall back to page title below
+    // Fall back to the page title below
   }
-  return pageTitle || DEFAULT_FILENAMES.BASE;
+
+  if (!pageTitle || !stem) {
+    return stem || pageTitle || DEFAULT_FILENAMES.BASE;
+  }
+  if (mediaType === MEDIA_TYPES.VIDEO || mediaType === MEDIA_TYPES.STREAM) {
+    const videoName = nameVideoStem(stem, pageTitle);
+    if (videoName) {
+      return videoName;
+    }
+  }
+  if (FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
+    return pageTitle;
+  }
+  // The minimum is about ASCII: two characters of another script can be a whole name.
+  if (stem.length < FILENAME_RULES.MIN_STEM_LENGTH && /^[\x00-\x7f]*$/.test(stem)) {
+    return FILENAME_RULES.SHORT_NUMBER_PATTERN.test(stem)
+      ? joinTitleSuffix(pageTitle, stem.padStart(FILENAME_RULES.SHORT_NUMBER_PAD, '0'))
+      : pageTitle;
+  }
+  return stem;
 }
 
 /**
@@ -444,4 +618,68 @@ export function deduplicateMedia(items) {
   }
 
   return Array.from(byUrl.values());
+}
+
+/**
+ * Drops the network copies of images the DOM scan already lists under another address, and hands their
+ * extension and MIME type (never their size) to the card that stands for them. Also drops the network
+ * images the scan rejected for their displayed size and accepted nowhere.
+ * @param {Array<object>} items Deduplicated media entries.
+ * @param {Array<object>} domItems Every DOM entry of every frame, with its alternateUrls.
+ * @param {Array<string>} [rejectedUrls=[]] Addresses rejected for their displayed size, in any frame.
+ * @returns {Array<object>}
+ */
+export function pruneDomCoveredImages(items, domItems, rejectedUrls = []) {
+  const namedUrls = new Set(domItems.map((item) => item.url));
+  const coveredBy = new Map();
+  for (const item of domItems) {
+    for (const url of item.alternateUrls || []) {
+      if (!coveredBy.has(url)) {
+        coveredBy.set(url, item.url);
+      }
+    }
+  }
+
+  const rejected = new Set(rejectedUrls);
+  const byUrl = new Map(items.map((item) => [item.url, { ...item }]));
+  for (const item of items) {
+    if (item.type !== MEDIA_TYPES.IMAGE || item.source !== MEDIA_SOURCES.NETWORK || namedUrls.has(item.url)) {
+      continue;
+    }
+    const survivor = byUrl.get(coveredBy.get(item.url));
+    if (survivor) {
+      // The format the address itself names wins, and the type of another format does not follow.
+      const named = readImageFormatExtension(survivor.url);
+      survivor.ext = survivor.ext || named || item.ext;
+      if (!named || named === item.ext) {
+        survivor.mimeType = survivor.mimeType || item.mimeType;
+      }
+    }
+    // A vector image is never pruned for its size, whatever its address looks like.
+    if (survivor || (rejected.has(item.url) && item.ext !== DEFAULT_FILENAMES.SVG_EXT)) {
+      byUrl.delete(item.url);
+    }
+  }
+  return [...byUrl.values()];
+}
+
+/**
+ * Image extension named by the format parameter of an address.
+ * @param {string} rawUrl
+ * @returns {string} Empty when the query names no known image format.
+ */
+export function readImageFormatExtension(rawUrl) {
+  try {
+    const query = new URL(rawUrl).searchParams;
+    for (const name of IMAGE_FORMAT_QUERY_PARAMS) {
+      const format = (query.get(name) || '').toLowerCase();
+      const ext = IMAGE_EXTENSION_ALIASES[format] || format;
+      if (IMAGE_EXTENSIONS.includes(ext)) {
+        return ext;
+      }
+    }
+  } catch {
+    // Not a parsable address: no format to read
+  }
+  return '';
 }

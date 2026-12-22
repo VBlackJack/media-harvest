@@ -825,13 +825,17 @@
     "message": "Capturer les flux MSE (MediaSource) en secours (jusqu'à 150 Mo par vidéo)",
     "description": "Option pour activer la capture universelle des tampons MediaSource."
   },
+  "options_enable_mse_capture_hint": {
+    "message": "Utilise de la mémoire : jusqu'à 150 Mo par vidéo et 300 Mo au total par page (chaque cadre intégré compte à part). Une vidéo terminée reste en mémoire pour que vous puissiez encore l'enregistrer, jusqu'à ce qu'il faille faire de la place pour une autre ou que la page soit fermée ou rechargée.",
+    "description": "Aide indiquant la mémoire utilisée par la capture MediaSource et quand elle est libérée."
+  },
   "options_companion_title": {
-    "message": "Compagnon Windows optionnel (yt-dlp + ffmpeg)",
+    "message": "Compagnon local optionnel (yt-dlp + ffmpeg)",
     "description": "Titre de section pour l'intégration du compagnon Native Messaging."
   },
   "options_companion_desc": {
     "message": "Ajoute la prise en charge native yt-dlp + ffmpeg pour les vidéos lourdes (>512 Mo) ou les flux adaptatifs complexes.",
-    "description": "Description du compagnon Windows optionnel Native Messaging."
+    "description": "Description du compagnon local optionnel Native Messaging."
   },
   "options_companion_check": {
     "message": "Tester la connexion",
@@ -852,8 +856,16 @@
     "description": "Statut affiché lorsque le compagnon Native Messaging n'est pas connecté."
   },
   "options_companion_install_hint": {
-    "message": "Exécuter dans PowerShell depuis le dossier de l'extension (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
-    "description": "Instruction affichée avant la commande d'installation PowerShell du compagnon."
+    "message": "Téléchargez le projet depuis son dépôt (le compagnon n'est pas inclus dans l'extension), puis exécutez ceci dans PowerShell depuis le dossier du projet (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
+    "description": "Instruction affichée avant la commande d'installation PowerShell du compagnon (Windows)."
+  },
+  "options_companion_install_hint_unix": {
+    "message": "Téléchargez le projet depuis son dépôt (le compagnon n'est pas inclus dans l'extension), puis exécutez ceci dans un terminal depuis le dossier du projet (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
+    "description": "Instruction affichée avant la commande d'installation du compagnon (Linux et macOS)."
+  },
+  "options_companion_repo_link": {
+    "message": "Dépôt du projet (fichiers du compagnon)",
+    "description": "Lien vers le dépôt qui contient les fichiers du compagnon."
   },
   "popup_error_companion_outdated": {
     "message": "Le compagnon local est trop ancien. Mettez à jour les fichiers du compagnon (voir Options), puis réessayez.",
@@ -908,7 +920,7 @@
     "description": "Instruction pour mettre à jour le compagnon sous Windows, affichée lorsque le compagnon est obsolète."
   },
   "options_companion_update_steps_unix": {
-    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh $EXTENSION_ID$.",
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez bash ./companion/install_companion.sh $EXTENSION_ID$.",
     "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS, affichée lorsque le compagnon est obsolète.",
     "placeholders": {
       "extension_id": {
@@ -918,15 +930,15 @@
     }
   },
   "options_companion_update_steps_unix_firefox": {
-    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh.",
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez bash ./companion/install_companion.sh.",
     "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS dans Firefox, où l'installeur n'attend aucun identifiant d'extension."
   },
   "options_enable_generic_overlay": {
-    "message": "Afficher le bouton de téléchargement vidéo sur tous les autres sites (lecteurs HTML5)",
+    "message": "Afficher le bouton de téléchargement vidéo sur les autres sites (lecteurs HTML5 de la page elle-même, pas dans les cadres intégrés)",
     "description": "Option pour activer ou désactiver le bouton vidéo intégré hors des réseaux sociaux."
   },
   "options_enable_companion_cookies": {
-    "message": "Transmettre les cookies du navigateur au compagnon local yt-dlp (pages avec session)",
+    "message": "Autoriser le compagnon local yt-dlp à lire les cookies du navigateur (pages avec connexion)",
     "description": "Option activable par l'utilisateur pour autoriser yt-dlp à lire les cookies du navigateur."
   },
   "popup_status_companion_progress": {
@@ -941,11 +953,11 @@
   },
   "options_action_copy_cmd": {
     "message": "Copier la commande d'installation",
-    "description": "Bouton pour copier la commande d'installation PowerShell du compagnon dans le presse-papiers."
+    "description": "Bouton pour copier la commande d'installation du compagnon dans le presse-papiers."
   },
   "options_enable_companion_cookies_hint": {
-    "message": "Transmet uniquement les cookies de session de l'onglet actif lors d'un téléchargement via le compagnon. Recommandé uniquement pour les vidéos nécessitant une connexion.",
-    "description": "Aide expliquant la portée du transfert de cookies vers le compagnon."
+    "message": "Désactivé par défaut. Une fois activé, yt-dlp lit tous les cookies du navigateur (Chrome, Edge ou Firefox, tous les sites) à chaque téléchargement par le compagnon. Il s'exécute sur cet ordinateur et n'envoie à un site que ses propres cookies.",
+    "description": "Aide indiquant quels cookies le compagnon lit."
   },
   "popup_action_copied": {
     "message": "Copié !",
