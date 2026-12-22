@@ -266,6 +266,9 @@ export function createPopupController(deps = {}) {
     activeBuildsByUrl: new Map(),
     recentFailures: new Map(),
     knownFailureIds: new Set(),
+    // Failures received and not shown yet, by tab: the background hands each of them out only once.
+    heldFailuresByTab: new Map(),
+    shownLoadGeneration: 0,
     localPendingRequestIds: new Set(),
     hydrationQueue: [],
     hydrationScheduled: false,
@@ -1326,25 +1329,62 @@ export function createPopupController(deps = {}) {
     if (!failure || entry.activeRequestId || entry.trackedRequestId) {
       return;
     }
+    // Another tab listing the same file keeps its card: the failure is not its own.
+    if (failure.tabId !== state.activeTabId) {
+      if (entry.showsRecentFailure) {
+        entry.showsRecentFailure = false;
+        entry.progressEl.classList.add('hidden');
+        entry.progressEl.textContent = '';
+      }
+      return;
+    }
+    entry.showsRecentFailure = true;
     entry.progressEl.className = 'error-line';
     entry.progressEl.textContent = localizeError(failure.error, translateFn);
     entry.progressEl.classList.remove('hidden');
   }
 
   /**
-   * Takes in the failures the background kept for this tab: on their card when the file is listed,
-   * otherwise in one banner naming the last of them.
-   * @param {Array<{ requestId: string, url: string, name: string, error: string }>} [failures]
+   * Keeps the failures of an answer until a load of their tab is on screen, whatever becomes of the
+   * load that asked for them.
+   * @param {number} tabId
+   * @param {Array<object>} [failures] Newest first.
    */
-  function applyRecentFailures(failures) {
+  function holdRecentFailures(tabId, failures) {
+    if (!Array.isArray(failures) || failures.length === 0) {
+      return;
+    }
+    const held = state.heldFailuresByTab.get(tabId) || [];
+    state.heldFailuresByTab.delete(tabId);
+    state.heldFailuresByTab.set(tabId, [...failures, ...held].slice(0, LIMITS.MAX_TAB_FAILURES));
+    if (state.heldFailuresByTab.size > LIMITS.MAX_TAB_FAILURES) {
+      state.heldFailuresByTab.delete(state.heldFailuresByTab.keys().next().value);
+    }
+  }
+
+  /**
+   * Takes in the failures held for the displayed tab, once its list is up to date: on their card
+   * when the file is listed, otherwise in one banner naming the latest of them.
+   */
+  function applyRecentFailures() {
+    const tabId = state.activeTabId;
+    if (state.shownLoadGeneration !== state.loadGeneration || !state.heldFailuresByTab.has(tabId)) {
+      return;
+    }
+    // Oldest first, so that the latest failure of a file is the one that stays.
+    const failures = [...state.heldFailuresByTab.get(tabId)].reverse();
+    state.heldFailuresByTab.delete(tabId);
     const unlisted = [];
-    for (const failure of Array.isArray(failures) ? failures : []) {
-      if (!failure || state.knownFailureIds.has(failure.requestId)) {
+    for (const failure of failures) {
+      // A private window gives no id: those failures cannot be told apart, so each one counts.
+      if (!failure || (failure.requestId && state.knownFailureIds.has(failure.requestId))) {
         continue;
       }
-      state.knownFailureIds.add(failure.requestId);
+      if (failure.requestId) {
+        state.knownFailureIds.add(failure.requestId);
+      }
       if (failure.url && state.items.some((item) => item.url === failure.url)) {
-        state.recentFailures.set(failure.url, failure);
+        state.recentFailures.set(failure.url, { ...failure, tabId });
       } else {
         unlisted.push(failure);
       }
@@ -2269,7 +2309,11 @@ export function createPopupController(deps = {}) {
         tabId: tab.id,
         tabUrl: state.activeTabUrl
       });
+      // Before any way out: the background no longer holds what this answer carries.
+      holdRecentFailures(tab.id, response && response.recentFailures);
       if (generation !== state.loadGeneration) {
+        // A newer load may already be on screen, without the failures this one took.
+        applyRecentFailures();
         return;
       }
 
@@ -2323,7 +2367,8 @@ export function createPopupController(deps = {}) {
       state.firstLoadSettled = true;
       updateCounts();
       renderList();
-      applyRecentFailures(response.recentFailures);
+      state.shownLoadGeneration = generation;
+      applyRecentFailures();
     } catch (err) {
       if (generation !== state.loadGeneration) {
         return;

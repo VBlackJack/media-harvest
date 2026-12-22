@@ -286,6 +286,8 @@ export const LIMITS = Object.freeze({
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
   MAX_DOWNLOAD_HISTORY: 15,
+  /** Recent failed downloads kept per tab until a popup shows them. */
+  MAX_TAB_FAILURES: 10,
   /**
    * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
    * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.

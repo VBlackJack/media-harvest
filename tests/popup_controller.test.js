@@ -4468,7 +4468,8 @@ const STATE_CLIP = { url: 'https://cdn.example.com/clip.mp4', type: 'video', sou
 
 /** A popup opened on a tab whose background holds the given items, builds, failures and queue. */
 async function createStateHarness({
-  items = [STATE_PHOTO, STATE_CLIP], builds = [], recentFailures, queue, respond, renderPageSize
+  items = [STATE_PHOTO, STATE_CLIP], builds = [], recentFailures, queue, respond, renderPageSize,
+  activeTab = () => 12, media
 } = {}) {
   const sent = [];
   const doc = createFakePopupDocument();
@@ -4478,7 +4479,7 @@ async function createStateHarness({
     renderPageSize,
     chromeApi: {
       tabs: {
-        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        query: async () => [{ id: activeTab(), url: 'https://example.com/page' }],
         onUpdated: { addListener: () => {}, removeListener: () => {} },
         onRemoved: { addListener: () => {}, removeListener: () => {} }
       },
@@ -4487,7 +4488,8 @@ async function createStateHarness({
         sendMessage: async (msg) => {
           sent.push(msg);
           if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
-            return { ok: true, items: items.map((item) => ({ ...item })), recentFailures };
+            const answer = { ok: true, items: items.map((item) => ({ ...item })), recentFailures };
+            return media ? media(msg, answer) : answer;
           }
           if (msg.type === MESSAGE_TYPES.GET_ACTIVE_BUILDS) {
             return { ok: true, builds };
@@ -4611,7 +4613,7 @@ test('kept failures without a card make one banner, which leaves a running batch
   const lost = (name, id) => ({ requestId: id, url: name ? `https://cdn.example.com/${name}` : '', name, error: 'X' });
   const one = await createStateHarness({ recentFailures: [lost('a.zip', 'f1')] });
   assert.equal(one.banner(), 'popup_status_recent_failures_named_one:a.zip');
-  const two = await createStateHarness({ recentFailures: [lost('a.zip', 'f1'), lost('b.zip', 'f2')] });
+  const two = await createStateHarness({ recentFailures: [lost('b.zip', 'f2'), lost('a.zip', 'f1')] });
   assert.equal(two.banner(), 'popup_status_recent_failures_named_other:2,b.zip');
   const unnamed = await createStateHarness({ recentFailures: [lost('', 'f1')] });
   assert.equal(unnamed.banner(), 'popup_status_recent_failures_one');
@@ -4712,4 +4714,105 @@ test('the lightbox reports the progress and failure of its own download', async 
   await running;
   assert.equal(lightboxStatus().textContent, 'popup_error_http_status:403');
   assert.equal(lightboxStatus().classList.contains('is-error'), true);
+});
+
+const PHOTO_FAILURE = { requestId: 'f1', url: STATE_PHOTO.url, name: 'photo.jpg', error: 'DOWNLOAD_FORBIDDEN' };
+
+/** A popup whose media answers are released by the test, one by one, after the opening load. */
+async function createLoadHarness() {
+  let tabId = 12;
+  const pending = [];
+  let held = false;
+  const harness = await createStateHarness({
+    activeTab: () => tabId,
+    media: (msg, answer) => (held
+      ? new Promise((resolve) => {
+        pending.push((recentFailures) => resolve({ ...answer, recentFailures }));
+      })
+      : answer)
+  });
+  held = true;
+  const start = async () => {
+    const done = harness.controller.loadActiveTabMedia({ showLoading: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    return { done, answer: pending.at(-1) };
+  };
+  const errorShown = () => {
+    const { progressEl } = harness.card(STATE_PHOTO.url);
+    return !progressEl.classList.contains('hidden') && progressEl.textContent === 'popup_error_download_forbidden';
+  };
+  const switchTo = (id) => {
+    tabId = id;
+  };
+  return { ...harness, start, errorShown, switchTo };
+}
+
+test('a failure carried by a superseded load is shown by the load that replaces it', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const { start, errorShown } = await createLoadHarness();
+    const loads = [await start(), await start()];
+    for (const index of order) {
+      loads[index].answer(index === 0 ? [PHOTO_FAILURE] : []);
+      await loads[index].done;
+    }
+    assert.equal(errorShown(), true, `answers in the order ${order}`);
+  }
+});
+
+test('a failure of one tab is never shown on another, and waits for its own', async () => {
+  const { start, errorShown, switchTo, banner } = await createLoadHarness();
+  const first = await start();
+  switchTo(13);
+  const second = await start();
+  first.answer([PHOTO_FAILURE]);
+  await first.done;
+  second.answer([]);
+  await second.done;
+  assert.equal(errorShown(), false);
+  assert.equal(banner(), '');
+
+  switchTo(12);
+  const back = await start();
+  back.answer([]);
+  await back.done;
+  assert.equal(errorShown(), true);
+
+  // Both tabs list the file: the card they share drops the error on the other one.
+  switchTo(13);
+  const again = await start();
+  again.answer([]);
+  await again.done;
+  assert.equal(errorShown(), false);
+});
+
+test('a failure received before a later step throws is shown by the next load', async () => {
+  const { controller, start, errorShown } = await createLoadHarness();
+  const failing = await start();
+  const { classList } = controller.els.hintBanner;
+  const add = classList.add;
+  classList.add = () => {
+    classList.add = add;
+    throw new Error('RENDER');
+  };
+  failing.answer([PHOTO_FAILURE]);
+  await failing.done;
+  const next = await start();
+  next.answer([]);
+  await next.done;
+  assert.equal(errorShown(), true);
+});
+
+test('failures of a private window have no id and are each counted', async () => {
+  const unnamed = { requestId: '', url: '', name: '', error: 'X' };
+  const { controller, banner, start } = await createLoadHarness();
+  const first = await start();
+  first.answer([{ ...unnamed }, { ...unnamed }, { ...unnamed }]);
+  await first.done;
+  assert.equal(banner(), 'popup_status_recent_failures_other:3');
+
+  controller.els.statusBanner.textContent = '';
+  const later = await start();
+  later.answer([{ ...unnamed }]);
+  await later.done;
+  assert.equal(banner(), 'popup_status_recent_failures_one');
 });
