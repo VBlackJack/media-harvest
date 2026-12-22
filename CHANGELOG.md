@@ -32,6 +32,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Page buttons after a worker restart:** a button on X or on another site now learns the end of its download even when the background worker was restarted in between.
 - **Download history:** running downloads no longer push finished ones out of the list, and a download id that the browser reuses after a restart is not taken for an older download.
 - **Recoloured SVG in a batch or a ZIP:** the new colours are saved, as with a single download.
+- **Quality lost in names with a folder template:** with the site or date folder template, the companion and the direct-to-disk tab turned the folder into a prefix, and a long title then cut the quality suffix: 720p and 1080p got one name. They now receive the file name alone.
 - **Closed private tab in the history:** a file downloaded from the side panel list of a private tab that had been closed was written to the download history. The list now remembers that it came from a private window.
 - **Lightbox and pack drawer:** the lightbox shows the progress and the failure of the file it displays, and the controls of the pack drawer are named after their item for screen readers.
 - **Unusable file names:** a video or stream whose address ends in a technical name (`master.m3u8`, `index.m3u8`, `videoplayback`, `1080p.mp4`, an identifier) was saved under that name, so every stream of a site got the same one. It is now named after its title or its page, with the quality kept as a suffix (`Title_1080p.mp4`) and any other number left as it is (`Title_001.mp4`), because it is often an episode number. Images keep their own name.
@@ -44,6 +45,8 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Firefox pause and side panel:** pausing a download is not a cancellation, and a paused assembled download can resume. The side panel button is hidden inside the side panel.
 
 ### Added
+- **One folder per page:** a new filename template, `Page folder ({page title}/{name}.{ext})`, puts the files of a page in a folder named after its title, or after its site when the page has no title. A ZIP archive itself is not put in the folder. When the browser refuses the folder, the file is saved without it.
+- **"Downloaded" badge:** the card of a file already saved says so, with the date. It relies on the downloads the browser remembers and on the history, never on private windows, and Clear history removes it. The file can still be downloaded again.
 - **Name of the file saved by the companion:** the popup shows it when the download ends (host `1.4.0`).
 - **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
 - **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.
