@@ -829,8 +829,16 @@ export const FILENAME_RULES = Object.freeze({
   HEX_HASH_PATTERN: /^[0-9a-f]{16,}$/i,
   UUID_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
   SHORT_NUMBER_PATTERN: /^\d{1,2}$/,
-  QUALITY_PATTERN: /^(?:\d{3,4}p?|\d{3,4}x\d{3,4})$/i,
-  BARE_HEIGHT_PATTERN: /^\d{3,4}$/,
+  /** A quality that says so itself ("999p", "1920x1080"); a bare number needs VIDEO_HEIGHTS. */
+  EXPLICIT_QUALITY_PATTERN: /^(?:\d{3,4}p|\d{3,4}x\d{3,4})$/i,
+  BARE_NUMBER_PATTERN: /^\d{3,4}$/,
+  /** Bare numbers read as a quality; any other one ("001", "2024") numbers an episode or a year. */
+  VIDEO_HEIGHTS: Object.freeze([
+    '144', '240', '270', '288', '360', '404', '432', '480', '486', '540', '576', '720', '900', '1080', '1440',
+    '2160', '4320'
+  ]),
+  /** Title plus its suffix: leaves room for a host or date prefix, and for 3-byte scripts in the byte cap. */
+  MAX_TITLE_WITH_SUFFIX_LENGTH: 72,
   /** Unread counter some sites put before the page title; "(500) Days of Summer" is not one. */
   NOTIFICATION_COUNTER_PATTERN: /^\(\d{1,2}\+?\)\s+/,
   /** Endpoint names whose real file name may sit in the query string. */

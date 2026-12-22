@@ -64,6 +64,7 @@ const STREAM_EXT_SET = new Set(STREAM_EXTENSIONS);
 const ENDPOINT_WORD_SET = new Set(FILENAME_RULES.ENDPOINT_WORDS);
 const GENERIC_VIDEO_WORD_SET = new Set(FILENAME_RULES.GENERIC_VIDEO_WORDS);
 const ACTION_LABEL_SET = new Set(FILENAME_RULES.ACTION_LABELS);
+const VIDEO_HEIGHT_SET = new Set(FILENAME_RULES.VIDEO_HEIGHTS);
 const UTF8_ENCODER = new TextEncoder();
 
 const RASTER_DATA_URI_EXT_MAP = Object.freeze({
@@ -389,6 +390,28 @@ export function classifyMseMime(mimeHeader) {
 }
 
 /**
+ * Tells whether a whole text names a video quality.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isQualityText(text) {
+  return FILENAME_RULES.EXPLICIT_QUALITY_PATTERN.test(text) || VIDEO_HEIGHT_SET.has(text);
+}
+
+/**
+ * Builds "<title>_<suffix>". The title is cut first, so that the suffix that tells files apart
+ * survives the length caps applied later.
+ * @param {string} title
+ * @param {string} suffix
+ * @returns {string}
+ */
+function joinTitleSuffix(title, suffix) {
+  const room = FILENAME_RULES.MAX_TITLE_WITH_SUFFIX_LENGTH - suffix.length - 1;
+  const head = title.length > room ? trimSegmentEnds(truncateWithoutSplittingSurrogates(title, room)) : title;
+  return `${head}_${suffix}`;
+}
+
+/**
  * Cleans a page or item title before it is used as a file name.
  * @param {string | undefined} title
  * @returns {string}
@@ -407,7 +430,7 @@ export function cleanMediaTitle(title) {
 export function resolveNamingTitle(itemTitle, pageTitle) {
   const own = cleanMediaTitle(itemTitle);
   const label = own.normalize('NFC').toLowerCase();
-  const isLinkText = ACTION_LABEL_SET.has(label) || FILENAME_RULES.QUALITY_PATTERN.test(label);
+  const isLinkText = ACTION_LABEL_SET.has(label) || isQualityText(label);
   return own && !isLinkText ? own : cleanMediaTitle(pageTitle);
 }
 
@@ -456,8 +479,8 @@ function findQueryStem(params) {
 }
 
 /**
- * Applies the rules that only a video or a stream follows: technical names give the title, and a
- * bare quality keeps itself after the title so that the variants of one stream stay apart.
+ * Applies the rules that only a video or a stream follows: technical names give the title, while a
+ * quality or a number keeps itself after the title so that variants and episodes stay apart.
  * @param {string} stem
  * @param {string} title
  * @returns {string} The replacement name, or an empty string to keep the stem.
@@ -469,9 +492,11 @@ function nameVideoStem(stem, title) {
     || FILENAME_RULES.UUID_PATTERN.test(stem)) {
     return title;
   }
-  if (FILENAME_RULES.QUALITY_PATTERN.test(stem)) {
-    const quality = FILENAME_RULES.BARE_HEIGHT_PATTERN.test(stem) ? `${stem}p` : stem;
-    return `${title}_${quality}`;
+  if (VIDEO_HEIGHT_SET.has(stem)) {
+    return joinTitleSuffix(title, `${stem}p`);
+  }
+  if (isQualityText(stem) || FILENAME_RULES.BARE_NUMBER_PATTERN.test(stem)) {
+    return joinTitleSuffix(title, stem);
   }
   return '';
 }
@@ -528,7 +553,7 @@ export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '', { media
   }
   if (stem.length < FILENAME_RULES.MIN_STEM_LENGTH) {
     return FILENAME_RULES.SHORT_NUMBER_PATTERN.test(stem)
-      ? `${pageTitle}_${stem.padStart(FILENAME_RULES.SHORT_NUMBER_PAD, '0')}`
+      ? joinTitleSuffix(pageTitle, stem.padStart(FILENAME_RULES.SHORT_NUMBER_PAD, '0'))
       : pageTitle;
   }
   return stem;

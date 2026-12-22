@@ -16,6 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { applyFilenameTemplate } from '../src/shared/settings.js';
 import {
   classifyMedia,
   classifyMseMime,
@@ -33,7 +34,7 @@ import {
   normalizeMimeType,
   sanitizeFilename
 } from '../src/shared/media_classifier.js';
-import { LIMITS, MEDIA_SOURCES, MEDIA_TYPES } from '../src/config/constants.js';
+import { FILENAME_RULES, FILENAME_TEMPLATES, LIMITS, MEDIA_SOURCES, MEDIA_TYPES } from '../src/config/constants.js';
 
 test('extractUrlExtension ignores query strings and handles missing extensions', () => {
   assert.equal(extractUrlExtension('https://video.twimg.com/ext_tw_video/123/pu/vid/1280x720/cat.mp4?tag=12'), 'mp4');
@@ -457,4 +458,52 @@ test('resolveNamingTitle prefers the page title over an action or quality link t
   }
   assert.equal(resolveNamingTitle('', '(2) Alps'), 'Alps');
   assert.equal(resolveNamingTitle('Download', ''), '');
+});
+
+test('deriveFilenameStem reads a bare number as a quality only when it is a video height', () => {
+  const cases = [
+    ['001.mp4', '001'], ['2024.mp4', '2024'], ['0720.mp4', '0720'], ['720.mp4', '720p'],
+    ['4320.mp4', '4320p'], ['999p.mp4', '999p']
+  ];
+  for (const [file, suffix] of cases) {
+    assert.equal(nameOf(file, MEDIA_TYPES.VIDEO), `${ALPS_TITLE}_${suffix}`, file);
+    assert.equal(nameOf(file, MEDIA_TYPES.STREAM), `${ALPS_TITLE}_${suffix}`, file);
+  }
+  for (const label of ['720', '1080p', '999p']) {
+    assert.equal(resolveNamingTitle(label, 'Alps'), 'Alps', label);
+  }
+  for (const title of ['2024', '001']) {
+    assert.equal(resolveNamingTitle(title, 'Alps'), title, title);
+  }
+});
+
+test('the suffix of a long title survives sanitizing and the filename templates', () => {
+  const longTitles = [
+    'Les Alpes en hiver '.repeat(8).slice(0, 150),
+    '\u65e5'.repeat(150),
+    '\u{1F600}'.repeat(75)
+  ];
+  const templates = [FILENAME_TEMPLATES.DEFAULT, FILENAME_TEMPLATES.HOST_STEM, FILENAME_TEMPLATES.DATE_STEM];
+  for (const title of longTitles) {
+    for (const template of templates) {
+      for (const [first, second] of [['1080p', '720p'], ['001', '002'], ['1', '2']]) {
+        const finalName = (file) => sanitizeFilename(applyFilenameTemplate(template, {
+          stem: nameOf(`${file}.mp4`, MEDIA_TYPES.VIDEO, title),
+          pageUrl: 'https://www.example.com/watch'
+        }), 'mp4');
+        const one = finalName(first);
+        const two = finalName(second);
+        assert.notEqual(one, two, `${template} ${first}`);
+        assert.ok(two.endsWith(`_${second.padStart(2, '0')}.mp4`), two);
+        assert.equal(two.isWellFormed(), true);
+      }
+    }
+  }
+});
+
+test('the title is cut only to make room for a suffix, without a dangling end', () => {
+  const room = FILENAME_RULES.MAX_TITLE_WITH_SUFFIX_LENGTH - '_720p'.length;
+  const title = `${'a'.repeat(room - 2)}. tail`;
+  assert.equal(nameOf('720.mp4', MEDIA_TYPES.VIDEO, title), `${'a'.repeat(room - 2)}_720p`);
+  assert.equal(nameOf('master.m3u8', MEDIA_TYPES.STREAM, title), title);
 });
