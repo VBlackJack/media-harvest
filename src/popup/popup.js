@@ -2891,6 +2891,13 @@ export function createPopupController(deps = {}) {
       // A second attempt of a refused file also reports here: its outcome is already followed.
       const tracked = outcomes.get(message.requestId);
       if (message.ok && tracked && !tracked.batch) {
+        // Progress of the second attempt attached a build to the card again, and nothing else ends it.
+        const followed = state.cardsByUrl.get(tracked.url);
+        if (followed && followed.activeRequestId === message.requestId) {
+          endCardBuild(followed);
+          resetProgressAnnouncement(message.requestId);
+          renderDownloadOutcome(followed, tracked);
+        }
         return;
       }
       if (state.activeTabCapture && message.requestId === state.activeTabCapture.requestId) {

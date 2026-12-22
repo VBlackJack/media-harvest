@@ -3879,6 +3879,12 @@ test('a second attempt is followed under the same request and success is reporte
   controller.handleRuntimeMessage({
     type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, done: 1, total: 2
   });
+  // The browser accepted the second file and is still saving it.
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, ok: true
+  });
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
   stateChanged('complete', { downloadId: 6 });
   assert.equal(entry.activeRequestId, '');
   assert.equal(entry.downloadBtn.disabled, false);
