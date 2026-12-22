@@ -3384,6 +3384,23 @@ test('a companion download cancelled on the host shows the neutral cancelled sta
   assert.equal(controller.els.statusBanner.classList.contains('banner-error'), false);
 });
 
+test('a companion download names the saved file, and keeps the generic message for an older host', async () => {
+  const cases = [
+    ['C:\\Users\\Test\\Downloads\\MediaHarvest\\clip_1.mp4', 'popup_status_download_done:clip_1.mp4'],
+    ['/home/test/Downloads/MediaHarvest/clip_2.webm', 'popup_status_download_done:clip_2.webm'],
+    [undefined, 'popup_status_companion_done']
+  ];
+  for (const [outputFile, expected] of cases) {
+    const controller = await createSimpleHarness({
+      items: [],
+      chromeExtra: {},
+      onSend: (msg) => (msg.type === MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION ? { ok: true, outputFile } : undefined)
+    });
+    await controller.els.companionPageBtn.dispatchEvent({ type: 'click' });
+    assert.equal(controller.els.statusBanner.textContent, expected);
+  }
+});
+
 test('a card companion download sends the stem even when the MIME-derived suffix is unknown', async () => {
   const sent = [];
   const controller = await createSimpleHarness({

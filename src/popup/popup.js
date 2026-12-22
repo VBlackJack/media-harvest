@@ -1561,7 +1561,10 @@ export function createPopupController(deps = {}) {
       if (!response || !response.ok) {
         throw new Error((response && response.error) || 'COMPANION_FAILED');
       }
-      setStatusBanner(translateFn('popup_status_companion_done'));
+      // Hosts below 1.4.0 do not report the file.
+      setStatusBanner(response.outputFile
+        ? translateFn('popup_status_download_done', [leafName(response.outputFile)])
+        : translateFn('popup_status_companion_done'));
     } catch (err) {
       const code = err && err.message;
       setStatusBanner(localizeError(code, translateFn), !isCancelledErrorCode(code));

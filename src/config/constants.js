@@ -17,6 +17,9 @@
 /** Host permission patterns the popup checks and requests when site access is missing. */
 export const HOST_ACCESS_ORIGINS = Object.freeze(['<all_urls>']);
 
+/** Public repository of the project: the companion files are not part of the packaged extension. */
+export const PROJECT_REPOSITORY_URL = 'https://github.com/VBlackJack/media-harvest';
+
 export const MEDIA_TYPES = Object.freeze({
   VIDEO: 'video',
   STREAM: 'stream',
@@ -792,8 +795,8 @@ export const NATIVE_HOST = Object.freeze({
   NAME: 'com.mediaharvest.companion',
   // Hosts below MIN_HOST_VERSION are blocked (1.1.0 ignores animated presets and returns the raw video).
   MIN_HOST_VERSION: '1.2.0',
-  // Hosts below RECOMMENDED_HOST_VERSION only trigger a warning in Options (1.3.0 resolves the real Downloads folder).
-  RECOMMENDED_HOST_VERSION: '1.3.0',
+  // Hosts below RECOMMENDED_HOST_VERSION only trigger a warning in Options (1.4.0 never overwrites or skips a file of the same name).
+  RECOMMENDED_HOST_VERSION: '1.4.0',
   // How long a successful host status stays valid before the next download pings the host again.
   STATUS_CACHE_TTL_MS: 5 * 60 * 1000,
   ACTION_PING: 'ping',
@@ -813,7 +816,9 @@ export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],
   TWEET_PATH_PATTERN: /^\/([A-Za-z0-9_]+)\/status\/(\d+)/,
   GIF_THUMB_PATTERN: /tweet_video_thumb\/([A-Za-z0-9_-]+)/i,
-  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/'
+  TWEET_VIDEO_BASE_URL: 'https://video.twimg.com/tweet_video/',
+  // Upper bound accepted for the position a content script reports for a video in its post
+  MAX_VIDEOS_PER_POST: 16
 });
 
 export const DEFAULT_FILENAMES = Object.freeze({

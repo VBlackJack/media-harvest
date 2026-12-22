@@ -37,6 +37,7 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 
 - **Zéro télémétrie :** Media Harvest ne collecte, ne stocke et ne transmet aucune statistique, historique de navigation ou donnée utilisateur vers un serveur tiers ou développeur.
 - **Stockage strictement local :** Les URL capturées résident en mémoire transitoire (`chrome.storage.session`), les préférences d'interface, l'historique récent et les éléments du pack de stickers dans `chrome.storage.local` et les paramètres dans le profil Chrome Sync de l'utilisateur (`chrome.storage.sync`).
+- **Cookies (option désactivée par défaut) :** l'extension ne lit elle-même aucun cookie. Quand l'utilisateur active l'option, elle envoie au compagnon local le seul nom du navigateur, puis `yt-dlp` lit tous les cookies de ce navigateur (`--cookies-from-browser`) pour les téléchargements par le compagnon. `yt-dlp` s'exécute sur l'ordinateur de l'utilisateur et n'envoie à un site que ses propres cookies.
 
 ## Justification des permissions
 
@@ -50,4 +51,5 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 | `tabCapture` | Enregistre l'audio et la vidéo de l'onglet actif via `chrome.tabCapture.getMediaStreamId` uniquement lorsque l'utilisateur clique sur **Capturer onglet**. |
 | `sidePanel` | Permet d'ancrer Media Harvest de manière persistante dans le panneau latéral Chrome à côté de la page consultée. |
 | `declarativeNetRequest` | Ajoute des règles de session éphémères contenant `Referer` / `Origin` uniquement le temps d'inspecter ou de télécharger un média sur un CDN protégé, puis les supprime aussitôt. |
-| `nativeMessaging` | Pont optionnel vers l'hôte local `com.mediaharvest.companion` (`yt-dlp` + `ffmpeg`) uniquement sur action explicite de l'utilisateur. |
+| `nativeMessaging` | Pont optionnel vers l'hôte local `com.mediaharvest.companion` (`yt-dlp` + `ffmpeg`) installé par l'utilisateur. La popup (ou le panneau latéral) et la page d'options l'interrogent à chaque ouverture, uniquement pour savoir s'il est installé et quelles versions il annonce. Une URL ne lui est envoyée que sur une demande de téléchargement explicite. |
+| Scripts de contenu sur `<all_urls>` | `mse_hook.js` (monde de la page) et `mse_bridge.js` s'exécutent dans tous les cadres de toutes les pages dès le début du document : tant que la capture MSE est activée (par défaut), le script conserve en mémoire de la page une copie des données média que le lecteur ajoute à `MediaSource`. `overlay_common.js` avec `site_overlay.js` ajoutent le bouton de téléchargement au cadre principal de tous les sites sauf X/Twitter, où `x_overlay.js` s'en charge. |

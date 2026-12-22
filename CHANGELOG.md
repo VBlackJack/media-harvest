@@ -5,12 +5,21 @@ All notable engineering changes to Media Harvest are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Companion downloads silently lost (host `1.4.0`):** two different videos saved under the same name (many sites call every stream `master`) gave a single file: `yt-dlp` found the first one, skipped the second and reported success at 100%. Measured with two files of 10875 and 17083 bytes: only the first was on disk. Each download now runs in its own working folder inside `MediaHarvest`, and the finished files move to the first free name (`master.mp4`, `master_1.mp4`), never over an existing file and never resumed from the bytes of another video. A run that ends well without producing a file is reported as failed, and a cancelled single video leaves nothing behind. What is already complete is kept, as before, when a download fails, times out or loses its browser, and when a page with several videos is cancelled; the files of a host that was killed are published by a later run. Older hosts keep working; Options shows an update notice below `1.4.0`.
+- **Companion install command on Windows:** the command shown in Options and in the README was refused by the default PowerShell policy. It now starts `powershell -ExecutionPolicy Bypass` for that one process.
+- **Companion hang on Windows:** `yt-dlp` and `ffmpeg` inherited the pipe between the browser and the host and could wait on it forever. Measured: still blocked after 25 seconds before the fix, about 5 seconds for the whole download after it.
+- **Companion tools not found on macOS and Linux:** a browser started from the Dock or a launcher has a minimal `PATH`. The host now also looks in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`, after the user's own folders. Not tested on macOS.
+- **Options companion check:** a missing `yt-dlp` is reported as such instead of "companion not registered", and the install command shown fits the operating system.
+- **Options texts:** which cookies the companion reads and where they go, the memory used by MediaSource capture, a companion that is not Windows only, and page buttons that do not reach embedded frames.
 - **A refused or broken download was reported as a success:** when the site answered 403 or the transfer broke off, the popup, the page button and the history only knew that the browser had accepted the request. Every browser download is now followed to its real end (`download_tracker.js`), with one session record per download so a worker restart loses nothing.
 - **Batches stopped when the popup closed:** the loop lived in the popup, although a background queue had existed since 1.5.0 without being used. Measured: closing the popup at 3 of 15 files left 11 or 12 files undownloaded. Batches now run in the background queue: the popup can be closed and reopened, and Stop still works. A batch takes up to 500 files; above that the rest stays selected.
 - **Wrong media sizes:** a partially fetched file (206) showed the size of the part (a 4.96 MB clip listed as 12 KB); the total from `Content-Range` is now used. A stream manifest no longer shows its own size.
 - **`NaN kb/s` for the stream bitrate:** the bitrate of a stream variant is shown again.
 - **Extension icons listed as page media:** the icons of the in-page buttons are no longer detected.
 - **Page button in the page corner:** when the video sits in a larger parent (for example directly in the body), the button is now placed on the video.
+- **Page button saved another video than the one on screen:** a shared button kept the first video it had seen, while players swap their elements, stack an ad over the content and chain clips. The choice is now made at click time, in this order: the picture-in-picture video, the one playing with sound, one playing silently, one paused partway, one watched to its end, then the most visible. A silent preview or a thumbnail never outranks a video four times larger, an ad of the common ad players is never sent for the content under it, and a comment's clip is never sent for its post.
+- **X posts with several videos:** every video was saved under the same name, and a video that had not been played could be replaced by the only captured one. Videos after the first position now end with their position in the post (`_2`, `_3`), as X numbers them, so a video placed after a photo ends with `_2`. When the stream of the chosen video is not known yet, the button asks to play it first instead of saving another one.
+- **Buttons lost or dead:** a button removed by the page comes back (at most three times), a page restored from a copy no longer shows buttons that do nothing, and sites that replace the whole body keep theirs.
 - **Retry of a converted image saved the original bytes under the converted name:** the history now keeps the conversion and replays it.
 - **Subtitle downloads without their page:** they now send the page address and tab.
 - **Pack and History drawers crushed:** they shrank to 31 and 22 pixels at normal popup size. Only one is open at a time now.
@@ -26,6 +35,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Firefox pause and side panel:** pausing a download is not a cancellation, and a paused assembled download can resume. The side panel button is hidden inside the side panel.
 
 ### Added
+- **Name of the file saved by the companion:** the popup shows it when the download ends (host `1.4.0`).
 - **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
 - **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.
 - **End-to-end flow:** a batch survives the popup closing.
