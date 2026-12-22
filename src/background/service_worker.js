@@ -213,7 +213,16 @@ const downloadTracker = createDownloadTracker({
   updateHistory: updateDownloadHistoryEntry,
   removeHistory: removeDownloadHistoryEntry,
   notify: notifyDownloadState,
-  retryForbidden: (record) => downloadThroughExtensionFetch(record)
+  retryForbidden: (record) => downloadThroughExtensionFetch(record),
+  cancelBuild: async (requestId) => {
+    if (await offscreenTransport.isAlive()) {
+      await offscreenTransport.sendIfAlive({
+        target: OFFSCREEN_MESSAGE_TARGET,
+        type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD,
+        requestId
+      });
+    }
+  }
 });
 
 /** Requests whose caller follows the download itself, so the pipeline must not follow it too. */

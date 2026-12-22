@@ -118,8 +118,10 @@ function describeBrowserItem(item) {
  *   removeHistory: (id: string) => Promise<void>,
  *   notify: (message: object, tabId: number) => void,
  *   retryForbidden?: (record: object) => Promise<number>,
+ *   cancelBuild?: (requestId: string) => Promise<void>,
  *   maxTracked?: number
- * }} deps retryForbidden resolves with the id of the download that replaces the refused one.
+ * }} deps retryForbidden resolves with the id of the download that replaces the refused one; cancelBuild
+ *   cancels what a second attempt left running under its request id.
  */
 export function createDownloadTracker(deps) {
   const { session, downloads, updateHistory, removeHistory, notify, retryForbidden } = deps;
@@ -244,6 +246,18 @@ export function createDownloadTracker(deps) {
     });
   }
 
+  /**
+   * Settles a second attempt a stopped worker left behind: it will never end, so the refusal is reported.
+   * Its file may still be fetched elsewhere, so the build is cancelled too. An empty id is never sent:
+   * it cancels every build.
+   */
+  async function settleOrphan(downloadId, record) {
+    if (deps.cancelBuild && record.requestId) {
+      await Promise.resolve(deps.cancelBuild(record.requestId)).catch(() => {});
+    }
+    await settleInterrupted(downloadId, record, record.error);
+  }
+
   /** Applies one observed browser state to a tracked record. Repeating a state changes nothing. */
   async function apply(downloadId, record, browserState, reason) {
     if (record.retrying) {
@@ -317,9 +331,8 @@ export function createDownloadTracker(deps) {
         return;
       }
       if (record.retrying) {
-        // A second attempt left behind by a stopped worker will never settle: report the refusal.
         if (!retrying.has(downloadId)) {
-          await settleInterrupted(downloadId, record, record.error);
+          await settleOrphan(downloadId, record);
         }
         return;
       }
@@ -447,7 +460,7 @@ export function createDownloadTracker(deps) {
     await Promise.all(orphans.map((downloadId) => enqueue(downloadId, async () => {
       const record = await read(downloadId);
       if (record && record.retrying && !retrying.has(downloadId)) {
-        await settleInterrupted(downloadId, record, record.error);
+        await settleOrphan(downloadId, record);
       }
     })));
   }

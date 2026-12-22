@@ -547,3 +547,24 @@ test('running downloads never push a finished one out, and are capped on their o
   assert.ok(!ids.includes(done));
   assert.equal((await getDownloadHistory()).filter((e) => e.state === COMPLETE).length, LIMITS.MAX_DOWNLOAD_HISTORY);
 });
+
+test('settling an orphaned retry cancels its build, and never with an empty id', async () => {
+  const cancelled = [];
+  const orphan = (requestId) => ({
+    requestId,
+    tabId: -1,
+    historyId: '',
+    incognito: false,
+    retry: null,
+    retrying: true,
+    state: DOWNLOAD_STATES.INTERRUPTED,
+    error: DOWNLOAD_ERROR_CODES.FORBIDDEN
+  });
+  const store = new Map([[trackKey(7), orphan('req-lost')], [trackKey(8), orphan('')]]);
+  const h = createHarness({ store, deps: { cancelBuild: async (id) => cancelled.push(id) } });
+
+  await h.tracker.settleOrphanedRetries();
+
+  assert.deepEqual(cancelled, ['req-lost']);
+  assert.equal(h.messages.length, 2);
+});

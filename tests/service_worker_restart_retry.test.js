@@ -48,6 +48,7 @@ globalThis.chrome = {
   runtime: {
     id: 'test-ext-id',
     getURL: (rel) => `chrome-extension://test-ext-id/${rel}`,
+    getContexts: async () => [{ contextType: 'OFFSCREEN_DOCUMENT' }],
     sendMessage: async (message) => broadcasts.push(message),
     onMessage: listener
   },
@@ -66,4 +67,11 @@ test('the service worker settles an orphaned retry as soon as it starts', async 
     [['req-lost', DOWNLOAD_STATES.INTERRUPTED]]
   );
   assert.equal(session.get(trackKey).retrying, false);
+});
+
+test('the service worker cancels the offscreen build an orphaned retry left behind', () => {
+  assert.deepEqual(
+    broadcasts.filter((m) => m.type === MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD).map((m) => [m.target, m.requestId]),
+    [['offscreen', 'req-lost']]
+  );
 });
