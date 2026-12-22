@@ -1959,6 +1959,44 @@
       }
     }
   },
+  "popup_status_recent_failures_one": {
+    "message": "1 download failed.",
+    "description": "Status shown on opening when one unnamed download failed while the popup was closed."
+  },
+  "popup_status_recent_failures_other": {
+    "message": "$COUNT$ downloads failed.",
+    "description": "Status shown on opening when several downloads failed while the popup was closed and the last has no name.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_one": {
+    "message": "Download failed: $NAME$",
+    "description": "Status shown on opening when one download failed while the popup was closed.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_other": {
+    "message": "$COUNT$ downloads failed. Last one: $NAME$",
+    "description": "Status shown on opening when several downloads failed while the popup was closed.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      },
+      "name": {
+        "content": "$2",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_card_state_in_progress": {
     "message": "Downloading...",
     "description": "State shown on a media card while its file downloads."

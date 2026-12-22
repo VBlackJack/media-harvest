@@ -263,6 +263,8 @@ export function createPopupController(deps = {}) {
     firstLoadSettled: false,
     hasActiveBuildSnapshot: false,
     activeBuildsByUrl: new Map(),
+    recentFailures: new Map(),
+    knownFailureIds: new Set(),
     localPendingRequestIds: new Set(),
     hydrationQueue: [],
     hydrationScheduled: false,
@@ -1184,6 +1186,7 @@ export function createPopupController(deps = {}) {
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
+      markFailuresSeen();
     } else {
       progressEl.classList.add('hidden');
       progressEl.textContent = '';
@@ -1234,6 +1237,63 @@ export function createPopupController(deps = {}) {
       }
     }
     showTrackedOutcome(requestId, record);
+  }
+
+  /** Tells the background that the user has been shown the failures of this tab. */
+  function markFailuresSeen() {
+    if (typeof state.activeTabId !== 'number') {
+      return;
+    }
+    Promise.resolve(chromeApi.runtime.sendMessage({
+      type: MESSAGE_TYPES.FAILURES_SEEN,
+      tabId: state.activeTabId
+    })).catch(() => {});
+  }
+
+  /**
+   * Writes on a card the failure that happened while no popup was open to show it.
+   * @param {object} entry
+   */
+  function showRecentFailure(entry) {
+    const failure = state.recentFailures.get(entry.item.url);
+    if (!failure || entry.activeRequestId || entry.trackedRequestId) {
+      return;
+    }
+    entry.progressEl.className = 'error-line';
+    entry.progressEl.textContent = localizeError(failure.error, translateFn);
+    entry.progressEl.classList.remove('hidden');
+  }
+
+  /**
+   * Takes in the failures the background kept for this tab: on their card when the file is listed,
+   * otherwise in one banner naming the last of them.
+   * @param {Array<{ requestId: string, url: string, name: string, error: string }>} [failures]
+   */
+  function applyRecentFailures(failures) {
+    const unlisted = [];
+    for (const failure of Array.isArray(failures) ? failures : []) {
+      if (!failure || state.knownFailureIds.has(failure.requestId)) {
+        continue;
+      }
+      state.knownFailureIds.add(failure.requestId);
+      if (failure.url && state.items.some((item) => item.url === failure.url)) {
+        state.recentFailures.set(failure.url, failure);
+      } else {
+        unlisted.push(failure);
+      }
+    }
+    for (const entry of state.cardsByUrl.values()) {
+      showRecentFailure(entry);
+    }
+    if (unlisted.length === 0 || state.batchRunning || state.activeTabCapture) {
+      return;
+    }
+    const { name } = unlisted.at(-1);
+    const plural = unlisted.length === 1 ? 'one' : 'other';
+    const args = unlisted.length === 1 ? [] : [String(unlisted.length)];
+    setStatusBanner(name
+      ? translateFn(`popup_status_recent_failures_named_${plural}`, [...args, leafName(name)])
+      : translateFn(`popup_status_recent_failures_${plural}`, args), true);
   }
 
   /**
@@ -1330,6 +1390,7 @@ export function createPopupController(deps = {}) {
     entry.trackedRequestId = '';
     entry.showingCapWarning = false;
     state.localPendingRequestIds.add(requestId);
+    state.recentFailures.delete(item.url);
     setStatusBanner('');
     downloadBtn.disabled = true;
     if (entry.audioExtractBtn) {
@@ -1411,6 +1472,7 @@ export function createPopupController(deps = {}) {
         progressEl.textContent = localizeError(err.message, translateFn);
         progressEl.classList.remove('hidden');
         announceStatus(progressEl.textContent);
+        markFailuresSeen();
       }
     } finally {
       state.localPendingRequestIds.delete(requestId);
@@ -2022,6 +2084,7 @@ export function createPopupController(deps = {}) {
         entry.progressEl.classList.add('hidden');
         hideProgressBar(entry);
       }
+      showRecentFailure(entry);
       entry.card.classList.remove('hidden');
       return entry;
     });
@@ -2183,6 +2246,7 @@ export function createPopupController(deps = {}) {
       state.firstLoadSettled = true;
       updateCounts();
       renderList();
+      applyRecentFailures(response.recentFailures);
     } catch (err) {
       if (generation !== state.loadGeneration) {
         return;
@@ -2414,8 +2478,13 @@ export function createPopupController(deps = {}) {
         batch: currentBatch
       });
       const entry = state.cardsByUrl.get(url);
+      const hadFailure = state.recentFailures.delete(url);
       if (entry) {
         entry.trackedRequestId = requestId;
+        if (hadFailure) {
+          entry.progressEl.classList.add('hidden');
+          entry.progressEl.textContent = '';
+        }
       }
     }
   }
@@ -2455,6 +2524,9 @@ export function createPopupController(deps = {}) {
    * @param {object} summary
    */
   function publishBatchSummary(summary) {
+    if (summary.failedCount > 0) {
+      markFailuresSeen();
+    }
     const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
     if (late.length === 0) {
       setStatusBanner(...describeBatchOutcome(summary, translateFn));
@@ -2921,7 +2993,10 @@ export function createPopupController(deps = {}) {
         }
         return;
       }
-      const entry = findCardEntryForBuild(message.requestId, message.url);
+      const entry = findCardEntryForBuild(message.requestId, tracked ? tracked.url : message.url);
+      if (!message.ok && message.error !== 'DOWNLOAD_CANCELLED') {
+        markFailuresSeen();
+      }
       if (!entry) {
         return;
       }

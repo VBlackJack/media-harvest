@@ -1959,6 +1959,44 @@
       }
     }
   },
+  "popup_status_recent_failures_one": {
+    "message": "1 téléchargement a échoué.",
+    "description": "Statut affiché à l'ouverture quand un téléchargement sans nom a échoué pendant que la fenêtre était fermée."
+  },
+  "popup_status_recent_failures_other": {
+    "message": "$COUNT$ téléchargements ont échoué.",
+    "description": "Statut affiché à l'ouverture quand plusieurs téléchargements ont échoué pendant que la fenêtre était fermée et que le dernier n'a pas de nom.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_one": {
+    "message": "Échec du téléchargement : $NAME$",
+    "description": "Statut affiché à l'ouverture quand un téléchargement a échoué pendant que la fenêtre était fermée.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_other": {
+    "message": "$COUNT$ téléchargements ont échoué. Dernier : $NAME$",
+    "description": "Statut affiché à l'ouverture quand plusieurs téléchargements ont échoué pendant que la fenêtre était fermée.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      },
+      "name": {
+        "content": "$2",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_card_state_in_progress": {
     "message": "Téléchargement en cours...",
     "description": "État affiché sur la carte d'un média pendant son téléchargement."
