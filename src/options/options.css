@@ -163,6 +163,10 @@ input:focus-visible {
   line-height: 1.35;
 }
 
+.field-link {
+  color: var(--accent);
+}
+
 .field select,
 .field input[type="number"],
 .field input[type="text"] {

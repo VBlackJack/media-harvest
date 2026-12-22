@@ -15,6 +15,9 @@
  */
 
 /** Host permission patterns the popup checks and requests when site access is missing. */
+/** Public repository of the project: the companion files are not part of the packaged extension. */
+export const PROJECT_REPOSITORY_URL = 'https://github.com/VBlackJack/media-harvest';
+
 export const HOST_ACCESS_ORIGINS = Object.freeze(['<all_urls>']);
 
 export const MEDIA_TYPES = Object.freeze({

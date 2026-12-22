@@ -17,7 +17,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { DEFAULT_SETTINGS, DOWNLOAD_FOLDER_SETTING_KEYS, LIMITS } from '../src/config/constants.js';
+import {
+  DEFAULT_SETTINGS,
+  DOWNLOAD_FOLDER_SETTING_KEYS,
+  LIMITS,
+  PROJECT_REPOSITORY_URL
+} from '../src/config/constants.js';
 import { createOptionsController } from '../src/options/options.js';
 
 const FOLDER_KEYS = Object.values(DOWNLOAD_FOLDER_SETTING_KEYS);
@@ -96,6 +101,8 @@ function createFakeDocument() {
     ['resetConfirmBtn', createFakeElement()],
     ['resetCancelBtn', createFakeElement()],
     ['companionCmd', createFakeElement({ text: '' })],
+    ['companionInstallHint', createFakeElement()],
+    ['companionRepoLink', createFakeElement()],
     ['copyCompanionCmdBtn', createFakeElement()],
     ['openShortcutsBtn', createFakeElement()]
   ]);
@@ -468,6 +475,54 @@ test('options companion command passes the extension id on Chromium and none on 
   const firefox = createController(createFakeDocument(), { chromeRuntimeId: FIREFOX_ID });
   await firefox.controller.init();
   assert.equal(firefox.controller.els.companionCmd.textContent, '.\\companion\\install_companion.ps1');
+});
+
+test('options companion install command and hint fit the operating system', async () => {
+  const unixCases = [
+    ['linux', CHROME_ID, `bash ./companion/install_companion.sh ${CHROME_ID}`],
+    ['mac', CHROME_ID, `bash ./companion/install_companion.sh ${CHROME_ID}`],
+    ['openbsd', FIREFOX_ID, 'bash ./companion/install_companion.sh']
+  ];
+  for (const [os, chromeRuntimeId, command] of unixCases) {
+    let copied = '';
+    const { controller } = createController(createFakeDocument(), {
+      chromeRuntimeId,
+      getPlatformInfoFn: async () => ({ os }),
+      writeClipboardFn: async (text) => { copied = text; }
+    });
+    await controller.init();
+    assert.equal(controller.els.companionCmd.textContent, command, os);
+    assert.equal(controller.els.companionInstallHint.textContent, 'options_companion_install_hint_unix', os);
+    await controller.handleCopyCompanionCmd();
+    assert.equal(copied, command, os);
+  }
+});
+
+test('options companion install command stays PowerShell on Windows and on an unknown platform', async () => {
+  const lookups = [
+    async () => ({ os: 'win' }),
+    async () => ({ os: 'cros' }),
+    async () => { throw new Error('UNAVAILABLE'); }
+  ];
+  for (const getPlatformInfoFn of lookups) {
+    const { controller } = createController(createFakeDocument(), { getPlatformInfoFn });
+    await controller.init();
+    assert.equal(
+      controller.els.companionCmd.textContent,
+      `.\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+    );
+    assert.equal(controller.els.companionInstallHint.textContent, '', 'the Windows hint from the markup stays');
+  }
+});
+
+test('options page links the repository that holds the companion files', async () => {
+  const { controller } = createController(createFakeDocument());
+  await controller.init();
+  assert.equal(controller.els.companionRepoLink.getAttribute('href'), PROJECT_REPOSITORY_URL);
+
+  const { byId } = readOptionsMarkup();
+  assert.equal(byId('companionRepoLink').attrs.rel, 'noopener noreferrer');
+  assert.equal(byId('companionRepoLink').attrs.target, '_blank');
 });
 
 test('options Unix update steps drop the extension id argument on Firefox', async () => {

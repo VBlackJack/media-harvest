@@ -810,8 +810,16 @@
     "description": "Statut affiché lorsque le compagnon Native Messaging n'est pas connecté."
   },
   "options_companion_install_hint": {
-    "message": "Exécuter dans PowerShell depuis le dossier de l'extension (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
-    "description": "Instruction affichée avant la commande d'installation PowerShell du compagnon."
+    "message": "Téléchargez le projet depuis son dépôt (le compagnon n'est pas inclus dans l'extension), puis exécutez ceci dans PowerShell depuis le dossier du projet (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
+    "description": "Instruction affichée avant la commande d'installation PowerShell du compagnon (Windows)."
+  },
+  "options_companion_install_hint_unix": {
+    "message": "Téléchargez le projet depuis son dépôt (le compagnon n'est pas inclus dans l'extension), puis exécutez ceci dans un terminal depuis le dossier du projet (nécessite Python 3, yt-dlp, et idéalement ffmpeg) :",
+    "description": "Instruction affichée avant la commande d'installation du compagnon (Linux et macOS)."
+  },
+  "options_companion_repo_link": {
+    "message": "Dépôt du projet (fichiers du compagnon)",
+    "description": "Lien vers le dépôt qui contient les fichiers du compagnon."
   },
   "popup_error_companion_outdated": {
     "message": "Le compagnon local est trop ancien. Mettez à jour les fichiers du compagnon (voir Options), puis réessayez.",
@@ -866,7 +874,7 @@
     "description": "Instruction pour mettre à jour le compagnon sous Windows, affichée lorsque le compagnon est obsolète."
   },
   "options_companion_update_steps_unix": {
-    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh $EXTENSION_ID$.",
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez bash ./companion/install_companion.sh $EXTENSION_ID$.",
     "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS, affichée lorsque le compagnon est obsolète.",
     "placeholders": {
       "extension_id": {
@@ -876,7 +884,7 @@
     }
   },
   "options_companion_update_steps_unix_firefox": {
-    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez ./companion/install_companion.sh.",
+    "message": "Linux/macOS : remplacez les fichiers du dossier compagnon, puis relancez bash ./companion/install_companion.sh.",
     "description": "Instruction pour mettre à jour le compagnon sous Linux et macOS dans Firefox, où l'installeur n'attend aucun identifiant d'extension."
   },
   "options_enable_generic_overlay": {

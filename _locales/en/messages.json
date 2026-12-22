@@ -810,8 +810,16 @@
     "description": "Status shown when the Native Messaging companion is not connected."
   },
   "options_companion_install_hint": {
-    "message": "Run in PowerShell from the extension folder (requires Python 3, yt-dlp, and optionally ffmpeg):",
-    "description": "Instruction before the PowerShell companion install command."
+    "message": "Download the project from its repository (the companion is not included in the extension), then run this in PowerShell from the project folder (requires Python 3, yt-dlp, and optionally ffmpeg):",
+    "description": "Instruction before the PowerShell companion install command (Windows)."
+  },
+  "options_companion_install_hint_unix": {
+    "message": "Download the project from its repository (the companion is not included in the extension), then run this in a terminal from the project folder (requires Python 3, yt-dlp, and optionally ffmpeg):",
+    "description": "Instruction before the shell companion install command (Linux and macOS)."
+  },
+  "options_companion_repo_link": {
+    "message": "Project repository (companion files)",
+    "description": "Link to the repository that holds the companion files."
   },
   "popup_error_companion_outdated": {
     "message": "The local companion is too old. Update the companion files (see Options), then try again.",
@@ -866,7 +874,7 @@
     "description": "Instruction to update the companion on Windows, shown when the companion is outdated."
   },
   "options_companion_update_steps_unix": {
-    "message": "Linux/macOS: replace the files in the companion folder, then re-run ./companion/install_companion.sh $EXTENSION_ID$.",
+    "message": "Linux/macOS: replace the files in the companion folder, then re-run bash ./companion/install_companion.sh $EXTENSION_ID$.",
     "description": "Instruction to update the companion on Linux and macOS, shown when the companion is outdated.",
     "placeholders": {
       "extension_id": {
@@ -876,7 +884,7 @@
     }
   },
   "options_companion_update_steps_unix_firefox": {
-    "message": "Linux/macOS: replace the files in the companion folder, then re-run ./companion/install_companion.sh.",
+    "message": "Linux/macOS: replace the files in the companion folder, then re-run bash ./companion/install_companion.sh.",
     "description": "Instruction to update the companion on Linux and macOS in Firefox, where the installer takes no extension id."
   },
   "options_enable_generic_overlay": {

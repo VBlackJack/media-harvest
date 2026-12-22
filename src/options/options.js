@@ -19,7 +19,8 @@ import {
   DOWNLOAD_FOLDER_ERRORS,
   DOWNLOAD_FOLDER_SETTING_KEYS,
   LIMITS,
-  MESSAGE_TYPES
+  MESSAGE_TYPES,
+  PROJECT_REPOSITORY_URL
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { loadSettingsStrict, normalizeSettings, saveSettings, validateDownloadFolder } from '../shared/settings.js';
@@ -33,6 +34,11 @@ const EXTENSION_ID_PLACEHOLDER = '<EXTENSION_ID>';
 // Chromium extension ids are 32 letters a-p; anything else (a Firefox gecko id) has no installer argument.
 const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHORTCUT_SETTINGS_URL = 'chrome://extensions/shortcuts';
+// runtime.PlatformOs values served by the shell installer; any other or unknown platform keeps PowerShell.
+const UNIX_PLATFORMS = Object.freeze(['linux', 'mac', 'openbsd']);
+const POWERSHELL_INSTALL_COMMAND = '.\\companion\\install_companion.ps1';
+// Run through bash: the script is not executable in the repository.
+const UNIX_INSTALL_COMMAND = 'bash ./companion/install_companion.sh';
 // Error code of a host that answered but cannot find the yt-dlp executable.
 const COMPANION_YTDLP_MISSING_ERROR = 'YTDLP_NOT_FOUND';
 
@@ -115,6 +121,8 @@ export function collectOptionElements(doc) {
     saveBtn: doc.getElementById('saveBtn'),
     dirtyIndicator: doc.getElementById('dirtyIndicator'),
     companionCmd: doc.getElementById('companionCmd'),
+    companionInstallHint: doc.getElementById('companionInstallHint'),
+    companionRepoLink: doc.getElementById('companionRepoLink'),
     copyCompanionCmdBtn: doc.getElementById('copyCompanionCmdBtn'),
     openShortcutsBtn: doc.getElementById('openShortcutsBtn')
   };
@@ -165,7 +173,12 @@ export function createOptionsController(deps = {}) {
     || (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
       ? (text) => navigator.clipboard.writeText(text)
       : null);
+  const getPlatformInfoFn = deps.getPlatformInfoFn
+    || (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getPlatformInfo === 'function'
+      ? () => chrome.runtime.getPlatformInfo()
+      : null);
   const els = collectOptionElements(doc);
+  let isUnixPlatform = false;
   let statusTimer = null;
   let baselineSettings = null;
   // True after a failed settings read: Save stays blocked so defaults never overwrite the real settings.
@@ -199,16 +212,41 @@ export function createOptionsController(deps = {}) {
   }
 
   /**
-   * Updates the companion installation PowerShell command with the active runtime extension ID.
+   * Detects whether the companion is installed with the shell script rather than PowerShell.
+   * @returns {Promise<void>}
+   */
+  async function detectInstallPlatform() {
+    if (!getPlatformInfoFn) {
+      return;
+    }
+    try {
+      const info = await getPlatformInfoFn();
+      isUnixPlatform = UNIX_PLATFORMS.includes(info && info.os);
+    } catch {
+      isUnixPlatform = false;
+    }
+  }
+
+  /**
+   * Updates the companion installation hint and command for the platform and the runtime extension ID.
    */
   function updateCompanionSnippet() {
+    if (els.companionInstallHint && isUnixPlatform) {
+      els.companionInstallHint.textContent = translateFn('options_companion_install_hint_unix');
+    }
     if (!els.companionCmd || !chromeRuntimeId) {
       return;
     }
     // The installer takes an extension id only for Chromium; without one it installs the Firefox host manifest.
+    if (isUnixPlatform) {
+      els.companionCmd.textContent = isChromeExtensionId
+        ? `${UNIX_INSTALL_COMMAND} ${chromeRuntimeId}`
+        : UNIX_INSTALL_COMMAND;
+      return;
+    }
     els.companionCmd.textContent = isChromeExtensionId
-      ? `.\\companion\\install_companion.ps1 -ExtensionId ${chromeRuntimeId}`
-      : '.\\companion\\install_companion.ps1';
+      ? `${POWERSHELL_INSTALL_COMMAND} -ExtensionId ${chromeRuntimeId}`
+      : POWERSHELL_INSTALL_COMMAND;
   }
 
   /**
@@ -662,6 +700,10 @@ export function createOptionsController(deps = {}) {
         }
       }
     }
+    if (els.companionRepoLink) {
+      els.companionRepoLink.setAttribute('href', PROJECT_REPOSITORY_URL);
+    }
+    await detectInstallPlatform();
     updateCompanionSnippet();
     try {
       const loaded = await loadFn();
