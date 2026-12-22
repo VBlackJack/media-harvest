@@ -2619,6 +2619,23 @@ async function handleDownloadHlsSubtitle(payload) {
 }
 
 /**
+ * A click on an animated image or on a plain video file does not wait: the address is enough in
+ * practice, and the captured lists only refine it.
+ * @param {{ directVideoUrl?: string, isAnimatedImage?: boolean }} payload
+ * @returns {boolean}
+ */
+function isSiteClickAnswerableNow({ directVideoUrl, isAnimatedImage }) {
+  if (!isHttpUrl(directVideoUrl)) {
+    return false;
+  }
+  if (isAnimatedImage) {
+    return true;
+  }
+  const classified = classifyMedia(directVideoUrl);
+  return classified?.type === MEDIA_TYPES.VIDEO && !classified.isStream && !isLikelyVideoOnlyDirectUrl(directVideoUrl);
+}
+
+/**
  * Resolves and downloads the best available video stream or capture for a site overlay click.
  * @param {number} tabId
  * @param {{ requestId?: string, siteId?: string, pageUrl?: string, title?: string, directVideoUrl?: string, blobUrl?: string, isAnimatedImage?: boolean }} payload
@@ -2627,10 +2644,9 @@ async function handleDownloadHlsSubtitle(payload) {
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
 async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', senderTab = undefined) {
-  const decidesAlone = Boolean(payload.isAnimatedImage && isHttpUrl(payload.directVideoUrl));
   // The read comes first, so that it takes its place in the queue before anything else is awaited.
   const [media, settings] = await Promise.all([
-    decidesAlone ? readStoredTabMedia(tabId) : readQueuedTabMedia(tabId),
+    isSiteClickAnswerableNow(payload) ? readStoredTabMedia(tabId) : readQueuedTabMedia(tabId),
     loadSettings()
   ]);
   const { networkItems, missingError } = media;

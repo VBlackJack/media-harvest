@@ -5903,3 +5903,17 @@ test('service_worker forgets a waiting capture once it is stored', async () => {
   const resp = await clickTweet(9012, { requestId: 'x_forgotten', mediaId: '5012' }).done;
   assert.equal(resp.error, 'PLAY_FIRST');
 });
+
+test('service_worker site click on a plain video file does not wait for queued captures', async () => {
+  const gate = gateTabWrites(9013);
+  try {
+    captureResponse(9013, 'https://pbs.twimg.com/media/queued.jpg');
+    const click = clickSite(9013, { requestId: 'site_file', directVideoUrl: 'https://cdn.example.com/file/clip.mp4' });
+    await flushTurns();
+    assert.equal(click.response?.ok, true);
+    assert.equal(downloads.at(-1)?.url, 'https://cdn.example.com/file/clip.mp4');
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});
