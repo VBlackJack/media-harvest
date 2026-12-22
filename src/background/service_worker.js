@@ -28,7 +28,11 @@ import {
   DOWNLOAD_STATES,
   GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
+  FALLBACK_IMAGE_EXTENSION,
   IMAGE_EXTENSIONS,
+  LAZY_IMAGE_SRC_ATTRIBUTES,
+  LAZY_IMAGE_SRCSET_ATTRIBUTES,
+  LAZY_SOURCE_SRCSET_ATTRIBUTES,
   LIMITS,
   LIVE_RECORD_END_REASONS,
   MEDIA_SOURCES,
@@ -66,11 +70,15 @@ import {
   classifyMedia,
   classifyMseMime,
   deduplicateMedia,
+  cleanMediaTitle,
   deriveFilenameStem,
   isDownloadableMediaUrl,
   isHttpUrl,
   isMseUrl,
+  pruneDomCoveredImages,
+  readImageFormatExtension,
   resolveMediaSizeBytes,
+  resolveNamingTitle,
   sanitizeFilename
 } from '../shared/media_classifier.js';
 import { attachVideoPreviews, extractMediaId } from '../shared/preview_matcher.js';
@@ -1135,7 +1143,8 @@ async function scanTabDom(tabId, tabUrl, settings) {
     pageUrl: tabUrl,
     hasBlobVideo: false,
     videoElements: [],
-    items: []
+    items: [],
+    rejectedImageUrls: []
   };
 
   try {
@@ -1156,6 +1165,11 @@ async function scanTabDom(tabId, tabUrl, settings) {
       maxScanCanvases: LIMITS.MAX_SCAN_CANVASES,
       maxScanCanvasPixels: LIMITS.MAX_SCAN_CANVAS_PIXELS,
       maxScanCanvasAttempts: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS,
+      maxAlternateUrls: LIMITS.MAX_ALTERNATE_URLS_PER_IMAGE,
+      maxRejectedImageUrls: LIMITS.MAX_REJECTED_IMAGE_URLS,
+      lazyImageSrcAttributes: LAZY_IMAGE_SRC_ATTRIBUTES,
+      lazyImageSrcsetAttributes: LAZY_IMAGE_SRCSET_ATTRIBUTES,
+      lazySourceSrcsetAttributes: LAZY_SOURCE_SRCSET_ATTRIBUTES,
       maxSvgItems: LIMITS.MAX_SVG_ITEMS,
       minSvgDimensionPx: LIMITS.MIN_SVG_DIMENSION_PX,
       minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH,
@@ -1206,6 +1220,10 @@ async function scanTabDom(tabId, tabUrl, settings) {
         }
         if (Array.isArray(res.videoElements)) {
           domResult.videoElements.push(...res.videoElements);
+        }
+        if (Array.isArray(res.rejectedImageUrls)) {
+          const room = LIMITS.MAX_REJECTED_IMAGE_URLS - domResult.rejectedImageUrls.length;
+          domResult.rejectedImageUrls.push(...res.rejectedImageUrls.slice(0, room));
         }
         if (Array.isArray(res.items)) {
           const frameReferer = res.pageUrl || tabUrl;
@@ -1259,20 +1277,27 @@ async function collectMediaForTab(tabId, tabUrl) {
       };
     });
 
-  const merged = attachVideoPreviews(
+  const listed = pruneDomCoveredImages(
     deduplicateMedia([...networkItems, ...mseItems, ...normalizedDomItems]),
-    domResult.videoElements || []
-  ).map((item) => {
+    normalizedDomItems,
+    domResult.rejectedImageUrls
+  );
+  const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
+    const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
+      ? { ...entry, ext: readImageFormatExtension(entry.url) }
+      : entry;
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
-      : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl);
+      : deriveFilenameStem(item.url, resolveNamingTitle(item.title, domResult.pageTitle), tabUrl, { mediaType: item.type });
     const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
       stem: baseStem,
       pageUrl: tabUrl
     });
+    // A guessed extension only names the file: stored on the item, it would skip a requested conversion.
+    const nameExt = item.ext || (item.type === MEDIA_TYPES.IMAGE ? FALLBACK_IMAGE_EXTENSION : '');
     return {
       ...item,
-      suggestedFilename: sanitizeFilename(templatedStem, item.ext, {
+      suggestedFilename: sanitizeFilename(templatedStem, nameExt, {
         allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
       })
     };
@@ -1621,7 +1646,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
 
   const baseStem = payload.authorHandle && payload.tweetId
     ? `${payload.authorHandle}_${payload.tweetId}${tweetVideoSuffix(payload, chosen)}`
-    : deriveFilenameStem(chosen.url, '', pageUrl);
+    : deriveFilenameStem(chosen.url, '', pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2367,8 +2392,8 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
         ? findSiblingStreamAudioUrl(chosen, networkItems)
         : findCompanionAudioUrl(chosen.url, networkItems));
 
-  const baseStem = (payload.title && payload.title.trim())
-    || deriveFilenameStem(chosen.url, chosen.title || '', pageUrl);
+  const baseStem = cleanMediaTitle(payload.title)
+    || deriveFilenameStem(chosen.url, cleanMediaTitle(chosen.title), pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2545,7 +2570,8 @@ async function handleStartTabCapture(payload) {
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
     : generateRequestId(REQUEST_ID_PREFIXES.CAPTURE);
-  const rawTitle = (payload && typeof payload.title === 'string' && payload.title.trim()) || deriveFilenameStem(tabUrl, '');
+  const rawTitle = (payload && typeof payload.title === 'string' && cleanMediaTitle(payload.title))
+    || deriveFilenameStem(tabUrl, '');
   const settings = await loadSettings().catch(() => ({}));
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: rawTitle,

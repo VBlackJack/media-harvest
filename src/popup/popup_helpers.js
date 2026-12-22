@@ -483,7 +483,7 @@ function readMseCaptureFields(item) {
  * carries the fields the background needs to stage it from its tab, and never uses the
  * companion: the companion cannot read a buffer that only exists inside the page.
  * Pure: no DOM and no extension API access.
- * @param {object} item Popup media item.
+ * @param {object} item Popup media item; its name is `filename`, or `suggestedFilename` on a listed card.
  * @param {{ presetId: string, fitMode: string, useCompanion: boolean, referer: string,
  *   saveAs: boolean, tabId: (number|null|undefined), requestId: string }} options
  * @returns {object}
@@ -497,11 +497,14 @@ export function buildAnimatedExportPayload(item, {
   tabId,
   requestId
 }) {
+  // A suggested name always ends with the source extension, possibly one the background does not
+  // know (".bin"): only the stem travels, the export adds its own extension.
+  const suggestedStem = String(item.suggestedFilename || '').replace(/\.[^./\\]+$/, '');
   const payload = {
     url: item.url,
     mimeType: item.mimeType || '',
     isStream: Boolean(item.isStream || item.type === MEDIA_TYPES.STREAM),
-    filename: item.filename || '',
+    filename: item.filename || suggestedStem,
     presetId,
     fitMode,
     useCompanion,
@@ -536,7 +539,7 @@ export function buildAnimatedExportPayload(item, {
 export function buildStickerPackItem(item, { referer, pageTitle, tabId }) {
   const packItem = {
     url: item.url,
-    filename: item.filename || '',
+    filename: item.filename || item.suggestedFilename || '',
     ext: item.ext || '',
     mimeType: item.mimeType || '',
     type: item.type || '',

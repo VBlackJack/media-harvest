@@ -17,6 +17,7 @@
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { BADGE_CONFIG, DOWNLOAD_ERROR_CODES, DOWNLOAD_STATES, FILENAME_TEMPLATES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { buildAnimatedExportPayload } from '../src/popup/popup_helpers.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
@@ -4606,6 +4607,225 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
   } finally {
     globalThis.chrome.downloads.search = originalSearch;
   }
+});
+
+/** Runs `run` while the page scan answers with the given title and items. */
+async function withScannedPage({ pageTitle, items }, run) {
+  const originalExecute = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => [{
+    result: { pageTitle, pageUrl: 'https://example.com/watch', hasBlobVideo: false, videoElements: [], items }
+  }];
+  try {
+    return await run();
+  } finally {
+    globalThis.chrome.scripting.executeScript = originalExecute;
+  }
+}
+
+async function listScannedNames(page) {
+  const resp = await withScannedPage(page, () => dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+    tabId: 4210,
+    tabUrl: 'https://www.example.com/watch'
+  }));
+  assert.equal(resp.ok, true);
+  return new Map(resp.items.map((item) => [item.url, item.suggestedFilename]));
+}
+
+test('service_worker names technical video addresses after the page inside the folder template', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER });
+  const names = await listScannedNames({
+    pageTitle: 'Alpes / hiver',
+    items: [
+      { url: 'https://cdn.example.com/a/master.m3u8', type: 'stream', title: '' },
+      { url: 'https://cdn.example.com/a/720.mp4', type: 'video', title: '' },
+      { url: 'https://cdn.example.com/a/main.jpg', type: 'image', title: '' },
+      { url: 'https://cdn.example.com/a/users%2F12%2Fbeach.jpg', type: 'image', title: '' }
+    ]
+  });
+  assert.equal(names.get('https://cdn.example.com/a/master.m3u8'), 'example.com/Alpes_hiver.m3u8');
+  assert.equal(names.get('https://cdn.example.com/a/720.mp4'), 'example.com/Alpes_hiver_720p.mp4');
+  assert.equal(names.get('https://cdn.example.com/a/main.jpg'), 'example.com/main.jpg');
+  assert.equal(names.get('https://cdn.example.com/a/users%2F12%2Fbeach.jpg'), 'example.com/beach.jpg');
+});
+
+test('service_worker cleans the titles it names files after', async () => {
+  const names = await listScannedNames({
+    pageTitle: '(3) Alpes',
+    items: [
+      { url: 'https://cdn.example.com/a/master.m3u8', type: 'stream', title: 'Télécharger' },
+      { url: 'https://cdn.example.com/a/index.m3u8', type: 'stream', title: '(12) Sommet' }
+    ]
+  });
+  assert.equal(names.get('https://cdn.example.com/a/master.m3u8'), 'Alpes.m3u8');
+  assert.equal(names.get('https://cdn.example.com/a/index.m3u8'), 'Sommet.m3u8');
+
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}142`, []);
+  const siteResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_counter_req',
+        siteId: 'generic',
+        title: '(7) My Clip',
+        pageUrl: 'https://www.example.com/watch',
+        directVideoUrl: 'https://cdn.example.com/media/clip.mp4'
+      }
+    },
+    { tab: { id: 142, url: 'https://www.example.com/watch' } }
+  );
+  assert.equal(siteResp.ok, true);
+  assert.equal(downloads[downloads.length - 1].filename, 'My_Clip.mp4');
+});
+
+test('service_worker cleans the title of a tab capture', async () => {
+  globalThis.chrome.tabCapture = { getMediaStreamId: async () => 'stream-id' };
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/cap', outputExtension: 'webm' });
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_TAB_CAPTURE,
+      payload: { tabId: 6, tabUrl: 'https://example.com/live', title: '(5) Live show' }
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(downloads[downloads.length - 1].filename, 'Live_show.webm');
+  } finally {
+    delete globalThis.chrome.tabCapture;
+  }
+});
+
+test('service_worker names a popup animated export like the download of the same card', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { ...FOLDER_SETTINGS, filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER });
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/gif', outputExtension: 'gif' });
+  const names = await listScannedNames({
+    pageTitle: 'Alpes',
+    items: [{ url: 'https://cdn.example.com/a/summit.mp4', type: 'video', title: '' }]
+  });
+  const [url, suggestedFilename] = [...names][0];
+  assert.equal(suggestedFilename, 'example.com/summit.mp4');
+
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+    payload: buildAnimatedExportPayload({ url, suggestedFilename, type: 'video' }, {
+      presetId: 'gif', fitMode: 'contain', useCompanion: false, referer: '', saveAs: false, tabId: 4210, requestId: 'anim_popup_name'
+    })
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(downloads[downloads.length - 1].filename, 'GIF/example.com/summit.gif');
+});
+
+const IMAGE_CDN = 'https://img.example.com';
+
+function domImage(url, extra = {}) {
+  return { url, type: 'image', source: 'dom', width: 0, height: 0, title: 'Photo', ...extra };
+}
+
+function networkImage(url, extra = {}) {
+  return { url, type: 'image', source: 'network', ext: 'webp', mimeType: 'image/webp', sizeBytes: 5000, ...extra };
+}
+
+/** Runs GET_MEDIA_FOR_TAB over the given scan results, one per frame, and stored network items. */
+async function mediaFromFrames(tabId, frames, networkItems = []) {
+  const realExecuteScript = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => frames.map((frame, frameId) => ({
+    frameId,
+    result: { pageTitle: 'Gallery', pageUrl: 'https://example.com/g', videoElements: [], items: [], ...frame }
+  }));
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}${tabId}`, networkItems);
+  try {
+    return await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+      tabId,
+      tabUrl: 'https://example.com/g'
+    });
+  } finally {
+    globalThis.chrome.scripting.executeScript = realExecuteScript;
+  }
+}
+
+test('service_worker drops the network copy of an alternate and lets the card inherit its MIME type', async () => {
+  const best = `${IMAGE_CDN}/photo?w=1600`;
+  const low = `${IMAGE_CDN}/photo?w=400`;
+  const other = `${IMAGE_CDN}/photo?w=800`;
+  const resp = await mediaFromFrames(
+    301,
+    [{ items: [domImage(best, { alternateUrls: [low] })] }, { items: [domImage(best, { alternateUrls: [other] })] }],
+    [networkImage(low), networkImage(other)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [best]);
+  assert.equal(resp.items[0].ext, 'webp');
+  assert.equal(resp.items[0].mimeType, 'image/webp');
+  assert.equal(resp.items[0].sizeBytes || 0, 0);
+  assert.equal('alternateUrls' in resp.items[0], false);
+});
+
+test('service_worker keeps a network copy that another DOM entry names itself', async () => {
+  const best = `${IMAGE_CDN}/k-1600.jpg`;
+  const low = `${IMAGE_CDN}/k-400.jpg`;
+  const resp = await mediaFromFrames(
+    302,
+    [{ items: [domImage(best, { alternateUrls: [low] }), domImage(low)] }],
+    [networkImage(low)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [best, low].sort());
+});
+
+test('service_worker names an image of unknown extension from its format parameter, else jpg', async () => {
+  const resp = await mediaFromFrames(303, [{
+    items: [
+      domImage(`${IMAGE_CDN}/photo-1?w=1600`),
+      domImage(`${IMAGE_CDN}/photo-2?fm=PNG`),
+      domImage(`${IMAGE_CDN}/photo-3?format=jpeg`),
+      domImage(`${IMAGE_CDN}/photo-4?fmt=exe`)
+    ]
+  }]);
+  assert.deepEqual(resp.items.map((item) => item.ext), ['', 'png', 'jpg', '']);
+  assert.equal(resp.items[0].suggestedFilename, 'photo-1.jpg');
+});
+
+test('service_worker drops a network image rejected for its displayed size', async () => {
+  const icon = `${IMAGE_CDN}/icon.png`;
+  const unseen = `${IMAGE_CDN}/unseen.png`;
+  const resp = await mediaFromFrames(
+    304,
+    [{ rejectedImageUrls: [icon] }],
+    [networkImage(icon), networkImage(unseen)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [unseen]);
+});
+
+test('service_worker keeps a rejected image that another frame lists or names as an alternate', async () => {
+  const shown = `${IMAGE_CDN}/logo.png`;
+  const covered = `${IMAGE_CDN}/logo-small.png`;
+  const large = `${IMAGE_CDN}/logo-large.png`;
+  const resp = await mediaFromFrames(
+    305,
+    [
+      { rejectedImageUrls: [shown, covered] },
+      { items: [domImage(shown), domImage(large, { alternateUrls: [covered] })] }
+    ],
+    [networkImage(shown), networkImage(covered)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [large, shown].sort());
+  assert.equal(resp.items.find((item) => item.url === large).mimeType, 'image/webp');
+});
+
+test('service_worker gives an image the format its own address names, not the inherited one', async () => {
+  const jpg = `${IMAGE_CDN}/p?fm=jpg`;
+  const avif = `${IMAGE_CDN}/p?fm=avif`;
+  const resp = await mediaFromFrames(
+    306,
+    [{ items: [domImage(jpg, { alternateUrls: [avif] })] }],
+    [networkImage(avif, { ext: 'avif', mimeType: 'image/avif' })]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [jpg]);
+  assert.equal(resp.items[0].ext, 'jpg');
+  assert.equal(resp.items[0].mimeType || '', '');
+});
+
+test('service_worker uses a guessed jpg in the file name only, so a JPG conversion still runs', async () => {
+  const resp = await mediaFromFrames(307, [{ items: [domImage(`${IMAGE_CDN}/photo-9?w=1600`)] }]);
+  assert.equal(resp.items[0].ext, '');
+  assert.equal(resp.items[0].suggestedFilename, 'photo-9.jpg');
 });
 
 test('service_worker DOWNLOAD_TWEET_VIDEO numbers the later videos of one post, and only valid positions', async () => {
