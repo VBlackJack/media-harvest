@@ -615,6 +615,48 @@
       }
     }
   },
+  "popup_status_batch_started_one": {
+    "message": "1 lancé",
+    "description": "Partie du résumé d'un lot : un seul fichier lancé."
+  },
+  "popup_status_batch_started_other": {
+    "message": "$COUNT$ lancés",
+    "description": "Partie du résumé d'un lot : nombre de fichiers lancés.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_cancelled_one": {
+    "message": "1 annulé",
+    "description": "Partie du résumé d'un lot : un seul fichier annulé."
+  },
+  "popup_status_batch_cancelled_other": {
+    "message": "$COUNT$ annulés",
+    "description": "Partie du résumé d'un lot : nombre de fichiers annulés.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_incomplete_one": {
+    "message": "1 fichier est incomplet.",
+    "description": "Partie du résumé d'un lot : un seul fichier enregistré incomplet."
+  },
+  "popup_status_batch_incomplete_other": {
+    "message": "$COUNT$ fichiers sont incomplets.",
+    "description": "Partie du résumé d'un lot : nombre de fichiers enregistrés incomplets.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
   "popup_status_filter_empty": {
     "message": "Aucun média ne correspond au filtre ou à la recherche.",
     "description": "État vide lorsque les filtres ou la recherche masquent tous les médias détectés."

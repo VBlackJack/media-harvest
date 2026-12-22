@@ -615,6 +615,48 @@
       }
     }
   },
+  "popup_status_batch_started_one": {
+    "message": "1 started",
+    "description": "Part of a batch summary: exactly one file started."
+  },
+  "popup_status_batch_started_other": {
+    "message": "$COUNT$ started",
+    "description": "Part of a batch summary: number of files started.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_cancelled_one": {
+    "message": "1 cancelled",
+    "description": "Part of a batch summary: exactly one file cancelled."
+  },
+  "popup_status_batch_cancelled_other": {
+    "message": "$COUNT$ cancelled",
+    "description": "Part of a batch summary: number of files cancelled.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_incomplete_one": {
+    "message": "1 file is incomplete.",
+    "description": "Part of a batch summary: exactly one file was saved incomplete."
+  },
+  "popup_status_batch_incomplete_other": {
+    "message": "$COUNT$ files are incomplete.",
+    "description": "Part of a batch summary: number of files saved incomplete.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
   "popup_status_filter_empty": {
     "message": "No media matches the current filter or search.",
     "description": "Empty state shown when active filters or search hide all detected media."

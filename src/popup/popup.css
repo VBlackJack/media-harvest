@@ -842,6 +842,10 @@ input:focus-visible {
   color: var(--success);
 }
 
+.progress-line.is-warning {
+  color: var(--warning);
+}
+
 .progress-bar {
   height: 4px;
   overflow: hidden;

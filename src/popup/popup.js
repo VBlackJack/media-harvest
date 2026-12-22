@@ -38,6 +38,7 @@ import {
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
+import { hasIncompleteNote } from '../shared/download_notes.js';
 import { isFolderFilenameTemplate, loadSettings, normalizeSettings } from '../shared/settings.js';
 import {
   applyStreamMetadata,
@@ -337,57 +338,48 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Shows the success status of a finished download. A recording or stream that completed with
-   * a caveat (cut at the segment cap, ended early by the size cap or an unreachable playlist,
-   * or missing some segments) still saved a file, so it is shown as a warning rather than an
-   * error. Only the most severe note is shown: truncated, then end reason, then skipped
-   * segments, then excluded stream periods (content left out on purpose, the file is otherwise
-   * complete). Unknown or absent notes keep the plain success message.
+   * The caveat of a download that completed: cut at the segment cap, ended early by the size cap or
+   * an unreachable playlist, or missing some segments. Only the most severe one is told: truncated,
+   * then end reason, then skipped segments, then excluded stream periods (content left out on
+   * purpose, the file is otherwise complete).
    * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number, liveCapBytes?: number }} [result]
-   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
+   * @returns {string} Empty for a complete file, or for an unknown note.
    */
-  function showDownloadSuccessStatus(result = {}) {
-    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result || {};
+  function describeDownloadNote(result) {
+    if (!hasIncompleteNote(result)) {
+      return '';
+    }
+    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result;
     if (segmentsTruncated === true) {
-      setStatusBanner(
-        translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]);
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
       // The cap a recording ran under can exceed the default when it was spooled to disk.
       const capBytes = Number.isSafeInteger(liveCapBytes) && liveCapBytes > 0 ? liveCapBytes : LIMITS.MAX_HLS_BUFFER_BYTES;
-      setStatusBanner(
-        translateFn('popup_status_live_truncated_size', [formatBytes(capBytes, translateFn)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_live_truncated_size', [formatBytes(capBytes, translateFn)]);
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.MULTI_PERIOD) {
-      setStatusBanner(translateFn('popup_status_live_stopped_multi_period'), false, { warning: true });
-      return true;
+      return translateFn('popup_status_live_stopped_multi_period');
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
-      setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
-      return true;
+      return translateFn('popup_status_live_stopped_unreachable');
     }
     if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
-      setStatusBanner(
-        translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]);
     }
-    if (typeof excludedDurationSec === 'number' && Number.isFinite(excludedDurationSec) && excludedDurationSec > 0) {
-      setStatusBanner(
-        translateFn('popup_status_periods_excluded', [formatDuration(excludedDurationSec) || '0:00']),
-        false,
-        { warning: true }
-      );
+    return translateFn('popup_status_periods_excluded', [formatDuration(excludedDurationSec) || '0:00']);
+  }
+
+  /**
+   * Shows the success status of a finished download. A file saved with a caveat is shown as a
+   * warning rather than an error.
+   * @param {object} [result] See describeDownloadNote.
+   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
+   */
+  function showDownloadSuccessStatus(result) {
+    const note = describeDownloadNote(result);
+    if (note) {
+      setStatusBanner(note, false, { warning: true });
       return true;
     }
     setStatusBanner(translateFn('popup_status_download_started'));
@@ -1173,7 +1165,12 @@ export function createPopupController(deps = {}) {
       downloadBtn.disabled = false;
     }
     progressEl.classList.remove('hidden');
-    if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
+    const saving = record.state === DOWNLOAD_STATES.IN_PROGRESS || record.state === DOWNLOAD_STATES.COMPLETE;
+    if (saving && record.note) {
+      // The banner speaks for the whole batch, so the card carries the caveat of its file.
+      progressEl.className = 'progress-line is-warning';
+      progressEl.textContent = record.note;
+    } else if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
       progressEl.className = 'progress-line';
       progressEl.textContent = translateFn('popup_card_state_in_progress');
     } else if (record.state === DOWNLOAD_STATES.COMPLETE) {
@@ -2524,6 +2521,8 @@ export function createPopupController(deps = {}) {
       activeRequestId: '',
       startedCount: 0,
       failedCount: 0,
+      cancelledCount: 0,
+      partialCount: 0,
       failures: new Map(),
       summary: null,
       bannerText: '',
@@ -2554,7 +2553,8 @@ export function createPopupController(deps = {}) {
   /**
    * Reads from the queue counters what became of the file it just finished handing to the browser:
    * a download that stays in progress announces nothing by itself.
-   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, lastError?: string }} snapshot
+   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, cancelledCount?: number,
+   *   partialCount?: number, lastError?: string }} snapshot
    */
   function followBatchQueue(snapshot) {
     const batch = currentBatch;
@@ -2573,12 +2573,17 @@ export function createPopupController(deps = {}) {
           record.state = DOWNLOAD_STATES.INTERRUPTED;
           record.error = snapshot.lastError;
           showTrackedOutcome(finishedId, record);
+        } else if (snapshot.cancelledCount > batch.cancelledCount) {
+          record.state = DOWNLOAD_STATES.CANCELLED;
+          showTrackedOutcome(finishedId, record);
         }
       }
     }
     batch.activeRequestId = snapshot.activeRequestId || '';
     batch.startedCount = snapshot.startedCount || 0;
     batch.failedCount = snapshot.failedCount || 0;
+    batch.cancelledCount = snapshot.cancelledCount || 0;
+    batch.partialCount = snapshot.partialCount || 0;
   }
 
   /**
@@ -2593,12 +2598,14 @@ export function createPopupController(deps = {}) {
     if (late.length === 0) {
       setStatusBanner(...describeBatchOutcome(summary, translateFn));
     } else {
-      // After Stop the queue also counts the file it cancelled, which did not fail.
+      // An older background worker also counts the file Stop cancelled, which did not fail.
       const cancelled = summary.aborted && isCancelledErrorCode(summary.lastError) ? 1 : 0;
       const adjusted = {
         ...summary,
         aborted: false,
         startedCount: Math.max(0, summary.startedCount - late.length),
+        // A file refused late is not also announced as incomplete beyond what is left.
+        partialCount: Math.min(summary.partialCount || 0, Math.max(0, summary.startedCount - late.length)),
         failedCount: summary.failedCount - cancelled + late.length,
         lastError: late.at(-1)
       };
@@ -2685,7 +2692,13 @@ export function createPopupController(deps = {}) {
     }
     const lost = !response.running && !response.total && currentBatch;
     applyBatchSnapshot(batchSnapshotDeps(lost
-      ? { ...response, startedCount: currentBatch.startedCount, failedCount: currentBatch.failedCount }
+      ? {
+        ...response,
+        startedCount: currentBatch.startedCount,
+        failedCount: currentBatch.failedCount,
+        cancelledCount: currentBatch.cancelledCount,
+        partialCount: currentBatch.partialCount
+      }
       : response));
   }
 
@@ -3033,6 +3046,14 @@ export function createPopupController(deps = {}) {
       }
       // A second attempt of a refused file also reports here: its outcome is already followed.
       const tracked = outcomes.get(message.requestId);
+      if (tracked) {
+        state.activeBuildsByUrl.delete(tracked.url);
+      }
+      const fromBatch = isBatchRequestId(message.requestId);
+      if (fromBatch && message.ok && tracked && hasIncompleteNote(message)) {
+        tracked.hasNote = true;
+        tracked.note = describeDownloadNote(message);
+      }
       if (message.ok && tracked && !tracked.batch) {
         // Progress of the second attempt attached a build to the card again, and nothing else ends it.
         const followed = state.cardsByUrl.get(tracked.url);
@@ -3079,7 +3100,6 @@ export function createPopupController(deps = {}) {
         entry.cancelBtn.classList.add('hidden');
         setAriaDisabled(entry.cancelBtn, false);
       }
-      const fromBatch = isBatchRequestId(message.requestId);
       if (message.ok && tracked && tracked.state) {
         renderDownloadOutcome(entry, tracked);
       } else if (message.ok) {
@@ -3088,6 +3108,11 @@ export function createPopupController(deps = {}) {
           showDownloadSuccessStatus(message);
         }
         updateStreamLimitWarning(entry, cardContext);
+        if (tracked && tracked.note) {
+          entry.progressEl.className = 'progress-line is-warning';
+          entry.progressEl.textContent = tracked.note;
+          entry.progressEl.classList.remove('hidden');
+        }
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);

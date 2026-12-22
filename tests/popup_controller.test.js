@@ -4642,6 +4642,46 @@ test('a failure shown live is reported as seen', async () => {
   assert.equal(finished.seen().length, 1);
 });
 
+test('a truncated batch file keeps its warning on its card and is counted in the summary', async () => {
+  const { controller, card, receive, banner, sent } = await createStateHarness({
+    respond: (msg) => (msg.type === MESSAGE_TYPES.START_BATCH_QUEUE
+      ? { ok: true, running: true, total: 2, completed: 0 }
+      : null)
+  });
+  await controller.executeBatchDownloads(controller.state.items);
+  const [first, second] = sent.find((msg) => msg.type === MESSAGE_TYPES.START_BATCH_QUEUE).items;
+  const progress = (extra) => receive(MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, {
+    running: true, total: 2, completed: 0, startedCount: 0, failedCount: 0, cancelledCount: 0, partialCount: 0, ...extra
+  });
+  progress({ activeRequestId: first.requestId });
+  receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: first.requestId, url: first.url, ok: true, segmentsTruncated: true
+  });
+  const note = `popup_status_stream_truncated:${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`;
+  progress({ completed: 1, startedCount: 1, partialCount: 1, activeRequestId: second.requestId });
+  assert.equal(card(first.url).progressEl.textContent, note);
+  assert.equal(card(first.url).progressEl.className, 'progress-line is-warning');
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: first.requestId, state: 'complete' });
+  assert.equal(card(first.url).progressEl.textContent, note);
+
+  progress({ completed: 2, startedCount: 1, partialCount: 1, cancelledCount: 1, running: false });
+  assert.equal(card(second.url).progressEl.classList.contains('hidden'), true);
+  assert.equal(banner(),
+    'popup_status_batch_started_one, popup_status_batch_cancelled_one. popup_status_batch_incomplete_one');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+});
+
+test('a popup reopened during a batch writes its summary from the counters', async () => {
+  const { receive, banner } = await createStateHarness({
+    queue: { running: true, total: 3, completed: 1, startedCount: 1 }
+  });
+  receive(MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, {
+    running: false, total: 3, completed: 3, startedCount: 2, failedCount: 0, cancelledCount: 1, partialCount: 1
+  });
+  assert.equal(banner(),
+    'popup_status_batch_started_other:2, popup_status_batch_cancelled_one. popup_status_batch_incomplete_one');
+});
+
 test('a ZIP holds a recoloured SVG in its new colours', async () => {
   const icon = { url: 'https://cdn.example.com/icons.svg', type: 'image', ext: 'svg', svgSymbolId: 'star' };
   const { controller, card, sent } = await createStateHarness({ items: [icon] });

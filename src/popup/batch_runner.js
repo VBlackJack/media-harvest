@@ -57,19 +57,36 @@ export function isBatchRequestId(requestId) {
 }
 
 /**
+ * A count of files of a batch, in words, with the singular and plural forms of the locale.
+ * @param {'started' | 'cancelled' | 'incomplete'} kind
+ * @param {number} count
+ * @param {Function} translateFn
+ * @returns {string}
+ */
+function countPhrase(kind, count, translateFn) {
+  return count === 1
+    ? translateFn(`popup_status_batch_${kind}_one`)
+    : translateFn(`popup_status_batch_${kind}_other`, [String(count)]);
+}
+
+/**
  * Picks the final banner of a batch from the counters of the background queue.
- * @param {{ startedCount: number, failedCount: number, lastError: string, aborted: boolean, capped: boolean }} summary
+ * @param {{ startedCount: number, failedCount: number, cancelledCount?: number, partialCount?: number,
+ *   lastError: string, aborted: boolean, capped: boolean }} summary startedCount includes the
+ *   incomplete files; failedCount does not include the cancelled ones.
  * @param {Function} translateFn
  * @returns {[string, boolean, object?]} setStatusBanner arguments
  */
 export function describeBatchOutcome(summary, translateFn) {
-  const { startedCount, failedCount, lastError } = summary;
+  const { startedCount, failedCount, lastError, cancelledCount = 0, partialCount = 0 } = summary;
   if (summary.aborted) {
     return [translateFn(startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'), false];
   }
   const capped = summary.capped
     ? translateFn('popup_status_batch_capped', [String(LIMITS.MAX_BATCH_QUEUE_ITEMS)])
     : '';
+  const incomplete = partialCount > 0 ? countPhrase('incomplete', partialCount, translateFn) : '';
+  const sentences = (...parts) => parts.filter(Boolean).join(' ');
   if (failedCount > 0) {
     const failure = startedCount > 0
       ? translateFn('popup_status_batch_partial', [
@@ -78,7 +95,18 @@ export function describeBatchOutcome(summary, translateFn) {
         localizeError(lastError, translateFn)
       ])
       : localizeError(lastError, translateFn);
-    return [capped ? `${failure} ${capped}` : failure, true];
+    const cancelled = cancelledCount > 0 ? `${countPhrase('cancelled', cancelledCount, translateFn)}.` : '';
+    return [sentences(failure, cancelled, incomplete, capped), true];
+  }
+  if (cancelledCount > 0 && startedCount === 0) {
+    return [sentences(translateFn('popup_status_download_cancelled'), capped), false];
+  }
+  if (cancelledCount > 0 || incomplete) {
+    const counts = [countPhrase('started', startedCount, translateFn)];
+    if (cancelledCount > 0) {
+      counts.push(countPhrase('cancelled', cancelledCount, translateFn));
+    }
+    return [sentences(`${counts.join(', ')}.`, incomplete, capped), false, { warning: true }];
   }
   if (capped) {
     return [capped, false, { warning: true }];
@@ -158,6 +186,8 @@ export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBann
   const summary = {
     startedCount: snapshot.startedCount || 0,
     failedCount: snapshot.failedCount || 0,
+    cancelledCount: snapshot.cancelledCount || 0,
+    partialCount: snapshot.partialCount || 0,
     lastError: snapshot.lastError || '',
     aborted: Boolean(state.batchAbortRequested || snapshot.aborted),
     capped: Boolean(state.batchCapped)
