@@ -122,6 +122,7 @@ import {
   removeDownloadHistoryEntry,
   updateDownloadHistoryEntry
 } from './download_history.js';
+import { createDownloadNames } from './download_names.js';
 import { createDownloadTracker, findHistoryDownload, isPaused } from './download_tracker.js';
 import { readTabFailures, tabFailuresKey, withFailure, withoutFailures, writeTabFailures } from './tab_failures.js';
 import {
@@ -202,6 +203,14 @@ const offscreenTransport = createOffscreenTransport({
   keepAliveIntervalMs: LIMITS.EVENT_PAGE_KEEPALIVE_INTERVAL_MS
 });
 offscreenTransport.registerBridgeListener();
+
+const downloadNames = createDownloadNames({
+  downloads: chrome.downloads,
+  extensionId: chrome.runtime.id,
+  timeoutMs: LIMITS.DOWNLOAD_NAME_WAIT_MS
+});
+// A worker stopped while listening leaves a registration behind that delays every later download.
+downloadNames.releaseStaleListener();
 
 const backgroundBatchQueue = createBackgroundBatchQueue({
   executeItem: (item) => handleDownloadMedia(
@@ -2059,7 +2068,7 @@ async function requestDownload(options, plainFilename, folder) {
   const lastName = names.pop();
   for (const filename of names) {
     try {
-      const downloadId = await chrome.downloads.download({ ...options, filename });
+      const downloadId = await startNamedDownload(options, filename);
       if (typeof downloadId === 'number') {
         return downloadId;
       }
@@ -2071,7 +2080,26 @@ async function requestDownload(options, plainFilename, folder) {
       }
     }
   }
-  return chrome.downloads.download({ ...options, filename: lastName });
+  return startNamedDownload(options, lastName);
+}
+
+/**
+ * One download attempt, its name kept for the browser's naming event.
+ * @param {{ url: string, saveAs: boolean }} options
+ * @param {string} filename
+ * @returns {Promise<number | undefined>}
+ */
+async function startNamedDownload(options, filename) {
+  const name = downloadNames.expect(options.url, filename);
+  let downloadId;
+  try {
+    downloadId = await chrome.downloads.download({ ...options, filename });
+  } catch (err) {
+    name.drop();
+    throw err;
+  }
+  name.started(downloadId);
+  return downloadId;
 }
 
 /**

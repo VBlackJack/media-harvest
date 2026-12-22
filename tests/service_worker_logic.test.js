@@ -5917,3 +5917,136 @@ test('service_worker site click on a plain video file does not wait for queued c
     await flushTurns();
   }
 });
+
+/**
+ * The naming event of Chromium, one listener per extension, and a download() that fires it. Only
+ * installed by the tests that need it.
+ * @param {(opts: object) => void} [refuse] Throws to reject an attempt.
+ */
+function installNamingEvent(refuse = () => {}) {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const listeners = [];
+  const answers = [];
+  globalThis.chrome.downloads.onDeterminingFilename = {
+    addListener: (fn) => {
+      if (listeners.length > 0) {
+        throw new Error('Too many listeners');
+      }
+      listeners.push(fn);
+    },
+    removeListener: (fn) => {
+      const index = listeners.indexOf(fn);
+      if (index >= 0) {
+        listeners.splice(index, 1);
+      }
+    }
+  };
+  globalThis.chrome.downloads.download = async (opts) => {
+    refuse(opts);
+    const id = await originalDownload(opts);
+    const item = { id, url: new URL(opts.url).href, byExtensionId: globalThis.chrome.runtime.id };
+    for (const listener of [...listeners]) {
+      listener(item, (suggestion) => answers.push(suggestion));
+    }
+    return id;
+  };
+  return {
+    listeners,
+    answers,
+    restore: () => {
+      globalThis.chrome.downloads.download = originalDownload;
+      delete globalThis.chrome.downloads.onDeterminingFilename;
+    }
+  };
+}
+
+const NAMED_PAYLOAD = { url: 'https://CDN.example.com/media/clip.mp4', filename: 'clip.mp4' };
+
+function downloadNamedClip() {
+  return dispatchRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: NAMED_PAYLOAD });
+}
+
+test('service_worker answers the naming event with the folder name and stops listening', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  const naming = installNamingEvent();
+  try {
+    assert.equal((await downloadNamedClip()).ok, true);
+    assert.deepEqual(naming.answers, [{ filename: 'Videos/clip.mp4', conflictAction: 'uniquify' }]);
+    assert.equal(naming.listeners.length, 0);
+  } finally {
+    naming.restore();
+  }
+});
+
+test('service_worker answers the naming event with the name the browser accepted', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, FOLDER_SETTINGS);
+  const naming = installNamingEvent((opts) => {
+    if (opts.filename.includes('/')) {
+      throw new Error('Invalid filename');
+    }
+  });
+  try {
+    assert.equal((await downloadNamedClip()).ok, true);
+    assert.deepEqual(naming.answers, [{ filename: 'clip.mp4', conflictAction: 'uniquify' }]);
+    assert.equal(naming.listeners.length, 0);
+  } finally {
+    naming.restore();
+  }
+});
+
+test('service_worker stops listening when the browser rejects the download', async () => {
+  const naming = installNamingEvent(() => {
+    throw new Error('Network unavailable');
+  });
+  try {
+    const resp = await downloadNamedClip();
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, 'Network unavailable');
+    assert.equal(naming.listeners.length, 0);
+  } finally {
+    naming.restore();
+  }
+});
+
+test('service_worker downloads as before when the naming listener is refused', async () => {
+  const naming = installNamingEvent();
+  globalThis.chrome.downloads.onDeterminingFilename.addListener = () => {
+    throw new Error('Too many listeners');
+  };
+  try {
+    assert.equal((await downloadNamedClip()).ok, true);
+    assert.equal(downloads.length, 1);
+  } finally {
+    naming.restore();
+  }
+});
+
+test('service_worker removes a naming listener left by a stopped worker', async () => {
+  const fullChrome = globalThis.chrome;
+  const calls = [];
+  const silent = { addListener: () => {} };
+  // A second worker whose listeners stay away from the one the other tests drive.
+  globalThis.chrome = {
+    ...fullChrome,
+    webRequest: { onHeadersReceived: silent, onBeforeRequest: silent },
+    tabs: { ...fullChrome.tabs, onUpdated: silent, onRemoved: silent },
+    runtime: { ...fullChrome.runtime, onMessage: silent },
+    downloads: {
+      ...fullChrome.downloads,
+      onChanged: silent,
+      onErased: silent,
+      onDeterminingFilename: {
+        addListener: (fn) => calls.push(['add', fn]),
+        removeListener: (fn) => calls.push(['remove', fn])
+      }
+    }
+  };
+  try {
+    await import('../src/background/service_worker.js?restarted');
+    assert.deepEqual(calls.map(([name]) => name), ['add', 'remove']);
+    assert.equal(calls[0][1], calls[1][1]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    globalThis.chrome = fullChrome;
+  }
+});
