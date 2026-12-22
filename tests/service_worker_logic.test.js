@@ -4607,3 +4607,44 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
     globalThis.chrome.downloads.search = originalSearch;
   }
 });
+
+const SPLIT_VIDEO_URL = 'https://v.redd.it/abc/DASH_720.mp4';
+const SPLIT_AUDIO_URL = 'https://v.redd.it/abc/DASH_AUDIO_128.mp4';
+
+const extensionPage = () => ({ id: 'test-ext-id', url: globalThis.chrome.runtime.getURL('src/popup/popup.html') });
+
+const lastBuildMessage = () => offscreenMessages.find((m) => m.type === MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB);
+
+test('service_worker records a video with a separate audio track as not being a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: SPLIT_VIDEO_URL, audioUrl: SPLIT_AUDIO_URL, isStream: false }
+  }, extensionPage());
+
+  assert.equal(localStore.get(STORAGE_KEYS.DOWNLOAD_HISTORY)[0].isStream, false);
+  assert.equal(lastBuildMessage().progressiveMux, true);
+});
+
+test('service_worker muxes the retry of a split video stored as a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: SPLIT_VIDEO_URL, playlistUrl: SPLIT_VIDEO_URL, audioUrl: SPLIT_AUDIO_URL, isStream: true }
+  }, extensionPage());
+
+  assert.equal(lastBuildMessage().progressiveMux, true);
+  assert.equal(localStore.get(STORAGE_KEYS.DOWNLOAD_HISTORY)[0].isStream, false);
+});
+
+test('service_worker keeps a manifest with a separate audio track as a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/manifest.mpd',
+      playlistUrl: SPLIT_VIDEO_URL,
+      audioUrl: SPLIT_AUDIO_URL,
+      isStream: true
+    }
+  }, extensionPage());
+
+  assert.equal(lastBuildMessage().progressiveMux, false);
+});

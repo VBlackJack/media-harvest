@@ -3173,14 +3173,38 @@ async function startBatchQueue(items) {
 }
 
 /**
+ * Tells whether an address names a video file, as opposed to a playlist or a manifest.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function isDirectVideoFile(url) {
+  const classified = classifyMedia(url);
+  return Boolean(classified && classified.type === MEDIA_TYPES.VIDEO && !classified.isStream);
+}
+
+/**
+ * History entries written by earlier versions mark a video file with a separate audio track as a stream,
+ * and a retry replays that flag: the file would then be parsed as a playlist.
+ * @param {object} payload
+ * @returns {object} The payload, marked as not being a stream when its addresses are video files.
+ */
+function normalizeStreamFlag(payload) {
+  const mislabelled = payload.isStream && payload.audioUrl
+    && isDirectVideoFile(payload.url)
+    && isDirectVideoFile(payload.playlistUrl || payload.url);
+  return mislabelled ? { ...payload, isStream: false } : payload;
+}
+
+/**
  * Starts a download either directly, via image conversion, via MSE export, or via HLS/DASH offscreen assembly.
  * @param {{ url: string, playlistUrl?: string, isStream?: boolean, isMse?: boolean, convertTo?: string, filename?: string, saveAs?: boolean, requestId?: string }} payload
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
-async function handleDownloadMedia(payload, senderTab) {
-  if (!payload || typeof payload !== 'object') {
+async function handleDownloadMedia(rawPayload, senderTab) {
+  if (!rawPayload || typeof rawPayload !== 'object') {
     throw new Error('INVALID_URL');
   }
+  const payload = normalizeStreamFlag(rawPayload);
   const mseTarget = Boolean(payload.isMse || isMseUrl(payload.url));
   if (!mseTarget && !isDownloadableMediaUrl(payload.url)) {
     throw new Error('INVALID_URL');
@@ -3196,7 +3220,7 @@ async function handleDownloadMedia(payload, senderTab) {
     audioUrl: payload.audioUrl || '',
     referer: payload.referer || '',
     filename: payload.filename || `${rawStem}.${payload.ext || DEFAULT_FILENAMES.FALLBACK_EXT}`,
-    isStream: Boolean(payload.isStream || (payload.audioUrl && isHttpUrl(payload.audioUrl))),
+    isStream: Boolean(payload.isStream),
     isMse: mseTarget,
     audioOnly: Boolean(payload.audioOnly),
     qualityPreference: typeof payload.qualityPreference === 'string' ? payload.qualityPreference : '',
