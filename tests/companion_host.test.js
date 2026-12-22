@@ -187,8 +187,12 @@ shutil.which = lambda name: sys.executable if name == 'yt-dlp' else ''
 work_dir = Path(tempfile.mkdtemp(prefix='mh_timeout_test_'))
 mod.resolve_output_dir = lambda base_dir=None: work_dir
 
+# Child code appended to a stub that must succeed: a download without a file is a failure.
+WRITE_FILE = "\\nimport os, sys\\nopen(os.path.join(sys.argv[1], 'clip.mp4'), 'wb').write(b'x')"
+
 def stub_child(code):
-    mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [sys.executable, '-u', '-c', code]
+    # The child receives the folder yt-dlp would write into as argv[1].
+    mod.build_ytdlp_command = lambda ytdlp, ff, payload, out_dir: [sys.executable, '-u', '-c', code, str(out_dir)]
 
 def run_stream(payload, **kwargs):
     out_buf = io.BytesIO()
@@ -227,7 +231,7 @@ test('companion host idle timeout is reset by output: a progressing child outliv
   // Gap between lines (0.25 s) < idle window (2.5 s) < total run (5 s). The window also covers the
   // start of the child interpreter, which can exceed one second on a loaded machine.
   runPythonTimeoutScenario(t, `
-stub_child('import time\\nfor i in range(1, 21):\\n    print("[download] %d.0%%" % (i * 5), flush=True)\\n    time.sleep(0.25)')
+stub_child('import time\\nfor i in range(1, 21):\\n    print("[download] %d.0%%" % (i * 5), flush=True)\\n    time.sleep(0.25)' + WRITE_FILE)
 msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=2.5, max_total_seconds=30)
 assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is True, msgs
 assert elapsed > 2.5, elapsed
@@ -247,7 +251,7 @@ test('companion host streaming download survives bytes that are invalid for the 
   // 0xFF is never valid UTF-8 and 0x81 is undefined in cp1252: a strict text-mode reader dies on
   // the first such line and the download then stalls until the idle timeout.
   runPythonTimeoutScenario(t, `
-stub_child('import sys, time\\nsys.stdout.buffer.write(b"[download] 10.0% caf\\\\xff\\\\x81 title\\\\n")\\nsys.stdout.buffer.flush()\\ntime.sleep(0.3)\\nsys.stdout.buffer.write(b"[download] 100.0%\\\\n")\\nsys.stdout.buffer.flush()')
+stub_child('import sys, time\\nsys.stdout.buffer.write(b"[download] 10.0% caf\\\\xff\\\\x81 title\\\\n")\\nsys.stdout.buffer.flush()\\ntime.sleep(0.3)\\nsys.stdout.buffer.write(b"[download] 100.0%\\\\n")\\nsys.stdout.buffer.flush()' + WRITE_FILE)
 msgs, elapsed = run_stream({'url': 'https://example.com/v'}, timeout_seconds=8, max_total_seconds=30)
 assert msgs[-1]['event'] == 'done' and msgs[-1]['ok'] is True, msgs
 assert any(m.get('event') == 'progress' and m.get('percent') == 100 for m in msgs), msgs
@@ -316,12 +320,12 @@ assert sorted(p.name for p in work_dir.iterdir()) == ['keep.txt']
 
 test('companion host non-streaming download outlives the idle window while the child keeps printing', (t) => {
   runPythonTimeoutScenario(t, `
-stub_child('import time\\nfor i in range(15):\\n    print("line", i, flush=True)\\n    time.sleep(0.2)')
+stub_child('import time\\nfor i in range(15):\\n    print("line", i, flush=True)\\n    time.sleep(0.2)' + WRITE_FILE)
 mod.DOWNLOAD_IDLE_TIMEOUT_SECONDS = 1.0
 mod.DOWNLOAD_MAX_TOTAL_SECONDS = 40
 started = time.monotonic()
 response = mod.handle_message({'action': 'download', 'url': 'https://example.com/v'})
-assert response == {'ok': True, 'outputDir': str(work_dir)}, response
+assert response == {'ok': True, 'outputDir': str(work_dir), 'outputFile': str(work_dir / 'clip.mp4')}, response
 assert time.monotonic() - started > 1.0
 `, 'PY_NONSTREAM_PROGRESS_OK');
 });
@@ -371,7 +375,7 @@ spec = importlib.util.spec_from_file_location('media_harvest_host', ${JSON.strin
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-assert mod.HOST_VERSION == '1.3.2', mod.HOST_VERSION
+assert mod.HOST_VERSION == '1.4.0', mod.HOST_VERSION
 
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp) / 'home'
@@ -439,4 +443,178 @@ test('batch launcher propagates the interpreter exit code outside any parenthesi
     assert.match(line, / -B /);
     assert.match(lines[idx + 1].trim(), /^exit \/b %errorlevel%$/i);
   }
+});
+
+// A child that writes the files yt-dlp would write for the real output template of the command.
+const STAGING_STUBS = `
+import json
+real_build = mod.build_ytdlp_command
+
+def stub_files(files, tail=''):
+    code = ('import json, sys, time\\n'
+            'for ext, size in json.loads(sys.argv[2]):\\n'
+            '    with open(sys.argv[1].replace("%(ext)s", ext), "wb") as handle:\\n'
+            '        handle.write(b"x" * size)\\n') + tail
+    def build(ytdlp, ff, payload, out_dir):
+        cmd = real_build(ytdlp, ff, payload, out_dir)
+        template = cmd[cmd.index('-o') + 1].replace('%(title).100B', 'Some_title')
+        return [sys.executable, '-u', '-c', code, template, json.dumps(files)]
+    mod.build_ytdlp_command = build
+
+def listing():
+    return sorted(p.name for p in work_dir.iterdir())
+
+def sizes():
+    return {p.name: p.stat().st_size for p in work_dir.iterdir() if p.is_file()}
+
+def one_shot(filename='name.mp4'):
+    return mod.handle_message({'action': 'download', 'url': 'https://example.com/v', 'filename': filename})
+
+def streamed(filename='name.mp4'):
+    return run_stream({'url': 'https://example.com/v', 'filename': filename}, timeout_seconds=30)[0][-1]
+`;
+
+function runStagingScenario(t, body, marker) {
+  runPythonTimeoutScenario(t, `${STAGING_STUBS}${body}`, marker);
+}
+
+test('companion host keeps both files when two downloads share a stem', (t) => {
+  runStagingScenario(t, `
+for size, run, expected in ((1, one_shot, 'name.mp4'), (2, streamed, 'name_1.mp4'), (3, one_shot, 'name_2.mp4')):
+    stub_files([['mp4', size]])
+    response = run()
+    assert response['ok'] is True, response
+    assert response['outputFile'] == str(work_dir / expected), response
+assert sizes() == {'name.mp4': 1, 'name_1.mp4': 2, 'name_2.mp4': 3}, sizes()
+assert listing() == ['name.mp4', 'name_1.mp4', 'name_2.mp4'], listing()
+`, 'PY_SAME_STEM_OK');
+});
+
+test('companion host moves every finished file of a job under one free stem', (t) => {
+  runStagingScenario(t, `
+# name.mp4 is not a target of this job; name.f140.m4a is, so the whole group moves to name_1.
+(work_dir / 'name.mp4').write_bytes(b'old')
+job = [['f137.mp4', 9], ['f140.m4a', 4], ['en.vtt', 2], ['f137.mp4.part', 1], ['mp4.ytdl', 1], ['f1.mp4.part-Frag2', 1]]
+stub_files(job)
+response = one_shot()
+assert response['outputFile'] == str(work_dir / 'name.f137.mp4'), response
+assert listing() == ['name.en.vtt', 'name.f137.mp4', 'name.f140.m4a', 'name.mp4'], listing()
+stub_files(job)
+response = streamed()
+assert response['outputFile'] == str(work_dir / 'name_1.f137.mp4'), response
+assert listing() == ['name.en.vtt', 'name.f137.mp4', 'name.f140.m4a', 'name.mp4',
+                     'name_1.en.vtt', 'name_1.f137.mp4', 'name_1.f140.m4a'], listing()
+assert (work_dir / 'name.mp4').read_bytes() == b'old'
+`, 'PY_GROUP_OK');
+});
+
+test('companion host applies the free stem rule to the title template', (t) => {
+  runStagingScenario(t, `
+(work_dir / 'Some_title.en.vtt').write_bytes(b'old')
+stub_files([['f137.mp4', 9], ['en.vtt', 2]])
+response = one_shot(filename='')
+assert response['outputFile'] == str(work_dir / 'Some_title_1.f137.mp4'), response
+assert listing() == ['Some_title.en.vtt', 'Some_title_1.en.vtt', 'Some_title_1.f137.mp4'], listing()
+`, 'PY_TITLE_GROUP_OK');
+});
+
+test('companion host reports a failure when yt-dlp exits 0 without a finished file', (t) => {
+  runStagingScenario(t, `
+(work_dir / 'name.mp4').write_bytes(b'old')
+for files in ([], [['mp4.part', 3]]):
+    stub_files(files)
+    assert one_shot() == {'ok': False, 'error': 'COMPANION_FAILED'}
+    response = streamed()
+    assert response == {'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, response
+assert listing() == ['name.mp4'], listing()
+`, 'PY_NO_FILE_OK');
+});
+
+test('companion host removes its working folder before the final message, on success and on cancel', (t) => {
+  runStagingScenario(t, `
+import queue, threading
+
+class Recorder(io.BytesIO):
+    seen = []
+    def write(self, data):
+        if b'"done"' in data:
+            self.seen.append(listing())
+        return super().write(data)
+
+(work_dir / 'name.mp4.part').write_bytes(b'other job')
+stub_files([['f1.mp4.part', 3]], tail='time.sleep(60)\\n')
+control = queue.Queue()
+
+def cancel_once_partial_exists():
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not list(work_dir.rglob('*.f1.mp4.part')):
+        time.sleep(0.05)
+    control.put(('msg', {'action': 'cancel'}))
+
+threading.Thread(target=cancel_once_partial_exists, daemon=True).start()
+out = Recorder()
+mod.stream_download({'url': 'https://example.com/v', 'filename': 'name.mp4'}, stream=out, control_queue=control)
+assert b'CANCELLED' in out.getvalue(), out.getvalue()
+stub_files([['mp4', 1]])
+mod.stream_download({'url': 'https://example.com/v', 'filename': 'clip.mp4'}, stream=out)
+assert out.seen == [['name.mp4.part'], ['clip.mp4', 'name.mp4.part']], out.seen
+assert (work_dir / 'name.mp4.part').read_bytes() == b'other job'
+`, 'PY_CLEANUP_ORDER_OK');
+});
+
+test('companion host retries a held file, and keeps it with its working folder when the move never succeeds', (t) => {
+  runStagingScenario(t, `
+mod.MOVE_RETRY_SECONDS = 0
+real_replace = os.replace
+failures = [2]
+
+def flaky(source, target):
+    if failures[0] > 0:
+        failures[0] -= 1
+        raise PermissionError('held')
+    real_replace(source, target)
+
+os.replace = flaky
+stub_files([['mp4', 5]])
+assert one_shot()['ok'] is True
+assert listing() == ['name.mp4'], listing()
+
+for run in (one_shot, streamed):
+    failures[0] = 10 ** 6
+    stub_files([['mp4', 7]])
+    response = run('held.mp4')
+    assert response['ok'] is False and response['error'] == 'COMPANION_FAILED', response
+staged = sorted(work_dir.glob('.mh_stage_*'))
+assert listing() == sorted([p.name for p in staged] + ['name.mp4']), listing()
+assert len(staged) == 2 and all((p / 'media.mp4').stat().st_size == 7 for p in staged), staged
+
+# A folder holding a finished download survives the purge of old working folders.
+old = time.time() - 30 * 60 * 60
+for path in staged:
+    os.utime(path, (old, old))
+os.replace = real_replace
+stub_files([['mp4', 1]])
+assert one_shot('next.mp4')['ok'] is True
+assert all((p / 'media.mp4').exists() for p in staged), listing()
+`, 'PY_HELD_FILE_OK');
+});
+
+test('companion host purges only its own stale working folders when a job starts', (t) => {
+  runStagingScenario(t, `
+old = time.time() - 25 * 60 * 60
+recent = time.time() - 23 * 60 * 60
+for name, stamp in (('.mh_stage_old', old), ('.mh_stage_recent', recent), ('user_folder', old)):
+    (work_dir / name).mkdir()
+    (work_dir / name / 'media.mp4.part').write_bytes(b'x')
+    os.utime(work_dir / name, (stamp, stamp))
+(work_dir / '.mh_stage_file').write_bytes(b'x')
+os.utime(work_dir / '.mh_stage_file', (old, old))
+kept = ['.mh_stage_file', '.mh_stage_recent', 'user_folder']
+for index, run in enumerate((one_shot, streamed)):
+    (work_dir / '.mh_stage_old').mkdir(exist_ok=True)
+    os.utime(work_dir / '.mh_stage_old', (old, old))
+    stub_files([])
+    run()
+    assert listing() == kept, (index, listing())
+`, 'PY_PURGE_OK');
 });
