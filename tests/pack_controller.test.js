@@ -134,7 +134,7 @@ test('createPackController persists trim inputs, confirms clear, and supports ca
   const infoDiv = els.packList.children[0].children[0];
   const trimRow = infoDiv.children[2];
   const startInput = trimRow.children[0];
-  assert.equal(startInput.getAttribute('aria-label'), 'popup_pack_trim_start_title');
+  assert.equal(startInput.getAttribute('aria-label'), 'popup_pack_trim_start_named');
   startInput.value = '1.5';
   await startInput.dispatchEvent({ type: 'change' });
   const updateMsg = sent.find((m) => m.type === MESSAGE_TYPES.UPDATE_STICKER_PACK_ITEM);
@@ -477,4 +477,36 @@ test('pack export cancelled on the host shows the neutral cancelled status', asy
     await ctrl.exportPack();
     assert.deepEqual(banners.at(-1), { text: 'popup_status_download_cancelled', isErr: false }, code);
   }
+});
+
+test('createPackController names each row control after its item', () => {
+  const doc = { createElement: (tag) => createFakeElement(tag) };
+  const els = {
+    packToggleBtn: createFakeElement('button'),
+    packCountBadge: createFakeElement('span'),
+    packList: createFakeElement('ul'),
+    packEmpty: createFakeElement('p'),
+    packExportBtn: createFakeElement('button'),
+    packClearBtn: createFakeElement('button'),
+    packPresetSelect: createFakeElement('select')
+  };
+  const ctrl = createPackController({
+    doc,
+    els,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    sendMessage: async () => ({ ok: true }),
+    setStatusBanner: () => {}
+  });
+  ctrl.renderPackItems([
+    { url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', type: 'video', ext: 'mp4' },
+    { url: 'https://cdn.example.com/b.mp4', filename: 'dir/b.mp4', type: 'video', ext: 'mp4' }
+  ]);
+  const names = els.packList.children.map((row) => {
+    const trimRow = row.children[0].children[2];
+    return [row.children[1], ...trimRow.children].map((node) => node.getAttribute('aria-label'));
+  });
+  assert.deepEqual(names, [
+    ['popup_pack_remove_named:a.mp4', 'popup_pack_trim_start_named:a.mp4', 'popup_pack_trim_duration_named:a.mp4'],
+    ['popup_pack_remove_named:b.mp4', 'popup_pack_trim_start_named:b.mp4', 'popup_pack_trim_duration_named:b.mp4']
+  ]);
 });

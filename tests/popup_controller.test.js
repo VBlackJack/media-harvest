@@ -4691,3 +4691,25 @@ test('a ZIP holds a recoloured SVG in its new colours', async () => {
   assert.equal(zipped.url, card(icon.url).recoloredSvgUrl);
   assert.equal(zipped.symbolId, '');
 });
+
+test('the lightbox reports the progress and failure of its own download', async () => {
+  let answer = null;
+  const { controller, card, receive } = await createStateHarness({
+    respond: (msg) => (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA
+      ? new Promise((resolve) => { answer = resolve; })
+      : null)
+  });
+  const entry = card(STATE_PHOTO.url);
+  controller.openLightbox(entry);
+  const running = controller.triggerDownload(entry, entry.item.url, '', { convertTo: 'png' });
+  const lightboxStatus = () => controller.els.lightboxStatus;
+  assert.equal(lightboxStatus().textContent, 'popup_status_preparing');
+  receive(MESSAGE_TYPES.DOWNLOAD_PROGRESS, {
+    requestId: entry.activeRequestId, url: entry.item.url, done: 1, total: 4
+  });
+  assert.equal(lightboxStatus().textContent, 'popup_status_hls_segments:1,4');
+  answer({ ok: false, error: 'HTTP 403' });
+  await running;
+  assert.equal(lightboxStatus().textContent, 'popup_error_http_status:403');
+  assert.equal(lightboxStatus().classList.contains('is-error'), true);
+});

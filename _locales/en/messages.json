@@ -1577,6 +1577,16 @@
     "message": "Remove",
     "description": "Button to remove one item from the sticker pack."
   },
+  "popup_pack_remove_named": {
+    "message": "Remove $NAME$",
+    "description": "Accessible name of the Remove button of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_status_added": {
     "message": "Added to Sticker Pack.",
     "description": "Status banner shown when an item is added to the sticker pack."
@@ -1665,6 +1675,16 @@
     "message": "Clip start offset in seconds",
     "description": "Tooltip for the clip start time input."
   },
+  "popup_pack_trim_start_named": {
+    "message": "Clip start offset in seconds for $NAME$",
+    "description": "Accessible name of the clip start input of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_trim_duration": {
     "message": "Dur (s)",
     "description": "Placeholder for the clip duration in seconds inside the sticker pack list."
@@ -1672,6 +1692,16 @@
   "popup_pack_trim_duration_title": {
     "message": "Clip duration in seconds (clamped to preset max)",
     "description": "Tooltip for the clip duration input."
+  },
+  "popup_pack_trim_duration_named": {
+    "message": "Clip duration in seconds (clamped to preset max) for $NAME$",
+    "description": "Accessible name of the clip duration input of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
   },
   "popup_pack_item_mse_hint": {
     "message": "Captured stream: keep its tab open with the video loaded until you export. The pack uses what the tab holds at export time.",

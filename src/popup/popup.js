@@ -1107,6 +1107,7 @@ export function createPopupController(deps = {}) {
     entry.progressEl.classList.remove('hidden');
     setProgressBar(entry, build.isLiveRecord ? Number.NaN : progressPercent(build.done, build.total));
     announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
+    mirrorCardToLightbox(entry);
   }
 
   /**
@@ -1176,10 +1177,6 @@ export function createPopupController(deps = {}) {
     } else if (record.state === DOWNLOAD_STATES.COMPLETE) {
       progressEl.className = 'progress-line is-done';
       progressEl.textContent = translateFn('popup_card_state_done');
-      // A truncated or partial file keeps its warning.
-      if (!record.hasNote && !silent) {
-        announceDownloaded(record);
-      }
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
@@ -1190,6 +1187,14 @@ export function createPopupController(deps = {}) {
       if (record.state === DOWNLOAD_STATES.CANCELLED && !silent) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       }
+    }
+    // A caveat of a single download is already in the banner, which the lightbox repeats.
+    if (!record.hasNote) {
+      mirrorCardToLightbox(entry);
+    }
+    // A truncated or partial file keeps its warning.
+    if (record.state === DOWNLOAD_STATES.COMPLETE && !record.hasNote && !silent) {
+      announceDownloaded(record);
     }
   }
 
@@ -1359,6 +1364,17 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Repeats a card's status line inside the lightbox, which hides the card while open on it.
+   * @param {object} entry
+   */
+  function mirrorCardToLightbox(entry) {
+    const { progressEl } = entry;
+    if (state.lightboxEntry === entry && !progressEl.classList.contains('hidden')) {
+      lightbox.showLightboxStatus(progressEl.textContent, progressEl.classList.contains('error-line'));
+    }
+  }
+
+  /**
    * Renders a record on its card, when that card still follows this request.
    * @param {string} requestId
    * @param {object} record
@@ -1474,6 +1490,7 @@ export function createPopupController(deps = {}) {
     if (isOffscreenBuild) {
       setProgressBar(entry, Number.NaN);
       announceProgress(requestId, 0, progressEl.textContent);
+      mirrorCardToLightbox(entry);
     }
 
     let failed = false;
@@ -1533,6 +1550,7 @@ export function createPopupController(deps = {}) {
         announceStatus(progressEl.textContent);
         markFailuresSeen();
       }
+      mirrorCardToLightbox(entry);
     } finally {
       state.localPendingRequestIds.delete(requestId);
       resetProgressAnnouncement(requestId);
@@ -3010,6 +3028,7 @@ export function createPopupController(deps = {}) {
         progressPercent(message.done, message.total),
         entry.progressEl.textContent
       );
+      mirrorCardToLightbox(entry);
       return;
     }
 
@@ -3126,6 +3145,7 @@ export function createPopupController(deps = {}) {
         entry.progressEl.classList.remove('hidden');
         announceStatus(entry.progressEl.textContent);
       }
+      mirrorCardToLightbox(entry);
       return;
     }
 

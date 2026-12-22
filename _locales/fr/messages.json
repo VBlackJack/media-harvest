@@ -1577,6 +1577,16 @@
     "message": "Retirer",
     "description": "Bouton pour retirer un élément du pack."
   },
+  "popup_pack_remove_named": {
+    "message": "Retirer $NAME$",
+    "description": "Nom accessible du bouton de retrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_status_added": {
     "message": "Ajouté au Pack Stickers.",
     "description": "Message affiché lorsqu'un média est ajouté au pack."
@@ -1665,6 +1675,16 @@
     "message": "Décalage de début de l'extrait en secondes",
     "description": "Infobulle du champ de début d'extrait."
   },
+  "popup_pack_trim_start_named": {
+    "message": "Début de l'extrait en secondes pour $NAME$",
+    "description": "Nom accessible du champ de début d'extrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_trim_duration": {
     "message": "Durée (s)",
     "description": "Indication du champ de durée d'extrait en secondes."
@@ -1672,6 +1692,16 @@
   "popup_pack_trim_duration_title": {
     "message": "Durée de l'extrait en secondes (plafonnée par le preset)",
     "description": "Infobulle du champ de durée d'extrait."
+  },
+  "popup_pack_trim_duration_named": {
+    "message": "Durée de l'extrait en secondes (limitée au maximum du préréglage) pour $NAME$",
+    "description": "Nom accessible du champ de durée d'extrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
   },
   "popup_pack_item_mse_hint": {
     "message": "Flux capturé : gardez son onglet ouvert avec la vidéo chargée jusqu'à l'export. Le pack utilise ce que contient l'onglet au moment de l'export.",
