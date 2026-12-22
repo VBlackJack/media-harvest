@@ -173,6 +173,22 @@ export function collectPopupElements(doc) {
   };
 }
 
+/** Messages that start a download. */
+const DOWNLOAD_MESSAGE_TYPES = new Set([
+  MESSAGE_TYPES.DOWNLOAD_MEDIA,
+  MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+  MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
+  MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+  MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+  MESSAGE_TYPES.EXPORT_STICKER_PACK,
+  MESSAGE_TYPES.OPEN_STREAM_SAVER,
+  MESSAGE_TYPES.START_BATCH_QUEUE,
+  MESSAGE_TYPES.START_TAB_CAPTURE
+]);
+
+/** The creation time inside a request id. */
+const REQUEST_TIME_PATTERN = /_(\d+)_/;
+
 /** Requests of the ZIP and sticker pack exports, as this popup names them. */
 const ARCHIVE_REQUEST_PREFIXES = ['zip_', 'pack_'];
 
@@ -271,6 +287,10 @@ export function createPopupController(deps = {}) {
     knownFailureIds: new Set(),
     // The failure banner on screen, so that a later notice does not take its place.
     failureBanner: null,
+    summaryBanner: '',
+    // The listed tab is a private one: downloads started from its list stay private.
+    listPrivate: false,
+    requestTabs: new Map(),
     // Until the queue has answered, a running batch may be about to take the banner.
     batchStateKnown: false,
     // Failures received and not shown yet, by tab: the background hands each of them out only once.
@@ -877,7 +897,7 @@ export function createPopupController(deps = {}) {
     if (els.cancelZipBtn) {
       els.cancelZipBtn.disabled = true;
     }
-    Promise.resolve(chromeApi.runtime.sendMessage({
+    Promise.resolve(send({
       type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
       requestId
     })).catch(() => {});
@@ -1237,6 +1257,10 @@ export function createPopupController(deps = {}) {
     if (!requestId) {
       return;
     }
+    // A resumed download may fail again under the same id: that failure is a new one.
+    if (message.state === DOWNLOAD_STATES.IN_PROGRESS) {
+      state.knownFailureIds.delete(requestId);
+    }
     const record = outcomes.get(requestId);
     if (!record) {
       // The answer to the download request is still on its way.
@@ -1368,7 +1392,7 @@ export function createPopupController(deps = {}) {
    */
   function markFailuresSeen(requestIds) {
     // A popup page left in a background tab shows nothing to anyone.
-    if (typeof state.activeTabId !== 'number' || doc.visibilityState === 'hidden') {
+    if (doc.visibilityState === 'hidden') {
       return;
     }
     const fresh = requestIds.filter((requestId) => requestId && !state.knownFailureIds.has(requestId));
@@ -1378,11 +1402,24 @@ export function createPopupController(deps = {}) {
     for (const requestId of fresh) {
       state.knownFailureIds.add(requestId);
     }
-    Promise.resolve(chromeApi.runtime.sendMessage({
-      type: MESSAGE_TYPES.FAILURES_SEEN,
-      tabId: state.activeTabId,
-      requestIds: fresh.slice(-LIMITS.MAX_TAB_FAILURES)
-    })).catch(() => {});
+    const byTab = new Map();
+    for (const requestId of fresh) {
+      const tabId = state.requestTabs.get(requestId) ?? state.activeTabId;
+      byTab.set(tabId, [...(byTab.get(tabId) || []), requestId]);
+    }
+    for (const [tabId, ids] of byTab) {
+      if (typeof tabId !== 'number') {
+        continue;
+      }
+      // The background refuses a longer list.
+      for (let start = 0; start < ids.length; start += LIMITS.MAX_TAB_FAILURES) {
+        Promise.resolve(send({
+          type: MESSAGE_TYPES.FAILURES_SEEN,
+          tabId,
+          requestIds: ids.slice(start, start + LIMITS.MAX_TAB_FAILURES)
+        })).catch(() => {});
+      }
+    }
   }
 
   /**
@@ -1416,12 +1453,44 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Sends a message to the background. A request that starts a download remembers its tab, and says
+   * so when the list it starts from came from a private window.
+   * @param {{ type: string, payload?: object, items?: object[] }} message
+   * @returns {Promise<any>}
+   */
+  function send(message) {
+    if (!DOWNLOAD_MESSAGE_TYPES.has(message.type)) {
+      return chromeApi.runtime.sendMessage(message);
+    }
+    const marked = (request) => {
+      rememberRequestTab(request.requestId, typeof request.tabId === 'number' ? request.tabId : state.activeTabId);
+      return state.listPrivate ? { ...request, privateOrigin: true } : request;
+    };
+    return chromeApi.runtime.sendMessage({
+      ...message,
+      ...(message.payload ? { payload: marked(message.payload) } : {}),
+      ...(message.items ? { items: message.items.map(marked) } : {})
+    });
+  }
+
+  /**
+   * Notes the tab a request belongs to: its failure is kept there, whatever tab is shown by then.
+   * @param {string | undefined} requestId
+   * @param {number | null | undefined} tabId
+   */
+  function rememberRequestTab(requestId, tabId) {
+    if (requestId && typeof tabId === 'number') {
+      state.requestTabs.set(requestId, tabId);
+    }
+  }
+
+  /**
    * Passes a request of a drawer to the background. The drawer says itself why it failed.
    * @param {{ type: string, payload?: { requestId?: string, url?: string } }} message
    * @returns {Promise<object>}
    */
   async function sendForDrawer(message) {
-    const response = await chromeApi.runtime.sendMessage(message);
+    const response = await send(message);
     const { requestId, url } = message.payload || {};
     if (response && !response.ok && requestId && !isCancelledErrorCode(response.error)) {
       markFailuresSeen([requestId]);
@@ -1452,12 +1521,35 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Whether the card's own attempt has the last word over a kept failure: it is still running, it is
+   * the failed one, or it started later. Request ids carry the time they were made.
+   * @param {object} entry
+   * @param {{ requestId: string }} failure
+   * @returns {boolean}
+   */
+  function isOutdatedByCard(entry, failure) {
+    if (entry.activeRequestId) {
+      return true;
+    }
+    const own = entry.trackedRequestId;
+    if (!own) {
+      return false;
+    }
+    const record = outcomes.get(own);
+    if (own === failure.requestId || (record && (record.state === null || record.state === DOWNLOAD_STATES.IN_PROGRESS))) {
+      return true;
+    }
+    const startedAt = (requestId) => Number((REQUEST_TIME_PATTERN.exec(requestId) || [])[1]);
+    return startedAt(own) >= startedAt(failure.requestId);
+  }
+
+  /**
    * Writes on a card the failure that happened while no popup was open to show it.
    * @param {object} entry
    */
   function showRecentFailure(entry) {
     const failure = state.recentFailures.get(entry.item.url);
-    if (!failure || entry.activeRequestId || entry.trackedRequestId) {
+    if (!failure || isOutdatedByCard(entry, failure)) {
       return;
     }
     // Another tab listing the same file keeps its card: the failure is not its own.
@@ -1471,6 +1563,8 @@ export function createPopupController(deps = {}) {
       }
       return;
     }
+    // An earlier, finished attempt of this card no longer has the last word.
+    entry.trackedRequestId = '';
     entry.showsRecentFailure = true;
     entry.showingCapWarning = false;
     entry.showingOutcome = true;
@@ -1493,6 +1587,9 @@ export function createPopupController(deps = {}) {
     const byId = new Map([...failures, ...(state.heldFailuresByTab.get(tabId) || [])]
       .filter((failure) => failure && !state.knownFailureIds.has(failure.requestId))
       .map((failure) => [failure.requestId, failure]));
+    for (const requestId of byId.keys()) {
+      rememberRequestTab(requestId, tabId);
+    }
     state.heldFailuresByTab.delete(tabId);
     state.heldFailuresByTab.set(tabId, [...byId.values()].slice(0, LIMITS.MAX_TAB_FAILURES));
     if (state.heldFailuresByTab.size > LIMITS.MAX_TAB_FAILURES) {
@@ -1527,7 +1624,7 @@ export function createPopupController(deps = {}) {
     for (const failure of failures) {
       const entry = failure.url ? state.cardsByUrl.get(failure.url) : null;
       // A newer attempt on that card has taken over: its own status is what there is to see.
-      if (entry && (entry.activeRequestId || entry.trackedRequestId || isCardShown(entry))) {
+      if (entry && (isOutdatedByCard(entry, failure) || isCardShown(entry))) {
         shown.push(failure);
       } else {
         offCard.push(failure);
@@ -1558,7 +1655,22 @@ export function createPopupController(deps = {}) {
     const text = name
       ? translateFn(`popup_status_recent_failures_named_${plural}`, [...args, leafName(name)])
       : translateFn(`popup_status_recent_failures_${plural}`, args);
-    setFailureBanner(text, append ? els.statusBanner.textContent : '');
+    const current = els.statusBanner.textContent;
+    const summary = current !== '' && current === state.summaryBanner;
+    let before = append || summary ? current : '';
+    // Told again to a page looked at only now: the failure part is rewritten, not doubled.
+    const shown = state.failureBanner;
+    if (shown && before === shown.banner) {
+      before = before.slice(0, -shown.text.length).trim();
+    }
+    setFailureBanner(text, before);
+    if (summary) {
+      state.summaryBanner = els.statusBanner.textContent;
+      // A late rewrite of the summary still recognizes its own banner.
+      if (currentBatch && current === currentBatch.bannerText) {
+        currentBatch.bannerText = state.summaryBanner;
+      }
+    }
   }
 
   /**
@@ -1716,7 +1828,7 @@ export function createPopupController(deps = {}) {
     let accepted = null;
     try {
       const effectiveUrl = entry.recoloredSvgUrl || item.url;
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
         payload: {
           url: effectiveUrl,
@@ -1884,7 +1996,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     if (state.activeCompanionUrl && state.activeCompanionUrl === resolvedUrl) {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD,
         url: resolvedUrl
       }).catch(() => {});
@@ -1910,7 +2022,7 @@ export function createPopupController(deps = {}) {
       // The suggested name ends with a MIME-derived extension (possibly unknown, e.g. x-wav): always send the stem.
       const baseStem = baseFilename ? baseFilename.replace(/\.[^./\\]+$/, '') : '';
       const targetFilename = options.audioOnly && baseStem ? `${baseStem}_audio` : baseStem;
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
         payload: {
           url: resolvedUrl,
@@ -1998,7 +2110,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.OPEN_STREAM_SAVER,
         payload: {
           url: entry.item.url,
@@ -2038,7 +2150,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     try {
-      const status = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
+      const status = await send({ type: MESSAGE_TYPES.CHECK_COMPANION });
       state.companionAvailable = Boolean(status && status.ok && status.available);
       // A host below the minimum version rejects downloads, so the pack export must not default to it.
       packCtrl.setCompanionAvailable(Boolean(
@@ -2067,7 +2179,7 @@ export function createPopupController(deps = {}) {
     const triggerBtn = entry.gifExportBtn;
     if (entry.activeAnimatedRequestId) {
       const cancelId = entry.activeAnimatedRequestId;
-      chromeApi.runtime.sendMessage({
+      send({
         type: entry.activeAnimatedUseCompanion
           ? MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD
           : MESSAGE_TYPES.CANCEL_DOWNLOAD,
@@ -2151,13 +2263,13 @@ export function createPopupController(deps = {}) {
     onDownload: triggerDownload,
     onDownloadSubtitle: triggerSubtitleDownload,
     onCancel: (requestId) => {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
         requestId
       }).catch(() => {});
     },
     onStopRecord: (requestId) => {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.STOP_LIVE_RECORD,
         requestId
       }).catch(() => {});
@@ -2180,7 +2292,7 @@ export function createPopupController(deps = {}) {
     let meta = state.hlsMetaByUrl.get(entry.item.url);
     if (!meta) {
       try {
-        const response = await chromeApi.runtime.sendMessage({
+        const response = await send({
           type: MESSAGE_TYPES.INSPECT_HLS,
           url: entry.item.url,
           referer: entry.item.referer || state.activeTabUrl || ''
@@ -2474,6 +2586,7 @@ export function createPopupController(deps = {}) {
       setStatusBanner(translateFn('popup_status_loading'));
     }
 
+    let unscannable = false;
     try {
       const [tab] = await chromeApi.tabs.query({ active: true, currentWindow: true });
       if (generation !== state.loadGeneration) {
@@ -2487,7 +2600,7 @@ export function createPopupController(deps = {}) {
       state.activeTabUrl = tab.url || '';
       state.activeTabTitle = tab.title || '';
 
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
         tabId: tab.id,
         tabUrl: state.activeTabUrl
@@ -2500,17 +2613,19 @@ export function createPopupController(deps = {}) {
       }
 
       if (!response || !response.ok) {
+        unscannable = Boolean(response && response.recentFailures);
         throw new Error((response && response.error) || 'NO_ACTIVE_TAB');
       }
 
       state.items = response.items || [];
+      state.listPrivate = response.privateOrigin === true;
       state.hasBlobVideo = Boolean(response.hasBlobVideo);
       state.lastLoadError = false;
       state.hasActiveBuildSnapshot = false;
       state.activeBuildsByUrl.clear();
       let recoveredTabCapture = null;
       try {
-        const buildsResp = await chromeApi.runtime.sendMessage({
+        const buildsResp = await send({
           type: MESSAGE_TYPES.GET_ACTIVE_BUILDS
         });
         if (generation !== state.loadGeneration) {
@@ -2519,6 +2634,9 @@ export function createPopupController(deps = {}) {
         if (buildsResp && buildsResp.ok && Array.isArray(buildsResp.builds)) {
           state.hasActiveBuildSnapshot = true;
           for (const build of buildsResp.builds) {
+            if (build) {
+              rememberRequestTab(build.requestId, build.tabId);
+            }
             if (build && build.isTabCapture && build.requestId) {
               recoveredTabCapture = {
                 requestId: build.requestId,
@@ -2561,6 +2679,11 @@ export function createPopupController(deps = {}) {
       updateCounts();
       renderList();
       setStatusBanner(localizeError(err.message, translateFn), true);
+      // The answer of a page that cannot be scanned still carries its failures.
+      if (unscannable) {
+        state.shownLoadGeneration = generation;
+        presentRecentFailures({ append: true });
+      }
     } finally {
       if (generation === state.loadGeneration) {
         els.refreshBtn.classList.remove('is-spinning');
@@ -2674,7 +2797,7 @@ export function createPopupController(deps = {}) {
     setStatusBanner(translateFn('popup_status_reloading_tab'));
 
     try {
-      const clearResp = await chromeApi.runtime.sendMessage({
+      const clearResp = await send({
         type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,
         tabId: targetTabId
       });
@@ -2737,7 +2860,7 @@ export function createPopupController(deps = {}) {
     return runBatchDownloads({
       batchItems,
       state,
-      chromeApi,
+      chromeApi: { runtime: { sendMessage: send } },
       translateFn,
       setStatusBanner: setBatchBanner,
       hideBatchConfirm,
@@ -2869,19 +2992,14 @@ export function createPopupController(deps = {}) {
         setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
       }
     }
+    state.summaryBanner = els.statusBanner.textContent;
     const batch = currentBatch;
     if (batch) {
       batch.summary = summary;
       batch.bannerText = els.statusBanner.textContent;
     }
     // The queue is released right after this returns: what it held back can be told then.
-    queueMicrotask(() => {
-      const untouched = batch && els.statusBanner.textContent === batch.bannerText;
-      presentRecentFailures({ append: true });
-      if (untouched) {
-        batch.bannerText = els.statusBanner.textContent;
-      }
-    });
+    queueMicrotask(() => presentRecentFailures({ append: true }));
   }
 
   /**
@@ -2978,7 +3096,7 @@ export function createPopupController(deps = {}) {
    */
   async function restoreBatchState() {
     try {
-      const response = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
+      const response = await send({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
       if (response && response.ok && response.running) {
         applyBatchSnapshot(batchSnapshotDeps(response));
       }
@@ -3034,7 +3152,7 @@ export function createPopupController(deps = {}) {
     });
 
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
         payload: {
           items: zipItems,
@@ -3115,7 +3233,7 @@ export function createPopupController(deps = {}) {
         els.tabCaptureBtn.disabled = true;
       }
       try {
-        const stopResp = await chromeApi.runtime.sendMessage({
+        const stopResp = await send({
           type: MESSAGE_TYPES.STOP_TAB_CAPTURE,
           requestId: state.activeTabCapture.requestId
         });
@@ -3144,7 +3262,7 @@ export function createPopupController(deps = {}) {
     setStatusBanner(formatTabCaptureStatus(0, 0));
 
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.START_TAB_CAPTURE,
         payload: {
           tabId: state.activeTabId,
@@ -3742,7 +3860,7 @@ export function createPopupController(deps = {}) {
       }
       disarmClearConfirm();
       try {
-        const response = await chromeApi.runtime.sendMessage({
+        const response = await send({
           type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,
           tabId: state.activeTabId
         });
@@ -3858,7 +3976,7 @@ export function createPopupController(deps = {}) {
       state.batchAbortRequested = true;
       // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
       setAriaDisabled(els.stopBatchBtn, true);
-      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
+      send({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
         .then(applyCancelAnswer)
         .catch(() => {});
     });

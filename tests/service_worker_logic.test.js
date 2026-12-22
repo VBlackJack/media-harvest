@@ -5028,3 +5028,74 @@ test('service_worker keeps no address of a file whose tab may have been private'
     globalThis.chrome.tabs.get = originalGet;
   }
 });
+
+test('service_worker keeps a download private when the list it starts from was', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  const tracked = () => [...sessionStore.entries()]
+    .filter(([key]) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX))
+    .map(([, record]) => [record.url, record.name]);
+  const history = async () => (await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY })).history;
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+  downloadSearchState = 'in_progress';
+  globalThis.chrome.tabs.get = async (id) => ({ id, incognito: true });
+  try {
+    const listing = await dispatchRuntimeMessage(
+      { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'https://example.com/watch' }
+    );
+    assert.equal(listing.privateOrigin, true);
+
+    // The tab is closed: only the payload still says where the list came from.
+    globalThis.chrome.tabs.get = async () => {
+      throw new Error('No tab with id');
+    };
+    await download('dl-closed', { privateOrigin: true });
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+      payload: { subtitleUrl: 'https://cdn.example.com/s.vtt', tabId: FAILURE_TAB, privateOrigin: true }
+    }, extensionPage());
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_BATCH_QUEUE,
+      items: [{ url: 'https://cdn.example.com/q.mp4', tabId: FAILURE_TAB, privateOrigin: true }]
+    }, extensionPage());
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(await history(), []);
+    assert.deepEqual(tracked(), [['', ''], ['', ''], ['', '']]);
+
+    // A payload cannot lower what the sender tab says.
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/p.mp4', privateOrigin: false }
+    }, { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true } });
+    assert.deepEqual(await history(), []);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+});
+
+test('service_worker never falls back to a normal download when Firefox refuses the private one', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  globalThis.chrome.downloads.download = async (options) => {
+    attempts.push(options.incognito);
+    throw new Error('Private browsing access not allowed');
+  };
+  try {
+    await asFirefox(async () => {
+      const answer = await download('dl-ff', { privateOrigin: true });
+      assert.equal(answer.ok, false);
+      assert.equal(answer.error, 'Private browsing access not allowed');
+    });
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+  assert.ok(attempts.length > 0 && attempts.every((incognito) => incognito === true), String(attempts));
+});
+
+test('service_worker hands the failures of a tab that is now on a restricted page', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-kept'));
+  const answer = await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'chrome://settings' }
+  );
+  assert.equal(answer.error, 'RESTRICTED_PAGE');
+  assert.deepEqual(answer.recentFailures.map((f) => f.requestId), ['dl-kept']);
+});
