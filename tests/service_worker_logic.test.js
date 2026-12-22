@@ -17,6 +17,7 @@
 import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { BADGE_CONFIG, DOWNLOAD_ERROR_CODES, DOWNLOAD_STATES, FILENAME_TEMPLATES, LIMITS, LIVE_RECORD_END_REASONS, MESSAGE_TYPES, MSE_CONSTANTS, NATIVE_HOST, STORAGE_KEYS } from '../src/config/constants.js';
+import { buildAnimatedExportPayload } from '../src/popup/popup_helpers.js';
 import { buildStickerPackMseSubId } from '../src/shared/sticker_pack_rules.js';
 
 const prevChrome = globalThis.chrome;
@@ -4690,4 +4691,24 @@ test('service_worker cleans the title of a tab capture', async () => {
   } finally {
     delete globalThis.chrome.tabCapture;
   }
+});
+
+test('service_worker names a popup animated export like the download of the same card', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { ...FOLDER_SETTINGS, filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER });
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/gif', outputExtension: 'gif' });
+  const names = await listScannedNames({
+    pageTitle: 'Alpes',
+    items: [{ url: 'https://cdn.example.com/a/summit.mp4', type: 'video', title: '' }]
+  });
+  const [url, suggestedFilename] = [...names][0];
+  assert.equal(suggestedFilename, 'example.com/summit.mp4');
+
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+    payload: buildAnimatedExportPayload({ url, suggestedFilename, type: 'video' }, {
+      presetId: 'gif', fitMode: 'contain', useCompanion: false, referer: '', saveAs: false, tabId: 4210, requestId: 'anim_popup_name'
+    })
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(downloads[downloads.length - 1].filename, 'GIF/example.com/summit.gif');
 });
