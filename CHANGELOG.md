@@ -22,6 +22,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
 - **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.
 - **End-to-end flow:** a batch survives the popup closing.
+- 1366 tests (was 1227): download states from the browser events of Chromium and Firefox (refusal, pause, cancel, shutdown, reused ids, worker restart), second attempt and its two-at-a-time limit, batch queue and summary, history states, sizes of partial responses, page button placement, popup layout and focus, options sections.
 
 ### Changed
 - **Popup layout at 400x510:** 3 full cards instead of 1, the first card at 159 px instead of 347, and 11 Tab presses to the first Download instead of 28. The header is one row of named icon buttons, empty category pills are hidden, selection actions appear only when something is selected, and secondary card actions sit behind a "More" button.
