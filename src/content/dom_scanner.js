@@ -143,6 +143,7 @@
         return candidates;
       }
       let cursor = 0;
+      let hasDensity = false;
       const len = rawSrcset.length;
       while (cursor < len) {
         while (cursor < len && /[\s,]/.test(rawSrcset[cursor])) {
@@ -180,6 +181,7 @@
           width = Number.parseFloat(wMatch[1]);
           score = width;
         } else if (xMatch) {
+          hasDensity = true;
           density = Number.parseFloat(xMatch[1]);
           score = density * 1000;
         }
@@ -187,6 +189,15 @@
         if (accept(candidateUrl) && isSafeHttpUrl(resolved)) {
           // list tells the candidates of one attribute apart: descriptors only compare safely there.
           candidates.push({ url: resolved, score, width, density, bare: !wMatch && !xMatch, list: candidates });
+        }
+      }
+      // Beside x descriptors, a candidate without one is the 1x of the HTML standard, on the same scale.
+      if (hasDensity) {
+        for (const candidate of candidates) {
+          if (candidate.bare) {
+            candidate.bare = false;
+            candidate.score = 1000;
+          }
         }
       }
       return candidates;
@@ -490,6 +501,15 @@
       .filter((other) => other !== best && isCoveredBy(other, best))
       .map((other) => other.url);
 
+    // A candidate its own list beats adds nothing once a file at least as large as that winner is listed.
+    const isOutdone = (img, other, group, best, displayedUrl, shown) => {
+      const widthOf = (candidate) => candidate.width
+        || candidateDimensions(img, candidate, displayedUrl, shown).width;
+      return group.some((winner) => winner !== other && winner.list === other.list && isCoveredBy(other, winner)
+        && (winner === best || isCoveredBy(winner, best)
+          || (widthOf(winner) > 0 && widthOf(best) >= widthOf(winner))));
+    };
+
     const addImageCandidate = (img, group, title, displayedUrl, shown) => {
       const best = group.find((candidate) => !isKnownBelow(img, candidate, displayedUrl, shown));
       if (!best) {
@@ -509,6 +529,7 @@
         const rival = other.url === displayedUrl
           || (other.score === best.score && !other.lazy && !best.lazy);
         if (other !== best && rival && !isCoveredBy(other, best)
+          && !isOutdone(img, other, group, best, displayedUrl, shown)
           && !isKnownBelow(img, other, displayedUrl, shown)) {
           add(other, []);
         }

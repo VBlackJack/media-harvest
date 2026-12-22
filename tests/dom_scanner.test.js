@@ -890,3 +890,41 @@ test('dom_scanner keeps a large data: picture that also has a lazy address', () 
   const result = scanImages([picture({ src: inline, 'data-src': `${CDN}/other.jpg` }, inline, 900)]);
   assert.deepEqual(urlsOf(result), [`${CDN}/other.jpg`, inline]);
 });
+
+/** WebP source and JPEG img, each with a 1x and a 2x file, the source writing its 1x without descriptor. */
+function webpAndJpeg(currentSrc, naturalWidth, naturalHeight) {
+  return withAttrs(
+    { src: `${CDN}/p_300.jpg`, srcset: `${CDN}/p_600.jpg 2x`, width: '300' },
+    {
+      currentSrc,
+      naturalWidth,
+      naturalHeight,
+      closest: pictureOf([{ type: 'image/webp', srcset: `${CDN}/p_300.webp, ${CDN}/p_600.webp 2x` }])
+    }
+  );
+}
+
+test('dom_scanner lists one card for a bare 1x beside a 2x in two formats, on a 1x screen', () => {
+  const result = scanImages([webpAndJpeg(`${CDN}/p_300.webp`, 300, 166)]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/p_600.jpg`, 600, 332]]);
+});
+
+test('dom_scanner lists one card for a bare 1x beside a 2x in two formats, on a 2x screen', () => {
+  const result = scanImages([webpAndJpeg(`${CDN}/p_600.webp`, 300, 166)]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/p_600.webp`, 600, 332]]);
+});
+
+test('dom_scanner gives no card to a candidate beaten in its own list when a larger file is listed', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/q_3000.jpg 3000w` },
+      {
+        currentSrc: `${CDN}/q_300.webp`,
+        naturalWidth: 300,
+        naturalHeight: 200,
+        closest: pictureOf([{ srcset: `${CDN}/q_300.webp, ${CDN}/q_600.webp 2x` }])
+      }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/q_3000.jpg`]);
+});

@@ -76,8 +76,14 @@ function buildCase(minimum) {
         .map((width) => ({ url: file(crop, width, ratio), width, text: ` ${width}w` }));
     }
     const densities = [1, 1.5, 2, 3].filter(() => chance(0.45));
-    return (densities.length ? densities : [2])
-      .map((density) => ({ url: file(crop, Math.round(base * density), ratio), density, text: ` ${density}x` }));
+    const used = densities.length ? densities : [2];
+    // Beside other densities, the 1x candidate is usually written without descriptor.
+    const bareOne = used.length > 1 && chance(0.6);
+    return used.map((density) => ({
+      url: file(crop, Math.round(base * density), ratio),
+      density,
+      text: density === 1 && bareOne ? '' : ` ${density}x`
+    }));
   };
   const textOf = (candidates) => candidates.map((entry) => entry.url + entry.text).join(', ');
   const kinds = ['w', 'x', 'bare'];
@@ -115,11 +121,17 @@ function buildCase(minimum) {
     if (!src && !imgList && !source) {
       src = file('main', sizeAround());
     }
+    if (chance(0.08)) {
+      const at = (density, text) => ({ url: file('main', Math.round(base * density)), density, text });
+      src = file('main', base);
+      imgList = [at(2, ' 2x')];
+      source = [at(1, ''), at(2, ' 2x')];
+    }
   }
   // Beside x descriptors, src and a bare candidate are the 1x file of the picture.
   const lists = [imgList, source].filter(Boolean);
-  if (lists.some((entries) => entries[0].text.endsWith('x')) && !(imgList && imgList[0].width)) {
-    const bare = lists.filter((entries) => !entries[0].text).map((entries) => entries[0].url);
+  if (lists.some((entries) => entries.some((entry) => entry.text.endsWith('x'))) && !(imgList && imgList[0].width)) {
+    const bare = lists.filter((entries) => entries.length === 1 && !entries[0].text).map((entries) => entries[0].url);
     for (const url of [src, ...bare]) {
       if (files.has(url)) {
         files.set(url, { crop: 'main', width: base, height: Math.round(base * aspect) });
