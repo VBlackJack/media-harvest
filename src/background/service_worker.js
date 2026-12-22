@@ -2130,8 +2130,8 @@ async function executeOffscreenBlobDownload({
         requestId,
         tabId,
         incognito: await isIncognitoOrigin({ tabId }),
-        url: targetUrl,
-        name: finalFilename
+        url: boundCapturedSecondaryUrl(targetUrl),
+        name: boundCapturedText(finalFilename)
       });
     }
     return {
@@ -3385,8 +3385,9 @@ async function handleDownloadMedia(rawPayload, senderTab) {
       historyId,
       incognito,
       retry,
-      url: payload.url,
-      name: historyBase.filename
+      // An inline data: address can weigh megabytes, in a session quota the whole extension shares.
+      url: boundCapturedSecondaryUrl(payload.url),
+      name: boundCapturedText(historyBase.filename)
     });
   }
   return response;

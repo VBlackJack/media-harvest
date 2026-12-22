@@ -4853,3 +4853,20 @@ test('service_worker drops the failures on navigation and when the tab closes', 
   await pause();
   assert.equal(sessionStore.has(failureKey), false);
 });
+
+test('service_worker bounds the address and the name it keeps of a followed download', async () => {
+  downloadSearchState = 'in_progress';
+  const oversized = 'a'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS);
+  await download('dl-inline', {
+    url: `data:image/png;base64,${oversized}`,
+    filename: `${'n'.repeat(LIMITS.MAX_CAPTURED_TITLE_CHARS + 1)}.png`
+  });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: `https://cdn.example.com/${oversized}.vtt`, filename: 'subs', tabId: FAILURE_TAB }
+  }, extensionPage());
+
+  const records = [1, 2].map((id) => sessionStore.get(`${STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX}${id}`));
+  assert.deepEqual(records.map((record) => record.url), ['', '']);
+  assert.equal(records[0].name.length, LIMITS.MAX_CAPTURED_TITLE_CHARS);
+});
