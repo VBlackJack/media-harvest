@@ -33,6 +33,8 @@ const EXTENSION_ID_PLACEHOLDER = '<EXTENSION_ID>';
 // Chromium extension ids are 32 letters a-p; anything else (a Firefox gecko id) has no installer argument.
 const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHORTCUT_SETTINGS_URL = 'chrome://extensions/shortcuts';
+// Error code of a host that answered but cannot find the yt-dlp executable.
+const COMPANION_YTDLP_MISSING_ERROR = 'YTDLP_NOT_FOUND';
 
 /**
  * Builds the id of the inline error element paired with a download folder input.
@@ -525,7 +527,10 @@ export function createOptionsController(deps = {}) {
         const version = res.ytDlpVersion || translateFn('options_companion_ok');
         els.companionStatus.textContent = translateFn('options_companion_connected', [version]);
       } else {
-        els.companionStatus.textContent = translateFn('options_companion_not_connected');
+        // A host without yt-dlp is installed and registered: name what is actually missing.
+        els.companionStatus.textContent = translateFn(res && res.error === COMPANION_YTDLP_MISSING_ERROR
+          ? 'popup_error_ytdlp_not_found'
+          : 'options_companion_not_connected');
       }
       renderCompanionUpdateNotice(res);
     } catch {

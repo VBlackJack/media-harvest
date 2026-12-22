@@ -388,12 +388,21 @@ test('options companion check shows the update warning even when yt-dlp is missi
   const doc = createFakeDocument();
   const { controller } = createController(doc, { sendMessageFn: async () => status });
   await controller.init();
-  assert.equal(controller.els.companionStatus.textContent, 'options_companion_not_connected');
+  assert.equal(controller.els.companionStatus.textContent, 'popup_error_ytdlp_not_found');
   assert.equal(controller.els.companionUpdate.classList.contains('hidden'), false);
 
   status = { ok: true, available: true, hostVersion: '1.3.0', outdated: false, updateRecommended: false };
   await controller.checkCompanion();
   assert.equal(controller.els.companionUpdate.classList.contains('hidden'), true);
+});
+
+test('options companion status keeps the not-connected text for an absent host', async () => {
+  const { controller } = createController(createFakeDocument(), {
+    sendMessageFn: async () => ({ ok: true, available: false, error: 'COMPANION_UNAVAILABLE' })
+  });
+  await controller.init();
+  assert.equal(controller.els.companionStatus.textContent, 'options_companion_not_connected');
+  assert.equal(controller.els.companionStatus.classList.contains('is-connected'), false);
 });
 
 test('options shows the load error (not the save error) when loading settings fails', async () => {
