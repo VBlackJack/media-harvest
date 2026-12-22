@@ -5320,3 +5320,128 @@ test('a batch summary written on a hidden page is kept beside the failure held b
   await pastRefreshDebounce();
   assert.equal(harness.banner(), 'popup_status_download_started popup_status_recent_failures_named_one:a.zip');
 });
+
+const SAVED_AT = '2026-10-01T10:00:00.000Z';
+
+function savedItem(url) {
+  return { url, state: 'complete', incognito: false, endTime: SAVED_AT };
+}
+
+async function createDownloadedHarness({ downloads = [], history = [], stored = {}, privateOrigin = false, search, meta = {} } = {}) {
+  const doc = createFakePopupDocument();
+  const reads = { search: 0, history: 0 };
+  const saved = { downloads, history, stored };
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', source: 'dom', suggestedFilename: 'a.jpg' },
+    { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', source: 'dom', suggestedFilename: 'b.jpg' },
+    ...Object.keys(meta).map((url) => ({ url, type: 'stream', isStream: true, source: 'network', suggestedFilename: 's.mp4' }))
+  ];
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 5, url: 'https://example.com/' }] },
+      downloads: {
+        search: async () => {
+          reads.search += 1;
+          return search ? search() : saved.downloads;
+        }
+      },
+      runtime: {
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items, privateOrigin };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+            reads.history += 1;
+            return { ok: true, history: saved.history };
+          }
+          if (msg.type === MESSAGE_TYPES.INSPECT_HLS) {
+            return { ok: true, streamFormat: 'hls', encrypted: false, variants: [], ...meta[msg.url] };
+          }
+          return { ok: true };
+        }
+      },
+      storage: {
+        local: {
+          get: async (key) => (key in saved.stored ? { [key]: saved.stored[key] } : {}),
+          set: async (values) => Object.assign(saved.stored, values)
+        }
+      }
+    },
+    loadSettingsFn: async () => ({ ...DEFAULT_SETTINGS }),
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  await settle();
+  const card = (url) => controller.state.cardsByUrl.get(url);
+  const mark = (url) => card(url).badgesEl.children.find((c) => c.classList.contains('badge-downloaded'));
+  return { controller, reads, saved, card, mark };
+}
+
+const A_URL = 'https://cdn.example.com/a.jpg';
+const B_URL = 'https://cdn.example.com/b.jpg';
+
+test('a card whose file was downloaded before says so, with the date, and keeps its button', async () => {
+  const { mark, card, reads } = await createDownloadedHarness({ downloads: [savedItem(A_URL)] });
+  const badge = mark(A_URL);
+  const fullText = `popup_badge_downloaded_on:${new Date(SAVED_AT).toLocaleDateString('en')}`;
+  assert.equal(badge.title, fullText);
+  assert.deepEqual(badge.children.map((c) => c.textContent), ['popup_badge_downloaded', fullText]);
+  assert.equal(badge.children[0].getAttribute('aria-hidden'), 'true');
+  assert.equal(badge.children[1].className, 'visually-hidden');
+  assert.ok(!mark(B_URL));
+  assert.equal(card(A_URL).downloadBtn.disabled, false);
+  assert.deepEqual(reads, { search: 1, history: 1 });
+});
+
+test('a private list marks nothing and reads nothing', async () => {
+  const { mark, reads } = await createDownloadedHarness({ downloads: [savedItem(A_URL)], privateOrigin: true });
+  assert.ok(!mark(A_URL));
+  assert.deepEqual(reads, { search: 0, history: 0 });
+});
+
+test('the list shows without waiting for what was downloaded', async () => {
+  const { mark, card } = await createDownloadedHarness({ search: () => new Promise(() => {}) });
+  assert.ok(card(A_URL));
+  assert.ok(!mark(A_URL));
+});
+
+test('a stream is marked once it is known not to be live', async () => {
+  const vod = 'https://cdn.example.com/vod.m3u8';
+  const live = 'https://cdn.example.com/live.m3u8';
+  const { mark, card } = await createDownloadedHarness({
+    meta: { [vod]: {}, [live]: { isDynamic: true } },
+    history: [vod, live].map((url) => ({ url, state: 'complete', timestamp: 1000 }))
+  });
+  assert.equal(card(live).item.canRecordLive, true);
+  assert.ok(!mark(live));
+  assert.ok(mark(vod));
+});
+
+test('a completed download marks its card while the popup is open', async () => {
+  const { controller, mark, saved } = await createDownloadedHarness();
+  assert.ok(!mark(A_URL));
+  saved.downloads = [savedItem(A_URL)];
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, requestId: 'dl_other', state: 'complete'
+  });
+  await new Promise((resolve) => setTimeout(resolve, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS + 50));
+  assert.ok(mark(A_URL));
+});
+
+test('clearing the history removes the marks and older downloads stay unmarked', async () => {
+  const first = await createDownloadedHarness({ downloads: [savedItem(A_URL)] });
+  assert.ok(first.mark(A_URL));
+  const { els } = first.controller;
+  await els.historyClearBtn.dispatchEvent({ type: 'click' });
+  await els.historyClearBtn.dispatchEvent({ type: 'click' });
+  await settle();
+  assert.ok(!first.mark(A_URL));
+  assert.ok(first.saved.stored[STORAGE_KEYS.DOWNLOADED_CLEARED_AT] > Date.parse(SAVED_AT));
+
+  const next = await createDownloadedHarness({ downloads: [savedItem(A_URL)], stored: first.saved.stored });
+  assert.ok(!next.mark(A_URL));
+});

@@ -58,6 +58,7 @@
   --warning-border: rgba(251, 191, 36, 0.45);
   --warning-bg: rgba(251, 191, 36, 0.1);
   --success: #4ade80;
+  --success-border: rgba(74, 222, 128, 0.45);
   --popup-max-height: 560px;
   color-scheme: dark;
 }
@@ -690,6 +691,11 @@ input:focus-visible {
 .badge-accent {
   color: var(--accent);
   border-color: var(--accent-border);
+}
+
+.badge-downloaded {
+  color: var(--success);
+  border-color: var(--success-border);
 }
 
 .badge-warning {
