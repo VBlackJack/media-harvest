@@ -121,6 +121,7 @@ function describeBrowserItem(item) {
  *   cancelBuild?: (requestId: string) => Promise<void>,
  *   onFailed?: (record: object, error: string) => Promise<void>,
  *   onCompleted?: (record: object) => Promise<void>,
+ *   onDismissed?: (record: object) => Promise<void>,
  *   maxTracked?: number
  * }} deps retryForbidden resolves with the id of the download that replaces the refused one; cancelBuild
  *   cancels what a second attempt left running under its request id.
@@ -205,9 +206,17 @@ export function createDownloadTracker(deps) {
     announce(downloadId, record, DOWNLOAD_STATES.INTERRUPTED, error);
   }
 
+  /** The user cancelled or removed the download: whatever it had to report has been seen. */
+  async function dismiss(record) {
+    if (deps.onDismissed) {
+      await deps.onDismissed(record);
+    }
+  }
+
   async function settleCancelled(downloadId, record) {
     await drop(downloadId);
     await forgetHistory(record);
+    await dismiss(record);
     announce(downloadId, record, DOWNLOAD_STATES.CANCELLED);
   }
 
@@ -431,8 +440,13 @@ export function createDownloadTracker(deps) {
    */
   function handleErased(downloadId) {
     return enqueue(downloadId, async () => {
-      if (!retrying.has(downloadId)) {
-        await drop(downloadId);
+      if (retrying.has(downloadId)) {
+        return;
+      }
+      const record = await read(downloadId);
+      await drop(downloadId);
+      if (record && record.state === DOWNLOAD_STATES.INTERRUPTED) {
+        await dismiss(record);
       }
     });
   }

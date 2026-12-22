@@ -219,7 +219,10 @@ const downloadTracker = createDownloadTracker({
   onFailed: ({ tabId, requestId, url, name, incognito }, error) => (
     recordTabFailure(tabId, { requestId, url, name, error }, incognito)
   ),
-  onCompleted: ({ tabId, url }) => clearTabFailuresOfUrl(tabId, url),
+  onCompleted: ({ tabId, url }) => forgetTabFailures(tabId, (failure) => Boolean(url) && failure.url === url),
+  onDismissed: ({ tabId, requestId, url }) => forgetTabFailures(tabId, (failure) => (
+    requestId ? failure.requestId === requestId : Boolean(url) && failure.url === url
+  )),
   cancelBuild: async (requestId) => {
     if (await offscreenTransport.isAlive()) {
       await offscreenTransport.sendIfAlive({
@@ -521,18 +524,18 @@ function recordTabFailure(tabId, { requestId, url, name, error }, privateOrigin 
 }
 
 /**
- * Forgets the failures of one address, once a later attempt of it completed.
+ * Forgets the failures of a tab that no longer need to be shown, and refreshes its badge.
  * @param {number} tabId
- * @param {string} url
+ * @param {(failure: { requestId: string, url: string }) => boolean} isSettled
  * @returns {Promise<void>}
  */
-function clearTabFailuresOfUrl(tabId, url) {
-  if (typeof tabId !== 'number' || tabId < 0 || !url) {
+function forgetTabFailures(tabId, isSettled) {
+  if (typeof tabId !== 'number' || tabId < 0) {
     return Promise.resolve();
   }
   return enqueueTabWrite(tabId, async () => {
     const failures = await readTabFailures(tabId);
-    const remaining = failures.filter((entry) => entry.url !== url);
+    const remaining = failures.filter((failure) => !isSettled(failure));
     if (remaining.length !== failures.length) {
       await writeTabFailures(tabId, remaining);
       await refreshTabBadge(tabId);

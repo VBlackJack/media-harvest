@@ -4870,3 +4870,35 @@ test('service_worker bounds the address and the name it keeps of a followed down
   assert.deepEqual(records.map((record) => record.url), ['', '']);
   assert.equal(records[0].name.length, LIMITS.MAX_CAPTURED_TITLE_CHARS);
 });
+
+test('service_worker forgets the failure of a download the user then cancels in the browser', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-other'));
+  downloadSearchState = 'in_progress';
+  await download('dl-dropped');
+  const interrupt = async (reason) => {
+    downloadChangedHandlers.forEach((fn) => fn({
+      id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: reason }, paused: { current: false }
+    }));
+    await pause();
+  };
+
+  await interrupt('NETWORK_FAILED');
+  assert.equal(storedFailures().length, 2);
+  await interrupt('USER_CANCELED');
+
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-other']);
+});
+
+test('service_worker clears the badge when the only failed download is cancelled', async () => {
+  downloadSearchState = 'in_progress';
+  await download('dl-only');
+  for (const reason of ['NETWORK_FAILED', 'USER_CANCELED']) {
+    downloadChangedHandlers.forEach((fn) => fn({
+      id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: reason }, paused: { current: false }
+    }));
+    await pause();
+  }
+
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});

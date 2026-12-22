@@ -595,3 +595,19 @@ test('the record of a private download carries neither address nor name', async 
   await h.tracker.follow(7, { ...DETAILS, incognito: true, url: RETRY.url, name: 'a.mp4' });
   assert.deepEqual([h.store.get(trackKey(7)).url, h.store.get(trackKey(7)).name], ['', '']);
 });
+
+test('removing a failed download from the browser list dismisses it, removing a running one does not', async () => {
+  const dismissed = [];
+  const h = createHarness({ deps: { onDismissed: async (record) => dismissed.push(record.requestId) } });
+  h.items.set(7, { state: 'in_progress' });
+  h.items.set(8, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await h.tracker.follow(8, { ...DETAILS, requestId: 'req-2' });
+  h.items.set(7, { state: 'interrupted', error: 'NETWORK_FAILED' });
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'NETWORK_FAILED'));
+
+  await h.tracker.handleErased(7);
+  await h.tracker.handleErased(8);
+
+  assert.deepEqual(dismissed, ['req-1']);
+});
