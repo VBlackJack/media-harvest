@@ -4261,6 +4261,18 @@ test('a batch file completing after the summary does not announce the summary ag
   assert.deepEqual(banners, []);
 });
 
+test('an adopted batch does not inherit the late failures of the previous one', async () => {
+  const { controller, banner, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+
+  const progress = (snapshot) => controller.handleRuntimeMessage({ type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, ...snapshot });
+  progress({ running: true, total: 3, completed: 0, startedCount: 0, failedCount: 0 });
+  progress({ running: false, total: 3, completed: 3, startedCount: 3, failedCount: 0 });
+  assert.equal(banner.textContent, 'popup_status_download_started');
+});
+
 test('the popup height follows the screen, not its own viewport', async () => {
   const capFor = async (availHeight) => {
     const doc = createFakePopupDocument();

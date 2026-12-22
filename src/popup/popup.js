@@ -2840,6 +2840,10 @@ export function createPopupController(deps = {}) {
     }
 
     if (message.type === MESSAGE_TYPES.BATCH_QUEUE_PROGRESS) {
+      // A queue this popup did not start is about to be adopted: the last batch's failures are not its own.
+      if (message.running && !state.batchRunning) {
+        currentBatch = null;
+      }
       followBatchQueue(message);
       handleBatchProgress(batchSnapshotDeps(message));
       return;
