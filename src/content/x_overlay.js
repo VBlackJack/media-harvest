@@ -18,6 +18,8 @@
   const OVERLAY_CONFIG = Object.freeze({
     TWEET_SELECTOR: 'article[data-testid="tweet"]',
     VIDEO_SELECTOR: 'video',
+    // One per photo or video of a post
+    MEDIA_SLOT_SELECTOR: '[data-testid="tweetPhoto"]',
     ACTION_GROUP_SELECTOR: '[role="group"]',
     STATUS_LINK_SELECTOR: 'a[href*="/status/"]',
     BUTTON_ATTR: 'data-media-harvest-attached',
@@ -72,19 +74,24 @@
   }
 
   /**
-   * Finds the first element matching selector whose nearest tweet article is the given article,
+   * Finds the elements matching selector whose nearest tweet article is the given article,
    * avoiding elements nested inside quoted tweets.
    * @param {Element} article
    * @param {string} selector
-   * @returns {Element | null}
+   * @returns {Element[]}
+   */
+  function findDirectTweetElements(article, selector) {
+    return Array.from(article.querySelectorAll(selector))
+      .filter((candidate) => candidate.closest(OVERLAY_CONFIG.TWEET_SELECTOR) === article);
+  }
+
+  /**
+   * @param {Element} article
+   * @param {string} selector
+   * @returns {Element | null} the first direct match
    */
   function findDirectTweetElement(article, selector) {
-    for (const candidate of article.querySelectorAll(selector)) {
-      if (candidate.closest(OVERLAY_CONFIG.TWEET_SELECTOR) === article) {
-        return candidate;
-      }
-    }
-    return null;
+    return findDirectTweetElements(article, selector)[0] || null;
   }
 
   /**
@@ -128,6 +135,65 @@
       authorHandle,
       tweetId
     };
+  }
+
+  // What was seen of each post: the page unmounts videos and slots, the post still holds them
+  const seenPosts = new Map();
+
+  /**
+   * Records the videos and media slots currently mounted in a post.
+   * @param {Element} article
+   * @param {Element[]} videos
+   * @returns {{ videos: number, slots: number }} the most of each the post is known to hold
+   */
+  function rememberPost(article, videos) {
+    const slotCount = findDirectTweetElements(article, OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR).length;
+    const known = { videos: videos.length, slots: slotCount };
+    for (const video of videos) {
+      const { tweetId, mediaId } = extractTweetMetadata(article, video);
+      if (!tweetId) {
+        continue;
+      }
+      const post = seenPosts.get(tweetId) || { ids: new Set(), slots: 0 };
+      seenPosts.set(tweetId, post);
+      if (mediaId) {
+        post.ids.add(mediaId);
+      }
+      post.slots = Math.max(post.slots, slotCount);
+      known.videos = Math.max(known.videos, post.ids.size);
+      known.slots = Math.max(known.slots, post.slots);
+    }
+    return known;
+  }
+
+  /**
+   * Describes which video of its post is being downloaded, without relying on what is mounted.
+   * @param {Element} article
+   * @param {Element} video
+   * @param {{ videos: number, slots: number }} known what the post is known to hold
+   * @returns {{ hasSeveralVideos?: boolean, videoIndex?: number, videoCount?: number, isPositionUnknown?: boolean }}
+   */
+  function describeVideoPosition(article, video, known) {
+    const slots = findDirectTweetElements(article, OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR);
+    const position = slots.indexOf(video.closest(OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR)) + 1;
+    const several = known.videos > 1 ? { hasSeveralVideos: true } : {};
+    // Fewer slots than were seen, or than known videos: the page dropped some, so positions have shifted
+    const hasShrunk = slots.length < known.slots;
+    if (position > 0 && !hasShrunk && slots.length >= known.videos) {
+      return { ...several, videoIndex: position, videoCount: slots.length };
+    }
+    return hasShrunk || known.videos > 1 ? { ...several, isPositionUnknown: true } : several;
+  }
+
+  /**
+   * Tells whether a video of a post is an animated GIF, which the page serves as a looping video.
+   * @param {Element} article
+   * @param {Element} video
+   * @returns {boolean}
+   */
+  function isGifVideo(article, video) {
+    const { directSrc, posterUrl } = extractTweetMetadata(article, video);
+    return [directSrc, posterUrl].some((url) => OVERLAY_CONFIG.GIF_MEDIA_ID_PATTERN.test(url));
   }
 
   const resetTimers = new WeakMap();
@@ -221,10 +287,11 @@
       return;
     }
     for (const article of document.querySelectorAll(OVERLAY_CONFIG.TWEET_SELECTOR)) {
-      const video = findDirectTweetElement(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
-      if (!video) {
+      const mounted = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+      if (mounted.length === 0) {
         continue;
       }
+      rememberPost(article, mounted);
       const actionBar = findDirectTweetElement(article, OVERLAY_CONFIG.ACTION_GROUP_SELECTOR);
       if (!actionBar || actionBar.hasAttribute(OVERLAY_CONFIG.BUTTON_ATTR)) {
         continue;
@@ -270,9 +337,16 @@
         labelEl.textContent = msg('x_btn_downloading');
 
         try {
-          const currentVideo = findDirectTweetElement(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+          // One button serves every video of the post: the one the user is on is chosen now
+          const videos = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos, undefined, {
+            isAnimatedImage: (video) => isGifVideo(article, video)
+          });
           const payload = extractTweetMetadata(article, currentVideo);
           payload.requestId = requestId;
+          if (currentVideo) {
+            Object.assign(payload, describeVideoPosition(article, currentVideo, rememberPost(article, videos)));
+          }
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;
           }

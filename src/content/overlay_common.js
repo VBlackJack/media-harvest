@@ -38,6 +38,17 @@
     ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
     ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk']
   ]);
+  // A video this many times larger than a silent choice outranks it: a preview or a thumbnail is at most
+  // half as wide and half as high as the video beside it
+  const PREVIEW_AREA_RATIO = 4;
+  // Order of preference among videos nobody is listening to
+  const SILENT_TIERS = Object.freeze({
+    PLAYING: 1,
+    STARTED: 2,
+    FINISHED: 3,
+    PLAYING_ANIMATION: 4,
+    UNTOUCHED: 5
+  });
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -237,6 +248,111 @@
       return translateFn('popup_status_periods_excluded', [formatClock(excluded)]);
     }
     return '';
+  }
+
+  /**
+   * Returns the viewport size, or zeros where there is no window.
+   * @returns {{ width: number, height: number }}
+   */
+  function readViewport() {
+    const view = typeof window !== 'undefined' ? window : null;
+    return { width: (view && view.innerWidth) || 0, height: (view && view.innerHeight) || 0 };
+  }
+
+  /**
+   * @param {Element} element
+   * @param {{ width: number, height: number }} viewport
+   * @returns {number} area of the element's rectangle that lies inside the viewport
+   */
+  function visibleArea(element, viewport) {
+    if (typeof element.getBoundingClientRect !== 'function') {
+      return 0;
+    }
+    const rect = element.getBoundingClientRect();
+    const left = rect.left || 0;
+    const top = rect.top || 0;
+    const width = Math.min(left + (rect.width || 0), viewport.width) - Math.max(left, 0);
+    const height = Math.min(top + (rect.height || 0), viewport.height) - Math.max(top, 0);
+    return width > 0 && height > 0 ? width * height : 0;
+  }
+
+  /**
+   * @param {{ visible: number, box: number }[]} candidates
+   * @param {'visible' | 'box'} [measure]
+   * @returns {object | undefined} the largest one, the first among equals
+   */
+  function largestCandidate(candidates, measure = 'visible') {
+    return candidates.reduce((best, item) => (item[measure] > best[measure] ? item : best), candidates[0]);
+  }
+
+  /**
+   * @param {Element} element
+   * @returns {number} area of the element's whole rectangle, on screen or not
+   */
+  function boxArea(element) {
+    if (typeof element.getBoundingClientRect !== 'function') {
+      return 0;
+    }
+    const rect = element.getBoundingClientRect();
+    return (rect.width || 0) * (rect.height || 0);
+  }
+
+  /**
+   * Ranks a candidate that nobody is listening to: the lower the tier, the likelier it is the one watched.
+   * @param {{ element: Element, playing: boolean }} candidate
+   * @param {(element: Element) => boolean} isAnimatedImage
+   * @returns {number}
+   */
+  function silentTier({ element, playing }, isAnimatedImage) {
+    if (playing) {
+      // An animated image plays by itself, so playing says nothing about what the user watches
+      return isAnimatedImage(element) ? SILENT_TIERS.PLAYING_ANIMATION : SILENT_TIERS.PLAYING;
+    }
+    if (element.ended) {
+      return SILENT_TIERS.FINISHED;
+    }
+    return element.currentTime > 0 ? SILENT_TIERS.STARTED : SILENT_TIERS.UNTOUCHED;
+  }
+
+  /**
+   * Chooses the media a shared button stands for. The picture in picture one is the user's own choice.
+   * Else, among those on screen when any is: the largest one playing with sound; else the best silent
+   * tier, then the largest visible area, then the first, unless another is so much larger that the
+   * chosen one can only be its preview or thumbnail.
+   * @param {Element[]} elements
+   * @param {{ width: number, height: number }} [viewport]
+   * @param {{ isAnimatedImage?: (element: Element) => boolean }} [options]
+   * @returns {Element | null}
+   */
+  function pickActiveElement(elements, viewport = readViewport(), { isAnimatedImage = () => false } = {}) {
+    const floating = typeof document !== 'undefined' ? document.pictureInPictureElement : null;
+    if (floating && elements.includes(floating)) {
+      return floating;
+    }
+    const measured = elements.map((element) => ({
+      element,
+      visible: visibleArea(element, viewport),
+      box: boxArea(element),
+      // Strictly false: an image has no playback state and must not count as playing
+      playing: element.paused === false && !element.ended
+    }));
+    const onScreen = measured.filter((item) => item.visible > 0);
+    const candidates = onScreen.length > 0 ? onScreen : measured;
+    // An animated image has no sound to be heard, whatever its mute flag says
+    const audible = largestCandidate(candidates.filter((item) => item.playing
+      && item.element.muted !== true && item.element.volume !== 0 && !isAnimatedImage(item.element)));
+    if (audible) {
+      return audible.element;
+    }
+    const tiers = candidates.map((item) => silentTier(item, isAnimatedImage));
+    const best = Math.min(...tiers);
+    const chosen = largestCandidate(candidates.filter((_, index) => tiers[index] === best));
+    if (!chosen) {
+      return null;
+    }
+    const dominant = largestCandidate(candidates.filter((item) => item !== chosen && item.box > 0
+      && item.box >= chosen.box * PREVIEW_AREA_RATIO), 'box');
+    return (dominant || chosen).element;
   }
 
   /**
@@ -467,6 +583,7 @@
     createDownloadTracker,
     createDownloadIcon,
     createChevronIcon,
+    pickActiveElement,
     applyOverlayLang,
     markOverlayUi,
     bindQualityMenu,

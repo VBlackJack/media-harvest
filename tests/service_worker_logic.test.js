@@ -4607,3 +4607,78 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
     globalThis.chrome.downloads.search = originalSearch;
   }
 });
+
+test('service_worker DOWNLOAD_TWEET_VIDEO numbers the later videos of one post, and only valid positions', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, {});
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}188`, []);
+  const cases = [
+    [{ videoIndex: 2, videoCount: 3 }, 'creator_888_2.mp4'],
+    [{ videoIndex: 1, videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 2, videoCount: 1 }, 'creator_888.mp4'],
+    [{ videoIndex: '2', videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 2.5, videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 17, videoCount: 17 }, 'creator_888.mp4']
+  ];
+  for (const [position, expected] of cases) {
+    const resp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: {
+          directSrc: 'https://video.twimg.com/clip.mp4',
+          authorHandle: 'creator',
+          tweetId: '888',
+          ...position
+        }
+      },
+      { tab: { id: 188, url: 'https://x.com/creator/status/888' } }
+    );
+    assert.equal(resp.ok, true);
+    assert.equal(downloads.at(-1).filename, expected, JSON.stringify(position));
+  }
+});
+
+/** Clicks on a post of tab 189 whose only captured stream is the given one. */
+async function clickTweetWithCapture(captured, payload) {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, {});
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}189`, [
+    { url: captured, type: 'video', ext: 'mp4', isStream: false }
+  ]);
+  return dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO, payload: { authorHandle: 'creator', tweetId: '999', ...payload } },
+    { tab: { id: 189, url: 'https://x.com/creator/status/999' } }
+  );
+}
+
+test('service_worker never saves the captured stream of another video of a post', async () => {
+  const shapes = [
+    ['https://video.twimg.com/ext_tw_video/111111111111/pu/vid/a.mp4', '111111111111', '222222222222'],
+    ['https://video.twimg.com/amplify_video/333333333333/vid/a.mp4', '333333333333', '444444444444'],
+    ['https://video.twimg.com/tweet_video/Ab-C_one.mp4', 'Ab-C_one', 'Ab-C_two']
+  ];
+  for (const [captured, ownId, otherId] of shapes) {
+    const refused = await clickTweetWithCapture(captured, { mediaId: otherId });
+    assert.equal(refused.error, 'PLAY_FIRST', captured);
+    const own = await clickTweetWithCapture(captured, { mediaId: ownId });
+    assert.equal(own.ok, true, captured);
+    assert.equal(downloads.at(-1).url, captured);
+  }
+  const [captured] = shapes[0];
+  const several = await clickTweetWithCapture(captured, { hasSeveralVideos: true });
+  assert.equal(several.error, 'PLAY_FIRST');
+  const single = await clickTweetWithCapture(captured, {});
+  assert.equal(single.ok, true);
+});
+
+test('service_worker names a video of unknown position after its media', async () => {
+  const captured = 'https://video.twimg.com/ext_tw_video/222222222222/pu/vid/a.mp4';
+  const byId = await clickTweetWithCapture(captured, {
+    mediaId: '222222222222', hasSeveralVideos: true, isPositionUnknown: true
+  });
+  assert.equal(byId.ok, true);
+  assert.equal(downloads.at(-1).filename, 'creator_999_222222222222.mp4');
+  const byUrl = await clickTweetWithCapture(captured, {
+    directSrc: 'https://video.twimg.com/clip-two.mp4', hasSeveralVideos: true, isPositionUnknown: true
+  });
+  assert.equal(byUrl.ok, true);
+  assert.equal(downloads.at(-1).filename, 'creator_999_clip-two.mp4');
+});
