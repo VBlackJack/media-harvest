@@ -74,6 +74,7 @@ Media Harvest est une extension Chrome Manifest V3 (avec une version Firefox exp
   - `popup_ui_state` - Préférences persistées de filtres, tri et filtres images de la popup.
 - Files de sérialisation dans `service_worker.js` :
   - `tabWriteQueues` sérialise les opérations lecture-modification-écriture par onglet.
+  - `pendingNetworkEntries` garde, par onglet, les captures en attente dans cette file et pas encore écrites. Un clic sur un post X y cherche l'identifiant du média, ainsi que dans la liste enregistrée, sans attendre. Un clic dont l'adresse ou la capture MSE enregistrée suffit lit aussitôt les listes enregistrées. Tout autre clic les lit depuis la file, pendant `LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS` au plus : au-delà, une vidéo toujours introuvable est signalée par `FETCH_TIMEOUT`, et non `PLAY_FIRST`. Les captures en attente ne servent jamais sans identifiant exact du média : elles peuvent venir de la page d'avant ou d'après une navigation.
   - `offscreenLifecycleQueue` sérialise `createDocument` / `closeDocument` selon `activeOffscreenBuilds` et le contrôle `OFFSCREEN_GET_ACTIVE_BUILDS`, via le transport hors écran (aucun document à créer ni à fermer sous Firefox).
   - `activeBuilds` associe `requestId` -> `{ cancelled, downloadId }` pour annuler proprement l'assemblage offscreen ou un téléchargement Chrome déjà démarré.
   - Les commandes privilégiées vérifient `isExtensionSender(sender)` afin qu'une page web compromise ne puisse pas déclencher d'actions internes.
