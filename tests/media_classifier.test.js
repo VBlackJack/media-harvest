@@ -522,3 +522,10 @@ test('deriveFilenameStem reads a query address full of slashes in linear time', 
   // Linear work takes milliseconds and a quadratic scan well over ten seconds: the bound is very wide.
   assert.ok(Date.now() - started < 4000);
 });
+
+test('sanitizeFilename handles a long run of dots in linear time', () => {
+  const started = Date.now();
+  sanitizeFilename(`a${'.'.repeat(100000)}a`, 'jpg');
+  // Linear work takes milliseconds and a quadratic scan many seconds: the bound is very wide.
+  assert.ok(Date.now() - started < 4000);
+});

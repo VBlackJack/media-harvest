@@ -311,8 +311,8 @@ function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH)
   const normalized = String(rawSegment || '')
     .replace(UNSAFE_PATH_CHARS_PATTERN, '_')
     .replace(/^[.\s]+/, '')
-    .replace(/[\s_]+/g, '_')
-    .replace(/\.+$/g, '');
+    .replace(/[\s_]+/g, '_');
+  // Trailing dots go with the trim after the cut: a `\.+$` pass before it is quadratic on a long run of dots.
   const cleaned = trimSegmentEnds(truncateWithoutSplittingSurrogates(normalized, maxLength));
   return isWindowsReservedName(cleaned) ? truncateWithoutSplittingSurrogates(`_${cleaned}`, maxLength) : cleaned;
 }
