@@ -349,6 +349,10 @@ export function updateStreamLimitWarning(entry, context = {}) {
   if (entry.saveLargeBtn) {
     entry.saveLargeBtn.classList.toggle('hidden', !exceedsCap || Boolean(entry.item.isMse) || !isStreamToDiskAllowed(context));
   }
+  if (entry.showingOutcome) {
+    entry.showingCapWarning = false;
+    return;
+  }
   if (exceedsCap) {
     const maxMb = String(Math.round(LIMITS.MAX_HLS_BUFFER_BYTES / UNIT_CONVERSIONS.BYTES_PER_MB));
     entry.progressEl.className = 'error-line';
@@ -455,7 +459,7 @@ export function markInspectionFailed(entry, errorCode = '', context = {}) {
   if (entry.retryInspectBtn) {
     entry.retryInspectBtn.classList.remove('hidden');
   }
-  if (errorCode && entry.progressEl && !entry.activeRequestId) {
+  if (errorCode && entry.progressEl && !entry.activeRequestId && !entry.showingOutcome) {
     const { translate } = resolveCardDeps(context);
     const reason = localizeError(errorCode, translate);
     entry.progressEl.className = 'error-line';
@@ -652,9 +656,11 @@ export function applyStreamMetadata(entry, meta, context = {}) {
       }
     }
     setPreviewDisabled(entry, true);
-    progressEl.className = 'error-line';
-    progressEl.textContent = translate('popup_error_encrypted_stream');
-    progressEl.classList.remove('hidden');
+    if (!entry.showingOutcome) {
+      progressEl.className = 'error-line';
+      progressEl.textContent = translate('popup_error_encrypted_stream');
+      progressEl.classList.remove('hidden');
+    }
     renderBadges(entry.badgesEl, item, entry, context);
     refreshAudioExtractButton(entry, context);
     return;
@@ -676,9 +682,11 @@ export function applyStreamMetadata(entry, meta, context = {}) {
       }
     }
     setPreviewDisabled(entry, true);
-    progressEl.className = 'error-line';
-    progressEl.textContent = translate('popup_error_live_stream');
-    progressEl.classList.remove('hidden');
+    if (!entry.showingOutcome) {
+      progressEl.className = 'error-line';
+      progressEl.textContent = translate('popup_error_live_stream');
+      progressEl.classList.remove('hidden');
+    }
     renderBadges(entry.badgesEl, item, entry, context);
     refreshAudioExtractButton(entry, context);
     return;
@@ -702,7 +710,7 @@ export function applyStreamMetadata(entry, meta, context = {}) {
   }
 
   setPreviewDisabled(entry, isLiveDvr);
-  if (!entry.activeRequestId && !entry.showingCapWarning) {
+  if (!entry.activeRequestId && !entry.showingCapWarning && !entry.showingOutcome) {
     progressEl.classList.add('hidden');
     progressEl.textContent = '';
   }
@@ -1028,6 +1036,10 @@ export function createMediaCard(item, context = {}) {
     previewBlobUrl: '',
     activeRequestId: '',
     showingCapWarning: false,
+    // The status line tells what became of a download: stream information does not replace it.
+    showingOutcome: false,
+    // That outcome is a finished or cancelled download, which a new quality choice leaves behind.
+    outcomeOver: false,
     hlsHydrated: false
   };
 
@@ -1045,6 +1057,10 @@ export function createMediaCard(item, context = {}) {
       populateAudioSelector(entry, streamMeta, doc, translate);
     }
     renderBadges(entry.badgesEl, entry.item, entry, context);
+    if (entry.outcomeOver) {
+      entry.outcomeOver = false;
+      entry.showingOutcome = false;
+    }
     updateStreamLimitWarning(entry, context);
     refreshAudioExtractButton(entry, context);
     refreshPreview(entry);
@@ -1104,7 +1120,7 @@ export function createMediaCard(item, context = {}) {
     retryInspectBtn.textContent = translate('popup_action_retry_inspect');
     retryInspectBtn.addEventListener('click', () => {
       retryInspectBtn.classList.add('hidden');
-      if (!entry.activeRequestId && entry.progressEl) {
+      if (!entry.activeRequestId && !entry.showingOutcome && entry.progressEl) {
         entry.progressEl.classList.add('hidden');
         entry.progressEl.textContent = '';
       }

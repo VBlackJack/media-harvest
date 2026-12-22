@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDownloadTracker, mapDownloadError } from '../src/background/download_tracker.js';
+import { createDownloadTracker, findHistoryDownload, mapDownloadError } from '../src/background/download_tracker.js';
 import {
   clearDownloadHistory,
   getDownloadHistory,
@@ -96,7 +96,10 @@ test('a download that ended before its record was stored is still settled', asyn
 
   await h.tracker.follow(7, DETAILS);
 
-  assert.deepEqual(h.patches, [{ id: 'h1', state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' }]);
+  const [{ downloadIdSetAt, ...patch }] = h.patches;
+  assert.equal(h.patches.length, 1);
+  assert.deepEqual(patch, { id: 'h1', state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' });
+  assert.ok(downloadIdSetAt > 0);
   assert.equal(h.store.has(trackKey(7)), false);
   assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.COMPLETE]);
 });
@@ -474,4 +477,137 @@ test('closing the browser interrupts a download and keeps its entry', async () =
   await h.tracker.handleChanged(changed(7, 'interrupted', 'USER_SHUTDOWN'));
   assert.deepEqual(h.removed, []);
   assert.deepEqual(h.patches.map((p) => [p.state, p.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.GENERIC]]);
+});
+
+test('a resumed download whose start time was rewritten is still found once complete', async () => {
+  const h = createHarness();
+  const idSetAt = Date.now() - 60 * 60 * 1000;
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, { state: 'complete', startTime: new Date().toISOString() });
+  await h.tracker.handleChanged(changed(7, 'complete'));
+
+  const entry = { downloadId: 7, downloadIdSetAt: idSetAt, timestamp: idSetAt, ...h.patches.at(-1) };
+  assert.ok(await findHistoryDownload(h.deps.downloads, entry));
+});
+
+const SAME_FILE = Object.freeze({ url: 'https://cdn.example.com/again.mp4', filename: 'again.mp4', ok: true });
+const historyStates = async () => (await getDownloadHistory()).map((e) => [e.id, e.state]);
+
+test('a new attempt keeps the completed entry of the same file until it completes itself', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS } = DOWNLOAD_STATES;
+  const done = await recordDownloadHistory({ ...SAME_FILE, state: COMPLETE });
+  const cancelled = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  assert.deepEqual(await historyStates(), [[cancelled, IN_PROGRESS], [done, COMPLETE]]);
+  await removeDownloadHistoryEntry(cancelled);
+  assert.deepEqual(await historyStates(), [[done, COMPLETE]]);
+
+  const next = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  await updateDownloadHistoryEntry(next, { state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[next, COMPLETE]]);
+
+  const direct = await recordDownloadHistory({ ...SAME_FILE, state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[direct, COMPLETE]]);
+});
+
+test('a new attempt replaces a failed entry and keeps a running one', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS, INTERRUPTED } = DOWNLOAD_STATES;
+  const running = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  await recordDownloadHistory({ ...SAME_FILE, ok: false, state: INTERRUPTED });
+  const next = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  assert.deepEqual(await historyStates(), [[next, IN_PROGRESS], [running, IN_PROGRESS]]);
+
+  await updateDownloadHistoryEntry(next, { state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[next, COMPLETE], [running, IN_PROGRESS]]);
+});
+
+test('running downloads never push a finished one out, and are capped on their own', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS } = DOWNLOAD_STATES;
+  const record = (name, state) => recordDownloadHistory({ url: `https://cdn.example.com/${name}`, ok: true, state });
+  const done = await record('done', COMPLETE);
+  const running = [];
+  for (let i = 0; i <= LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY; i += 1) {
+    running.push(await record(`run${i}`, IN_PROGRESS));
+  }
+  let ids = (await getDownloadHistory()).map((e) => e.id);
+  assert.equal(ids.length, LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY + 1);
+  assert.ok(ids.includes(done));
+  assert.ok(!ids.includes(running[0]));
+
+  for (let i = 0; i < LIMITS.MAX_DOWNLOAD_HISTORY; i += 1) {
+    await record(`finished${i}`, COMPLETE);
+  }
+  // The oldest running one completes: it stays, and the cap drops the oldest finished entry.
+  await updateDownloadHistoryEntry(running[1], { state: COMPLETE });
+  ids = (await getDownloadHistory()).map((e) => e.id);
+  assert.ok(ids.includes(running[1]));
+  assert.ok(!ids.includes(done));
+  assert.equal((await getDownloadHistory()).filter((e) => e.state === COMPLETE).length, LIMITS.MAX_DOWNLOAD_HISTORY);
+});
+
+test('settling an orphaned retry cancels its build, and never with an empty id', async () => {
+  const cancelled = [];
+  const orphan = (requestId) => ({
+    requestId,
+    tabId: -1,
+    historyId: '',
+    incognito: false,
+    retry: null,
+    retrying: true,
+    state: DOWNLOAD_STATES.INTERRUPTED,
+    error: DOWNLOAD_ERROR_CODES.FORBIDDEN
+  });
+  const store = new Map([[trackKey(7), orphan('req-lost')], [trackKey(8), orphan('')]]);
+  const h = createHarness({ store, deps: { cancelBuild: async (id) => cancelled.push(id) } });
+
+  await h.tracker.settleOrphanedRetries();
+
+  assert.deepEqual(cancelled, ['req-lost']);
+  assert.equal(h.messages.length, 2);
+});
+
+test('a refused download is reported as failed only once its second attempt has ended', async () => {
+  const failed = [];
+  const attempts = [];
+  const h = createHarness({
+    deps: {
+      retryForbidden: () => new Promise((resolve, reject) => attempts.push(reject)),
+      onFailed: async (record, error) => failed.push([record.requestId, record.url, error])
+    }
+  });
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, url: RETRY.url, retry: RETRY });
+  h.items.set(7, { state: 'interrupted', error: 'SERVER_FORBIDDEN' });
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'SERVER_FORBIDDEN'));
+  assert.deepEqual(failed, []);
+
+  attempts[0](new Error('HLS_ERROR'));
+  await settle();
+  assert.deepEqual(failed, [['req-1', RETRY.url, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+});
+
+test('the record of a private download carries neither address nor name', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, incognito: true, url: RETRY.url, name: 'a.mp4' });
+  assert.deepEqual([h.store.get(trackKey(7)).url, h.store.get(trackKey(7)).name], ['', '']);
+});
+
+test('removing a failed download from the browser list dismisses it, removing a running one does not', async () => {
+  const dismissed = [];
+  const h = createHarness({ deps: { onDismissed: async (record) => dismissed.push(record.requestId) } });
+  h.items.set(7, { state: 'in_progress' });
+  h.items.set(8, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await h.tracker.follow(8, { ...DETAILS, requestId: 'req-2' });
+  h.items.set(7, { state: 'interrupted', error: 'NETWORK_FAILED' });
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'NETWORK_FAILED'));
+
+  await h.tracker.handleErased(7);
+  await h.tracker.handleErased(8);
+
+  assert.deepEqual(dismissed, ['req-1']);
 });

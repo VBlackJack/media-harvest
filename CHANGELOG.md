@@ -25,6 +25,15 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Pack and History drawers crushed:** they shrank to 31 and 22 pixels at normal popup size. Only one is open at a time now.
 - **Popup dead ends:** the empty page offers Reload tab, focus is kept when the filters are reset, and closing a Save As dialog counts as a cancellation, not an error.
 - **Duplicate locale key:** a key defined twice in both locale files was removed, and a guard now refuses duplicates.
+- **Failures with the popup closed went unnoticed:** measured on a stream refused with 403 while the popup was closed: the icon still showed its media count and the reopened popup said nothing. The icon now shows a red "!", and the failure appears on its card, or in one message when the file is not listed, the next time the popup opens. For a private window, only the fact that a download failed is kept, without its address or name.
+- **Reopened popup out of step:** a download started before the popup was closed now ends on its card (or by name) instead of staying "in progress".
+- **Batch summary:** cancelled files are no longer counted as failures, incomplete files (cut at a cap, missing segments) are counted and keep their warning on their card, and Stop also reaches the file that is being prepared.
+- **Second attempts could not be cancelled:** every running build now has a working Cancel button, and a cancelled one no longer saves its file.
+- **Page buttons after a worker restart:** a button on X or on another site now learns the end of its download even when the background worker was restarted in between.
+- **Download history:** running downloads no longer push finished ones out of the list, and a download id that the browser reuses after a restart is not taken for an older download.
+- **Recoloured SVG in a batch or a ZIP:** the new colours are saved, as with a single download.
+- **Closed private tab in the history:** a file downloaded from the side panel list of a private tab that had been closed was written to the download history. The list now remembers that it came from a private window.
+- **Lightbox and pack drawer:** the lightbox shows the progress and the failure of the file it displays, and the controls of the pack drawer are named after their item for screen readers.
 - **Unusable file names:** a video or stream whose address ends in a technical name (`master.m3u8`, `index.m3u8`, `videoplayback`, `1080p.mp4`, an identifier) was saved under that name, so every stream of a site got the same one. It is now named after its title or its page, with the quality kept as a suffix (`Title_1080p.mp4`) and any other number left as it is (`Title_001.mp4`), because it is often an episode number. Images keep their own name.
 - **Percent-encoded names:** `Summer%20trip.jpg` is saved as `Summer_trip.jpg`, accented and non-Latin names are decoded too, and only the last part of an encoded path is kept.
 - **Titles used in names:** an unread counter in front of the page title (`(3) Title`) and generic link texts such as "Download" no longer end up in file names, and a long title is cut before its quality suffix instead of after it.

@@ -231,7 +231,8 @@ export function createPackController({
 
       const nameEl = doc.createElement('span');
       nameEl.className = 'history-item-name';
-      nameEl.textContent = formatPackItemLabel(item);
+      const label = formatPackItemLabel(item);
+      nameEl.textContent = label;
       nameEl.title = item.url || '';
 
       const metaEl = doc.createElement('span');
@@ -255,7 +256,7 @@ export function createPackController({
         startInput.className = 'pack-trim-input';
         startInput.placeholder = translateFn('popup_pack_trim_start');
         startInput.title = translateFn('popup_pack_trim_start_title');
-        startInput.setAttribute('aria-label', translateFn('popup_pack_trim_start_title'));
+        startInput.setAttribute('aria-label', translateFn('popup_pack_trim_start_named', [label]));
         startInput.value = item.startSec > 0 ? String(item.startSec) : '';
         controlMeta.set(startInput, { url: item.url, field: PACK_FIELDS.START });
         rowControls[PACK_FIELDS.START] = startInput;
@@ -277,7 +278,7 @@ export function createPackController({
         durInput.className = 'pack-trim-input';
         durInput.placeholder = translateFn('popup_pack_trim_duration');
         durInput.title = translateFn('popup_pack_trim_duration_title');
-        durInput.setAttribute('aria-label', translateFn('popup_pack_trim_duration_title'));
+        durInput.setAttribute('aria-label', translateFn('popup_pack_trim_duration_named', [label]));
         durInput.value = item.durationSec > 0 ? String(item.durationSec) : '';
         controlMeta.set(durInput, { url: item.url, field: PACK_FIELDS.DURATION });
         rowControls[PACK_FIELDS.DURATION] = durInput;
@@ -302,6 +303,7 @@ export function createPackController({
       removeBtn.type = 'button';
       removeBtn.className = 'btn btn-secondary btn-compact pack-remove-btn';
       removeBtn.textContent = translateFn('popup_pack_remove');
+      removeBtn.setAttribute('aria-label', translateFn('popup_pack_remove_named', [label]));
       removeBtn.addEventListener('click', () => removeItem(item.url));
       controlMeta.set(removeBtn, { url: item.url, field: PACK_FIELDS.REMOVE });
       rowControls[PACK_FIELDS.REMOVE] = removeBtn;

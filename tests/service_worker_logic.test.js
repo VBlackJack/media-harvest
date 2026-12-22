@@ -28,6 +28,8 @@ const syncStore = new Map();
 const localStore = new Map();
 const messageHandlers = [];
 const headersReceivedHandlers = [];
+const beforeRequestHandlers = [];
+const tabRemovedHandlers = [];
 // When set, a session.set call whose entries make this predicate true rejects like a full quota.
 let sessionSetFailure = null;
 const downloadChangedHandlers = [];
@@ -95,8 +97,10 @@ globalThis.chrome = {
           sessionStore.set(k, v);
         }
       },
-      remove: async (key) => {
-        sessionStore.delete(key);
+      remove: async (keys) => {
+        for (const key of [keys].flat()) {
+          sessionStore.delete(key);
+        }
       }
     },
     sync: {
@@ -121,11 +125,11 @@ globalThis.chrome = {
   },
   webRequest: {
     onHeadersReceived: { addListener: (fn) => headersReceivedHandlers.push(fn) },
-    onBeforeRequest: { addListener: () => {} }
+    onBeforeRequest: { addListener: (fn) => beforeRequestHandlers.push(fn) }
   },
   tabs: {
     onUpdated: { addListener: () => {} },
-    onRemoved: { addListener: () => {} },
+    onRemoved: { addListener: (fn) => tabRemovedHandlers.push(fn) },
     sendMessage: async (tabId, msg, opts) => {
       if (msg.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
         tabStateMessages.push({ tabId, msg });
@@ -4609,6 +4613,423 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
   }
 });
 
+const SPLIT_VIDEO_URL = 'https://v.redd.it/abc/DASH_720.mp4';
+const SPLIT_AUDIO_URL = 'https://v.redd.it/abc/DASH_AUDIO_128.mp4';
+
+const extensionPage = () => ({ id: 'test-ext-id', url: globalThis.chrome.runtime.getURL('src/popup/popup.html') });
+
+const lastBuildMessage = () => offscreenMessages.find((m) => m.type === MESSAGE_TYPES.OFFSCREEN_BUILD_HLS_BLOB);
+
+test('service_worker records a video with a separate audio track as not being a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: SPLIT_VIDEO_URL, audioUrl: SPLIT_AUDIO_URL, isStream: false }
+  }, extensionPage());
+
+  assert.equal(localStore.get(STORAGE_KEYS.DOWNLOAD_HISTORY)[0].isStream, false);
+  assert.equal(lastBuildMessage().progressiveMux, true);
+});
+
+test('service_worker muxes the retry of a split video stored as a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: SPLIT_VIDEO_URL, playlistUrl: SPLIT_VIDEO_URL, audioUrl: SPLIT_AUDIO_URL, isStream: true }
+  }, extensionPage());
+
+  assert.equal(lastBuildMessage().progressiveMux, true);
+  assert.equal(localStore.get(STORAGE_KEYS.DOWNLOAD_HISTORY)[0].isStream, false);
+});
+
+test('service_worker keeps a manifest with a separate audio track as a stream', async () => {
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: {
+      url: 'https://cdn.example.com/manifest.mpd',
+      playlistUrl: SPLIT_VIDEO_URL,
+      audioUrl: SPLIT_AUDIO_URL,
+      isStream: true
+    }
+  }, extensionPage());
+
+  assert.equal(lastBuildMessage().progressiveMux, false);
+});
+
+/** Runs a scenario with the browser told apart as Firefox. */
+async function asFirefox(run) {
+  const previousBrowser = globalThis.browser;
+  globalThis.browser = { runtime: { getBrowserInfo: async () => ({ name: 'Firefox' }) } };
+  try {
+    await run();
+  } finally {
+    globalThis.browser = previousBrowser;
+  }
+}
+
+const PRIVATE_DOWNLOAD = Object.freeze({
+  type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+  payload: Object.freeze({ url: 'https://cdn.example.com/private.mp4' })
+});
+const privateSender = () => ({ ...extensionPage(), tab: { id: 31, incognito: true }, url: extensionPage().url });
+
+test('service_worker keeps a direct download of a private window private on Firefox', async () => {
+  await asFirefox(async () => {
+    await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+    await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, extensionPage());
+  });
+  await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+
+  assert.deepEqual(downloads.map((d) => d.incognito), [true, undefined, undefined]);
+  assert.equal('incognito' in downloads[2], false);
+});
+
+test('service_worker never repeats a refused private download as a normal one', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  globalThis.chrome.downloads.download = async (opts) => {
+    attempts.push(opts);
+    throw new Error('Permission to download in private browsing denied');
+  };
+  try {
+    await asFirefox(async () => {
+      const resp = await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+      assert.equal(resp.ok, false);
+    });
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+
+  assert.deepEqual(attempts.map((a) => a.incognito), [true]);
+});
+
+test('service_worker keeps batch items and page buttons of a private window private on Firefox', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (tabId) => ({ id: tabId, incognito: tabId === 31 });
+  try {
+    await asFirefox(async () => {
+      await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.START_BATCH_QUEUE,
+        items: [{ url: 'https://cdn.example.com/batch.mp4', tabId: 31 }]
+      }, extensionPage());
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // The sender tab alone says it is private: the tab may be gone when the download starts.
+      globalThis.chrome.tabs.get = async () => {
+        throw new Error('No tab with id');
+      };
+      await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+        payload: { requestId: 'site_1', directVideoUrl: 'https://cdn.example.com/button.mp4' }
+      }, { id: 'test-ext-id', tab: { id: 31, incognito: true, url: 'https://example.com/watch' } });
+    });
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+
+  assert.deepEqual(downloads.map((d) => d.incognito), [true, true]);
+});
+
+const FAILURE_TAB = 57;
+const failureKey = `${STORAGE_KEYS.TAB_FAILURES_PREFIX}${FAILURE_TAB}`;
+const storedFailures = () => sessionStore.get(failureKey) || [];
+const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+/** Runs a scenario with chrome.downloads.download refusing every request. */
+async function withRefusingDownloads(message, run) {
+  const originalDownload = globalThis.chrome.downloads.download;
+  globalThis.chrome.downloads.download = async () => {
+    throw new Error(message);
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+}
+
+function download(requestId, extra = {}) {
+  return dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: `https://cdn.example.com/${requestId}.mp4`, tabId: FAILURE_TAB, requestId, ext: 'mp4', ...extra }
+  }, extensionPage());
+}
+
+test('service_worker hands the failures of a tab to every popup until one says it showed them', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-a'));
+
+  assert.deepEqual(storedFailures(), [{
+    requestId: 'dl-a', url: 'https://cdn.example.com/dl-a.mp4', name: 'dl-a.mp4', error: 'NETWORK_DOWN'
+  }]);
+  assert.deepEqual(badgeHistory.at(-1), { color: BADGE_CONFIG.FAILURE_COLOR, text: BADGE_CONFIG.FAILURE_TEXT });
+
+  const listing = { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'https://example.com/watch' };
+  const first = await dispatchRuntimeMessage(listing);
+  assert.deepEqual(first.recentFailures.map((f) => f.requestId), ['dl-a']);
+  // A popup closed before it rendered has shown nothing: the next one gets the same.
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+  assert.deepEqual((await dispatchRuntimeMessage(listing)).recentFailures, first.recentFailures);
+  await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: ['dl-a'] }, extensionPage()
+  );
+  assert.deepEqual((await dispatchRuntimeMessage(listing)).recentFailures, []);
+  assert.equal(badgeText, '1');
+});
+
+test('service_worker keeps nothing identifying of a private failure', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: { url: 'https://cdn.example.com/secret.mp4', tabId: FAILURE_TAB } },
+    { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true }, url: extensionPage().url }
+  ));
+
+  const [{ requestId, ...rest }] = storedFailures();
+  assert.match(requestId, /^dl_/);
+  assert.deepEqual(rest, { url: '', name: '', error: 'NETWORK_DOWN' });
+
+  // Its id is what lets exactly this one be forgotten.
+  await withRefusingDownloads('NETWORK_DOWN', () => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: { url: 'https://cdn.example.com/other.mp4', tabId: FAILURE_TAB, requestId: 'dl-second' } },
+    { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true }, url: extensionPage().url }
+  ));
+  await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: [requestId] }, extensionPage()
+  );
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-second']);
+});
+
+test('service_worker records no failure for a cancellation or a page button', async () => {
+  await withRefusingDownloads('Download canceled by the user', () => download('dl-cancel'));
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    await download('x_1');
+    await download('site_1');
+  });
+
+  assert.deepEqual(storedFailures(), []);
+});
+
+test('service_worker keeps only the most recent failures of a tab', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    for (let i = 0; i <= LIMITS.MAX_TAB_FAILURES; i += 1) {
+      await download(`dl-${i}`);
+    }
+  });
+
+  assert.equal(storedFailures().length, LIMITS.MAX_TAB_FAILURES);
+  assert.equal(storedFailures()[0].requestId, `dl-${LIMITS.MAX_TAB_FAILURES}`);
+});
+
+test('service_worker records a download that ends interrupted, until the same address completes', async () => {
+  downloadSearchState = 'in_progress';
+  await download('dl-late');
+  assert.deepEqual(storedFailures(), []);
+
+  downloadChangedHandlers.forEach((fn) => fn({
+    id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: 'NETWORK_FAILED' }, paused: { current: false }
+  }));
+  await pause();
+  assert.deepEqual(storedFailures().map((f) => [f.requestId, f.name, f.error]), [
+    ['dl-late', 'dl-late.mp4', DOWNLOAD_ERROR_CODES.NETWORK]
+  ]);
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+
+  downloadSearchState = 'complete';
+  await download('dl-again', { url: 'https://cdn.example.com/dl-late.mp4' });
+  await pause();
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});
+
+test('service_worker records a failed build once, with or without a download to follow', async () => {
+  offscreenResponder = async () => ({ ok: false, error: 'HLS_ERROR' });
+  await download('dl-stream', { url: 'https://cdn.example.com/live.m3u8', isStream: true });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/subs.vtt', tabId: FAILURE_TAB, requestId: 'sub-a' }
+  }, extensionPage());
+
+  assert.deepEqual(storedFailures().map((f) => [f.requestId, f.error]), [['sub-a', 'HLS_ERROR'], ['dl-stream', 'HLS_ERROR']]);
+});
+
+test('service_worker FAILURES_SEEN clears the failures for extension pages only', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-seen'));
+  const seen = { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: ['dl-seen'] };
+
+  const refused = await dispatchRuntimeMessage(seen, { id: 'test-ext-id', tab: { id: 1 }, url: 'https://example.com/' });
+  assert.equal(refused.ok, false);
+  assert.equal(storedFailures().length, 1);
+
+  assert.deepEqual(await dispatchRuntimeMessage(seen, extensionPage()), { ok: true });
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});
+
+test('service_worker drops the failures on navigation and when the tab closes', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-nav'));
+  beforeRequestHandlers.forEach((fn) => fn({ tabId: FAILURE_TAB, type: 'main_frame', url: 'https://example.com/next' }));
+  await pause();
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-closed'));
+  tabRemovedHandlers.forEach((fn) => fn(FAILURE_TAB));
+  await pause();
+  assert.equal(sessionStore.has(failureKey), false);
+});
+
+test('service_worker bounds the address and the name it keeps of a followed download', async () => {
+  downloadSearchState = 'in_progress';
+  const oversized = 'a'.repeat(LIMITS.MAX_CAPTURED_URL_CHARS);
+  await download('dl-inline', {
+    url: `data:image/png;base64,${oversized}`,
+    filename: `${'n'.repeat(LIMITS.MAX_CAPTURED_TITLE_CHARS + 1)}.png`
+  });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: `https://cdn.example.com/${oversized}.vtt`, filename: 'subs', tabId: FAILURE_TAB }
+  }, extensionPage());
+
+  const records = [1, 2].map((id) => sessionStore.get(`${STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX}${id}`));
+  assert.deepEqual(records.map((record) => record.url), ['', '']);
+  assert.equal(records[0].name.length, LIMITS.MAX_CAPTURED_TITLE_CHARS);
+});
+
+test('service_worker forgets the failure of a download the user then cancels in the browser', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-other'));
+  downloadSearchState = 'in_progress';
+  await download('dl-dropped');
+  const interrupt = async (reason) => {
+    downloadChangedHandlers.forEach((fn) => fn({
+      id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: reason }, paused: { current: false }
+    }));
+    await pause();
+  };
+
+  await interrupt('NETWORK_FAILED');
+  assert.equal(storedFailures().length, 2);
+  await interrupt('USER_CANCELED');
+
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-other']);
+});
+
+test('service_worker clears the badge when the only failed download is cancelled', async () => {
+  downloadSearchState = 'in_progress';
+  await download('dl-only');
+  for (const reason of ['NETWORK_FAILED', 'USER_CANCELED']) {
+    downloadChangedHandlers.forEach((fn) => fn({
+      id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: reason }, paused: { current: false }
+    }));
+    await pause();
+  }
+
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});
+
+const listedFailures = () => storedFailures().map((f) => [f.requestId, f.url, f.name]);
+
+test('service_worker keeps a failed archive under its own name, not the address of its first file', async () => {
+  offscreenResponder = async () => ({ ok: false, error: 'ZIP_FAILED' });
+  const items = [{ url: 'https://cdn.example.com/a.jpg', filename: 'a.jpg', ext: 'jpg' }];
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+    payload: { items, filename: 'gallery', tabId: FAILURE_TAB, requestId: 'zip_a' }
+  }, extensionPage());
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.EXPORT_STICKER_PACK,
+    payload: { items, packName: 'stickers', presetId: 'gif', tabId: FAILURE_TAB, requestId: 'pack_a' }
+  }, extensionPage());
+
+  assert.deepEqual(listedFailures(), [['pack_a', '', 'stickers.zip'], ['zip_a', '', 'gallery.zip']]);
+});
+
+test('service_worker forgets only the failures a page says it showed', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    await download('dl-1');
+    await download('dl-2');
+  });
+  const seen = (requestIds) => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds }, extensionPage()
+  );
+  const tooMany = Array.from({ length: LIMITS.MAX_TAB_FAILURES + 1 }, () => 'dl-1');
+  for (const invalid of [undefined, [], 'dl-1', ['dl-1', 7], tooMany]) {
+    await seen(invalid);
+  }
+  assert.equal(storedFailures().length, 2);
+
+  await seen(['dl-1']);
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-2']);
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+});
+
+test('service_worker records a failed build before telling about it, even when storage is slow or broken', async () => {
+  const { session } = globalThis.chrome.storage;
+  const originalSet = session.set;
+  const originalSend = globalThis.chrome.runtime.sendMessage;
+  const known = [];
+  session.set = async (value) => {
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    return originalSet(value);
+  };
+  globalThis.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.type === MESSAGE_TYPES.DOWNLOAD_FINISHED && !msg.ok) {
+      known.push([msg.requestId, storedFailures().filter((f) => f.requestId === msg.requestId).length]);
+    }
+    return originalSend(msg);
+  };
+  offscreenResponder = async () => ({ ok: false, error: 'HLS_ERROR' });
+  const fail = async (suffix) => {
+    await download(`dl-${suffix}`, { url: `https://cdn.example.com/${suffix}.m3u8`, isStream: true });
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+      payload: { subtitleUrl: 'https://cdn.example.com/subs.vtt', tabId: FAILURE_TAB, requestId: `sub-${suffix}` }
+    }, extensionPage());
+  };
+  try {
+    await fail('slow');
+    assert.deepEqual(known, [['dl-slow', 1], ['sub-slow', 1]]);
+    assert.equal(storedFailures().length, 2);
+
+    known.length = 0;
+    sessionSetFailure = new Error('QUOTA_BYTES');
+    await fail('broken');
+    assert.deepEqual(known, [['dl-broken', 0], ['sub-broken', 0]]);
+  } finally {
+    session.set = originalSet;
+    globalThis.chrome.runtime.sendMessage = originalSend;
+  }
+});
+
+test('service_worker keeps no address of a file whose tab may have been private', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  const gone = async () => {
+    throw new Error('No tab with id');
+  };
+  const tracked = () => [...sessionStore.entries()]
+    .filter(([key]) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX))
+    .map(([, record]) => [record.url, record.name]);
+  downloadSearchState = 'in_progress';
+  const subtitle = () => dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/secret.vtt', tabId: FAILURE_TAB }
+  }, extensionPage());
+  try {
+    // Private when the build starts, closed while it runs.
+    globalThis.chrome.tabs.get = async (id) => ({ id, incognito: true });
+    offscreenResponder = async () => {
+      globalThis.chrome.tabs.get = gone;
+      return { ok: true, blobUrl: 'blob:chrome-extension://id/1' };
+    };
+    await subtitle();
+    assert.deepEqual(tracked(), [['', '']]);
+
+    // Never readable.
+    sessionStore.clear();
+    globalThis.chrome.tabs.get = gone;
+    await subtitle();
+    await download('dl-unread');
+    assert.deepEqual(tracked(), [['', ''], ['', '']]);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+});
+
 /** Runs `run` while the page scan answers with the given title and items. */
 async function withScannedPage({ pageTitle, items }, run) {
   const originalExecute = globalThis.chrome.scripting.executeScript;
@@ -4901,4 +5322,75 @@ test('service_worker names a video of unknown position after its media', async (
   });
   assert.equal(byUrl.ok, true);
   assert.equal(downloads.at(-1).filename, 'creator_999_clip-two.mp4');
+});
+
+test('service_worker keeps a download private when the list it starts from was', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  const tracked = () => [...sessionStore.entries()]
+    .filter(([key]) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX))
+    .map(([, record]) => [record.url, record.name]);
+  const history = async () => (await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY })).history;
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY });
+  downloadSearchState = 'in_progress';
+  globalThis.chrome.tabs.get = async (id) => ({ id, incognito: true });
+  try {
+    const listing = await dispatchRuntimeMessage(
+      { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'https://example.com/watch' }
+    );
+    assert.equal(listing.privateOrigin, true);
+
+    // The tab is closed: only the payload still says where the list came from.
+    globalThis.chrome.tabs.get = async () => {
+      throw new Error('No tab with id');
+    };
+    await download('dl-closed', { privateOrigin: true });
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+      payload: { subtitleUrl: 'https://cdn.example.com/s.vtt', tabId: FAILURE_TAB, privateOrigin: true }
+    }, extensionPage());
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_BATCH_QUEUE,
+      items: [{ url: 'https://cdn.example.com/q.mp4', tabId: FAILURE_TAB, privateOrigin: true }]
+    }, extensionPage());
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(await history(), []);
+    assert.deepEqual(tracked(), [['', ''], ['', ''], ['', '']]);
+
+    // A payload cannot lower what the sender tab says.
+    await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/p.mp4', privateOrigin: false }
+    }, { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true } });
+    assert.deepEqual(await history(), []);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+});
+
+test('service_worker never falls back to a normal download when Firefox refuses the private one', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  globalThis.chrome.downloads.download = async (options) => {
+    attempts.push(options.incognito);
+    throw new Error('Private browsing access not allowed');
+  };
+  try {
+    await asFirefox(async () => {
+      const answer = await download('dl-ff', { privateOrigin: true });
+      assert.equal(answer.ok, false);
+      assert.equal(answer.error, 'Private browsing access not allowed');
+    });
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+  assert.ok(attempts.length > 0 && attempts.every((incognito) => incognito === true), String(attempts));
+});
+
+test('service_worker hands the failures of a tab that is now on a restricted page', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-kept'));
+  const answer = await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'chrome://settings' }
+  );
+  assert.equal(answer.error, 'RESTRICTED_PAGE');
+  assert.deepEqual(answer.recentFailures.map((f) => f.requestId), ['dl-kept']);
 });

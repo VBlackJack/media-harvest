@@ -21,6 +21,60 @@ let historyWriteChain = Promise.resolve();
 const KNOWN_STATES = new Set(Object.values(DOWNLOAD_STATES));
 
 /**
+ * Tells whether two entries are about the same file.
+ * @param {object} a
+ * @param {object} b
+ * @returns {boolean}
+ */
+function isSameFile(a, b) {
+  return Boolean(a.url) && a.url === b.url && a.filename === b.filename && Boolean(a.audioOnly) === Boolean(b.audioOnly);
+}
+
+/**
+ * Once an entry is complete, the older entries of its file (those listed after it) have nothing left
+ * to offer. A running one is kept: it is still being written.
+ * @param {Array<object>} list Newest first.
+ * @param {string} id
+ * @returns {Array<object>}
+ */
+function dropSupersededBy(list, id) {
+  const index = list.findIndex((entry) => entry.id === id);
+  const done = list[index];
+  if (!done || done.state !== DOWNLOAD_STATES.COMPLETE) {
+    return list;
+  }
+  return list.filter((entry, i) => (
+    i <= index || entry.state === DOWNLOAD_STATES.IN_PROGRESS || !isSameFile(entry, done)
+  ));
+}
+
+/**
+ * Caps finished and running entries apart, so a running download never pushes a finished one out.
+ * @param {Array<object>} list Newest first.
+ * @param {string} keptId Entry just written: it stays, however old its place in the list.
+ * @returns {Array<object>}
+ */
+function capHistory(list, keptId) {
+  const room = {
+    finished: LIMITS.MAX_DOWNLOAD_HISTORY,
+    running: LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY
+  };
+  const kindOf = (entry) => (entry.state === DOWNLOAD_STATES.IN_PROGRESS ? 'running' : 'finished');
+  const kept = list.find((entry) => entry.id === keptId);
+  if (kept) {
+    room[kindOf(kept)] -= 1;
+  }
+  return list.filter((entry) => {
+    if (entry === kept) {
+      return true;
+    }
+    const kind = kindOf(entry);
+    room[kind] -= 1;
+    return room[kind] >= 0;
+  });
+}
+
+/**
  * Reads recorded recent download history from chrome.storage.local.
  * @returns {Promise<Array<object>>}
  */
@@ -52,7 +106,9 @@ export function clearDownloadHistory() {
 }
 
 /**
- * Appends a download record to recent history capped to LIMITS.MAX_DOWNLOAD_HISTORY.
+ * Appends a download record to recent history. It replaces the older entries of the same file that are
+ * neither complete nor running: a new attempt can still be cancelled, and the file already saved must stay
+ * listed until the new one is complete.
  * @param {object} entry
  * @returns {Promise<string>} Id of the new entry, or an empty string when nothing was written.
  */
@@ -88,8 +144,12 @@ export function recordDownloadHistory(entry) {
   const written = historyWriteChain
     .then(async () => {
       const prev = await getDownloadHistory();
-      const deduped = prev.filter((p) => !(p.url === item.url && p.filename === item.filename && Boolean(p.audioOnly) === item.audioOnly));
-      const next = [item, ...deduped].slice(0, LIMITS.MAX_DOWNLOAD_HISTORY);
+      const deduped = prev.filter((p) => (
+        !isSameFile(p, item)
+        || p.state === DOWNLOAD_STATES.COMPLETE
+        || p.state === DOWNLOAD_STATES.IN_PROGRESS
+      ));
+      const next = capHistory(dropSupersededBy([item, ...deduped], item.id), item.id);
       await chrome.storage.local.set({ [STORAGE_KEYS.DOWNLOAD_HISTORY]: next });
       return item.id;
     })
@@ -126,11 +186,13 @@ function rewriteHistory(transform) {
  * @returns {Promise<void>}
  */
 export function updateDownloadHistoryEntry(id, patch) {
-  return rewriteHistory((list) => (
-    list.some((entry) => entry.id === id)
-      ? list.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry))
-      : null
-  ));
+  return rewriteHistory((list) => {
+    if (!list.some((entry) => entry.id === id)) {
+      return null;
+    }
+    const patched = list.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry));
+    return capHistory(dropSupersededBy(patched, id), id);
+  });
 }
 
 /**

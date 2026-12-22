@@ -107,8 +107,8 @@ function describeBrowserItem(item) {
  * Follows browser downloads to their real end: keeps one session record per download id (so a worker
  * restart loses nothing), mirrors the outcome into the history and notifies the UI.
  * Every operation on one id runs on its own chain, and none of them ever rejects the chain.
- * A record is { requestId, tabId, historyId, incognito, retry }; for a private origin historyId and
- * retry are dropped here, so nothing identifying can reach the session storage.
+ * A record is { requestId, tabId, historyId, incognito, retry, url, name }; for a private origin
+ * historyId, retry, url and name are dropped here, so nothing identifying can reach the session storage.
  * With retryForbidden, a record carrying a retry payload gets one other attempt when the server refuses
  * it; nothing is announced until that attempt has ended.
  * @param {{
@@ -118,8 +118,13 @@ function describeBrowserItem(item) {
  *   removeHistory: (id: string) => Promise<void>,
  *   notify: (message: object, tabId: number) => void,
  *   retryForbidden?: (record: object) => Promise<number>,
+ *   cancelBuild?: (requestId: string) => Promise<void>,
+ *   onFailed?: (record: object, error: string) => Promise<void>,
+ *   onCompleted?: (record: object) => Promise<void>,
+ *   onDismissed?: (record: object) => Promise<void>,
  *   maxTracked?: number
- * }} deps retryForbidden resolves with the id of the download that replaces the refused one.
+ * }} deps retryForbidden resolves with the id of the download that replaces the refused one; cancelBuild
+ *   cancels what a second attempt left running under its request id.
  */
 export function createDownloadTracker(deps) {
   const { session, downloads, updateHistory, removeHistory, notify, retryForbidden } = deps;
@@ -195,12 +200,23 @@ export function createDownloadTracker(deps) {
     // Not dropped: the user can resume an interrupted download from the browser.
     await write(downloadId, { ...record, retrying: false, state: DOWNLOAD_STATES.INTERRUPTED, error });
     await patchHistory(record, { state: DOWNLOAD_STATES.INTERRUPTED, ok: false, error });
+    if (deps.onFailed) {
+      await deps.onFailed(record, error);
+    }
     announce(downloadId, record, DOWNLOAD_STATES.INTERRUPTED, error);
+  }
+
+  /** The user cancelled or removed the download: whatever it had to report has been seen. */
+  async function dismiss(record) {
+    if (deps.onDismissed) {
+      await deps.onDismissed(record);
+    }
   }
 
   async function settleCancelled(downloadId, record) {
     await drop(downloadId);
     await forgetHistory(record);
+    await dismiss(record);
     announce(downloadId, record, DOWNLOAD_STATES.CANCELLED);
   }
 
@@ -240,8 +256,22 @@ export function createDownloadTracker(deps) {
       requestId: record.requestId,
       tabId: record.tabId,
       historyId: record.historyId,
-      incognito: record.incognito
+      incognito: record.incognito,
+      url: record.url,
+      name: record.name
     });
+  }
+
+  /**
+   * Settles a second attempt a stopped worker left behind: it will never end, so the refusal is reported.
+   * Its file may still be fetched elsewhere, so the build is cancelled too. An empty id is never sent:
+   * it cancels every build.
+   */
+  async function settleOrphan(downloadId, record) {
+    if (deps.cancelBuild && record.requestId) {
+      await Promise.resolve(deps.cancelBuild(record.requestId)).catch(() => {});
+    }
+    await settleInterrupted(downloadId, record, record.error);
   }
 
   /** Applies one observed browser state to a tracked record. Repeating a state changes nothing. */
@@ -251,7 +281,12 @@ export function createDownloadTracker(deps) {
     }
     if (browserState === DOWNLOAD_STATES.COMPLETE) {
       await drop(downloadId);
-      await patchHistory(record, { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' });
+      // Firefox rewrites the start time of a resumed download: without a fresh mark, findHistoryDownload
+      // would later take the file for another download.
+      await patchHistory(record, { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '', downloadIdSetAt: Date.now() });
+      if (deps.onCompleted) {
+        await deps.onCompleted(record);
+      }
       announce(downloadId, record, DOWNLOAD_STATES.COMPLETE);
       return;
     }
@@ -315,9 +350,8 @@ export function createDownloadTracker(deps) {
         return;
       }
       if (record.retrying) {
-        // A second attempt left behind by a stopped worker will never settle: report the refusal.
         if (!retrying.has(downloadId)) {
-          await settleInterrupted(downloadId, record, record.error);
+          await settleOrphan(downloadId, record);
         }
         return;
       }
@@ -338,10 +372,13 @@ export function createDownloadTracker(deps) {
    * Starts following a download, then reads its current state once: it may have ended before the
    * record existed, and that change event is gone.
    * @param {number} downloadId
-   * @param {{ requestId: string, tabId: number, historyId?: string, incognito?: boolean, retry?: object | null }} details
+   * @param {{ requestId: string, tabId: number, historyId?: string, incognito?: boolean, retry?: object | null,
+   *   url?: string, name?: string }} details
    * @returns {Promise<void>}
    */
-  async function follow(downloadId, { requestId, tabId, historyId = '', incognito = false, retry = null }) {
+  async function follow(downloadId, {
+    requestId, tabId, historyId = '', incognito = false, retry = null, url = '', name = ''
+  }) {
     await enqueue(downloadId, async () => {
       await write(downloadId, {
         requestId,
@@ -349,6 +386,8 @@ export function createDownloadTracker(deps) {
         historyId: incognito ? '' : historyId,
         incognito,
         retry: incognito ? null : retry,
+        url: incognito ? '' : url,
+        name: incognito ? '' : name,
         state: DOWNLOAD_STATES.IN_PROGRESS,
         error: '',
         createdAt: Date.now()
@@ -401,8 +440,13 @@ export function createDownloadTracker(deps) {
    */
   function handleErased(downloadId) {
     return enqueue(downloadId, async () => {
-      if (!retrying.has(downloadId)) {
-        await drop(downloadId);
+      if (retrying.has(downloadId)) {
+        return;
+      }
+      const record = await read(downloadId);
+      await drop(downloadId);
+      if (record && record.state === DOWNLOAD_STATES.INTERRUPTED) {
+        await dismiss(record);
       }
     });
   }
@@ -445,7 +489,7 @@ export function createDownloadTracker(deps) {
     await Promise.all(orphans.map((downloadId) => enqueue(downloadId, async () => {
       const record = await read(downloadId);
       if (record && record.retrying && !retrying.has(downloadId)) {
-        await settleInterrupted(downloadId, record, record.error);
+        await settleOrphan(downloadId, record);
       }
     })));
   }

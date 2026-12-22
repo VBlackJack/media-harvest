@@ -38,6 +38,7 @@ import {
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
 import { isHttpUrl } from '../shared/media_classifier.js';
+import { hasIncompleteNote } from '../shared/download_notes.js';
 import { isFolderFilenameTemplate, loadSettings, normalizeSettings } from '../shared/settings.js';
 import {
   applyStreamMetadata,
@@ -172,6 +173,25 @@ export function collectPopupElements(doc) {
   };
 }
 
+/** Messages that start a download. */
+const DOWNLOAD_MESSAGE_TYPES = new Set([
+  MESSAGE_TYPES.DOWNLOAD_MEDIA,
+  MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+  MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
+  MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
+  MESSAGE_TYPES.EXPORT_BATCH_ZIP,
+  MESSAGE_TYPES.EXPORT_STICKER_PACK,
+  MESSAGE_TYPES.OPEN_STREAM_SAVER,
+  MESSAGE_TYPES.START_BATCH_QUEUE,
+  MESSAGE_TYPES.START_TAB_CAPTURE
+]);
+
+/** The creation time inside a request id. */
+const REQUEST_TIME_PATTERN = /_(\d+)_/;
+
+/** Requests of the ZIP and sticker pack exports, as this popup names them. */
+const ARCHIVE_REQUEST_PREFIXES = ['zip_', 'pack_'];
+
 /** Several late failures of a batch rewrite its summary, and announce it, once. */
 const BATCH_SUMMARY_COALESCE_MS = 150;
 
@@ -263,6 +283,19 @@ export function createPopupController(deps = {}) {
     firstLoadSettled: false,
     hasActiveBuildSnapshot: false,
     activeBuildsByUrl: new Map(),
+    recentFailures: new Map(),
+    knownFailureIds: new Set(),
+    // The failure banner on screen, so that a later notice does not take its place.
+    failureBanner: null,
+    summaryBanner: '',
+    // The listed tab is a private one: downloads started from its list stay private.
+    listPrivate: false,
+    requestTabs: new Map(),
+    // Until the queue has answered, a running batch may be about to take the banner.
+    batchStateKnown: false,
+    // Failures received and not shown yet, by tab: the background hands each of them out only once.
+    heldFailuresByTab: new Map(),
+    shownLoadGeneration: 0,
     localPendingRequestIds: new Set(),
     hydrationQueue: [],
     hydrationScheduled: false,
@@ -335,57 +368,48 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Shows the success status of a finished download. A recording or stream that completed with
-   * a caveat (cut at the segment cap, ended early by the size cap or an unreachable playlist,
-   * or missing some segments) still saved a file, so it is shown as a warning rather than an
-   * error. Only the most severe note is shown: truncated, then end reason, then skipped
-   * segments, then excluded stream periods (content left out on purpose, the file is otherwise
-   * complete). Unknown or absent notes keep the plain success message.
+   * The caveat of a download that completed: cut at the segment cap, ended early by the size cap or
+   * an unreachable playlist, or missing some segments. Only the most severe one is told: truncated,
+   * then end reason, then skipped segments, then excluded stream periods (content left out on
+   * purpose, the file is otherwise complete).
    * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number, liveCapBytes?: number }} [result]
-   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
+   * @returns {string} Empty for a complete file, or for an unknown note.
    */
-  function showDownloadSuccessStatus(result = {}) {
-    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result || {};
+  function describeDownloadNote(result) {
+    if (!hasIncompleteNote(result)) {
+      return '';
+    }
+    const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result;
     if (segmentsTruncated === true) {
-      setStatusBanner(
-        translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_stream_truncated', [String(LIMITS.MAX_DASH_TIMELINE_SEGMENTS)]);
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
       // The cap a recording ran under can exceed the default when it was spooled to disk.
       const capBytes = Number.isSafeInteger(liveCapBytes) && liveCapBytes > 0 ? liveCapBytes : LIMITS.MAX_HLS_BUFFER_BYTES;
-      setStatusBanner(
-        translateFn('popup_status_live_truncated_size', [formatBytes(capBytes, translateFn)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_live_truncated_size', [formatBytes(capBytes, translateFn)]);
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.MULTI_PERIOD) {
-      setStatusBanner(translateFn('popup_status_live_stopped_multi_period'), false, { warning: true });
-      return true;
+      return translateFn('popup_status_live_stopped_multi_period');
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
-      setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
-      return true;
+      return translateFn('popup_status_live_stopped_unreachable');
     }
     if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
-      setStatusBanner(
-        translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]),
-        false,
-        { warning: true }
-      );
-      return true;
+      return translateFn('popup_status_live_segments_skipped', [String(liveSkippedSegments)]);
     }
-    if (typeof excludedDurationSec === 'number' && Number.isFinite(excludedDurationSec) && excludedDurationSec > 0) {
-      setStatusBanner(
-        translateFn('popup_status_periods_excluded', [formatDuration(excludedDurationSec) || '0:00']),
-        false,
-        { warning: true }
-      );
+    return translateFn('popup_status_periods_excluded', [formatDuration(excludedDurationSec) || '0:00']);
+  }
+
+  /**
+   * Shows the success status of a finished download. A file saved with a caveat is shown as a
+   * warning rather than an error.
+   * @param {object} [result] See describeDownloadNote.
+   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
+   */
+  function showDownloadSuccessStatus(result) {
+    const note = describeDownloadNote(result);
+    if (note) {
+      setStatusBanner(note, false, { warning: true });
       return true;
     }
     setStatusBanner(translateFn('popup_status_download_started'));
@@ -406,17 +430,29 @@ export function createPopupController(deps = {}) {
    * @param {string} text
    */
   function announceProgress(key, percent, text) {
+    if (isNewMilestone(key, percent)) {
+      announceStatus(text);
+    }
+  }
+
+  /**
+   * Whether a progress value enters a milestone bucket not reached yet under this key.
+   * @param {string} key
+   * @param {number} percent
+   * @returns {boolean}
+   */
+  function isNewMilestone(key, percent) {
     if (!key) {
-      return;
+      return false;
     }
     const bucket = Number.isFinite(percent)
       ? Math.floor(Math.max(0, Math.min(100, percent)) / LIMITS.PROGRESS_ANNOUNCE_STEP_PERCENT)
       : 0;
     if (announcedProgressBuckets.get(key) === bucket) {
-      return;
+      return false;
     }
     announcedProgressBuckets.set(key, bucket);
-    announceStatus(text);
+    return true;
   }
 
   /**
@@ -425,6 +461,7 @@ export function createPopupController(deps = {}) {
    */
   function resetProgressAnnouncement(key) {
     announcedProgressBuckets.delete(key);
+    announcedProgressBuckets.delete(`lightbox_${key}`);
   }
 
   /**
@@ -503,7 +540,7 @@ export function createPopupController(deps = {}) {
   const historyCtrl = createHistoryController({
     doc,
     els,
-    sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
+    sendMessage: sendForDrawer,
     translateFn,
     setStatusBanner
   });
@@ -522,7 +559,7 @@ export function createPopupController(deps = {}) {
   const packCtrl = createPackController({
     doc,
     els,
-    sendMessage: (msg) => chromeApi.runtime.sendMessage(msg),
+    sendMessage: sendForDrawer,
     translateFn,
     setStatusBanner,
     onPackChanged: refreshPackCardButtons
@@ -860,7 +897,7 @@ export function createPopupController(deps = {}) {
     if (els.cancelZipBtn) {
       els.cancelZipBtn.disabled = true;
     }
-    Promise.resolve(chromeApi.runtime.sendMessage({
+    Promise.resolve(send({
       type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
       requestId
     })).catch(() => {});
@@ -1091,10 +1128,13 @@ export function createPopupController(deps = {}) {
     if (!entry || !build || !build.requestId) {
       return;
     }
+    state.recentFailures.delete(entry.item.url);
     entry.activeRequestId = build.requestId;
     entry.showingCapWarning = false;
+    entry.showingOutcome = false;
     entry.downloadBtn.disabled = true;
-    if (entry.item.isStream && entry.cancelBtn) {
+    // Every running build can be cancelled, including the second attempt of an image or a file.
+    if (entry.cancelBtn) {
       setAriaDisabled(entry.cancelBtn, false);
       entry.cancelBtn.classList.remove('hidden');
     }
@@ -1112,6 +1152,7 @@ export function createPopupController(deps = {}) {
     entry.progressEl.classList.remove('hidden');
     setProgressBar(entry, build.isLiveRecord ? Number.NaN : progressPercent(build.done, build.total));
     announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
+    mirrorCardToLightbox(entry, { key: build.requestId, percent: progressPercent(build.done, build.total) });
   }
 
   /**
@@ -1159,7 +1200,7 @@ export function createPopupController(deps = {}) {
    */
   function renderDownloadOutcome(entry, record) {
     const { progressEl, downloadBtn } = entry;
-    const silent = Boolean(record.batch);
+    const silent = Boolean(record.batch || record.silent);
     hideProgressBar(entry);
     if (record.state !== DOWNLOAD_STATES.IN_PROGRESS && entry.activeRequestId
       && entry.activeRequestId === entry.trackedRequestId) {
@@ -1170,16 +1211,23 @@ export function createPopupController(deps = {}) {
       downloadBtn.disabled = false;
     }
     progressEl.classList.remove('hidden');
-    if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
+    entry.showingCapWarning = false;
+    entry.showingOutcome = record.state !== DOWNLOAD_STATES.CANCELLED && record.state !== DOWNLOAD_STATES.UNKNOWN;
+    entry.outcomeOver = record.state === DOWNLOAD_STATES.COMPLETE;
+    if (record.state === DOWNLOAD_STATES.COMPLETE) {
+      state.recentFailures.delete(entry.item.url);
+    }
+    const saving = record.state === DOWNLOAD_STATES.IN_PROGRESS || record.state === DOWNLOAD_STATES.COMPLETE;
+    if (saving && record.note) {
+      // The banner speaks for the whole batch, so the card carries the caveat of its file.
+      progressEl.className = 'progress-line is-warning';
+      progressEl.textContent = record.note;
+    } else if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
       progressEl.className = 'progress-line';
       progressEl.textContent = translateFn('popup_card_state_in_progress');
     } else if (record.state === DOWNLOAD_STATES.COMPLETE) {
       progressEl.className = 'progress-line is-done';
       progressEl.textContent = translateFn('popup_card_state_done');
-      // A truncated or partial file keeps its warning.
-      if (!record.hasNote && !silent) {
-        announceDownloaded(record);
-      }
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
@@ -1189,6 +1237,14 @@ export function createPopupController(deps = {}) {
       if (record.state === DOWNLOAD_STATES.CANCELLED && !silent) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       }
+    }
+    // A caveat of a single download is already in the banner, which the lightbox repeats.
+    if (!record.hasNote) {
+      mirrorCardToLightbox(entry);
+    }
+    // A truncated or partial file keeps its warning.
+    if (record.state === DOWNLOAD_STATES.COMPLETE && !record.hasNote && !silent) {
+      announceDownloaded(record);
     }
   }
 
@@ -1201,11 +1257,17 @@ export function createPopupController(deps = {}) {
     if (!requestId) {
       return;
     }
+    // A resumed download may fail again under the same id: that failure is a new one.
+    if (message.state === DOWNLOAD_STATES.IN_PROGRESS) {
+      state.knownFailureIds.delete(requestId);
+    }
     const record = outcomes.get(requestId);
     if (!record) {
       // The answer to the download request is still on its way.
       if (state.localPendingRequestIds.has(requestId)) {
         outcomes.hold(message);
+      } else if (message.state !== DOWNLOAD_STATES.IN_PROGRESS) {
+        settleUnrecordedDownload(message);
       }
       return;
     }
@@ -1236,6 +1298,403 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Ends a download this popup did not start itself (it was reopened meanwhile), known only through
+   * the build its progress messages described.
+   * @param {{ requestId: string, state: string, error?: string, downloadId?: number }} message
+   */
+  function settleUnrecordedDownload(message) {
+    const { requestId } = message;
+    let buildUrl = '';
+    for (const [url, build] of state.activeBuildsByUrl) {
+      if (build.requestId === requestId) {
+        buildUrl = url;
+        state.activeBuildsByUrl.delete(url);
+      }
+    }
+    const entry = findCardEntryForBuild(requestId, buildUrl);
+    const url = entry ? entry.item.url : buildUrl;
+    // Nothing on screen ever mentioned this request: what the background kept of it is read again.
+    if (!url) {
+      if (message.state === DOWNLOAD_STATES.INTERRUPTED) {
+        scheduleMediaRefresh();
+      }
+      return;
+    }
+    const item = entry ? entry.item : state.items.find((candidate) => candidate.url === url);
+    const record = {
+      url,
+      name: (item && item.suggestedFilename) || '',
+      hasNote: false,
+      downloadId: message.downloadId,
+      state: message.state,
+      error: message.error || '',
+      // A running batch speaks for its own files.
+      silent: state.batchRunning && isBatchRequestId(requestId)
+    };
+    outcomes.track(requestId, record);
+    resetProgressAnnouncement(requestId);
+    if (entry) {
+      entry.activeRequestId = requestId;
+      entry.trackedRequestId = requestId;
+      showTrackedOutcome(requestId, record);
+      return;
+    }
+    if (record.silent) {
+      return;
+    }
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+      reportFailure({ requestId, name: record.name, error: record.error });
+    } else if (record.state === DOWNLOAD_STATES.CANCELLED) {
+      setStatusBanner(translateFn('popup_status_download_cancelled'));
+    } else if (record.state === DOWNLOAD_STATES.COMPLETE && record.name) {
+      announceDownloaded(record);
+    }
+  }
+
+  /**
+   * Says in the banner that a file failed, naming it when its name is known.
+   * @param {{ name: string, error: string }} record
+   */
+  function showFailureBanner(record) {
+    const reason = localizeError(record.error, translateFn);
+    setFailureBanner(record.name
+      ? translateFn('popup_status_download_failed_named', [leafName(record.name), reason])
+      : reason);
+  }
+
+  /**
+   * Writes a failure in the banner and remembers it, for the notices that may follow.
+   * @param {string} failureText
+   * @param {string} [before] What the banner keeps saying ahead of it.
+   */
+  function setFailureBanner(failureText, before = '') {
+    const banner = before ? `${before} ${failureText}` : failureText;
+    state.failureBanner = { text: failureText, banner };
+    setStatusBanner(banner, true);
+  }
+
+  /**
+   * Writes a notice that follows a list load: a failure the load just showed stays next to it.
+   * @param {string} text
+   */
+  function setNoticeBanner(text) {
+    const shown = state.failureBanner;
+    if (shown && els.statusBanner.textContent === shown.banner) {
+      setFailureBanner(shown.text, text);
+    } else {
+      setStatusBanner(text);
+    }
+  }
+
+  /**
+   * Tells the background which failures the user has been shown, so that only those are forgotten.
+   * @param {string[]} requestIds
+   */
+  function markFailuresSeen(requestIds) {
+    // A popup page left in a background tab shows nothing to anyone.
+    if (doc.visibilityState === 'hidden') {
+      return;
+    }
+    const fresh = requestIds.filter((requestId) => requestId && !state.knownFailureIds.has(requestId));
+    if (fresh.length === 0) {
+      return;
+    }
+    for (const requestId of fresh) {
+      state.knownFailureIds.add(requestId);
+    }
+    const byTab = new Map();
+    for (const requestId of fresh) {
+      const tabId = state.requestTabs.get(requestId) ?? state.activeTabId;
+      byTab.set(tabId, [...(byTab.get(tabId) || []), requestId]);
+    }
+    for (const [tabId, ids] of byTab) {
+      if (typeof tabId !== 'number') {
+        continue;
+      }
+      // The background refuses a longer list.
+      for (let start = 0; start < ids.length; start += LIMITS.MAX_TAB_FAILURES) {
+        Promise.resolve(send({
+          type: MESSAGE_TYPES.FAILURES_SEEN,
+          tabId,
+          requestIds: ids.slice(start, start + LIMITS.MAX_TAB_FAILURES)
+        })).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Whether the card of a file is on screen to carry its status.
+   * @param {object | null | undefined} entry
+   * @returns {boolean}
+   */
+  function isCardShown(entry) {
+    return Boolean(entry) && !entry.card.classList.contains('hidden');
+  }
+
+  /**
+   * Whether a request built one file out of several: no card stands for it.
+   * @param {string | undefined} requestId
+   * @returns {boolean}
+   */
+  function isArchiveRequestId(requestId) {
+    return ARCHIVE_REQUEST_PREFIXES.some((prefix) => String(requestId).startsWith(prefix));
+  }
+
+  /**
+   * Shows a failure of a single request where the user can see it, and only then marks it seen: on
+   * its card when that is on screen, else in the banner, under the file name when it has one.
+   * @param {{ requestId: string, entry?: object | null, name?: string, error: string }} failure
+   */
+  function reportFailure({ requestId, entry, name, error }) {
+    if (!isCardShown(entry)) {
+      showFailureBanner({ name, error });
+    }
+    markFailuresSeen([requestId]);
+  }
+
+  /**
+   * Sends a message to the background. A request that starts a download remembers its tab, and says
+   * so when the list it starts from came from a private window.
+   * @param {{ type: string, payload?: object, items?: object[] }} message
+   * @returns {Promise<any>}
+   */
+  function send(message) {
+    if (!DOWNLOAD_MESSAGE_TYPES.has(message.type)) {
+      return chromeApi.runtime.sendMessage(message);
+    }
+    const marked = (request) => {
+      rememberRequestTab(request.requestId, typeof request.tabId === 'number' ? request.tabId : state.activeTabId);
+      return state.listPrivate ? { ...request, privateOrigin: true } : request;
+    };
+    return chromeApi.runtime.sendMessage({
+      ...message,
+      ...(message.payload ? { payload: marked(message.payload) } : {}),
+      ...(message.items ? { items: message.items.map(marked) } : {})
+    });
+  }
+
+  /**
+   * Notes the tab a request belongs to: its failure is kept there, whatever tab is shown by then.
+   * @param {string | undefined} requestId
+   * @param {number | null | undefined} tabId
+   */
+  function rememberRequestTab(requestId, tabId) {
+    if (requestId && typeof tabId === 'number') {
+      state.requestTabs.set(requestId, tabId);
+    }
+  }
+
+  /**
+   * Passes a request of a drawer to the background. The drawer says itself why it failed.
+   * @param {{ type: string, payload?: { requestId?: string, url?: string } }} message
+   * @returns {Promise<object>}
+   */
+  async function sendForDrawer(message) {
+    const response = await send(message);
+    const { requestId, url } = message.payload || {};
+    if (response && !response.ok && requestId && !isCancelledErrorCode(response.error)) {
+      markFailuresSeen([requestId]);
+    } else if (response && response.ok && message.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+      forgetRecentFailure(url);
+    }
+    return response;
+  }
+
+  /**
+   * Drops the kept failure of a file that a newer attempt has taken over.
+   * @param {string} url
+   */
+  function forgetRecentFailure(url) {
+    if (!state.recentFailures.delete(url)) {
+      return;
+    }
+    const entry = state.cardsByUrl.get(url);
+    if (entry && entry.showsRecentFailure) {
+      entry.showsRecentFailure = false;
+      if (!entry.activeRequestId && !entry.trackedRequestId) {
+        entry.showingOutcome = false;
+        entry.progressEl.classList.add('hidden');
+        entry.progressEl.textContent = '';
+        updateStreamLimitWarning(entry, cardContext);
+      }
+    }
+  }
+
+  /**
+   * Whether the card's own attempt has the last word over a kept failure: it is still running, it is
+   * the failed one, or it started later. Request ids carry the time they were made.
+   * @param {object} entry
+   * @param {{ requestId: string }} failure
+   * @returns {boolean}
+   */
+  function isOutdatedByCard(entry, failure) {
+    if (entry.activeRequestId) {
+      return true;
+    }
+    const own = entry.trackedRequestId;
+    if (!own) {
+      return false;
+    }
+    const record = outcomes.get(own);
+    if (own === failure.requestId || (record && (record.state === null || record.state === DOWNLOAD_STATES.IN_PROGRESS))) {
+      return true;
+    }
+    const startedAt = (requestId) => Number((REQUEST_TIME_PATTERN.exec(requestId) || [])[1]);
+    return startedAt(own) >= startedAt(failure.requestId);
+  }
+
+  /**
+   * Writes on a card the failure that happened while no popup was open to show it.
+   * @param {object} entry
+   */
+  function showRecentFailure(entry) {
+    const failure = state.recentFailures.get(entry.item.url);
+    if (!failure || isOutdatedByCard(entry, failure)) {
+      return;
+    }
+    // Another tab listing the same file keeps its card: the failure is not its own.
+    if (failure.tabId !== state.activeTabId) {
+      if (entry.showsRecentFailure) {
+        entry.showsRecentFailure = false;
+        entry.showingOutcome = false;
+        entry.progressEl.classList.add('hidden');
+        entry.progressEl.textContent = '';
+        updateStreamLimitWarning(entry, cardContext);
+      }
+      return;
+    }
+    // An earlier, finished attempt of this card no longer has the last word.
+    entry.trackedRequestId = '';
+    entry.showsRecentFailure = true;
+    entry.showingCapWarning = false;
+    entry.showingOutcome = true;
+    entry.outcomeOver = false;
+    entry.progressEl.className = 'error-line';
+    entry.progressEl.textContent = localizeError(failure.error, translateFn);
+    entry.progressEl.classList.remove('hidden');
+  }
+
+  /**
+   * Keeps the failures of an answer until they are on screen, whatever becomes of the load that
+   * asked for them. The background still has them: an answer repeats what was not acknowledged.
+   * @param {number} tabId
+   * @param {Array<object> | undefined} failures Newest first.
+   */
+  function holdRecentFailures(tabId, failures) {
+    if (!Array.isArray(failures) || failures.length === 0) {
+      return;
+    }
+    const byId = new Map([...failures, ...(state.heldFailuresByTab.get(tabId) || [])]
+      .filter((failure) => failure && !state.knownFailureIds.has(failure.requestId))
+      .map((failure) => [failure.requestId, failure]));
+    for (const requestId of byId.keys()) {
+      rememberRequestTab(requestId, tabId);
+    }
+    state.heldFailuresByTab.delete(tabId);
+    state.heldFailuresByTab.set(tabId, [...byId.values()].slice(0, LIMITS.MAX_TAB_FAILURES));
+    if (state.heldFailuresByTab.size > LIMITS.MAX_TAB_FAILURES) {
+      state.heldFailuresByTab.delete(state.heldFailuresByTab.keys().next().value);
+    }
+  }
+
+  /**
+   * Shows the failures held for the displayed tab, once its list is up to date: on their card when
+   * it is on screen, otherwise in one banner naming the latest of them. Only what was shown is
+   * acknowledged; a banner that a batch or a capture has to keep waits for its end.
+   * @param {{ append?: boolean }} [options={}] append keeps the banner text that ends a batch or capture
+   */
+  function presentRecentFailures({ append = false } = {}) {
+    const tabId = state.activeTabId;
+    if (state.shownLoadGeneration !== state.loadGeneration || !state.heldFailuresByTab.has(tabId)) {
+      return;
+    }
+    const failures = state.heldFailuresByTab.get(tabId)
+      .filter((failure) => !state.knownFailureIds.has(failure.requestId));
+    // Oldest first, so that the latest failure of a file is the one that stays.
+    for (const failure of [...failures].reverse()) {
+      if (failure.url && state.items.some((item) => item.url === failure.url)) {
+        state.recentFailures.set(failure.url, { ...failure, tabId });
+      }
+    }
+    for (const entry of state.cardsByUrl.values()) {
+      showRecentFailure(entry);
+    }
+    const shown = [];
+    const offCard = [];
+    for (const failure of failures) {
+      const entry = failure.url ? state.cardsByUrl.get(failure.url) : null;
+      // A newer attempt on that card has taken over: its own status is what there is to see.
+      if (entry && (isOutdatedByCard(entry, failure) || isCardShown(entry))) {
+        shown.push(failure);
+      } else {
+        offCard.push(failure);
+      }
+    }
+    const busy = !state.batchStateKnown || state.batchRunning || Boolean(state.activeTabCapture);
+    if (offCard.length > 0 && !busy) {
+      showKeptFailuresBanner(offCard, append);
+      shown.push(...offCard);
+    }
+    // A hidden page keeps them all, and shows them again once it is looked at.
+    if (doc.visibilityState === 'hidden') {
+      return;
+    }
+    state.heldFailuresByTab.set(tabId, failures.filter((failure) => !shown.includes(failure)));
+    markFailuresSeen(shown.map((failure) => failure.requestId));
+  }
+
+  /**
+   * Says in one banner that downloads failed, naming the latest of them when it has a name.
+   * @param {Array<{ name: string }>} failures Newest first, at least one.
+   * @param {boolean} append
+   */
+  function showKeptFailuresBanner(failures, append) {
+    const { name } = failures[0];
+    const plural = failures.length === 1 ? 'one' : 'other';
+    const args = failures.length === 1 ? [] : [String(failures.length)];
+    const text = name
+      ? translateFn(`popup_status_recent_failures_named_${plural}`, [...args, leafName(name)])
+      : translateFn(`popup_status_recent_failures_${plural}`, args);
+    const current = els.statusBanner.textContent;
+    const summary = current !== '' && current === state.summaryBanner;
+    let before = append || summary ? current : '';
+    // Told again to a page looked at only now: the failure part is rewritten, not doubled.
+    const shown = state.failureBanner;
+    if (shown && before === shown.banner) {
+      before = before.slice(0, -shown.text.length).trim();
+    }
+    setFailureBanner(text, before);
+    if (summary) {
+      state.summaryBanner = els.statusBanner.textContent;
+      // A late rewrite of the summary still recognizes its own banner.
+      if (currentBatch && current === currentBatch.bannerText) {
+        currentBatch.bannerText = state.summaryBanner;
+      }
+    }
+  }
+
+  /**
+   * Repeats a card's status line inside the lightbox, which hides the card while open on it.
+   * @param {object} entry
+   * @param {{ key: string, percent: number }} [progress] Set for a progress tick.
+   */
+  function mirrorCardToLightbox(entry, progress) {
+    const { progressEl } = entry;
+    if (state.lightboxEntry !== entry || progressEl.classList.contains('hidden')) {
+      return;
+    }
+    const shown = els.lightboxStatus ? els.lightboxStatus.textContent : '';
+    if (shown === progressEl.textContent) {
+      return;
+    }
+    // A live region: progress is written at the same milestones as it is announced.
+    if (progress && !isNewMilestone(`lightbox_${progress.key}`, progress.percent) && shown) {
+      return;
+    }
+    lightbox.showLightboxStatus(progressEl.textContent, progressEl.classList.contains('error-line'));
+  }
+
+  /**
    * Renders a record on its card, when that card still follows this request.
    * @param {string} requestId
    * @param {object} record
@@ -1250,14 +1709,21 @@ export function createPopupController(deps = {}) {
     const unseen = !followed || state.lightboxEntry || entry.card.classList.contains('hidden');
     // A batch speaks for its files only while its progress or its summary is what the banner shows.
     const { batch } = record;
-    const alone = !batch || batch !== currentBatch
-      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText);
-    if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
-      setStatusBanner(translateFn('popup_status_download_failed_named', [
-        leafName(record.name),
-        localizeError(record.error, translateFn)
-      ]), true);
-    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
+    const alone = !record.silent && (!batch || batch !== currentBatch
+      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText));
+    if (record.state !== DOWNLOAD_STATES.INTERRUPTED) {
+      return;
+    }
+    if (alone && unseen) {
+      showFailureBanner(record);
+      markFailuresSeen([requestId]);
+      return;
+    }
+    if (followed && isCardShown(entry)) {
+      markFailuresSeen([requestId]);
+    }
+    // A batch file may have no card at all.
+    if (!record.batch && entry) {
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
         setStatusBanner('');
       }
@@ -1328,7 +1794,9 @@ export function createPopupController(deps = {}) {
     entry.activeRequestId = requestId;
     entry.trackedRequestId = '';
     entry.showingCapWarning = false;
+    entry.showingOutcome = false;
     state.localPendingRequestIds.add(requestId);
+    state.recentFailures.delete(item.url);
     setStatusBanner('');
     downloadBtn.disabled = true;
     if (entry.audioExtractBtn) {
@@ -1353,13 +1821,14 @@ export function createPopupController(deps = {}) {
     if (isOffscreenBuild) {
       setProgressBar(entry, Number.NaN);
       announceProgress(requestId, 0, progressEl.textContent);
+      mirrorCardToLightbox(entry);
     }
 
     let failed = false;
     let accepted = null;
     try {
       const effectiveUrl = entry.recoloredSvgUrl || item.url;
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
         payload: {
           url: effectiveUrl,
@@ -1400,6 +1869,8 @@ export function createPopupController(deps = {}) {
       }
     } catch (err) {
       failed = true;
+      entry.showingOutcome = true;
+      entry.outcomeOver = Boolean(err) && err.message === 'DOWNLOAD_CANCELLED';
       if (err && err.message === 'DOWNLOAD_CANCELLED') {
         progressEl.className = 'progress-line';
         progressEl.textContent = localizeError(err.message, translateFn);
@@ -1410,7 +1881,9 @@ export function createPopupController(deps = {}) {
         progressEl.textContent = localizeError(err.message, translateFn);
         progressEl.classList.remove('hidden');
         announceStatus(progressEl.textContent);
+        reportFailure({ requestId, entry, name: item.suggestedFilename, error: err.message });
       }
+      mirrorCardToLightbox(entry);
     } finally {
       state.localPendingRequestIds.delete(requestId);
       resetProgressAnnouncement(requestId);
@@ -1479,10 +1952,12 @@ export function createPopupController(deps = {}) {
     // A direct subtitle file (VTT to SRT) involves no HLS playlist: keep the status neutral.
     const isDirectSubtitle = entry.item.type === MEDIA_TYPES.SUBTITLE && !entry.item.isStream;
     setStatusBanner(translateFn(isDirectSubtitle ? 'popup_status_preparing' : 'popup_status_hls_preparing'));
+    const requestId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await sendForDrawer({
         type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
         payload: {
+          requestId,
           subtitleUrl,
           subtitleFormat: fmt,
           filename: stem,
@@ -1521,7 +1996,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     if (state.activeCompanionUrl && state.activeCompanionUrl === resolvedUrl) {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD,
         url: resolvedUrl
       }).catch(() => {});
@@ -1547,7 +2022,7 @@ export function createPopupController(deps = {}) {
       // The suggested name ends with a MIME-derived extension (possibly unknown, e.g. x-wav): always send the stem.
       const baseStem = baseFilename ? baseFilename.replace(/\.[^./\\]+$/, '') : '';
       const targetFilename = options.audioOnly && baseStem ? `${baseStem}_audio` : baseStem;
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
         payload: {
           url: resolvedUrl,
@@ -1638,7 +2113,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.OPEN_STREAM_SAVER,
         payload: {
           url: entry.item.url,
@@ -1678,7 +2153,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     try {
-      const status = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CHECK_COMPANION });
+      const status = await send({ type: MESSAGE_TYPES.CHECK_COMPANION });
       state.companionAvailable = Boolean(status && status.ok && status.available);
       // A host below the minimum version rejects downloads, so the pack export must not default to it.
       packCtrl.setCompanionAvailable(Boolean(
@@ -1707,7 +2182,7 @@ export function createPopupController(deps = {}) {
     const triggerBtn = entry.gifExportBtn;
     if (entry.activeAnimatedRequestId) {
       const cancelId = entry.activeAnimatedRequestId;
-      chromeApi.runtime.sendMessage({
+      send({
         type: entry.activeAnimatedUseCompanion
           ? MESSAGE_TYPES.CANCEL_COMPANION_DOWNLOAD
           : MESSAGE_TYPES.CANCEL_DOWNLOAD,
@@ -1737,7 +2212,7 @@ export function createPopupController(deps = {}) {
     }
     setStatusBanner(translateFn('popup_status_converting_animated'));
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await sendForDrawer({
         type: MESSAGE_TYPES.EXPORT_ANIMATED_MEDIA,
         payload
       });
@@ -1791,13 +2266,13 @@ export function createPopupController(deps = {}) {
     onDownload: triggerDownload,
     onDownloadSubtitle: triggerSubtitleDownload,
     onCancel: (requestId) => {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
         requestId
       }).catch(() => {});
     },
     onStopRecord: (requestId) => {
-      chromeApi.runtime.sendMessage({
+      send({
         type: MESSAGE_TYPES.STOP_LIVE_RECORD,
         requestId
       }).catch(() => {});
@@ -1820,7 +2295,7 @@ export function createPopupController(deps = {}) {
     let meta = state.hlsMetaByUrl.get(entry.item.url);
     if (!meta) {
       try {
-        const response = await chromeApi.runtime.sendMessage({
+        const response = await send({
           type: MESSAGE_TYPES.INSPECT_HLS,
           url: entry.item.url,
           referer: entry.item.referer || state.activeTabUrl || ''
@@ -2024,6 +2499,7 @@ export function createPopupController(deps = {}) {
         entry.progressEl.classList.add('hidden');
         hideProgressBar(entry);
       }
+      showRecentFailure(entry);
       entry.card.classList.remove('hidden');
       return entry;
     });
@@ -2113,6 +2589,7 @@ export function createPopupController(deps = {}) {
       setStatusBanner(translateFn('popup_status_loading'));
     }
 
+    let unscannable = false;
     try {
       const [tab] = await chromeApi.tabs.query({ active: true, currentWindow: true });
       if (generation !== state.loadGeneration) {
@@ -2126,27 +2603,32 @@ export function createPopupController(deps = {}) {
       state.activeTabUrl = tab.url || '';
       state.activeTabTitle = tab.title || '';
 
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
         tabId: tab.id,
         tabUrl: state.activeTabUrl
       });
+      // Before any way out: a later answer for another tab would not carry these.
+      holdRecentFailures(tab.id, response && response.recentFailures);
       if (generation !== state.loadGeneration) {
+        presentRecentFailures();
         return;
       }
 
       if (!response || !response.ok) {
+        unscannable = Boolean(response && response.recentFailures);
         throw new Error((response && response.error) || 'NO_ACTIVE_TAB');
       }
 
       state.items = response.items || [];
+      state.listPrivate = response.privateOrigin === true;
       state.hasBlobVideo = Boolean(response.hasBlobVideo);
       state.lastLoadError = false;
       state.hasActiveBuildSnapshot = false;
       state.activeBuildsByUrl.clear();
       let recoveredTabCapture = null;
       try {
-        const buildsResp = await chromeApi.runtime.sendMessage({
+        const buildsResp = await send({
           type: MESSAGE_TYPES.GET_ACTIVE_BUILDS
         });
         if (generation !== state.loadGeneration) {
@@ -2155,6 +2637,9 @@ export function createPopupController(deps = {}) {
         if (buildsResp && buildsResp.ok && Array.isArray(buildsResp.builds)) {
           state.hasActiveBuildSnapshot = true;
           for (const build of buildsResp.builds) {
+            if (build) {
+              rememberRequestTab(build.requestId, build.tabId);
+            }
             if (build && build.isTabCapture && build.requestId) {
               recoveredTabCapture = {
                 requestId: build.requestId,
@@ -2185,6 +2670,8 @@ export function createPopupController(deps = {}) {
       state.firstLoadSettled = true;
       updateCounts();
       renderList();
+      state.shownLoadGeneration = generation;
+      presentRecentFailures();
     } catch (err) {
       if (generation !== state.loadGeneration) {
         return;
@@ -2195,6 +2682,11 @@ export function createPopupController(deps = {}) {
       updateCounts();
       renderList();
       setStatusBanner(localizeError(err.message, translateFn), true);
+      // The answer of a page that cannot be scanned still carries its failures.
+      if (unscannable) {
+        state.shownLoadGeneration = generation;
+        presentRecentFailures({ append: true });
+      }
     } finally {
       if (generation === state.loadGeneration) {
         els.refreshBtn.classList.remove('is-spinning');
@@ -2239,7 +2731,7 @@ export function createPopupController(deps = {}) {
       try {
         await loadActiveTabMedia({ showLoading: false });
         if (!state.lastLoadError) {
-          setStatusBanner(translateFn('popup_status_host_access_granted'));
+          setNoticeBanner(translateFn('popup_status_host_access_granted'));
         }
       } catch {
         // The reload is best-effort; the permission state is already applied
@@ -2308,7 +2800,7 @@ export function createPopupController(deps = {}) {
     setStatusBanner(translateFn('popup_status_reloading_tab'));
 
     try {
-      const clearResp = await chromeApi.runtime.sendMessage({
+      const clearResp = await send({
         type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,
         tabId: targetTabId
       });
@@ -2371,7 +2863,7 @@ export function createPopupController(deps = {}) {
     return runBatchDownloads({
       batchItems,
       state,
-      chromeApi,
+      chromeApi: { runtime: { sendMessage: send } },
       translateFn,
       setStatusBanner: setBatchBanner,
       hideBatchConfirm,
@@ -2400,7 +2892,10 @@ export function createPopupController(deps = {}) {
       activeRequestId: '',
       startedCount: 0,
       failedCount: 0,
+      cancelledCount: 0,
+      partialCount: 0,
       failures: new Map(),
+      failedIds: new Set(),
       summary: null,
       bannerText: '',
       rewriteTimer: null
@@ -2416,8 +2911,14 @@ export function createPopupController(deps = {}) {
         batch: currentBatch
       });
       const entry = state.cardsByUrl.get(url);
+      state.recentFailures.delete(url);
       if (entry) {
         entry.trackedRequestId = requestId;
+        if (entry.showingOutcome) {
+          entry.showingOutcome = false;
+          entry.progressEl.classList.add('hidden');
+          entry.progressEl.textContent = '';
+        }
       }
     }
   }
@@ -2425,7 +2926,8 @@ export function createPopupController(deps = {}) {
   /**
    * Reads from the queue counters what became of the file it just finished handing to the browser:
    * a download that stays in progress announces nothing by itself.
-   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, lastError?: string }} snapshot
+   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, cancelledCount?: number,
+   *   partialCount?: number, lastError?: string }} snapshot
    */
   function followBatchQueue(snapshot) {
     const batch = currentBatch;
@@ -2443,6 +2945,10 @@ export function createPopupController(deps = {}) {
           // Already counted by the queue, so it is not added to the late failures.
           record.state = DOWNLOAD_STATES.INTERRUPTED;
           record.error = snapshot.lastError;
+          batch.failedIds.add(finishedId);
+          showTrackedOutcome(finishedId, record);
+        } else if (snapshot.cancelledCount > batch.cancelledCount) {
+          record.state = DOWNLOAD_STATES.CANCELLED;
           showTrackedOutcome(finishedId, record);
         }
       }
@@ -2450,6 +2956,8 @@ export function createPopupController(deps = {}) {
     batch.activeRequestId = snapshot.activeRequestId || '';
     batch.startedCount = snapshot.startedCount || 0;
     batch.failedCount = snapshot.failedCount || 0;
+    batch.cancelledCount = snapshot.cancelledCount || 0;
+    batch.partialCount = snapshot.partialCount || 0;
   }
 
   /**
@@ -2458,15 +2966,21 @@ export function createPopupController(deps = {}) {
    */
   function publishBatchSummary(summary) {
     const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
+    // A summary that counts failures has shown them, whether or not their files have a card.
+    if (currentBatch && (late.length > 0 || (!summary.aborted && summary.failedCount > 0))) {
+      markFailuresSeen([...currentBatch.failedIds, ...currentBatch.failures.keys()]);
+    }
     if (late.length === 0) {
       setStatusBanner(...describeBatchOutcome(summary, translateFn));
     } else {
-      // After Stop the queue also counts the file it cancelled, which did not fail.
+      // An older background worker also counts the file Stop cancelled, which did not fail.
       const cancelled = summary.aborted && isCancelledErrorCode(summary.lastError) ? 1 : 0;
       const adjusted = {
         ...summary,
         aborted: false,
         startedCount: Math.max(0, summary.startedCount - late.length),
+        // A file refused late is not also announced as incomplete beyond what is left.
+        partialCount: Math.min(summary.partialCount || 0, Math.max(0, summary.startedCount - late.length)),
         failedCount: summary.failedCount - cancelled + late.length,
         lastError: late.at(-1)
       };
@@ -2481,10 +2995,14 @@ export function createPopupController(deps = {}) {
         setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
       }
     }
-    if (currentBatch) {
-      currentBatch.summary = summary;
-      currentBatch.bannerText = els.statusBanner.textContent;
+    state.summaryBanner = els.statusBanner.textContent;
+    const batch = currentBatch;
+    if (batch) {
+      batch.summary = summary;
+      batch.bannerText = els.statusBanner.textContent;
     }
+    // The queue is released right after this returns: what it held back can be told then.
+    queueMicrotask(() => presentRecentFailures({ append: true }));
   }
 
   /**
@@ -2553,7 +3071,13 @@ export function createPopupController(deps = {}) {
     }
     const lost = !response.running && !response.total && currentBatch;
     applyBatchSnapshot(batchSnapshotDeps(lost
-      ? { ...response, startedCount: currentBatch.startedCount, failedCount: currentBatch.failedCount }
+      ? {
+        ...response,
+        startedCount: currentBatch.startedCount,
+        failedCount: currentBatch.failedCount,
+        cancelledCount: currentBatch.cancelledCount,
+        partialCount: currentBatch.partialCount
+      }
       : response));
   }
 
@@ -2575,7 +3099,7 @@ export function createPopupController(deps = {}) {
    */
   async function restoreBatchState() {
     try {
-      const response = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
+      const response = await send({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
       if (response && response.ok && response.running) {
         applyBatchSnapshot(batchSnapshotDeps(response));
       }
@@ -2615,21 +3139,23 @@ export function createPopupController(deps = {}) {
       )
         ? requestedConvert
         : '';
+      const cardEntry = state.cardsByUrl.get(item.url);
+      const recolored = (cardEntry && cardEntry.recoloredSvgUrl) || '';
       return {
-        url: item.url,
+        url: recolored || item.url,
         filename: item.suggestedFilename || '',
         ext: item.ext || '',
         type: item.type || '',
         width: item.width || 0,
         height: item.height || 0,
-        symbolId: item.svgSymbolId || '',
+        symbolId: recolored ? '' : (item.svgSymbolId || ''),
         convertTo,
         rasterSizePx: convertTo ? rasterSizePx : 0
       };
     });
 
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.EXPORT_BATCH_ZIP,
         payload: {
           items: zipItems,
@@ -2652,6 +3178,7 @@ export function createPopupController(deps = {}) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       } else {
         setStatusBanner(localizeError(err && err.message, translateFn), true);
+        markFailuresSeen([requestId]);
       }
       return null;
     } finally {
@@ -2709,7 +3236,7 @@ export function createPopupController(deps = {}) {
         els.tabCaptureBtn.disabled = true;
       }
       try {
-        const stopResp = await chromeApi.runtime.sendMessage({
+        const stopResp = await send({
           type: MESSAGE_TYPES.STOP_TAB_CAPTURE,
           requestId: state.activeTabCapture.requestId
         });
@@ -2738,7 +3265,7 @@ export function createPopupController(deps = {}) {
     setStatusBanner(formatTabCaptureStatus(0, 0));
 
     try {
-      const response = await chromeApi.runtime.sendMessage({
+      const response = await send({
         type: MESSAGE_TYPES.START_TAB_CAPTURE,
         payload: {
           tabId: state.activeTabId,
@@ -2758,6 +3285,7 @@ export function createPopupController(deps = {}) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       } else {
         setStatusBanner(localizeError(err && err.message, translateFn), true);
+        markFailuresSeen([requestId]);
       }
       return null;
     } finally {
@@ -2765,6 +3293,7 @@ export function createPopupController(deps = {}) {
       if (state.activeTabCapture && state.activeTabCapture.requestId === requestId) {
         state.activeTabCapture = null;
         updateTabCaptureUi();
+        presentRecentFailures({ append: true });
       }
     }
   }
@@ -2824,17 +3353,20 @@ export function createPopupController(deps = {}) {
         isLiveRecord: Boolean(message.isLiveRecord),
         bytes: Number.isFinite(message.bytes) ? message.bytes : 0
       };
-      if (message.url && message.requestId) {
-        state.activeBuildsByUrl.set(message.url, {
+      // A recoloured SVG is downloaded from another address than the one its card is known by.
+      const tracked = outcomes.get(message.requestId);
+      const buildUrl = tracked ? tracked.url : message.url;
+      if (buildUrl && message.requestId) {
+        state.activeBuildsByUrl.set(buildUrl, {
           requestId: message.requestId,
-          url: message.url,
+          url: buildUrl,
           done: message.done || 0,
           total: message.total || 0,
           isLiveRecord: progressOpts.isLiveRecord,
           bytes: progressOpts.bytes
         });
       }
-      const entry = findCardEntryForBuild(message.requestId, message.url);
+      const entry = findCardEntryForBuild(message.requestId, buildUrl);
       if (!entry) {
         return;
       }
@@ -2860,6 +3392,10 @@ export function createPopupController(deps = {}) {
         progressPercent(message.done, message.total),
         entry.progressEl.textContent
       );
+      mirrorCardToLightbox(entry, {
+        key: message.requestId || entry.activeRequestId,
+        percent: progressPercent(message.done, message.total)
+      });
       return;
     }
 
@@ -2896,6 +3432,14 @@ export function createPopupController(deps = {}) {
       }
       // A second attempt of a refused file also reports here: its outcome is already followed.
       const tracked = outcomes.get(message.requestId);
+      if (tracked) {
+        state.activeBuildsByUrl.delete(tracked.url);
+      }
+      const fromBatch = isBatchRequestId(message.requestId);
+      if (fromBatch && message.ok && tracked && hasIncompleteNote(message)) {
+        tracked.hasNote = true;
+        tracked.note = describeDownloadNote(message);
+      }
       if (message.ok && tracked && !tracked.batch) {
         // Progress of the second attempt attached a build to the card again, and nothing else ends it.
         const followed = state.cardsByUrl.get(tracked.url);
@@ -2915,10 +3459,34 @@ export function createPopupController(deps = {}) {
           setStatusBanner(translateFn('popup_status_download_cancelled'));
         } else {
           setStatusBanner(localizeError(message.error, translateFn), true);
+          markFailuresSeen([message.requestId]);
         }
+        presentRecentFailures({ append: true });
         return;
       }
-      const entry = findCardEntryForBuild(message.requestId, message.url);
+      const finishedUrl = tracked ? tracked.url : message.url;
+      if (message.ok && finishedUrl && !isArchiveRequestId(message.requestId)) {
+        forgetRecentFailure(finishedUrl);
+      }
+      const entry = findCardEntryForBuild(message.requestId, finishedUrl);
+      const archive = isArchiveRequestId(message.requestId);
+      const failed = !message.ok && message.error !== 'DOWNLOAD_CANCELLED';
+      const item = entry ? entry.item : state.items.find((candidate) => candidate.url === finishedUrl);
+      // Every popup hears this: only one that knows the file, or its archive, has something to say.
+      const own = archive ? Boolean(entry) : Boolean(entry || item || tracked);
+      if (failed && !own) {
+        scheduleMediaRefresh();
+      }
+      // A running batch speaks for its files: a failure without a card waits for its summary.
+      if (failed && own && (isCardShown(entry) || !(fromBatch && state.batchRunning))) {
+        reportFailure({
+          requestId: message.requestId,
+          // The card of an archive only carried its progress: the banner tells the failure.
+          entry: archive ? null : entry,
+          name: archive ? '' : ((tracked && tracked.name) || (item && item.suggestedFilename) || ''),
+          error: message.error
+        });
+      }
       if (!entry) {
         return;
       }
@@ -2939,28 +3507,46 @@ export function createPopupController(deps = {}) {
         entry.cancelBtn.classList.add('hidden');
         setAriaDisabled(entry.cancelBtn, false);
       }
-      const fromBatch = isBatchRequestId(message.requestId);
       if (message.ok && tracked && tracked.state) {
         renderDownloadOutcome(entry, tracked);
       } else if (message.ok) {
         entry.progressEl.classList.add('hidden');
+        entry.showingOutcome = false;
         if (!fromBatch) {
           showDownloadSuccessStatus(message);
         }
         updateStreamLimitWarning(entry, cardContext);
+        if (tracked && tracked.note) {
+          entry.showingCapWarning = false;
+          entry.showingOutcome = true;
+          entry.outcomeOver = true;
+          entry.progressEl.className = 'progress-line is-warning';
+          entry.progressEl.textContent = tracked.note;
+          entry.progressEl.classList.remove('hidden');
+        }
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
+        entry.showingCapWarning = false;
+        entry.showingOutcome = true;
+        entry.outcomeOver = true;
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
         if (!fromBatch) {
           setStatusBanner(translateFn('popup_status_download_cancelled'));
         }
+      } else if (archive) {
+        // The card only carried the progress of the archive; its failure is not the file's.
+        entry.progressEl.classList.add('hidden');
       } else {
+        entry.showingCapWarning = false;
+        entry.showingOutcome = true;
+        entry.outcomeOver = false;
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
         announceStatus(entry.progressEl.textContent);
       }
+      mirrorCardToLightbox(entry);
       return;
     }
 
@@ -2973,11 +3559,19 @@ export function createPopupController(deps = {}) {
     }
 
     if (message.type === MESSAGE_TYPES.MEDIA_UPDATED && message.tabId === state.activeTabId) {
-      clearTimeout(state.refreshDebounceTimer);
-      state.refreshDebounceTimer = setTimeout(() => {
-        loadActiveTabMedia({ showLoading: false });
-      }, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
+      scheduleMediaRefresh();
     }
+  }
+
+  /**
+   * Reads the tab again shortly, once for a burst of reasons. Cards already there are kept, and the
+   * failures the background still holds come with the list.
+   */
+  function scheduleMediaRefresh() {
+    clearTimeout(state.refreshDebounceTimer);
+    state.refreshDebounceTimer = setTimeout(() => {
+      loadActiveTabMedia({ showLoading: false });
+    }, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
   }
 
   /**
@@ -3112,6 +3706,15 @@ export function createPopupController(deps = {}) {
    * @returns {Promise<void>}
    */
   async function init() {
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', () => {
+        presentRecentFailures();
+        // What failed while the page was hidden was never acknowledged.
+        if (doc.visibilityState !== 'hidden') {
+          scheduleMediaRefresh();
+        }
+      });
+    }
     doc.documentElement.lang = getLangFn();
     applyI18nFn(doc);
 
@@ -3260,7 +3863,7 @@ export function createPopupController(deps = {}) {
       }
       disarmClearConfirm();
       try {
-        const response = await chromeApi.runtime.sendMessage({
+        const response = await send({
           type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB,
           tabId: state.activeTabId
         });
@@ -3268,7 +3871,7 @@ export function createPopupController(deps = {}) {
           throw new Error((response && response.error) || 'CLEAR_FAILED');
         }
         await loadActiveTabMedia();
-        setStatusBanner(translateFn('popup_status_cleared'));
+        setNoticeBanner(translateFn('popup_status_cleared'));
       } catch (err) {
         setStatusBanner(localizeError(err.message, translateFn), true);
       }
@@ -3376,7 +3979,7 @@ export function createPopupController(deps = {}) {
       state.batchAbortRequested = true;
       // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
       setAriaDisabled(els.stopBatchBtn, true);
-      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
+      send({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
         .then(applyCancelAnswer)
         .catch(() => {});
     });
@@ -3504,6 +4107,8 @@ export function createPopupController(deps = {}) {
     refreshHostAccess();
     await loadActiveTabMedia();
     await restoreBatchState();
+    state.batchStateKnown = true;
+    presentRecentFailures({ append: true });
   }
 
   return {

@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handleBatchProgress, runBatchDownloads } from '../src/popup/batch_runner.js';
+import { describeBatchOutcome, handleBatchProgress, runBatchDownloads } from '../src/popup/batch_runner.js';
 import { createFakeBatchQueue } from './fake_batch_queue.js';
 import { IMAGE_CONVERT_FORMATS, LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
 
@@ -378,4 +378,67 @@ test('the end of a batch only unticks the files it queued', async () => {
   handleBatchProgress({ snapshot: { running: true, total: 3, completed: 1 }, state: refused, translateFn });
   handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: refused, translateFn });
   assert.equal(refused.selectedUrls.size, 2);
+});
+
+test('the batch summary words the cancelled and incomplete files from the counters', () => {
+  const translate = (k, args = []) => (args.length ? `${k}(${args.join(',')})` : k);
+  const outcome = (counters) => describeBatchOutcome({
+    startedCount: 0, failedCount: 0, lastError: '', aborted: false, capped: false, ...counters
+  }, translate);
+
+  assert.deepEqual(outcome({ startedCount: 2, cancelledCount: 1, partialCount: 1 }), [
+    'popup_status_batch_started_other(2), popup_status_batch_cancelled_one. popup_status_batch_incomplete_one',
+    false,
+    { warning: true }
+  ]);
+  assert.deepEqual(outcome({ startedCount: 1, partialCount: 3 }), [
+    'popup_status_batch_started_one. popup_status_batch_incomplete_other(3)',
+    false,
+    { warning: true }
+  ]);
+  assert.deepEqual(outcome({ cancelledCount: 2 }), ['popup_status_download_cancelled', false]);
+  assert.deepEqual(outcome({
+    startedCount: 2, failedCount: 1, lastError: 'HTTP 403', cancelledCount: 2, partialCount: 1
+  }), [
+    'popup_status_batch_partial(2,1,popup_error_http_status(403)) '
+      + 'popup_status_batch_cancelled_other(2). popup_status_batch_incomplete_one',
+    true
+  ]);
+  // Counters an older background worker does not send count as zero.
+  assert.deepEqual(outcome({ startedCount: 2 }), ['popup_status_download_started', false]);
+  // After Stop the summary stays as it was, whatever Stop itself cancelled.
+  assert.deepEqual(outcome({ startedCount: 1, cancelledCount: 1, aborted: true }), ['popup_status_batch_stopped', false]);
+});
+
+test('a batch saves a recoloured SVG in its new colours and still registers it by its own address', async () => {
+  const url = 'https://cdn.example.com/icons.svg';
+  const recolored = 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E';
+  const state = {
+    batchRunning: false,
+    settings: {},
+    cardsByUrl: new Map([[url, { recoloredSvgUrl: recolored }]])
+  };
+  let payloads = null;
+  let registered = null;
+  await runBatchDownloads({
+    batchItems: [{ url, type: 'image', ext: 'svg', svgSymbolId: 'star', suggestedFilename: 'star.svg' }],
+    state,
+    translateFn: (k) => k,
+    chromeApi: {
+      runtime: {
+        sendMessage: async (msg) => {
+          payloads = msg.items || payloads;
+          return { ok: true, running: true, total: 1, completed: 0 };
+        }
+      }
+    },
+    registerItems: (items) => {
+      registered = items;
+    }
+  });
+  assert.equal(payloads[0].url, recolored);
+  assert.equal(payloads[0].playlistUrl, recolored);
+  assert.equal(payloads[0].svgSymbolId, '');
+  assert.equal(registered[0].url, url);
+  assert.equal(registered[0].requestId, payloads[0].requestId);
 });
