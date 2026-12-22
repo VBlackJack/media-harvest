@@ -4607,3 +4607,72 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
     globalThis.chrome.downloads.search = originalSearch;
   }
 });
+
+const IMAGE_CDN = 'https://img.example.com';
+
+function domImage(url, extra = {}) {
+  return { url, type: 'image', source: 'dom', width: 0, height: 0, title: 'Photo', ...extra };
+}
+
+function networkImage(url, extra = {}) {
+  return { url, type: 'image', source: 'network', ext: 'webp', mimeType: 'image/webp', sizeBytes: 5000, ...extra };
+}
+
+/** Runs GET_MEDIA_FOR_TAB over the given scan results, one per frame, and stored network items. */
+async function mediaFromFrames(tabId, frames, networkItems = []) {
+  const realExecuteScript = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => frames.map((frame, frameId) => ({
+    frameId,
+    result: { pageTitle: 'Gallery', pageUrl: 'https://example.com/g', videoElements: [], items: [], ...frame }
+  }));
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}${tabId}`, networkItems);
+  try {
+    return await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+      tabId,
+      tabUrl: 'https://example.com/g'
+    });
+  } finally {
+    globalThis.chrome.scripting.executeScript = realExecuteScript;
+  }
+}
+
+test('service_worker drops the network copy of an alternate and lets the card inherit its MIME type', async () => {
+  const best = `${IMAGE_CDN}/photo?w=1600`;
+  const low = `${IMAGE_CDN}/photo?w=400`;
+  const other = `${IMAGE_CDN}/photo?w=800`;
+  const resp = await mediaFromFrames(
+    301,
+    [{ items: [domImage(best, { alternateUrls: [low] })] }, { items: [domImage(best, { alternateUrls: [other] })] }],
+    [networkImage(low), networkImage(other)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [best]);
+  assert.equal(resp.items[0].ext, 'webp');
+  assert.equal(resp.items[0].mimeType, 'image/webp');
+  assert.equal(resp.items[0].sizeBytes || 0, 0);
+  assert.equal('alternateUrls' in resp.items[0], false);
+});
+
+test('service_worker keeps a network copy that another DOM entry names itself', async () => {
+  const best = `${IMAGE_CDN}/k-1600.jpg`;
+  const low = `${IMAGE_CDN}/k-400.jpg`;
+  const resp = await mediaFromFrames(
+    302,
+    [{ items: [domImage(best, { alternateUrls: [low] }), domImage(low)] }],
+    [networkImage(low)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [best, low].sort());
+});
+
+test('service_worker names an image of unknown extension from its format parameter, else jpg', async () => {
+  const resp = await mediaFromFrames(303, [{
+    items: [
+      domImage(`${IMAGE_CDN}/photo-1?w=1600`),
+      domImage(`${IMAGE_CDN}/photo-2?fm=PNG`),
+      domImage(`${IMAGE_CDN}/photo-3?format=jpeg`),
+      domImage(`${IMAGE_CDN}/photo-4?fmt=exe`)
+    ]
+  }]);
+  assert.deepEqual(resp.items.map((item) => item.ext), ['jpg', 'png', 'jpg', 'jpg']);
+  assert.equal(resp.items[0].suggestedFilename, 'photo-1.jpg');
+});

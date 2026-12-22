@@ -70,6 +70,8 @@ import {
   isDownloadableMediaUrl,
   isHttpUrl,
   isMseUrl,
+  pruneDomCoveredImages,
+  resolveImageExtension,
   resolveMediaSizeBytes,
   sanitizeFilename
 } from '../shared/media_classifier.js';
@@ -1156,6 +1158,7 @@ async function scanTabDom(tabId, tabUrl, settings) {
       maxScanCanvases: LIMITS.MAX_SCAN_CANVASES,
       maxScanCanvasPixels: LIMITS.MAX_SCAN_CANVAS_PIXELS,
       maxScanCanvasAttempts: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS,
+      maxAlternateUrls: LIMITS.MAX_ALTERNATE_URLS_PER_IMAGE,
       maxSvgItems: LIMITS.MAX_SVG_ITEMS,
       minSvgDimensionPx: LIMITS.MIN_SVG_DIMENSION_PX,
       minRasterDataUriLength: LIMITS.MIN_RASTER_DATA_URI_LENGTH,
@@ -1259,10 +1262,14 @@ async function collectMediaForTab(tabId, tabUrl) {
       };
     });
 
-  const merged = attachVideoPreviews(
+  const listed = pruneDomCoveredImages(
     deduplicateMedia([...networkItems, ...mseItems, ...normalizedDomItems]),
-    domResult.videoElements || []
-  ).map((item) => {
+    normalizedDomItems
+  );
+  const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
+    const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
+      ? { ...entry, ext: resolveImageExtension(entry.url) }
+      : entry;
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
       : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl);

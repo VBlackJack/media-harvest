@@ -39,6 +39,15 @@ export const VIDEO_EXTENSIONS = Object.freeze([
   'ogv'
 ]);
 
+/** Query parameters by which image services name the served format, in order of precedence. */
+export const IMAGE_FORMAT_QUERY_PARAMS = Object.freeze(['format', 'fm', 'fmt']);
+
+/** Format names that are saved under another extension. */
+export const IMAGE_EXTENSION_ALIASES = Object.freeze({ jpeg: 'jpg' });
+
+/** Extension of an image that names none anywhere. */
+export const FALLBACK_IMAGE_EXTENSION = 'jpg';
+
 export const STREAM_EXTENSIONS = Object.freeze([
   'm3u8',
   'mpd'
@@ -356,6 +365,8 @@ export const LIMITS = Object.freeze({
   MAX_SCAN_CANVAS_ATTEMPTS: 32,
   /** DOM scan: canvases with more pixels than this are not serialized. */
   MAX_SCAN_CANVAS_PIXELS: 4096 * 4096,
+  /** DOM scan: most other declared addresses remembered for one image card. */
+  MAX_ALTERNATE_URLS_PER_IMAGE: 16,
   /** Offscreen: MSE captures held at once (assemblies still receiving chunks plus staged animated sources). */
   MAX_CONCURRENT_MSE_ASSEMBLIES: 8,
   /** Animated export: how long one video seek may take before the frame is taken as is. */

@@ -19,8 +19,11 @@ import {
   CONTENT_LENGTH_PATTERN,
   CONTENT_RANGE_TOTAL_PATTERN,
   DEFAULT_FILENAMES,
+  FALLBACK_IMAGE_EXTENSION,
   HTTP_STATUS_PARTIAL_CONTENT,
+  IMAGE_EXTENSION_ALIASES,
   IMAGE_EXTENSIONS,
+  IMAGE_FORMAT_QUERY_PARAMS,
   LIMITS,
   MEDIA_SOURCES,
   MEDIA_TYPES,
@@ -444,4 +447,59 @@ export function deduplicateMedia(items) {
   }
 
   return Array.from(byUrl.values());
+}
+
+/**
+ * Drops the network copies of images the DOM scan already lists under another address, and hands their
+ * extension and MIME type (never their size) to the card that stands for them.
+ * @param {Array<object>} items Deduplicated media entries.
+ * @param {Array<object>} domItems Every DOM entry of every frame, with its alternateUrls.
+ * @returns {Array<object>}
+ */
+export function pruneDomCoveredImages(items, domItems) {
+  const namedUrls = new Set(domItems.map((item) => item.url));
+  const coveredBy = new Map();
+  for (const item of domItems) {
+    for (const url of item.alternateUrls || []) {
+      if (!coveredBy.has(url)) {
+        coveredBy.set(url, item.url);
+      }
+    }
+  }
+
+  const byUrl = new Map(items.map((item) => [item.url, { ...item }]));
+  for (const item of items) {
+    if (item.type !== MEDIA_TYPES.IMAGE || item.source !== MEDIA_SOURCES.NETWORK || namedUrls.has(item.url)) {
+      continue;
+    }
+    const survivor = byUrl.get(coveredBy.get(item.url));
+    if (!survivor) {
+      continue;
+    }
+    survivor.ext = survivor.ext || item.ext;
+    survivor.mimeType = survivor.mimeType || item.mimeType;
+    byUrl.delete(item.url);
+  }
+  return [...byUrl.values()];
+}
+
+/**
+ * Extension of an image whose address and headers name none: the format its query asks for, else jpg.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function resolveImageExtension(rawUrl) {
+  try {
+    const query = new URL(rawUrl).searchParams;
+    for (const name of IMAGE_FORMAT_QUERY_PARAMS) {
+      const format = (query.get(name) || '').toLowerCase();
+      const ext = IMAGE_EXTENSION_ALIASES[format] || format;
+      if (IMAGE_EXTENSIONS.includes(ext)) {
+        return ext;
+      }
+    }
+  } catch {
+    // Not a parsable address: the fallback applies
+  }
+  return FALLBACK_IMAGE_EXTENSION;
 }

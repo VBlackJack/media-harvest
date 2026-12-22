@@ -178,13 +178,9 @@ test('dom_scanner extracts highest-resolution candidate from srcset and picture 
   ];
 
   const result = globalThis.window.__mediaHarvestScan(DEFAULT_CFG);
-  assert.deepEqual(
-    result.items.map((i) => i.url),
-    [
-      'https://cdn.example.com/img/hd.jpg',
-      'https://cdn.example.com/img/low.jpg'
-    ]
-  );
+  // low.jpg is the displayed declared candidate: an alternate of the one card, not a card of its own.
+  assert.deepEqual(result.items.map((i) => i.url), ['https://cdn.example.com/img/hd.jpg']);
+  assert.ok(result.items[0].alternateUrls.includes('https://cdn.example.com/img/low.jpg'));
 
   // When picture source uses w descriptor exceeding 2000 (3000w > 2x*1000=2000), picture source wins
   pictureSources[0] = withAttrs({
@@ -508,4 +504,91 @@ test('dom_scanner honours the injected maxShadowScanRoots and maxCssBgElements l
     globalThis.window.getComputedStyle = prevGetComputedStyle;
     mockElementsBySelector = { img: [], video: [], audio: [], 'a[href]': [] };
   }
+});
+
+const CDN = 'https://cdn.example.com';
+
+function pictureOf(sources) {
+  const elements = sources.map((attrs) => withAttrs(attrs));
+  const picture = {
+    querySelectorAll: (sel) => {
+      const attr = /^source\[([a-z-]+)\]$/.exec(sel);
+      return attr ? elements.filter((el) => el.getAttribute(attr[1]) !== null) : [];
+    }
+  };
+  return (sel) => (sel === 'picture' ? picture : null);
+}
+
+function scanImages(images, config = {}) {
+  mockElementsBySelector.img = images;
+  return globalThis.window.__mediaHarvestScan({ ...DEFAULT_CFG, ...config });
+}
+
+const urlsOf = (result) => result.items.map((item) => item.url);
+
+test('dom_scanner lists one card per <img>, sized from the w descriptor of the best candidate', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/a-400.jpg 400w, ${CDN}/a-1600.jpg 1600w`, src: `${CDN}/a-400.jpg` },
+      { currentSrc: `${CDN}/a-400.jpg`, naturalWidth: 400, naturalHeight: 300 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/a-1600.jpg`]);
+  assert.equal(result.items[0].width, 1600);
+  assert.equal(result.items[0].height, 1200);
+  assert.deepEqual(result.items[0].alternateUrls, [`${CDN}/a-400.jpg`]);
+});
+
+test('dom_scanner corrects the natural size by the density ratio and reports 0 without one', () => {
+  const srcset = `${CDN}/d-1.jpg 1x, ${CDN}/d-3.jpg 3x`;
+  const result = scanImages([
+    withAttrs({ srcset }, { currentSrc: `${CDN}/d-1.jpg`, naturalWidth: 200, naturalHeight: 150 }),
+    withAttrs({ srcset: `${CDN}/u-400.jpg 400w, ${CDN}/u-800.jpg 800w` }, { currentSrc: `${CDN}/u-400.jpg` })
+  ]);
+  assert.deepEqual(
+    result.items.map((item) => [item.url, item.width, item.height]),
+    [[`${CDN}/d-3.jpg`, 600, 450], [`${CDN}/u-800.jpg`, 0, 0]]
+  );
+});
+
+test('dom_scanner keeps a src outside the srcset, which may be a larger original', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/b-400.jpg 400w, ${CDN}/b-800.jpg 800w`, src: `${CDN}/b-original.jpg` },
+      { currentSrc: `${CDN}/b-original.jpg`, naturalWidth: 3000, naturalHeight: 2000 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/b-800.jpg`, `${CDN}/b-original.jpg`]);
+  assert.equal(result.items[0].alternateUrls.includes(`${CDN}/b-original.jpg`), false);
+});
+
+test('dom_scanner adds at most one extra card for art-directed sources', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/wide-800.jpg 800w, ${CDN}/wide-1600.jpg 1600w` },
+      {
+        currentSrc: `${CDN}/wide-800.jpg`,
+        naturalWidth: 800,
+        naturalHeight: 400,
+        closest: pictureOf([
+          { media: '(max-width: 600px)', srcset: `${CDN}/tall-300.jpg 300w, ${CDN}/tall-900.jpg 900w` },
+          { media: '(max-width: 300px)', srcset: `${CDN}/tiny-crop.jpg 200w` }
+        ])
+      }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/wide-1600.jpg`, `${CDN}/tall-900.jpg`]);
+  assert.deepEqual(result.items[1].alternateUrls, [`${CDN}/tall-300.jpg`]);
+});
+
+test('dom_scanner bounds the alternates and keeps those of every <img> naming one best candidate', () => {
+  const make = (names) => withAttrs(
+    { srcset: names.map((name, index) => `${CDN}/${name}.jpg ${index + 1}00w`).join(', ') },
+    { naturalWidth: 400, naturalHeight: 400 }
+  );
+  const merged = scanImages([make(['s1', 'best']), make(['s2', 'best'])]);
+  assert.deepEqual(merged.items.map((item) => item.alternateUrls), [[`${CDN}/s1.jpg`, `${CDN}/s2.jpg`]]);
+
+  const capped = scanImages([make(['c1', 'c2', 'c3', 'c4'])], { maxAlternateUrls: 2 });
+  assert.deepEqual(capped.items[0].alternateUrls, [`${CDN}/c3.jpg`, `${CDN}/c2.jpg`]);
 });
