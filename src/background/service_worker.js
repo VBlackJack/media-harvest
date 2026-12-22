@@ -1265,7 +1265,7 @@ async function collectMediaForTab(tabId, tabUrl) {
   ).map((item) => {
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
-      : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl);
+      : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl, { mediaType: item.type });
     const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
       stem: baseStem,
       pageUrl: tabUrl
@@ -1600,7 +1600,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
 
   const baseStem = payload.authorHandle && payload.tweetId
     ? `${payload.authorHandle}_${payload.tweetId}`
-    : deriveFilenameStem(chosen.url, '', pageUrl);
+    : deriveFilenameStem(chosen.url, '', pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2347,7 +2347,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
         : findCompanionAudioUrl(chosen.url, networkItems));
 
   const baseStem = (payload.title && payload.title.trim())
-    || deriveFilenameStem(chosen.url, chosen.title || '', pageUrl);
+    || deriveFilenameStem(chosen.url, chosen.title || '', pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url

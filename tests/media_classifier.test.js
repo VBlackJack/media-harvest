@@ -333,3 +333,105 @@ test('sanitizeFilename keeps a whole emoji that ends exactly at the limit', () =
   const stem = `${'a'.repeat(LIMITS.MAX_FILENAME_LENGTH - 2)}\u{1F600}`;
   assert.equal(sanitizeFilename(`${stem}tail`, 'mp4'), `${stem}.mp4`);
 });
+
+const ALPS_TITLE = 'Les Alpes en hiver - épisode 3';
+const nameOf = (file, mediaType, title = ALPS_TITLE) => deriveFilenameStem(
+  `https://cdn.example.com/v/${file}`,
+  title,
+  'https://example.com/watch',
+  { mediaType }
+);
+
+test('deriveFilenameStem percent-decodes the last segment once and never lets it create a folder', () => {
+  const cases = [
+    ['Mon%20%C3%A9t%C3%A9%202026.jpg', 'Mon été 2026'],
+    ['Mon%20e%CC%81te%CC%81.jpg', 'Mon été'],
+    ['users%2F123%2Fbeach.jpg', 'beach'],
+    ['dir%5Cbeach.jpg', 'beach'],
+    ['50%25%2520off.jpg', '50%%20off'],
+    ['broken%E9name.jpg', 'broken%E9name']
+  ];
+  for (const [file, expected] of cases) {
+    assert.equal(nameOf(file, MEDIA_TYPES.IMAGE), expected, file);
+  }
+});
+
+test('deriveFilenameStem reads the file name behind a generic endpoint from the query', () => {
+  const cases = [
+    ['image?url=%2Fstatic%2Fbeach.jpg&w=640', 'beach'],
+    ['img?src=https%3A%2F%2Fimg.example.com%2Fa%2FMon%2520chat.png%3Fsig%3D1', 'Mon chat'],
+    ['photo?file=summer%20day.webp', 'summer day'],
+    ['download?url=https%3A%2F%2Fexample.com%2Fdownload&filename=report.pdf', 'report'],
+    ['download?url=&id=42', 'download'],
+    ['media', 'media']
+  ];
+  for (const [file, expected] of cases) {
+    assert.equal(nameOf(file, MEDIA_TYPES.IMAGE), expected, file);
+  }
+  assert.equal(nameOf('download?filename=video.mp4', MEDIA_TYPES.VIDEO), ALPS_TITLE);
+});
+
+test('deriveFilenameStem gives a video or stream with a technical name the page title', () => {
+  const technical = [
+    'master.m3u8', 'index', 'playlist', 'manifest.mpd', 'stream.mpd', 'chunklist_w1836_b2800000', 'chunk',
+    'videoplayback', 'video.mp4', 'Source.mp4', 'output.mp4', 'main.mp4', 'default.mp4', 'movie.mp4', 'play',
+    'file.mp4', 'media.mp4', 'prog_index.m3u8', '1b4e28ba-2fa1-11d2-883f-0016d3cca427.mp4'
+  ];
+  for (const file of technical) {
+    assert.equal(nameOf(file, MEDIA_TYPES.VIDEO), ALPS_TITLE, file);
+    assert.equal(nameOf(file, MEDIA_TYPES.STREAM), ALPS_TITLE, file);
+  }
+  const qualities = [['1080p.mp4', '1080p'], ['720.mp4', '720p'], ['1920x1080.mp4', '1920x1080'], ['480P.mp4', '480P']];
+  for (const [file, quality] of qualities) {
+    assert.equal(nameOf(file, MEDIA_TYPES.VIDEO), `${ALPS_TITLE}_${quality}`, file);
+  }
+  for (const file of ['chunklists.mp4', 'masterclass.mp4', 'video_tour.mp4', '12345.mp4']) {
+    assert.equal(nameOf(file, MEDIA_TYPES.VIDEO), file.replace('.mp4', ''), file);
+  }
+});
+
+test('deriveFilenameStem keeps the names of images, audio and untitled media', () => {
+  const kept = ['001', 'main', '1080', 'index', 'video', '1b4e28ba-2fa1-11d2-883f-0016d3cca427'];
+  for (const stem of kept) {
+    assert.equal(nameOf(`${stem}.jpg`, MEDIA_TYPES.IMAGE), stem, stem);
+    assert.equal(nameOf(`${stem}.mp3`, MEDIA_TYPES.AUDIO), stem, stem);
+    assert.equal(nameOf(`${stem}.mp4`, MEDIA_TYPES.VIDEO, ''), stem, stem);
+  }
+  assert.equal(nameOf('ab.jpg', MEDIA_TYPES.IMAGE, ''), 'ab');
+  assert.equal(deriveFilenameStem('https://example.com/', ''), 'media');
+});
+
+test('deriveFilenameStem puts a short number after the title', () => {
+  assert.equal(nameOf('1.jpg', MEDIA_TYPES.IMAGE), `${ALPS_TITLE}_01`);
+  assert.equal(nameOf('42.mp3', MEDIA_TYPES.AUDIO), `${ALPS_TITLE}_42`);
+  assert.equal(nameOf('7.mp4', MEDIA_TYPES.VIDEO), `${ALPS_TITLE}_07`);
+  assert.equal(nameOf('ab.jpg', MEDIA_TYPES.IMAGE), ALPS_TITLE);
+});
+
+test('sanitizeFilename replaces C1 controls and noncharacters', () => {
+  assert.equal(sanitizeFilename('a\u0085b\u009fc\ufdd0d\uffffe\u{1fffe}f', 'mp4'), 'a_b_c_d_e_f.mp4');
+});
+
+test('sanitizeFilename leaves no dot or space at the end of a cut name', () => {
+  const head = 'a'.repeat(LIMITS.MAX_FILENAME_LENGTH - 2);
+  assert.equal(sanitizeFilename(`${head}. tail`, 'mp4'), `${head}.mp4`);
+});
+
+test('sanitizeFilename caps the leaf at the UTF-8 byte limit without cutting a code point', () => {
+  const bytes = (text) => new TextEncoder().encode(text).length;
+  const japanese = sanitizeFilename('\u65e5'.repeat(LIMITS.MAX_FILENAME_LENGTH), 'mp4');
+  assert.equal(japanese, `${'\u65e5'.repeat(78)}.mp4`);
+  assert.ok(bytes(japanese) <= LIMITS.MAX_FILENAME_LEAF_BYTES);
+
+  const emoji = sanitizeFilename(`${'\u{1F600}'.repeat(LIMITS.MAX_FILENAME_LENGTH)}`, 'webm');
+  assert.ok(bytes(emoji) <= LIMITS.MAX_FILENAME_LEAF_BYTES);
+  assert.equal(emoji.isWellFormed(), true);
+
+  const named = sanitizeFilename(`${'\u65e5'.repeat(90)}.MP4`, 'mp4');
+  assert.ok(bytes(named) <= LIMITS.MAX_FILENAME_LEAF_BYTES);
+  assert.ok(named.endsWith('.mp4'));
+  assert.equal(sanitizeFilename('Holiday.MP4', 'mp4'), 'Holiday.MP4');
+
+  const nested = sanitizeFilename(`example.com/${'\u65e5'.repeat(90)}`, 'mp4', { allowFolders: true });
+  assert.equal(nested, `example.com/${'\u65e5'.repeat(78)}.mp4`);
+});

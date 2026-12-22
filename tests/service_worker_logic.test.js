@@ -4607,3 +4607,43 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
     globalThis.chrome.downloads.search = originalSearch;
   }
 });
+
+/** Runs `run` while the page scan answers with the given title and items. */
+async function withScannedPage({ pageTitle, items }, run) {
+  const originalExecute = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => [{
+    result: { pageTitle, pageUrl: 'https://example.com/watch', hasBlobVideo: false, videoElements: [], items }
+  }];
+  try {
+    return await run();
+  } finally {
+    globalThis.chrome.scripting.executeScript = originalExecute;
+  }
+}
+
+async function listScannedNames(page) {
+  const resp = await withScannedPage(page, () => dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+    tabId: 4210,
+    tabUrl: 'https://www.example.com/watch'
+  }));
+  assert.equal(resp.ok, true);
+  return new Map(resp.items.map((item) => [item.url, item.suggestedFilename]));
+}
+
+test('service_worker names technical video addresses after the page inside the folder template', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { filenameTemplate: FILENAME_TEMPLATES.HOST_FOLDER });
+  const names = await listScannedNames({
+    pageTitle: 'Alpes / hiver',
+    items: [
+      { url: 'https://cdn.example.com/a/master.m3u8', type: 'stream', title: '' },
+      { url: 'https://cdn.example.com/a/720.mp4', type: 'video', title: '' },
+      { url: 'https://cdn.example.com/a/main.jpg', type: 'image', title: '' },
+      { url: 'https://cdn.example.com/a/users%2F12%2Fbeach.jpg', type: 'image', title: '' }
+    ]
+  });
+  assert.equal(names.get('https://cdn.example.com/a/master.m3u8'), 'example.com/Alpes_hiver.m3u8');
+  assert.equal(names.get('https://cdn.example.com/a/720.mp4'), 'example.com/Alpes_hiver_720p.mp4');
+  assert.equal(names.get('https://cdn.example.com/a/main.jpg'), 'example.com/main.jpg');
+  assert.equal(names.get('https://cdn.example.com/a/users%2F12%2Fbeach.jpg'), 'example.com/beach.jpg');
+});

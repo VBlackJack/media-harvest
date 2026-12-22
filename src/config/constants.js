@@ -187,6 +187,8 @@ export const LIMITS = Object.freeze({
   MIN_IMAGE_BYTES: 1024,
   MIN_VIDEO_BYTES: 1024,
   MAX_FILENAME_LENGTH: 96,
+  /** Linux file systems refuse a name above 255 bytes; the margin covers a browser suffix such as " (1)". */
+  MAX_FILENAME_LEAF_BYTES: 240,
   HLS_FETCH_CONCURRENCY: 4,
   MIN_HLS_CONCURRENCY: 1,
   MAX_HLS_CONCURRENCY: 8,
@@ -817,6 +819,27 @@ export const DEFAULT_FILENAMES = Object.freeze({
   WASTICKERS_TITLE_FILE: 'title.txt',
   WASTICKERS_AUTHOR_FILE: 'author.txt',
   WASTICKERS_DEFAULT_AUTHOR: 'MediaHarvest'
+});
+
+export const FILENAME_RULES = Object.freeze({
+  /** Shorter URL stems say nothing about the media. */
+  MIN_STEM_LENGTH: 3,
+  /** Width of a short number placed after the title ("Title_01"). */
+  SHORT_NUMBER_PAD: 2,
+  HEX_HASH_PATTERN: /^[0-9a-f]{16,}$/i,
+  UUID_PATTERN: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  SHORT_NUMBER_PATTERN: /^\d{1,2}$/,
+  QUALITY_PATTERN: /^(?:\d{3,4}p?|\d{3,4}x\d{3,4})$/i,
+  BARE_HEIGHT_PATTERN: /^\d{3,4}$/,
+  /** Endpoint names whose real file name may sit in the query string. */
+  ENDPOINT_WORDS: Object.freeze(['image', 'img', 'photo', 'file', 'download', 'media']),
+  ENDPOINT_NAME_PARAMS: Object.freeze(['url', 'src', 'file', 'filename']),
+  /** Names a player or a packager gives to a video, whatever it shows. */
+  GENERIC_VIDEO_WORDS: Object.freeze([
+    'master', 'index', 'playlist', 'manifest', 'chunklist', 'chunk', 'media', 'video', 'stream', 'source',
+    'output', 'main', 'default', 'videoplayback', 'movie', 'play', 'file', 'prog_index'
+  ]),
+  CHUNKLIST_VARIANT_PATTERN: /^chunklist_/i
 });
 
 export const ZIP_COMPRESSIBLE_EXTENSIONS = Object.freeze([

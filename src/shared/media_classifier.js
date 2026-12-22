@@ -19,6 +19,7 @@ import {
   CONTENT_LENGTH_PATTERN,
   CONTENT_RANGE_TOTAL_PATTERN,
   DEFAULT_FILENAMES,
+  FILENAME_RULES,
   HTTP_STATUS_PARTIAL_CONTENT,
   IMAGE_EXTENSIONS,
   LIMITS,
@@ -59,6 +60,10 @@ const SUBTITLE_MIME_SET = new Set(SUBTITLE_MIME_TYPES);
 const SUBTITLE_EXT_SET = new Set(SUBTITLE_EXTENSIONS);
 const NON_MEDIA_MIME_SET = new Set(NON_MEDIA_MIME_TYPES);
 const STREAM_EXT_SET = new Set(STREAM_EXTENSIONS);
+
+const ENDPOINT_WORD_SET = new Set(FILENAME_RULES.ENDPOINT_WORDS);
+const GENERIC_VIDEO_WORD_SET = new Set(FILENAME_RULES.GENERIC_VIDEO_WORDS);
+const UTF8_ENCODER = new TextEncoder();
 
 const RASTER_DATA_URI_EXT_MAP = Object.freeze({
   png: 'png',
@@ -257,8 +262,40 @@ export function classifyMedia(rawUrl, mimeHeader = '') {
   return null;
 }
 
-// Separators, Windows-forbidden characters, '~' (Chrome rejects it), control characters, DEL and Unicode format characters such as ZWJ
-const UNSAFE_PATH_CHARS_PATTERN = /[<>:"/\\|?*~\x00-\x1f\x7f\p{Cf}]/gu;
+// Separators, Windows-forbidden characters, '~' (Chrome rejects it), control characters (C0, DEL, C1),
+// noncharacters and Unicode format characters such as ZWJ
+const UNSAFE_PATH_CHARS_PATTERN = /[<>:"/\\|?*~\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/gu;
+
+/**
+ * Removes the separators, dots and spaces a cut can leave at the ends of a segment.
+ * @param {string} segment
+ * @returns {string}
+ */
+function trimSegmentEnds(segment) {
+  return segment.replace(/^_+/, '').replace(/[_.\s]+$/, '');
+}
+
+/**
+ * Shortens a base name so that it fits in a UTF-8 byte budget, never inside a code point.
+ * @param {string} base
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function truncateToUtf8Bytes(base, maxBytes) {
+  if (UTF8_ENCODER.encode(base).length <= maxBytes) {
+    return base;
+  }
+  let used = 0;
+  let kept = '';
+  for (const codePoint of base) {
+    used += UTF8_ENCODER.encode(codePoint).length;
+    if (used > maxBytes) {
+      break;
+    }
+    kept += codePoint;
+  }
+  return trimSegmentEnds(kept);
+}
 
 /**
  * Sanitizes a single path segment for safe cross-platform Chrome download paths.
@@ -272,7 +309,7 @@ function sanitizePathSegment(rawSegment, maxLength = LIMITS.MAX_FILENAME_LENGTH)
     .replace(/^[.\s]+/, '')
     .replace(/[\s_]+/g, '_')
     .replace(/\.+$/g, '');
-  const cleaned = truncateWithoutSplittingSurrogates(normalized, maxLength).replace(/^_+|_+$/g, '');
+  const cleaned = trimSegmentEnds(truncateWithoutSplittingSurrogates(normalized, maxLength));
   return isWindowsReservedName(cleaned) ? truncateWithoutSplittingSurrogates(`_${cleaned}`, maxLength) : cleaned;
 }
 
@@ -310,7 +347,10 @@ export function sanitizeFilename(rawName, fallbackExt = DEFAULT_FILENAMES.FALLBA
   const cleanedBase = sanitizePathSegment(leafSegment, LIMITS.MAX_FILENAME_LENGTH);
   const base = cleanedBase || DEFAULT_FILENAMES.BASE;
   const suffix = `.${safeExt}`;
-  const finalLeaf = base.toLowerCase().endsWith(suffix) ? base : `${base}${suffix}`;
+  const stem = base.toLowerCase().endsWith(suffix) ? base.slice(0, -suffix.length) : base;
+  const fittedStem = truncateToUtf8Bytes(stem, LIMITS.MAX_FILENAME_LEAF_BYTES - suffix.length);
+  // An untouched name keeps the casing of the extension it already carries.
+  const finalLeaf = fittedStem === stem && stem !== base ? base : `${fittedStem || DEFAULT_FILENAMES.BASE}${suffix}`;
   return `${folderPrefix}${finalLeaf}`;
 }
 
@@ -348,13 +388,79 @@ export function classifyMseMime(mimeHeader) {
 }
 
 /**
+ * Percent-decodes a URL path segment once; an invalid sequence keeps the raw text.
+ * @param {string} segment
+ * @returns {string}
+ */
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/**
+ * Turns decoded text into a bare name: what follows the last separator (a decoded separator must
+ * never create a folder), without its extension.
+ * @param {string} decoded
+ * @returns {string}
+ */
+function toStem(decoded) {
+  const leaf = decoded.normalize('NFC').split(/[/\\]/).pop();
+  const dotIndex = leaf.lastIndexOf('.');
+  return dotIndex > 0 ? leaf.slice(0, dotIndex) : leaf;
+}
+
+/**
+ * Looks for the real file name of an endpoint such as "/image?url=...".
+ * @param {URLSearchParams} params
+ * @returns {string} A usable stem, or an empty string.
+ */
+function findQueryStem(params) {
+  for (const name of FILENAME_RULES.ENDPOINT_NAME_PARAMS) {
+    const value = params.get(name) || '';
+    // A full address carries an encoded path and its own query; any other value is already plain text.
+    const stem = toStem(isHttpUrl(value)
+      ? decodeSegment(new URL(value.trim()).pathname.replace(/\/+$/, ''))
+      : value.split(/[?#]/)[0]);
+    if (stem && !ENDPOINT_WORD_SET.has(stem.toLowerCase()) && !FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
+      return stem;
+    }
+  }
+  return '';
+}
+
+/**
+ * Applies the rules that only a video or a stream follows: technical names give the title, and a
+ * bare quality keeps itself after the title so that the variants of one stream stay apart.
+ * @param {string} stem
+ * @param {string} title
+ * @returns {string} The replacement name, or an empty string to keep the stem.
+ */
+function nameVideoStem(stem, title) {
+  const word = stem.toLowerCase();
+  if (GENERIC_VIDEO_WORD_SET.has(word)
+    || FILENAME_RULES.CHUNKLIST_VARIANT_PATTERN.test(stem)
+    || FILENAME_RULES.UUID_PATTERN.test(stem)) {
+    return title;
+  }
+  if (FILENAME_RULES.QUALITY_PATTERN.test(stem)) {
+    const quality = FILENAME_RULES.BARE_HEIGHT_PATTERN.test(stem) ? `${stem}p` : stem;
+    return `${title}_${quality}`;
+  }
+  return '';
+}
+
+/**
  * Derives a readable filename stem from a URL, page context (e.g. X status), or page title.
  * @param {string} rawUrl
  * @param {string} [pageTitle='']
  * @param {string} [pageUrl='']
+ * @param {{ mediaType?: string }} [options] One of MEDIA_TYPES, when the caller knows it.
  * @returns {string}
  */
-export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '') {
+export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '', { mediaType } = {}) {
   if (pageUrl) {
     try {
       const parsedPage = new URL(pageUrl);
@@ -373,19 +479,35 @@ export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '') {
     return pageTitle || DEFAULT_FILENAMES.BASE;
   }
 
+  let stem = '';
   try {
     const parsed = new URL(rawUrl);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    const last = segments[segments.length - 1] || '';
-    const dotIndex = last.lastIndexOf('.');
-    const urlStem = dotIndex > 0 ? last.slice(0, dotIndex) : last;
-    if (urlStem && urlStem.length >= 3 && !/^[0-9a-f]{16,}$/i.test(urlStem)) {
-      return urlStem;
+    stem = toStem(decodeSegment(parsed.pathname.split('/').filter(Boolean).pop() || ''));
+    if (ENDPOINT_WORD_SET.has(stem.toLowerCase())) {
+      stem = findQueryStem(parsed.searchParams) || stem;
     }
   } catch {
-    // Fall back to page title below
+    // Fall back to the page title below
   }
-  return pageTitle || DEFAULT_FILENAMES.BASE;
+
+  if (!pageTitle || !stem) {
+    return stem || pageTitle || DEFAULT_FILENAMES.BASE;
+  }
+  if (mediaType === MEDIA_TYPES.VIDEO || mediaType === MEDIA_TYPES.STREAM) {
+    const videoName = nameVideoStem(stem, pageTitle);
+    if (videoName) {
+      return videoName;
+    }
+  }
+  if (FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
+    return pageTitle;
+  }
+  if (stem.length < FILENAME_RULES.MIN_STEM_LENGTH) {
+    return FILENAME_RULES.SHORT_NUMBER_PATTERN.test(stem)
+      ? `${pageTitle}_${stem.padStart(FILENAME_RULES.SHORT_NUMBER_PAD, '0')}`
+      : pageTitle;
+  }
+  return stem;
 }
 
 /**
