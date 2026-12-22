@@ -35,9 +35,10 @@
    *   maxAlternateUrls?: number,
    *   lazyImageSrcAttributes?: Array<string>,
    *   lazyImageSrcsetAttributes?: Array<string>,
-   *   lazySourceSrcsetAttributes?: Array<string>
+   *   lazySourceSrcsetAttributes?: Array<string>,
+   *   maxRejectedImageUrls?: number
    * }} config
-   * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object> }}
+   * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object>, rejectedImageUrls: Array<string> }}
    */
   window.__mediaHarvestScan = function scanPageMedia(config) {
     const {
@@ -62,6 +63,8 @@
       lazyImageSrcAttributes = ['data-src', 'data-original', 'data-lazy-src'],
       lazyImageSrcsetAttributes = ['data-srcset', 'data-lazy-srcset'],
       lazySourceSrcsetAttributes = ['data-srcset'],
+      // Local copy of LIMITS.MAX_REJECTED_IMAGE_URLS.
+      maxRejectedImageUrls = 500,
       maxSvgItems = 80,
       minSvgDimensionPx = 12,
       minRasterDataUriLength = 200
@@ -72,6 +75,7 @@
     const seenSvgMarkup = new Set();
     const items = [];
     const videoElements = [];
+    const rejectedImageUrls = new Set();
     let hasBlobVideo = false;
 
     const isSafeHttpUrl = (url) => typeof url === 'string'
@@ -425,6 +429,14 @@
       });
     };
 
+    // Only a loaded image proves what its address holds: the network capture can then drop it too.
+    const rejectDisplayed = (img, url) => {
+      if (img.complete !== false && isBelowMinimum(img.naturalWidth || 0, img.naturalHeight || 0)
+        && isSafeHttpUrl(url) && rejectedImageUrls.size < maxRejectedImageUrls) {
+        rejectedImageUrls.add(url);
+      }
+    };
+
     for (const img of queryAllRoots('img')) {
       const width = img.naturalWidth || img.width || 0;
       const height = img.naturalHeight || img.height || 0;
@@ -453,8 +465,11 @@
         .some((candidate) => candidate.url !== displayedUrl && !declaredUrls.has(candidate.url));
       const isPlaceholder = hasPendingAddress
         && (!displayedUrl || displayedUrl.startsWith('data:') || isBelowMinimum(width, height));
-      if (!isPlaceholder && isBelowMinimum(width, height)) {
-        continue;
+      if (isBelowMinimum(width, height)) {
+        rejectDisplayed(img, displayedUrl);
+        if (!isPlaceholder) {
+          continue;
+        }
       }
 
       const ranked = rankCandidates(isPlaceholder ? lazySet : [...declared, ...lazySet]);
@@ -865,7 +880,8 @@
       pageUrl: window.location.href,
       hasBlobVideo,
       videoElements,
-      items
+      items,
+      rejectedImageUrls: [...rejectedImageUrls]
     };
   };
 })();

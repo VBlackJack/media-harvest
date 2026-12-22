@@ -451,12 +451,14 @@ export function deduplicateMedia(items) {
 
 /**
  * Drops the network copies of images the DOM scan already lists under another address, and hands their
- * extension and MIME type (never their size) to the card that stands for them.
+ * extension and MIME type (never their size) to the card that stands for them. Also drops the network
+ * images the scan rejected for their displayed size and accepted nowhere.
  * @param {Array<object>} items Deduplicated media entries.
  * @param {Array<object>} domItems Every DOM entry of every frame, with its alternateUrls.
+ * @param {Array<string>} [rejectedUrls=[]] Addresses rejected for their displayed size, in any frame.
  * @returns {Array<object>}
  */
-export function pruneDomCoveredImages(items, domItems) {
+export function pruneDomCoveredImages(items, domItems, rejectedUrls = []) {
   const namedUrls = new Set(domItems.map((item) => item.url));
   const coveredBy = new Map();
   for (const item of domItems) {
@@ -467,18 +469,20 @@ export function pruneDomCoveredImages(items, domItems) {
     }
   }
 
+  const rejected = new Set(rejectedUrls);
   const byUrl = new Map(items.map((item) => [item.url, { ...item }]));
   for (const item of items) {
     if (item.type !== MEDIA_TYPES.IMAGE || item.source !== MEDIA_SOURCES.NETWORK || namedUrls.has(item.url)) {
       continue;
     }
     const survivor = byUrl.get(coveredBy.get(item.url));
-    if (!survivor) {
-      continue;
+    if (survivor) {
+      survivor.ext = survivor.ext || item.ext;
+      survivor.mimeType = survivor.mimeType || item.mimeType;
     }
-    survivor.ext = survivor.ext || item.ext;
-    survivor.mimeType = survivor.mimeType || item.mimeType;
-    byUrl.delete(item.url);
+    if (survivor || rejected.has(item.url)) {
+      byUrl.delete(item.url);
+    }
   }
   return [...byUrl.values()];
 }

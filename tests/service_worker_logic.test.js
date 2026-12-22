@@ -4676,3 +4676,30 @@ test('service_worker names an image of unknown extension from its format paramet
   assert.deepEqual(resp.items.map((item) => item.ext), ['jpg', 'png', 'jpg', 'jpg']);
   assert.equal(resp.items[0].suggestedFilename, 'photo-1.jpg');
 });
+
+test('service_worker drops a network image rejected for its displayed size', async () => {
+  const icon = `${IMAGE_CDN}/icon.png`;
+  const unseen = `${IMAGE_CDN}/unseen.png`;
+  const resp = await mediaFromFrames(
+    304,
+    [{ rejectedImageUrls: [icon] }],
+    [networkImage(icon), networkImage(unseen)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [unseen]);
+});
+
+test('service_worker keeps a rejected image that another frame lists or names as an alternate', async () => {
+  const shown = `${IMAGE_CDN}/logo.png`;
+  const covered = `${IMAGE_CDN}/logo-small.png`;
+  const large = `${IMAGE_CDN}/logo-large.png`;
+  const resp = await mediaFromFrames(
+    305,
+    [
+      { rejectedImageUrls: [shown, covered] },
+      { items: [domImage(shown), domImage(large, { alternateUrls: [covered] })] }
+    ],
+    [networkImage(shown), networkImage(covered)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [large, shown].sort());
+  assert.equal(resp.items.find((item) => item.url === large).mimeType, 'image/webp');
+});

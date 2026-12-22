@@ -705,3 +705,24 @@ test('dom_scanner applies the minimum size to lazy images only when their size i
   ]);
   assert.deepEqual(sizesOf(result), [[`${CDN}/fluid.jpg`, 0, 0]]);
 });
+
+test('dom_scanner reports the addresses it rejected for their displayed size, within bounds', () => {
+  const sized = (name, side, extra = {}) => withAttrs(
+    { src: `${CDN}/${name}` },
+    { naturalWidth: side, naturalHeight: side, ...extra }
+  );
+  const result = scanImages([
+    sized('icon.png', 16),
+    sized('photo.jpg', 640),
+    sized('loading.png', 16, { complete: false }),
+    withAttrs({ src: `${CDN}/unknown.png` }),
+    withAttrs({ src: `${CDN}/boxed.png` }, { width: 16, height: 16 })
+  ]);
+  assert.deepEqual(result.rejectedImageUrls, [`${CDN}/icon.png`]);
+
+  const capped = scanImages(
+    [sized('i1.png', 16), sized('i2.png', 16), sized('i3.png', 16)],
+    { maxRejectedImageUrls: 2 }
+  );
+  assert.deepEqual(capped.rejectedImageUrls, [`${CDN}/i1.png`, `${CDN}/i2.png`]);
+});

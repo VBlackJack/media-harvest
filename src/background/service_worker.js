@@ -1140,7 +1140,8 @@ async function scanTabDom(tabId, tabUrl, settings) {
     pageUrl: tabUrl,
     hasBlobVideo: false,
     videoElements: [],
-    items: []
+    items: [],
+    rejectedImageUrls: []
   };
 
   try {
@@ -1162,6 +1163,7 @@ async function scanTabDom(tabId, tabUrl, settings) {
       maxScanCanvasPixels: LIMITS.MAX_SCAN_CANVAS_PIXELS,
       maxScanCanvasAttempts: LIMITS.MAX_SCAN_CANVAS_ATTEMPTS,
       maxAlternateUrls: LIMITS.MAX_ALTERNATE_URLS_PER_IMAGE,
+      maxRejectedImageUrls: LIMITS.MAX_REJECTED_IMAGE_URLS,
       lazyImageSrcAttributes: LAZY_IMAGE_SRC_ATTRIBUTES,
       lazyImageSrcsetAttributes: LAZY_IMAGE_SRCSET_ATTRIBUTES,
       lazySourceSrcsetAttributes: LAZY_SOURCE_SRCSET_ATTRIBUTES,
@@ -1215,6 +1217,10 @@ async function scanTabDom(tabId, tabUrl, settings) {
         }
         if (Array.isArray(res.videoElements)) {
           domResult.videoElements.push(...res.videoElements);
+        }
+        if (Array.isArray(res.rejectedImageUrls)) {
+          const room = LIMITS.MAX_REJECTED_IMAGE_URLS - domResult.rejectedImageUrls.length;
+          domResult.rejectedImageUrls.push(...res.rejectedImageUrls.slice(0, room));
         }
         if (Array.isArray(res.items)) {
           const frameReferer = res.pageUrl || tabUrl;
@@ -1270,7 +1276,8 @@ async function collectMediaForTab(tabId, tabUrl) {
 
   const listed = pruneDomCoveredImages(
     deduplicateMedia([...networkItems, ...mseItems, ...normalizedDomItems]),
-    normalizedDomItems
+    normalizedDomItems,
+    domResult.rejectedImageUrls
   );
   const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
     const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext

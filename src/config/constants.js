@@ -376,6 +376,8 @@ export const LIMITS = Object.freeze({
   MAX_SCAN_CANVAS_PIXELS: 4096 * 4096,
   /** DOM scan: most other declared addresses remembered for one image card. */
   MAX_ALTERNATE_URLS_PER_IMAGE: 16,
+  /** DOM scan: most addresses reported as rejected for their displayed size, per frame and in total. */
+  MAX_REJECTED_IMAGE_URLS: 500,
   /** Offscreen: MSE captures held at once (assemblies still receiving chunks plus staged animated sources). */
   MAX_CONCURRENT_MSE_ASSEMBLIES: 8,
   /** Animated export: how long one video seek may take before the frame is taken as is. */
