@@ -168,6 +168,8 @@ function generateRequestId(prefix) {
 }
 
 const tabWriteQueues = new Map();
+/** Network entries queued but not yet written, by tab, oldest first. */
+const pendingNetworkEntries = new Map();
 const activeBuilds = new Map();
 let offscreenLifecycleQueue = Promise.resolve();
 let activeOffscreenBuilds = 0;
@@ -416,6 +418,81 @@ async function getTabMseMedia(tabId) {
   const key = tabMseStorageKey(tabId);
   const stored = await chrome.storage.session.get(key);
   return Array.isArray(stored[key]) ? stored[key] : [];
+}
+
+/**
+ * @param {number} tabId
+ * @param {object} entry
+ */
+function addPendingNetworkEntry(tabId, entry) {
+  const pending = pendingNetworkEntries.get(tabId) || new Set();
+  pendingNetworkEntries.set(tabId, pending.add(entry));
+}
+
+/**
+ * @param {number} tabId
+ * @param {object} entry
+ */
+function removePendingNetworkEntry(tabId, entry) {
+  const pending = pendingNetworkEntries.get(tabId);
+  pending?.delete(entry);
+  if (pending?.size === 0) {
+    pendingNetworkEntries.delete(tabId);
+  }
+}
+
+/**
+ * Lays pending entries over a stored list the way their writes will: newest first, one entry per URL.
+ * @param {Array<object>} stored
+ * @param {Array<object>} pending Oldest first.
+ * @returns {Array<object>}
+ */
+function withPendingEntries(stored, pending) {
+  return pending.reduce((list, entry) => mergeCapturedMediaEntry(list, entry, Number.MAX_SAFE_INTEGER), stored);
+}
+
+/**
+ * Reads both captured lists of a tab as they are stored now.
+ * @param {number} tabId
+ * @returns {Promise<{ networkItems: Array<object>, mseItems: Array<object>, missingError: string }>}
+ *   missingError is the code to report when the lists hold no usable video.
+ */
+async function readStoredTabMedia(tabId) {
+  const [networkItems, mseItems] = await Promise.all([getTabNetworkMedia(tabId), getTabMseMedia(tabId)]);
+  return { networkItems, mseItems, missingError: 'PLAY_FIRST' };
+}
+
+/**
+ * Reads both captured lists from inside the tab's write chain, so that everything queued before the
+ * call is in them. Past the bound, reads storage as it is plus the pending entries: a video that is
+ * still not there is then late rather than absent.
+ * @param {number} tabId
+ * @returns {Promise<{ networkItems: Array<object>, mseItems: Array<object>, missingError: string }>}
+ */
+async function readQueuedTabMedia(tabId) {
+  let media = null;
+  const queued = enqueueTabWrite(tabId, async () => {
+    media = await readStoredTabMedia(tabId);
+  }).then(() => media);
+  let timer;
+  const bound = new Promise((resolve) => {
+    timer = setTimeout(resolve, LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS, null);
+  });
+  try {
+    const inTime = await Promise.race([queued, bound]);
+    if (inTime) {
+      return inTime;
+    }
+    const pending = [...(pendingNetworkEntries.get(tabId) || [])];
+    const stored = await readStoredTabMedia(tabId);
+    return {
+      ...stored,
+      networkItems: withPendingEntries(stored.networkItems, pending),
+      missingError: 'FETCH_TIMEOUT'
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -698,20 +775,25 @@ function recordNetworkMedia(tabId, rawEntry) {
     return;
   }
   const entry = { ...rawEntry, referer: boundCapturedSecondaryUrl(rawEntry.referer) };
+  addPendingNetworkEntry(tabId, entry);
   enqueueTabWrite(tabId, async () => {
-    const existing = await getTabNetworkMedia(tabId);
-    const capped = enforceCapturedByteBudget(
-      mergeCapturedMediaEntry(existing, entry, LIMITS.MAX_CAPTURED_PER_TAB)
-    );
-    await chrome.storage.session.set({ [tabStorageKey(tabId)]: capped });
-    const mseItems = await getTabMseMedia(tabId);
-    await updateTabBadge(tabId, [...capped, ...mseItems]);
-    chrome.runtime.sendMessage({
-      type: MESSAGE_TYPES.MEDIA_UPDATED,
-      tabId
-    }).catch(() => {
-      // Popup is not open
-    });
+    try {
+      const existing = await getTabNetworkMedia(tabId);
+      const capped = enforceCapturedByteBudget(
+        mergeCapturedMediaEntry(existing, entry, LIMITS.MAX_CAPTURED_PER_TAB)
+      );
+      await chrome.storage.session.set({ [tabStorageKey(tabId)]: capped });
+      const mseItems = await getTabMseMedia(tabId);
+      await updateTabBadge(tabId, [...capped, ...mseItems]);
+      chrome.runtime.sendMessage({
+        type: MESSAGE_TYPES.MEDIA_UPDATED,
+        tabId
+      }).catch(() => {
+        // Popup is not open
+      });
+    } finally {
+      removePendingNetworkEntry(tabId, entry);
+    }
   }).catch(() => {
     // Session storage write failed or tab was closed
   });
@@ -1715,6 +1797,56 @@ function tweetVideoSuffix({ videoIndex, videoCount, isPositionUnknown, mediaId }
 }
 
 /**
+ * @param {{ type: string, url: string }} item
+ * @returns {boolean} The entry can be the video of a post.
+ */
+function isPostVideoCandidate(item) {
+  return (item.type === MEDIA_TYPES.STREAM || item.type === MEDIA_TYPES.VIDEO)
+    && !isLikelyAudioOnlyStreamUrl(item.url);
+}
+
+/**
+ * The video the click names by itself: its direct address, else the one its GIF poster points to.
+ * @param {{ directSrc?: string, posterUrl?: string }} payload
+ * @returns {object | null}
+ */
+function resolveTweetSourceVideo({ directSrc, posterUrl }) {
+  if (directSrc && isHttpUrl(directSrc)) {
+    return { url: directSrc, isStream: false, ext: DEFAULT_FILENAMES.HLS_FMP4_EXT };
+  }
+  const gifThumbMatch = typeof posterUrl === 'string' ? posterUrl.match(X_INTEGRATION.GIF_THUMB_PATTERN) : null;
+  if (!gifThumbMatch?.[1]) {
+    return null;
+  }
+  return {
+    url: `${X_INTEGRATION.TWEET_VIDEO_BASE_URL}${gifThumbMatch[1]}.${DEFAULT_FILENAMES.HLS_FMP4_EXT}`,
+    isStream: false,
+    mimeType: 'video/mp4',
+    ext: DEFAULT_FILENAMES.HLS_FMP4_EXT
+  };
+}
+
+/**
+ * Reads the captures for an X click, waiting for the queued ones only when nothing else can answer.
+ * @param {number} tabId
+ * @param {string | undefined} mediaId
+ * @param {boolean} hasSourceVideo The click names a video by itself.
+ * @returns {Promise<{ networkItems: Array<object>, mseItems: Array<object>, missingError: string }>}
+ */
+async function readTweetMedia(tabId, mediaId, hasSourceVideo) {
+  // Taken before the read: an entry written in between would be in neither.
+  const pending = [...(pendingNetworkEntries.get(tabId) || [])];
+  const stored = await readStoredTabMedia(tabId);
+  if (mediaId) {
+    const networkItems = withPendingEntries(stored.networkItems, pending);
+    if (networkItems.some((item) => isPostVideoCandidate(item) && extractMediaId(item.url) === mediaId)) {
+      return { ...stored, networkItems };
+    }
+  }
+  return hasSourceVideo ? stored : readQueuedTabMedia(tabId);
+}
+
+/**
  * Resolves and downloads the video matching an inline X post click.
  * @param {number} tabId
  * @param {{ mediaId?: string, directSrc?: string, authorHandle?: string, tweetId?: string }} payload
@@ -1724,11 +1856,9 @@ function tweetVideoSuffix({ videoIndex, videoCount, isPositionUnknown, mediaId }
  */
 async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab = undefined) {
   const settings = await loadSettings();
-  const networkItems = await getTabNetworkMedia(tabId);
-  const videoCandidates = networkItems.filter(
-    (item) => (item.type === MEDIA_TYPES.STREAM || item.type === MEDIA_TYPES.VIDEO)
-      && !isLikelyAudioOnlyStreamUrl(item.url)
-  );
+  const sourceVideo = resolveTweetSourceVideo(payload);
+  const { networkItems, mseItems, missingError } = await readTweetMedia(tabId, payload.mediaId, Boolean(sourceVideo));
+  const videoCandidates = networkItems.filter(isPostVideoCandidate);
   const allCandidatesForMatch = networkItems.filter(
     (item) => item.type === MEDIA_TYPES.STREAM || item.type === MEDIA_TYPES.VIDEO
   );
@@ -1744,27 +1874,9 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
     );
     chosen = mediaMatches[0] || null;
   }
-  if (!chosen && payload.directSrc && isHttpUrl(payload.directSrc)) {
-    chosen = {
-      url: payload.directSrc,
-      isStream: false,
-      ext: DEFAULT_FILENAMES.HLS_FMP4_EXT
-    };
-  }
-  if (!chosen && typeof payload.posterUrl === 'string' && payload.posterUrl) {
-    const gifThumbMatch = payload.posterUrl.match(X_INTEGRATION.GIF_THUMB_PATTERN);
-    if (gifThumbMatch && gifThumbMatch[1]) {
-      chosen = {
-        url: `${X_INTEGRATION.TWEET_VIDEO_BASE_URL}${gifThumbMatch[1]}.${DEFAULT_FILENAMES.HLS_FMP4_EXT}`,
-        isStream: false,
-        mimeType: 'video/mp4',
-        ext: DEFAULT_FILENAMES.HLS_FMP4_EXT
-      };
-    }
-  }
+  chosen = chosen || sourceVideo;
   const hasBlobUrl = typeof payload.blobUrl === 'string' && Boolean(payload.blobUrl);
   if (!chosen && !animatedPreset && hasBlobUrl) {
-    const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
   // A captured stream is not tied to the clicked element: in a post with several videos it may be another one
@@ -1779,11 +1891,10 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
   }
   // Animated exports prefer any HTTP source above; the page's MSE capture is the last resort.
   if (!chosen && animatedPreset && hasBlobUrl && settings.enableMseCapture !== false) {
-    const mseItems = await getTabMseMedia(tabId);
     chosen = mseItems.find((item) => item && item.blobUrl === payload.blobUrl) || null;
   }
   if (!chosen) {
-    throw new Error('PLAY_FIRST');
+    throw new Error(missingError);
   }
 
   const audioUrl = chosen.isStream
@@ -2518,11 +2629,14 @@ async function handleDownloadHlsSubtitle(payload) {
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
 async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', senderTab = undefined) {
-  const settings = await loadSettings();
-  const [networkItems, mseItems] = await Promise.all([
-    getTabNetworkMedia(tabId),
-    settings.enableMseCapture ? getTabMseMedia(tabId) : Promise.resolve([])
+  const decidesAlone = Boolean(payload.isAnimatedImage && isHttpUrl(payload.directVideoUrl));
+  // The read comes first, so that it takes its place in the queue before anything else is awaited.
+  const [media, settings] = await Promise.all([
+    decidesAlone ? readStoredTabMedia(tabId) : readQueuedTabMedia(tabId),
+    loadSettings()
   ]);
+  const { networkItems, missingError } = media;
+  const mseItems = settings.enableMseCapture ? media.mseItems : [];
 
   const streams = rankVideoCandidates(
     networkItems.filter((item) => item.type === MEDIA_TYPES.STREAM && !isLikelyAudioOnlyStreamUrl(item.url))
@@ -2574,7 +2688,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', sen
     || null;
 
   if (!chosen) {
-    throw new Error('PLAY_FIRST');
+    throw new Error(missingError);
   }
   if (payload.audioOnly && (payload.isAnimatedImage || chosen.type === MEDIA_TYPES.IMAGE)) {
     throw new Error('NO_AUDIO_TRACK');
