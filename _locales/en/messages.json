@@ -888,7 +888,7 @@
     "description": "Instruction to update the companion on Linux and macOS in Firefox, where the installer takes no extension id."
   },
   "options_enable_generic_overlay": {
-    "message": "Show video download button on other websites (any embedded HTML5 player)",
+    "message": "Show video download button on other websites (HTML5 players in the page itself, not in embedded frames)",
     "description": "Toggle in options to enable or disable the inline video download button on non-social sites."
   },
   "options_enable_companion_cookies": {

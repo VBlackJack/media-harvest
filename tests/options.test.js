@@ -584,6 +584,14 @@ test('options companion section does not present the companion as Windows only',
   }
 });
 
+test('options generic overlay label says embedded frames get no button', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  const overlay = manifest.content_scripts.find((entry) => entry.js.includes('src/content/site_overlay.js'));
+  assert.ok(!overlay.all_frames, 'the label below assumes the button script runs in the top frame only');
+  assert.match(readMessage('en', 'options_enable_generic_overlay'), /not in embedded frames/);
+  assert.match(readMessage('fr', 'options_enable_generic_overlay'), /pas dans les cadres intégrés/);
+});
+
 // Structural guard of options.html: every setting stays in the form, under a titled section, and the
 // save bar stays where a sticky bar can reach the whole page.
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);
