@@ -914,7 +914,7 @@
     "description": "Bouton pour copier la commande d'installation du compagnon dans le presse-papiers."
   },
   "options_enable_companion_cookies_hint": {
-    "message": "Désactivé par défaut. Une fois activé, yt-dlp lit tous les cookies du navigateur (Chrome, Edge ou Firefox, tous les sites) à chaque téléchargement par le compagnon. Les cookies restent sur cet ordinateur, entre le navigateur, yt-dlp et le site depuis lequel vous téléchargez.",
+    "message": "Désactivé par défaut. Une fois activé, yt-dlp lit tous les cookies du navigateur (Chrome, Edge ou Firefox, tous les sites) à chaque téléchargement par le compagnon. Il s'exécute sur cet ordinateur et n'envoie à un site que ses propres cookies.",
     "description": "Aide indiquant quels cookies le compagnon lit."
   },
   "popup_action_copied": {

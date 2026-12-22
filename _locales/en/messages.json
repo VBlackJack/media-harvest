@@ -914,7 +914,7 @@
     "description": "Button to copy the companion installation command to the clipboard."
   },
   "options_enable_companion_cookies_hint": {
-    "message": "Off by default. When on, yt-dlp reads your browser's whole cookie store (Chrome, Edge or Firefox, all sites) for each companion download. The cookies stay on this computer, between the browser, yt-dlp and the site you download from.",
+    "message": "Off by default. When on, yt-dlp reads your browser's whole cookie store (Chrome, Edge or Firefox, all sites) for each companion download. It runs on this computer and sends a site only that site's own cookies.",
     "description": "Help hint stating which cookies the companion reads."
   },
   "popup_action_copied": {
