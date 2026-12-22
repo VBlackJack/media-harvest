@@ -780,8 +780,10 @@ assert listing() == ['one.mp4', 'two.mp4'], listing()
 clear()
 page_files([['media.mp4', 6], ['media.mp4.part', 1]], HANG)
 assert b'CANCELLED' in cancelled('msg', 'name.mp4')
-assert cancelled('eof', 'name.mp4') == b''
 assert listing() == [], listing()
+# A closed browser is not a cancel: what is finished stays.
+assert cancelled('eof', 'name.mp4') == b''
+assert sizes() == {'name.mp4': 6}, sizes()
 `, 'PY_SALVAGE_CANCEL_OK');
 });
 
@@ -883,7 +885,8 @@ stale_folder('page', [('One.mp4', 3), ('Two.f137.mp4', 5), ('Two.f140.m4a', 2), 
 stale_folder('held', [('A.f137.mp4', 4), ('A.f140.m4a', 2)], marked=True)
 stub_files([['mp4', 1]])
 assert one_shot()['ok'] is True
-assert listing() == ['A.f137.mp4', 'A.f140.m4a', 'One.mp4', 'Two.f137.mp4', 'media.mp4', 'name.mp4'], listing()
+assert listing() == ['A.f137.mp4', 'A.f140.m4a', 'One.mp4', 'Two.f137.mp4', 'Two.f140.m4a', 'media.mp4',
+                     'name.mp4'], listing()
 `, 'PY_PURGE_PUBLISHES_OK');
 });
 
@@ -910,13 +913,13 @@ assert len(list(work_dir.glob('.mh_stage_*/Old*.mp4'))) == 8, listing()
 `, 'PY_PURGE_ERROR_OK');
 });
 
-test('companion host keeps the lone format file of a failed video, not of a cancelled one', (t) => {
+test('companion host keeps every complete track of a failed video, not of a cancelled one', (t) => {
   runInterruptedScenario(t, `
 job = [['Title.f137.mp4', 6], ['Title.f251-1.webm', 2], ['Title.en.vtt', 1], ['Title.temp.mp4', 9],
        ['Title.mp4.part', 1]]
 page_files(job, FAIL)
 assert one_shot(filename='')['error'] == 'COMPANION_FAILED'
-assert listing() == ['Title.en.vtt', 'Title.f137.mp4'], listing()
+assert listing() == ['Title.en.vtt', 'Title.f137.mp4', 'Title.f251-1.webm'], listing()
 
 clear()
 page_files([['media.f137.mp4', 6]], FAIL)
@@ -928,4 +931,77 @@ page_files(job, HANG)
 assert b'CANCELLED' in cancelled('msg')
 assert listing() == ['Title.en.vtt'], listing()
 `, 'PY_LONE_FORMAT_OK');
+});
+
+test('companion host treats a closed browser as a failure, and a cancel before it as a cancel', (t) => {
+  runInterruptedScenario(t, `
+tracks = [['media.f137.mp4', 6], ['media.f140.m4a', 3], ['media.temp.mp4', 9], ['media.f251.webm.part', 1]]
+page_files(tracks, HANG)
+assert cancelled('eof', 'name.mp4') == b''
+assert sizes() == {'name.f137.mp4': 6, 'name.f140.m4a': 3}, sizes()
+
+clear()
+# Broken output pipe: the progress line cannot be written.
+class Closed(io.BytesIO):
+    def write(self, data):
+        raise BrokenPipeError()
+
+page_files([['media.mp4', 6], ['media.mp4.part', 1]], 'print("[download] 5.0%", flush=True)\\ntime.sleep(60)\\n')
+mod.stream_download({'url': 'https://example.com/v', 'filename': 'name.mp4'}, stream=Closed())
+assert sizes() == {'name.mp4': 6}, sizes()
+
+clear()
+control = queue.Queue()
+control.put(('msg', {'action': 'cancel'}))
+control.put(('eof', None))
+mod.stream_download({'url': 'https://example.com/v', 'filename': 'name.mp4'}, stream=Closed(), control_queue=control)
+assert listing() == [], listing()
+`, 'PY_DISCONNECT_OK');
+});
+
+test('companion host never publishes a cancelled folder it could not remove at once', (t) => {
+  runInterruptedScenario(t, `
+real_rmtree = shutil.rmtree
+mod.STAGING_REMOVE_RETRY_SECONDS = 0
+page_files([['media.mp4', 6], ['media.mp4.part', 1]], HANG)
+shutil.rmtree = lambda path, **kwargs: None
+assert b'CANCELLED' in cancelled('msg', 'name.mp4')
+[folder] = work_dir.glob('.mh_stage_*')
+old = time.time() - 25 * 60 * 60
+for entry in list(folder.iterdir()) + [folder]:
+    os.utime(entry, (old, old))
+shutil.rmtree = real_rmtree
+mod.purge_stale_staging_dirs(work_dir)
+assert listing() == [], listing()
+`, 'PY_DISCARD_OK');
+});
+
+test('companion host leaves links and junctions named like its working folders alone', (t) => {
+  runStagingScenario(t, `
+target = Path(tempfile.mkdtemp(prefix='mh_link_target_'))
+try:
+    (target / 'mine.mp4').write_bytes(b'x')
+    old = time.time() - 25 * 60 * 60
+    os.utime(target / 'mine.mp4', (old, old))
+    os.utime(target, (old, old))
+    link = work_dir / '.mh_stage_link'
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link)
+    mod.purge_stale_staging_dirs(work_dir)
+    assert (target / 'mine.mp4').exists() and listing() == ['.mh_stage_link'], listing()
+    os.rmdir(link) if os.name == 'nt' else os.unlink(link)
+finally:
+    shutil.rmtree(target, ignore_errors=True)
+`, 'PY_JUNCTION_OK');
+});
+
+test('companion host names the video, not a bigger thumbnail, as the output file', (t) => {
+  runStagingScenario(t, `
+stub_files([['mp4', 3], ['jpg', 9]])
+response = one_shot()
+assert response['outputFile'] == str(work_dir / 'name.mp4'), response
+`, 'PY_MAIN_FILE_OK');
 });

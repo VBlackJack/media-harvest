@@ -24,6 +24,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -54,6 +55,8 @@ STAGING_STEM = 'media'
 STAGING_STALE_SECONDS = 24 * 60 * 60
 # Marks a folder holding a finished download that could not be moved: it is only removed once empty.
 STAGING_KEEP_MARKER = '.mh_keep'
+# Marks the folder of a cancelled job that could not be removed: nothing in it may be published.
+STAGING_DISCARD_MARKER = '.mh_discard'
 # Bounds the time the purge can take from the job that triggers it.
 STAGING_PURGE_MAX_FOLDERS = 5
 STAGING_REMOVE_ATTEMPTS = 5
@@ -268,13 +271,29 @@ def create_staging_dir(out_dir):
                 raise
 
 
-def discard_staging_dir(staging_dir):
-    """Removes a working folder, retrying while Windows still holds one of its files."""
-    for _ in range(STAGING_REMOVE_ATTEMPTS):
+def _mark_staging_dir(staging_dir, marker):
+    try:
+        (Path(staging_dir) / marker).touch()
+    except OSError:
+        pass
+
+
+def discard_staging_dir(staging_dir, cancelled=False, attempts=STAGING_REMOVE_ATTEMPTS):
+    """Removes a working folder, retrying while Windows still holds one of its files.
+
+    A cancelled folder that stays behind is marked, so the purge never publishes it.
+    """
+    if cancelled:
+        _mark_staging_dir(staging_dir, STAGING_DISCARD_MARKER)
+    for attempt in range(attempts):
         shutil.rmtree(staging_dir, ignore_errors=True)
         if not os.path.lexists(staging_dir):
             return
-        time.sleep(STAGING_REMOVE_RETRY_SECONDS)
+        if cancelled:
+            # The partial removal may have taken the mark with it.
+            _mark_staging_dir(staging_dir, STAGING_DISCARD_MARKER)
+        if attempt < attempts - 1:
+            time.sleep(STAGING_REMOVE_RETRY_SECONDS)
 
 
 def _newest_mtime(folder):
@@ -286,10 +305,26 @@ def _newest_mtime(folder):
     return newest
 
 
+def _is_link(entry):
+    """True for a symbolic link or a Windows junction, whose content is not ours to move or remove."""
+    if entry.is_symlink():
+        return True
+    info = entry.stat(follow_symlinks=False)
+    tag = getattr(info, 'st_reparse_tag', None)
+    if tag is None:
+        # Python below 3.8 reports no tag; other systems report no attributes either.
+        return bool(getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+    # Cloud placeholders are reparse points too and must stay purgeable.
+    return tag != 0 and tag in (
+        getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None), getattr(stat, 'IO_REPARSE_TAG_SYMLINK', None)
+    )
+
+
 def _is_stale_staging_dir(entry, oldest_kept):
     try:
         return (
             entry.name.startswith(STAGING_DIR_PREFIX)
+            and not _is_link(entry)
             and entry.is_dir(follow_symlinks=False)
             and _newest_mtime(entry.path) < oldest_kept
         )
@@ -312,10 +347,13 @@ def purge_stale_staging_dirs(out_dir):
     # A folder that fails is marked again, which makes it recent: it does not starve the others.
     for path in stale[:STAGING_PURGE_MAX_FOLDERS]:
         try:
+            if os.path.exists(os.path.join(path, STAGING_DISCARD_MARKER)):
+                discard_staging_dir(path, cancelled=True, attempts=1)
+                continue
             # A marked folder was meant to be published whole: nothing in it may be filtered out.
             marked = os.path.exists(os.path.join(path, STAGING_KEEP_MARKER))
             keep = publish_staged_downloads(
-                path, out_dir, '', usable_only=not marked, lone_intermediates=True, move_attempts=1
+                path, out_dir, '', usable_only=not marked, keep_tracks=True, move_attempts=1
             )[1]
             if not keep:
                 shutil.rmtree(path, ignore_errors=True)
@@ -375,32 +413,30 @@ def _move_with_retry(source, target, attempts):
 
 def _is_finished_file(path):
     name = path.name
-    if not path.is_file() or name == STAGING_KEEP_MARKER:
+    if not path.is_file() or name in (STAGING_KEEP_MARKER, STAGING_DISCARD_MARKER):
         return False
     return not (name.endswith(PARTIAL_FILE_SUFFIXES) or PARTIAL_FRAGMENT_MARKER in name)
 
 
-def _usable_files(files, lone_intermediates):
+def _usable_files(files, keep_tracks):
     """Keeps what can be played out of the files of a job that did not succeed.
 
-    lone_intermediates adds, for a video with nothing else, its largest single-format file.
+    keep_tracks adds, for a video with nothing else, its single-format files: a track still being
+    written has a partial name and was never among them.
     """
     usable = [
         p for p in files
         if not (INTERMEDIATE_FILE_RE.search(p.name) or TEMPORARY_FILE_RE.search(p.name))
     ]
-    if not lone_intermediates:
+    if not keep_tracks:
         return usable
     complete = {os.path.splitext(p.name)[0] for p in usable if p.suffix.lower() not in SIDECAR_EXTENSIONS}
-    largest = {}
+    tracks = []
     for path in files:
         match = INTERMEDIATE_FILE_RE.search(path.name)
-        if not match:
-            continue
-        stem = path.name[:match.start()]
-        if stem not in complete and (stem not in largest or path.stat().st_size > largest[stem].stat().st_size):
-            largest[stem] = path
-    return usable + list(largest.values())
+        if match and path.name[:match.start()] not in complete:
+            tracks.append(path)
+    return usable + tracks
 
 
 def _group_by_own_stem(files):
@@ -421,7 +457,7 @@ def _group_by_own_stem(files):
 
 
 def publish_staged_downloads(
-    staging_dir, out_dir, raw_filename, usable_only=False, lone_intermediates=False, move_attempts=None
+    staging_dir, out_dir, raw_filename, usable_only=False, keep_tracks=False, move_attempts=None
 ):
     """Moves every finished file of a job into out_dir without overwriting anything.
 
@@ -433,7 +469,7 @@ def publish_staged_downloads(
     try:
         finished = [p for p in Path(staging_dir).iterdir() if _is_finished_file(p)]
         if usable_only:
-            finished = _usable_files(finished, lone_intermediates)
+            finished = _usable_files(finished, keep_tracks)
         finished.sort(key=lambda p: p.stat().st_size, reverse=True)
         if not finished:
             return failure, False
@@ -464,20 +500,37 @@ def publish_staged_downloads(
         except OSError:
             pass
         return failure, True
-    # The list is sorted by size: the first file is the main one.
-    return {'ok': True, 'outputDir': str(out_dir), 'outputFile': str(targets[finished[0]])}, False
+    # The main file is the biggest one that is not a thumbnail, a subtitle or a description.
+    main_file = next((p for p in finished if p.suffix.lower() not in SIDECAR_EXTENSIONS), finished[0])
+    return {'ok': True, 'outputDir': str(out_dir), 'outputFile': str(targets[main_file])}, False
 
 
 def salvage_staged_downloads(staging_dir, out_dir, raw_filename, cancelled):
     """Publishes what a job that did not succeed has finished; returns True to keep the folder.
 
-    A cancelled job with a given name is one video the user no longer wants: it leaves nothing.
+    cancelled means the user asked for it, not that the browser went away. A cancelled job with a
+    given name is one video the user no longer wants: it leaves nothing.
     """
     if cancelled and sanitize_output_stem(raw_filename):
         return False
-    return publish_staged_downloads(
-        staging_dir, out_dir, raw_filename, usable_only=True, lone_intermediates=not cancelled
+    keep = publish_staged_downloads(
+        staging_dir, out_dir, raw_filename, usable_only=True, keep_tracks=not cancelled
     )[1]
+    if keep and cancelled:
+        # A kept folder is published whole later: drop what the cancel rules out.
+        _remove_unusable_files(staging_dir)
+    return keep
+
+
+def _remove_unusable_files(staging_dir):
+    try:
+        files = [p for p in Path(staging_dir).iterdir() if p.is_file() and p.name != STAGING_KEEP_MARKER]
+        usable = set(_usable_files([p for p in files if _is_finished_file(p)], False))
+        for path in files:
+            if path not in usable:
+                path.unlink()
+    except OSError:
+        pass
 
 
 def build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, output_dir):
@@ -1065,7 +1118,9 @@ def stream_download(
     proc = None
     # True while the working folder may hold finished files that have not been published.
     salvage = False
+    # cancel_event stops the job; user_cancelled says the user no longer wants the file.
     cancel_event = threading.Event()
+    user_cancelled = threading.Event()
 
     def discard_staging():
         nonlocal staging_dir, salvage
@@ -1073,10 +1128,10 @@ def stream_download(
             salvage = False
             # Nothing may still be writing when files are moved.
             terminate_process_tree(proc)
-            if salvage_staged_downloads(staging_dir, out_dir, payload.get('filename', ''), cancel_event.is_set()):
+            if salvage_staged_downloads(staging_dir, out_dir, payload.get('filename', ''), user_cancelled.is_set()):
                 staging_dir = None
         if staging_dir:
-            discard_staging_dir(staging_dir)
+            discard_staging_dir(staging_dir, cancelled=user_cancelled.is_set())
             staging_dir = None
 
     def finish(message):
@@ -1121,6 +1176,7 @@ def stream_download(
                     cancel_event.set()
                     return
                 if isinstance(msg, dict) and msg.get('action') == 'cancel':
+                    user_cancelled.set()
                     cancel_event.set()
                     return
 
@@ -1142,6 +1198,7 @@ def stream_download(
                         cancel_event.set()
                         return
                     if isinstance(msg, dict) and msg.get('action') == 'cancel':
+                        user_cancelled.set()
                         cancel_event.set()
                         return
 
@@ -1192,7 +1249,10 @@ def stream_download(
                 if pct != last_percent:
                     last_percent = pct
                     if not safe_write_native_message({'event': 'progress', 'percent': pct}, stream):
-                        # A closed pipe is a disconnection.
+                        # A closed pipe is a disconnection. A cancel sent just before it is still read.
+                        if control_thread is not None:
+                            control_thread.join(timeout=STREAM_POLL_INTERVAL_SECONDS * 2)
+                        disconnect_event.set()
                         cancel_event.set()
                         terminate_process_tree(proc)
                         return
