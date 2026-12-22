@@ -107,7 +107,7 @@ import {
   removeDownloadHistoryEntry,
   updateDownloadHistoryEntry
 } from './download_history.js';
-import { createDownloadTracker, findHistoryDownload } from './download_tracker.js';
+import { createDownloadTracker, findHistoryDownload, isPaused } from './download_tracker.js';
 import {
   addToStickerPack,
   clearStickerPack,
@@ -1075,13 +1075,41 @@ async function cleanupDownloadBlob(downloadId, knownBlobUrl = '') {
   }
 }
 
-chrome.downloads.onChanged.addListener((delta) => {
+/**
+ * Tells whether a change event ends a download, so what it reads from can be released. A pause does
+ * not: Firefox reports it as an interruption, and the download must still be able to resume.
+ * @param {{ id: number, state?: { current?: string }, paused?: { current?: boolean } }} delta
+ * @returns {Promise<boolean>}
+ */
+async function isDownloadOver(delta) {
   const state = delta.state && delta.state.current;
-  if (state !== 'complete' && state !== 'interrupted') {
-    return;
+  const paused = delta.paused && delta.paused.current;
+  if (state === DOWNLOAD_STATES.COMPLETE) {
+    return true;
   }
-  detachDownloadDnrRule(delta.id).catch(() => {});
-  cleanupDownloadBlob(delta.id).catch(() => {});
+  const interrupted = state === DOWNLOAD_STATES.INTERRUPTED;
+  // Cancelling a paused download may only clear the flag, with no change of state.
+  if (!interrupted && paused !== false) {
+    return false;
+  }
+  if (interrupted && paused !== undefined) {
+    return !paused;
+  }
+  const [item] = await chrome.downloads.search({ id: delta.id }).catch(() => []);
+  if (!item) {
+    return true;
+  }
+  // Without a state change, the flag also drops on a resume, which leaves the item in progress.
+  return !isPaused(item) && (interrupted || item.state !== DOWNLOAD_STATES.IN_PROGRESS);
+}
+
+chrome.downloads.onChanged.addListener((delta) => {
+  isDownloadOver(delta).then((over) => {
+    if (over) {
+      detachDownloadDnrRule(delta.id).catch(() => {});
+      cleanupDownloadBlob(delta.id).catch(() => {});
+    }
+  }).catch(() => {});
 });
 
 chrome.downloads.onChanged.addListener((delta) => {
@@ -1987,7 +2015,7 @@ async function executeOffscreenBlobDownload({
     const [dlItem] = await chrome.downloads.search({ id: downloadId });
     if (!dlItem) {
       releaseDownloadKeepAlive(downloadId);
-    } else if (dlItem.state !== 'in_progress') {
+    } else if (dlItem.state !== 'in_progress' && !isPaused(dlItem)) {
       await cleanupDownloadBlob(downloadId, blobUrl);
     }
     const liveEndReason = sanitizeLiveEndReason(result.liveEndReason);

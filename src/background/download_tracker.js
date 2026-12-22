@@ -58,7 +58,7 @@ export function mapDownloadError(reason) {
  * @param {{ state?: string, paused?: boolean }} item
  * @returns {boolean}
  */
-function isPaused(item) {
+export function isPaused(item) {
   return item.state === DOWNLOAD_STATES.INTERRUPTED && item.paused === true;
 }
 

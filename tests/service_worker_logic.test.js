@@ -4458,3 +4458,102 @@ test('service_worker does not fetch a refused file without a referer or after a 
     assert.equal(readHistory()[0].state, DOWNLOAD_STATES.INTERRUPTED);
   }
 });
+
+/** Starts a stream download whose Blob URL is still being read, with a settable browser item. */
+async function withPausableDownload(run) {
+  const originalSearch = globalThis.chrome.downloads.search;
+  let item = { state: 'in_progress' };
+  globalThis.chrome.downloads.search = async ({ id }) => [{ id, ...item }];
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/hls/pause.m3u8', isStream: true, filename: 'pause.mp4' }
+    });
+    assert.equal(resp.ok, true);
+    const id = resp.downloadId;
+    await run({
+      set: (next) => {
+        item = next;
+      },
+      change: (delta) => fireDownloadChanged({ id, ...delta }),
+      revokes: () => offscreenMessages.filter((m) => m.type === MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB).length
+    });
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+  }
+}
+
+const PAUSED = Object.freeze({ state: 'interrupted', paused: true, error: 'USER_CANCELED' });
+const PAUSE_DELTA = Object.freeze({ state: { current: 'interrupted' }, paused: { current: true } });
+
+test('service_worker keeps the Blob URL of a paused download and revokes it once at the end', async () => {
+  await withPausableDownload(async ({ set, change, revokes }) => {
+    set(PAUSED);
+    await change(PAUSE_DELTA);
+    await change({ error: { current: 'USER_CANCELED' } });
+    // The same pause, told by the item only.
+    await change({ state: { current: 'interrupted' } });
+    assert.equal(revokes(), 0);
+
+    set({ state: 'in_progress', paused: false });
+    await change({ state: { current: 'in_progress' }, paused: { current: false } });
+    await change({ paused: { current: false } });
+    assert.equal(revokes(), 0);
+
+    set({ state: 'complete' });
+    await change({ state: { current: 'complete' } });
+    assert.equal(revokes(), 1);
+  });
+});
+
+test('service_worker revokes once when a paused download is cancelled', async () => {
+  await withPausableDownload(async ({ set, change, revokes }) => {
+    set(PAUSED);
+    await change(PAUSE_DELTA);
+    set({ state: 'interrupted', paused: false, error: 'USER_CANCELED' });
+    await change({ paused: { current: false } });
+    await change({ paused: { current: false } });
+    assert.equal(revokes(), 1);
+  });
+});
+
+test('service_worker revokes once on a completion and on an error', async () => {
+  for (const state of ['complete', 'interrupted']) {
+    offscreenMessages.length = 0;
+    await withPausableDownload(async ({ set, change, revokes }) => {
+      set({ state });
+      await change({ state: { current: state } });
+      assert.equal(revokes(), 1, state);
+    });
+  }
+});
+
+test('service_worker keeps the Referer rule of a paused direct download until it ends', async () => {
+  const originalSearch = globalThis.chrome.downloads.search;
+  globalThis.chrome.downloads.search = async ({ id }) => [{ id, state: 'in_progress' }];
+  try {
+    const resp = await downloadClip({ referer: 'https://example.com/watch' });
+    const key = `${STORAGE_KEYS.DNR_DOWNLOAD_PREFIX}${resp.downloadId}`;
+    assert.ok(sessionStore.has(key));
+    await fireDownloadChanged({ id: resp.downloadId, ...PAUSE_DELTA });
+    assert.ok(sessionStore.has(key));
+    await fireDownloadChanged({ id: resp.downloadId, state: { current: 'complete' } });
+    assert.equal(sessionStore.has(key), false);
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+  }
+});
+
+test('service_worker keeps the Blob URL of a download already paused when it is checked', async () => {
+  const originalSearch = globalThis.chrome.downloads.search;
+  globalThis.chrome.downloads.search = async ({ id }) => [{ id, ...PAUSED }];
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/hls/early.m3u8', isStream: true, filename: 'early.mp4' }
+    });
+    assert.equal(sessionStore.has(`${STORAGE_KEYS.DOWNLOAD_BLOB_PREFIX}${resp.downloadId}`), true);
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+  }
+});
