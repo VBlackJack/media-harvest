@@ -48,6 +48,7 @@ import {
   refreshMoreButton,
   setProgressBar,
   hideProgressBar,
+  setCompanionRunning,
   renderBadges,
   updateCardEntry,
   updateStreamLimitWarning
@@ -129,6 +130,7 @@ export function collectPopupElements(doc) {
     lightboxStatus: doc.getElementById('lightboxStatus'),
     downloadAllBtn: doc.getElementById('downloadAllBtn'),
     companionPageBtn: doc.getElementById('companionPageBtn'),
+    filterBar: doc.getElementById('filterBar'),
     stopBatchBtn: doc.getElementById('stopBatchBtn'),
     batchConfirmBar: doc.getElementById('batchConfirmBar'),
     batchConfirmText: doc.getElementById('batchConfirmText'),
@@ -743,6 +745,14 @@ export function createPopupController(deps = {}) {
       subtitles: els.countSubtitles
     };
     const allBtn = els.filterBtns.find((btn) => btn.dataset.filter === 'all') || null;
+    if (els.filterBar) {
+      // A lone "All 0" pill stretched over the row reads as a primary button.
+      const nothingDetected = state.firstLoadSettled && state.items.length === 0;
+      if (nothingDetected) {
+        moveFocusOutOf(els.filterBar, els.searchInput);
+      }
+      els.filterBar.classList.toggle('hidden', nothingDetected);
+    }
     for (const btn of els.filterBtns) {
       const filter = btn.dataset.filter || 'all';
       const counter = counters[filter];
@@ -1400,6 +1410,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     state.activeCompanionUrl = resolvedUrl;
+    setCompanionRunning(entry, true);
     const prevCardCompanionLabel = entry && entry.companionBtn ? entry.companionBtn.textContent : '';
     const prevPageCompanionLabel = els.companionPageBtn && !entry ? els.companionPageBtn.textContent : '';
     if (entry && entry.companionBtn) {
@@ -1440,6 +1451,7 @@ export function createPopupController(deps = {}) {
       if (state.activeCompanionUrl === resolvedUrl) {
         state.activeCompanionUrl = '';
       }
+      setCompanionRunning(entry, false);
       if (entry && entry.companionBtn) {
         entry.companionBtn.disabled = false;
         entry.companionBtn.textContent = prevCardCompanionLabel;

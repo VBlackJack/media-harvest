@@ -870,7 +870,7 @@ input:focus-visible {
 .image-filters-bar {
   display: flex;
   gap: 4px;
-  padding: 0 12px 6px;
+  padding: 6px 12px;
 }
 
 .image-filters-bar.hidden {

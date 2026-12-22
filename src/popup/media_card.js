@@ -586,8 +586,25 @@ export function refreshMoreButton(entry) {
  * @param {boolean} expanded
  */
 function setMoreExpanded(entry, expanded) {
-  entry.moreBox.classList.toggle('hidden', !expanded);
-  entry.moreBtn.setAttribute('aria-expanded', String(expanded));
+  // While a companion download runs, its Cancel button lives in the panel and must stay reachable.
+  const open = expanded || Boolean(entry.companionRunning);
+  entry.moreBox.classList.toggle('hidden', !open);
+  entry.moreBtn.setAttribute('aria-expanded', String(open));
+}
+
+/**
+ * Marks a card as having a companion download in progress, which holds its secondary actions open.
+ * @param {object | null} entry
+ * @param {boolean} running
+ */
+export function setCompanionRunning(entry, running) {
+  if (!entry) {
+    return;
+  }
+  entry.companionRunning = running;
+  if (running && entry.moreBtn) {
+    setMoreExpanded(entry, true);
+  }
 }
 
 /**

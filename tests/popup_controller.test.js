@@ -16,6 +16,7 @@
 
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {
   DEFAULT_SETTINGS,
   HOST_ACCESS_ORIGINS,
@@ -267,6 +268,7 @@ function createFakePopupDocument() {
   makeTracked('section', 'historyDrawer', ['hidden']);
   makeTracked('button', 'historyClearBtn');
   makeTracked('ul', 'historyList');
+  makeTracked('div', 'filterBar');
   makeTracked('p', 'historyEmpty', ['hidden']);
   makeTracked('button', 'sidePanelBtn');
   makeTracked('button', 'optionsBtn');
@@ -4008,4 +4010,91 @@ test('state changes redraw the open drawer once and keep focus on its button', a
   els.historyDrawer.classList.add('hidden');
   await controller.scheduleRefresh();
   assert.equal(sent.length, 1);
+});
+
+test('the More panel stays open while its companion download runs', async () => {
+  let release = null;
+  const doc = createFakePopupDocument();
+  const url = 'https://cdn.example.com/clip.mp4';
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: [{ url, type: 'video', source: 'dom', suggestedFilename: 'clip.mp4' }] };
+          }
+          if (msg.type === MESSAGE_TYPES.CHECK_COMPANION) {
+            return { ok: true, available: true };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION) {
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k) => k,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const entry = controller.state.cardsByUrl.get(url);
+
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  const running = entry.companionBtn.dispatchEvent({ type: 'click' });
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), false);
+  assert.equal(entry.moreBtn.getAttribute('aria-expanded'), 'true');
+
+  release();
+  await running;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), true);
+});
+
+test('the category pills are hidden when nothing at all is detected', async () => {
+  const load = async (items) => {
+    const controller = createPopupController({
+      documentRef: createFakePopupDocument(),
+      windowRef: { addEventListener: () => {} },
+      chromeApi: {
+        tabs: {
+          query: async () => [{ id: 12, url: 'https://example.com/page' }],
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+          onRemoved: { addListener: () => {}, removeListener: () => {} }
+        },
+        runtime: {
+          onMessage: { addListener: () => {} },
+          sendMessage: async (msg) => (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB ? { ok: true, items } : { ok: true })
+        }
+      },
+      loadSettingsFn: async () => DEFAULT_SETTINGS,
+      translateFn: (k) => k,
+      getUiLanguageFn: () => 'en',
+      applyTranslationsFn: () => {}
+    });
+    await controller.init();
+    return controller.els.filterBar.classList.contains('hidden');
+  };
+  assert.equal(await load([]), true);
+  assert.equal(await load([{ url: 'https://cdn.example.com/a.jpg', type: 'image', source: 'dom' }]), false);
+});
+
+test('the secondary filter row keeps a gap under the separator above it', async () => {
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  const rule = css.match(/\.image-filters-bar \{\r?\n {2}display[^}]*\}/)[0];
+  assert.match(rule, /padding: 6px 12px;/);
 });
