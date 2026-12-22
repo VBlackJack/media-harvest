@@ -4226,3 +4226,13 @@ test('a late failure does not overwrite a banner that replaced the batch summary
   await rewritten();
   assert.equal(banner.textContent, 'something newer');
 });
+
+test('a batch file completing after the summary does not announce the summary again', async () => {
+  const { banners, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  banners.length = 0;
+  change(0, 'complete');
+  change(1, 'complete');
+  await rewritten();
+  assert.deepEqual(banners, []);
+});

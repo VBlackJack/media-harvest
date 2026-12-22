@@ -1184,12 +1184,16 @@ export function createPopupController(deps = {}) {
       record.downloadId = message.downloadId;
     }
     if (record.batch) {
+      const { failures } = record.batch;
+      let changed = false;
       if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
-        record.batch.failures.set(requestId, record.error);
+        changed = !failures.has(requestId);
+        failures.set(requestId, record.error);
       } else {
-        record.batch.failures.delete(requestId);
+        changed = failures.delete(requestId);
       }
-      if (record.batch === currentBatch && currentBatch.summary) {
+      // A file that merely completes leaves the summary as it is: rewriting it would announce it again.
+      if (changed && record.batch === currentBatch && currentBatch.summary) {
         scheduleSummaryRewrite(currentBatch);
       }
     }
