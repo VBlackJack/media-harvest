@@ -3861,7 +3861,16 @@ test('a second attempt is followed under the same request and success is reporte
   const { controller, entry, sent, stateChanged } = await createOutcomeHarness();
   await controller.triggerDownload(entry, entry.item.url);
   stateChanged('in_progress', { downloadId: 6 });
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, done: 1, total: 2
+  });
   stateChanged('complete', { downloadId: 6 });
+  assert.equal(entry.activeRequestId, '');
+  assert.equal(entry.downloadBtn.disabled, false);
+  // The next refresh must not take the finished card for a vanished build.
+  controller.state.hasActiveBuildSnapshot = true;
+  controller.renderList();
+  assert.equal(entry.progressEl.classList.contains('hidden'), false);
   controller.els.statusBanner.textContent = 'untouched';
   controller.handleRuntimeMessage({
     type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, ok: true

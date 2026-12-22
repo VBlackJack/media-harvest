@@ -1132,6 +1132,26 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Forgets the build that progress messages attached to a card, once its download has ended:
+   * left in place, the next list refresh would take the card for a vanished build and clear it.
+   * @param {object} entry
+   */
+  function endCardBuild(entry) {
+    entry.activeRequestId = '';
+    state.activeBuildsByUrl.delete(entry.item.url);
+    for (const button of [entry.stopRecordBtn, entry.cancelBtn]) {
+      if (button) {
+        moveFocusOutOf(button, entry.downloadBtn);
+        button.classList.add('hidden');
+        setAriaDisabled(button, false);
+      }
+    }
+    if (entry.cancelBtn) {
+      disarmCancelConfirm(entry, cardContext);
+    }
+  }
+
+  /**
    * Shows on a card what the browser says about the download it started.
    * @param {object} entry
    * @param {{ state: string, error: string, name: string, hasNote: boolean, batch?: object }} record
@@ -1141,6 +1161,10 @@ export function createPopupController(deps = {}) {
     const { progressEl, downloadBtn } = entry;
     const silent = Boolean(record.batch);
     hideProgressBar(entry);
+    if (record.state !== DOWNLOAD_STATES.IN_PROGRESS && entry.activeRequestId
+      && entry.activeRequestId === entry.trackedRequestId) {
+      endCardBuild(entry);
+    }
     // A paused download or a missed message must not block the button; a running build still does.
     if (!entry.activeRequestId) {
       downloadBtn.disabled = false;
