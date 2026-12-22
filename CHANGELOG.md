@@ -16,6 +16,13 @@ All notable engineering changes to Media Harvest are documented in this file.
 - **Pack and History drawers crushed:** they shrank to 31 and 22 pixels at normal popup size. Only one is open at a time now.
 - **Popup dead ends:** the empty page offers Reload tab, focus is kept when the filters are reset, and closing a Save As dialog counts as a cancellation, not an error.
 - **Duplicate locale key:** a key defined twice in both locale files was removed, and a guard now refuses duplicates.
+- **Unusable file names:** a video or stream whose address ends in a technical name (`master.m3u8`, `index.m3u8`, `videoplayback`, `1080p.mp4`, an identifier) was saved under that name, so every stream of a site got the same one. It is now named after its title or its page, with the quality kept as a suffix (`Title_1080p.mp4`) and any other number left as it is (`Title_001.mp4`), because it is often an episode number. Images keep their own name.
+- **Percent-encoded names:** `Summer%20trip.jpg` is saved as `Summer_trip.jpg`, accented and non-Latin names are decoded too, and only the last part of an encoded path is kept.
+- **Titles used in names:** an unread counter in front of the page title (`(3) Title`) and generic link texts such as "Download" no longer end up in file names, and a long title is cut before its quality suffix instead of after it.
+- **GIF and sticker exports from the popup** are named after the media shown on the card.
+- **One picture listed several times:** a page offering several sizes of a picture (`srcset`, `<picture>`) gave one card per size. Measured on a page with 4 photos: 8 cards, now 4, each with the largest size. A picture that another frame lists is kept.
+- **Pictures not loaded yet were missing:** images declared through `data-src`, `data-srcset` and similar attributes are now listed. Measured on a page with 4 such photos: 0 cards, now 4.
+- **Minimum image size ignored for some images:** the setting now also applies to an image first seen on the network when the page knows its size.
 - **Firefox pause and side panel:** pausing a download is not a cancellation, and a paused assembled download can resume. The side panel button is hidden inside the side panel.
 
 ### Added
