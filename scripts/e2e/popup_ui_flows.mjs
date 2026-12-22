@@ -33,6 +33,7 @@
 
 import { ANIMATED_EXPORT_PRESETS, DEFAULT_FILENAMES } from '../../src/config/constants.js';
 import { checkAnimatedGif } from './containers.mjs';
+import { BATCH_IMAGE_COUNT } from './fixtures.mjs';
 import { evalInPage, pollUntil } from './flows.mjs';
 import { summarizeMseItem } from './recorded_media.mjs';
 
@@ -49,7 +50,9 @@ const POPUP_SELECTORS = Object.freeze({
   packItem: '#packList .pack-item',
   packPreset: '#packPresetSelect',
   packName: '#packNameInput',
-  packExport: '#packExportBtn'
+  packExport: '#packExportBtn',
+  downloadAll: '#downloadAllBtn',
+  batchConfirm: '#batchConfirmBtn'
 });
 const CLASS_HIDDEN = 'hidden';
 const CLASS_BANNER_ERROR = 'banner-error';
@@ -75,6 +78,10 @@ const POPUP_CARD_TIMEOUT_MS = 20000;
 const POPUP_EXPORT_TIMEOUT_MS = 120000;
 const POPUP_UI_TIMEOUT_MS = 10000;
 const TAB_ACTIVE_TIMEOUT_MS = 10000;
+const BATCH_FINISH_TIMEOUT_MS = 10000;
+/** Files started before the popup is closed: the rest must come from the background queue. */
+const BATCH_STARTED_BEFORE_CLOSE = 2;
+const BATCH_URL_MARKER = '/batch/image_';
 const POLL_MS = 150;
 const BANNER_TEXT_MAX_CHARS = 200;
 
@@ -519,5 +526,78 @@ export async function runMsePopupUiFlow(ctx, capture, deps) {
       }
       ctx.log(`  popup pack cleanup after a failure: ${err.message}`);
     }
+  }
+}
+
+/**
+ * Lists the downloads of the batch fixture images that are not in the snapshot.
+ * @param {object} ctx Extension page session.
+ * @param {Set<number>} knownIds
+ * @returns {Promise<Array<{ id: number, state: string, error: string }>>}
+ */
+async function listBatchDownloads(ctx, knownIds) {
+  const items = await evalInPage(
+    ctx,
+    `chrome.downloads.search({}).then((items) => items.filter((item) => item.url.includes(${JSON.stringify(BATCH_URL_MARKER)})).map((item) => ({ id: item.id, state: item.state, error: item.error || "" })))`,
+    true
+  );
+  return items.filter((item) => !knownIds.has(item.id));
+}
+
+/**
+ * Starts "Download all" from the real action popup, closes the popup after the first files and
+ * checks that every file still ends complete.
+ * @param {object} ctx Extension page session.
+ * @param {{ pageTargetId: string, pageUrl: string }} page Open batch fixture page.
+ * @returns {Promise<{ detail: string }>}
+ */
+export async function runBatchPopupFlow(ctx, page) {
+  const tabId = await evalInPage(
+    ctx,
+    `chrome.tabs.query({ url: ${JSON.stringify(page.pageUrl)} }).then((tabs) => tabs.length ? tabs[0].id : 0)`,
+    true
+  );
+  if (!tabId) {
+    throw new Error(`no tab shows ${page.pageUrl}`);
+  }
+  const targetsBefore = await listTargetIds(ctx.cdp);
+  try {
+    const known = await listDownloadIds(ctx);
+    const popup = await openActionPopup(ctx, page.pageTargetId, tabId, targetsBefore);
+    await pollPopup(
+      popup,
+      () => evalInPage(popup, `document.querySelectorAll(${JSON.stringify(POPUP_SELECTORS.mediaCard)}).length === ${BATCH_IMAGE_COUNT}`),
+      `${BATCH_IMAGE_COUNT} image cards`,
+      POPUP_CARD_TIMEOUT_MS
+    );
+    await clickElement(popup, documentElementExpression(POPUP_SELECTORS.downloadAll), 'the Download all button');
+    await clickElement(popup, documentElementExpression(POPUP_SELECTORS.batchConfirm), 'the batch confirmation button');
+    await pollPopup(
+      popup,
+      async () => (await listBatchDownloads(ctx, known)).length >= BATCH_STARTED_BEFORE_CLOSE,
+      `the first ${BATCH_STARTED_BEFORE_CLOSE} batch downloads`,
+      POPUP_UI_TIMEOUT_MS,
+      true
+    );
+    await ctx.cdp.send('Target.closeTarget', { targetId: popup.targetId });
+    const atClose = (await listBatchDownloads(ctx, known)).length;
+    if (atClose >= BATCH_IMAGE_COUNT) {
+      throw new Error(`all ${BATCH_IMAGE_COUNT} downloads had started before the popup closed: the flow proves nothing`);
+    }
+    let last = [];
+    const done = await pollUntil(async () => {
+      last = await listBatchDownloads(ctx, known);
+      const interrupted = last.find((item) => item.state === DOWNLOAD_STATES.interrupted);
+      if (interrupted) {
+        throw new Error(`batch download ${interrupted.id} interrupted: ${interrupted.error}`);
+      }
+      return last.filter((item) => item.state === DOWNLOAD_STATES.complete).length === BATCH_IMAGE_COUNT;
+    }, BATCH_FINISH_TIMEOUT_MS, POLL_MS);
+    if (!done) {
+      throw new Error(`${last.filter((item) => item.state === DOWNLOAD_STATES.complete).length} of ${BATCH_IMAGE_COUNT} downloads complete ${BATCH_FINISH_TIMEOUT_MS}ms after the popup closed`);
+    }
+    return { detail: `popup closed after ${atClose} of ${BATCH_IMAGE_COUNT} downloads had started, all ${BATCH_IMAGE_COUNT} complete` };
+  } finally {
+    await closeNewPopupTargets(ctx.cdp, targetsBefore).catch(() => {});
   }
 }

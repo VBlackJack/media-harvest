@@ -818,7 +818,7 @@ async function executeE2E(state, chromePath, strictMode) {
     }
 
     const skippedFlowNotes = downloadFlows.skipped.map((entry) => ` SKIPPED download flow ${entry.name}: ${entry.reason}.`).join('');
-    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI and iframe prune flows: ${mse.passed} passed, ${mse.skipped} skipped).${skippedFlowNotes}`);
+    console.log(`Chromium MV3 E2E passed (extension loaded: ${extensionId}, detected ${mediaCheck.result.value.count} media items, download flows verified, live TS + AAC transmux, MSE to GIF, popup UI, iframe prune and popup batch flows: ${mse.passed} passed, ${mse.skipped} skipped).${skippedFlowNotes}`);
   } else {
     console.log('Chromium E2E SKIPPED (extension not loaded: --load-extension is likely disabled on this browser build; DOM & Canvas checks only, extension checks not run).');
   }

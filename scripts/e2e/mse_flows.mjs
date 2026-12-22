@@ -74,7 +74,8 @@ import {
   RECORDER_PAGE_TITLE,
   summarizeMseItem
 } from './recorded_media.mjs';
-import { runMsePopupUiFlow } from './popup_ui_flows.mjs';
+import { BATCH_PAGE_TITLE, PATH_BATCH_PAGE } from './fixtures.mjs';
+import { runBatchPopupFlow, runMsePopupUiFlow } from './popup_ui_flows.mjs';
 import { readZipEntries } from './zip_reader.mjs';
 
 const MSG_GET_MEDIA_FOR_TAB = 'GET_MEDIA_FOR_TAB';
@@ -96,11 +97,13 @@ const FLOW_WEBM = 'mse-gif-webm';
 const FLOW_FMP4 = 'mse-gif-fmp4';
 const FLOW_POPUP_UI = 'mse-popup-ui';
 const FLOW_IFRAME_PRUNE = 'mse-iframe-prune';
+const FLOW_POPUP_BATCH = 'popup-batch-close';
 const FLOW_LABELS = Object.freeze({
   [FLOW_WEBM]: 'MSE capture to GIF (WebM)',
   [FLOW_FMP4]: 'MSE capture to GIF (fMP4)',
   [FLOW_POPUP_UI]: 'MSE capture through the real popup (GIF button, pack)',
-  [FLOW_IFRAME_PRUNE]: 'MSE captures of a reloaded or removed iframe leave the list'
+  [FLOW_IFRAME_PRUNE]: 'MSE captures of a reloaded or removed iframe leave the list',
+  [FLOW_POPUP_BATCH]: 'batch started from the real popup survives its closing'
 });
 const RESPONSE_KEYS = Object.freeze({ [FLOW_WEBM]: 'msegifwebm', [FLOW_FMP4]: 'msegiffmp4' });
 const FILENAMES = Object.freeze({ [FLOW_WEBM]: 'e2e_mse_webm', [FLOW_FMP4]: 'e2e_mse_fmp4' });
@@ -518,6 +521,21 @@ async function runMsePopupFlow(ctx, clipName, recordedType) {
 }
 
 /**
+ * Opens the batch fixture page and drives a batch from the real popup, closed mid-way.
+ * @param {object} ctx
+ * @returns {Promise<{ detail: string }>}
+ */
+async function runPopupBatchFlow(ctx) {
+  const pageUrl = `${ctx.baseUrl}${PATH_BATCH_PAGE}`;
+  const { targetId } = await openFixturePage(ctx, pageUrl, BATCH_PAGE_TITLE);
+  try {
+    return await runBatchPopupFlow(ctx, { pageTargetId: targetId, pageUrl });
+  } finally {
+    await ctx.closePage(targetId);
+  }
+}
+
+/**
  * Lists the MSE items of a tab through GET_MEDIA_FOR_TAB (which also drops the captures of
  * frames that no longer exist).
  * @param {object} ctx
@@ -684,7 +702,8 @@ async function runLoggedFlow(ctx, flow, body) {
 }
 
 /**
- * Runs the MSE animated export flows (WebM, fMP4, the real popup, then the iframe prune flow).
+ * Runs the MSE animated export flows (WebM, fMP4, the real popup, the iframe prune flow), then the
+ * popup batch flow.
  * @param {{
  *   cdp: object,
  *   sessionId: string,
@@ -717,7 +736,8 @@ export async function runMseFlows(ctx) {
       return runMseGifFlow(ctx, FLOW_FMP4, RECORDED_VIDEO_MP4_NAME, clips.mp4Type);
     }),
     await runLoggedFlow(ctx, FLOW_POPUP_UI, () => runMsePopupFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType)),
-    await runLoggedFlow(ctx, FLOW_IFRAME_PRUNE, () => runMseIframePruneFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType))
+    await runLoggedFlow(ctx, FLOW_IFRAME_PRUNE, () => runMseIframePruneFlow(ctx, RECORDED_VIDEO_NAME, clips.webmType)),
+    await runLoggedFlow(ctx, FLOW_POPUP_BATCH, () => runPopupBatchFlow(ctx))
   ];
   const failures = results.filter((result) => result.status === STATUS_FAILED).map((result) => result.message);
   if (failures.length > 0) {

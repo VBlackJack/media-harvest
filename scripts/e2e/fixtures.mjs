@@ -97,6 +97,14 @@ export const PATH_VOD_PLAYLIST = '/vod/index.m3u8';
 export const PATH_DIRECT_MP4 = '/media/direct.mp4';
 export const PATH_IMAGE_A = '/img/a.png';
 export const PATH_IMAGE_B = '/img/b.png';
+/** Page showing enough direct images for a batch that is still running when its popup closes. */
+export const PATH_BATCH_PAGE = '/batch/page.html';
+export const BATCH_PAGE_TITLE = 'batch fixture';
+export const BATCH_IMAGE_COUNT = 12;
+const BATCH_IMAGE_PATH = /^\/batch\/image_(\d+)\.png$/;
+/** Above the minimum size the extension lists. */
+const BATCH_IMAGE = Object.freeze({ width: 96, height: 80, color: Object.freeze([30, 160, 60]) });
+const MIME_HTML = 'text/html; charset=utf-8';
 
 const textEncoder = new TextEncoder();
 
@@ -448,6 +456,15 @@ export function createMediaRoutes() {
         stats.vod.segmentsServed.add(index);
         send(res, HTTP_OK, MIME_MP4, Buffer.from(buildFmp4Segment(index)));
       }
+      return true;
+    }
+    if (pathname === PATH_BATCH_PAGE) {
+      const images = Array.from({ length: BATCH_IMAGE_COUNT }, (_, i) => `<img src="/batch/image_${i + 1}.png" alt="">`);
+      send(res, HTTP_OK, MIME_HTML, Buffer.from(`<!doctype html><title>${BATCH_PAGE_TITLE}</title>${images.join('')}`));
+      return true;
+    }
+    if (BATCH_IMAGE_PATH.test(pathname)) {
+      send(res, HTTP_OK, MIME_PNG, buildPng(BATCH_IMAGE.width, BATCH_IMAGE.height, BATCH_IMAGE.color));
       return true;
     }
     if (pathname === PATH_DIRECT_MP4) {
