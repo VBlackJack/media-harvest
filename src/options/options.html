@@ -155,10 +155,13 @@
           </div>
         </div>
 
-        <label class="checkbox-field" for="enableMseCapture">
-          <input id="enableMseCapture" name="enableMseCapture" type="checkbox">
-          <span data-i18n="options_enable_mse_capture"></span>
-        </label>
+        <div class="field">
+          <label class="checkbox-field" for="enableMseCapture">
+            <input id="enableMseCapture" name="enableMseCapture" type="checkbox" aria-describedby="mseCaptureHint">
+            <span data-i18n="options_enable_mse_capture"></span>
+          </label>
+          <p id="mseCaptureHint" class="field-hint" data-i18n="options_enable_mse_capture_hint"></p>
+        </div>
 
         <div class="field">
           <label class="checkbox-field" for="enableCompanionCookies">

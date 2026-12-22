@@ -783,6 +783,10 @@
     "message": "Capturer les flux MSE (MediaSource) en secours (jusqu'à 150 Mo par vidéo)",
     "description": "Option pour activer la capture universelle des tampons MediaSource."
   },
+  "options_enable_mse_capture_hint": {
+    "message": "Utilise de la mémoire : jusqu'à 150 Mo par vidéo et 300 Mo au total par page (chaque cadre intégré compte à part). Une vidéo terminée reste en mémoire pour que vous puissiez encore l'enregistrer, jusqu'à ce qu'il faille faire de la place pour une autre ou que la page soit fermée ou rechargée.",
+    "description": "Aide indiquant la mémoire utilisée par la capture MediaSource et quand elle est libérée."
+  },
   "options_companion_title": {
     "message": "Compagnon local optionnel (yt-dlp + ffmpeg)",
     "description": "Titre de section pour l'intégration du compagnon Native Messaging."

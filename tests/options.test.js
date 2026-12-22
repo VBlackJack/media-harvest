@@ -592,6 +592,22 @@ test('options generic overlay label says embedded frames get no button', () => {
   assert.match(readMessage('fr', 'options_enable_generic_overlay'), /pas dans les cadres intégrés/);
 });
 
+test('options MSE capture hint states the memory caps of the page hook and how long videos are kept', () => {
+  const hook = readFileSync(new URL('../src/content/mse_hook.js', import.meta.url), 'utf8');
+  const readCapMb = (name) => hook.match(new RegExp(`\\b${name}: (\\d+) \\* 1024 \\* 1024`))[1];
+  const perVideo = readCapMb('DEFAULT_BUFFER_CAP_BYTES');
+  const perFrame = readCapMb('GLOBAL_BUFFER_CAP_BYTES');
+  for (const [lang, unit, memory] of [['en', 'MB', /memory/], ['fr', 'Mo', /mémoire/]]) {
+    const hint = readMessage(lang, 'options_enable_mse_capture_hint');
+    assert.ok(hint.includes(`${perVideo} ${unit}`), `${lang} per video cap`);
+    assert.ok(hint.includes(`${perFrame} ${unit}`), `${lang} per frame cap`);
+    assert.match(hint, memory, lang);
+  }
+  const { byId } = readOptionsMarkup();
+  assert.equal(byId('enableMseCapture').attrs['aria-describedby'], 'mseCaptureHint');
+  assert.equal(byId('mseCaptureHint').attrs['data-i18n'], 'options_enable_mse_capture_hint');
+});
+
 // Structural guard of options.html: every setting stays in the form, under a titled section, and the
 // save bar stays where a sticky bar can reach the whole page.
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);

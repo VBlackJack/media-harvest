@@ -783,6 +783,10 @@
     "message": "Capture MSE (MediaSource) streams as fallback (up to 150 MB per video)",
     "description": "Toggle in options to enable universal MediaSource buffer capture."
   },
+  "options_enable_mse_capture_hint": {
+    "message": "Uses memory: up to 150 MB per video and 300 MB in total per page (each embedded frame counts separately). A finished video stays in memory so you can still save it, until room is needed for another one or the page is closed or reloaded.",
+    "description": "Help hint stating the memory used by MediaSource capture and when it is freed."
+  },
   "options_companion_title": {
     "message": "Optional local companion (yt-dlp + ffmpeg)",
     "description": "Section title for Native Messaging companion integration."
