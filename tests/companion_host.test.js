@@ -618,3 +618,27 @@ for index, run in enumerate((one_shot, streamed)):
     assert listing() == kept, (index, listing())
 `, 'PY_PURGE_OK');
 });
+
+test('companion host never hands its Native Messaging stdin to a child process', (t) => {
+  // On Windows a child that inherits the pipe the host is reading from can hang before it starts.
+  runStagingScenario(t, `
+import subprocess
+seen = []
+
+class Recording(subprocess.Popen):
+    def __init__(self, args, **kwargs):
+        seen.append((args[0], kwargs.get('stdin')))
+        super().__init__(args, **kwargs)
+
+subprocess.Popen = Recording
+mod.query_ytdlp_version(sys.executable)
+stub_files([['mp4', 1]])
+assert one_shot()['ok'] is True
+assert streamed()['ok'] is True
+mod._run_cancellable_ffmpeg([sys.executable, '-c', 'pass'])
+stub_files([], tail='time.sleep(60)\\n')
+run_stream({'url': 'https://example.com/v'}, timeout_seconds=0.6)
+# version, two downloads, ffmpeg, the hanging download (plus taskkill on Windows)
+assert len(seen) >= 5 and all(stdin == subprocess.DEVNULL for _, stdin in seen), seen
+`, 'PY_STDIN_OK');
+});

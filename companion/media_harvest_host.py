@@ -500,6 +500,7 @@ def build_ffmpeg_animated_command(
 def _run_cancellable_ffmpeg(cmd, cancel_event=None, deadline=None):
     """Runs ffmpeg via Popen while honoring cancel_event and a shared wall-clock deadline."""
     popen_kwargs = {
+        'stdin': subprocess.DEVNULL,
         'stdout': subprocess.DEVNULL,
         'stderr': subprocess.DEVNULL,
         'shell': False,
@@ -615,6 +616,7 @@ def query_ytdlp_version(ytdlp_bin):
     try:
         proc = subprocess.run(
             [ytdlp_bin, '--version'],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             shell=False,
@@ -659,6 +661,7 @@ def run_process_tree_bounded(cmd, idle_seconds, max_total_seconds):
     """
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -854,6 +857,7 @@ def terminate_process_tree(proc):
         if os.name == 'nt':
             subprocess.run(
                 ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 shell=False,
@@ -903,7 +907,9 @@ def stream_download(
         safe_write_native_message({'event': 'done', 'ok': False, 'error': 'FFMPEG_NOT_FOUND'}, stream)
         return
 
+    # Never inherit the Native Messaging pipe: on Windows the child hangs while the host reads it.
     popen_kwargs = {
+        'stdin': subprocess.DEVNULL,
         'stdout': subprocess.PIPE,
         'stderr': subprocess.STDOUT,
         'text': True,
