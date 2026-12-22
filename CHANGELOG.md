@@ -46,12 +46,12 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Added
 - **One folder per page:** a new filename template, `Page folder ({page title}/{name}.{ext})`, puts the files of a page in a folder named after its title, or after its site when the page has no title. A ZIP archive itself is not put in the folder. When the browser refuses the folder, the file is saved without it.
-- **"Downloaded" badge:** the card of a file already saved says so, with the date. It relies on the downloads the browser remembers and on the history, never on private windows, and Clear history removes it. The file can still be downloaded again.
+- **"Downloaded" badge:** the card of a file already saved says so, with the date. It relies on the downloads the browser remembers and on the history, never on private windows, and Clear history removes it. Files saved with an earlier version are marked only when they are still in the history. The file can still be downloaded again.
 - **Name of the file saved by the companion:** the popup shows it when the download ends (host `1.4.0`).
 - **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
 - **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.
 - **End-to-end flow:** a batch survives the popup closing.
-- 1366 tests (was 1227): download states from the browser events of Chromium and Firefox (refusal, pause, cancel, shutdown, reused ids, worker restart), second attempt and its two-at-a-time limit, batch queue and summary, history states, sizes of partial responses, page button placement, popup layout and focus, options sections.
+- 1621 tests (was 1227): download states from the browser events of Chromium and Firefox (refusal, pause, cancel, shutdown, reused ids, worker restart), second attempt and its two-at-a-time limit, batch queue and summary, history states, sizes of partial responses, page button placement, popup layout and focus, options sections.
 
 ### Changed
 - **Popup layout at 400x510:** 3 full cards instead of 1, the first card at 159 px instead of 347, and 11 Tab presses to the first Download instead of 28. The header is one row of named icon buttons, empty category pills are hidden, selection actions appear only when something is selected, and secondary card actions sit behind a "More" button.
