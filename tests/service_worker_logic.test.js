@@ -33,6 +33,7 @@ const tabRemovedHandlers = [];
 // When set, a session.set call whose entries make this predicate true rejects like a full quota.
 let sessionSetFailure = null;
 const downloadChangedHandlers = [];
+const downloadErasedHandlers = [];
 const downloads = [];
 const cancelledDownloads = [];
 const offscreenMessages = [];
@@ -193,6 +194,9 @@ globalThis.chrome = {
     search: async ({ id }) => [{ id, state: downloadSearchState }],
     onChanged: {
       addListener: (fn) => downloadChangedHandlers.push(fn)
+    },
+    onErased: {
+      addListener: (fn) => downloadErasedHandlers.push(fn)
     }
   },
   runtime: {
@@ -231,6 +235,9 @@ globalThis.chrome = {
 };
 
 await import('../src/background/service_worker.js');
+await new Promise((resolve) => setTimeout(resolve, 0));
+const trackedSinceAtStart = localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE);
+const { startTrackingPrivateDownloads } = await import('../src/background/download_history.js');
 const { cancelCompanionDownload, resetCompanionStatusCache } = await import('../src/background/companion_client.js');
 
 function dispatchRuntimeMessage(message, sender = {}) {
@@ -5605,4 +5612,19 @@ test('service_worker keeps no private download id on Firefox, which marks them i
     assert.equal((await download('dl-ff-kept', { privateOrigin: true })).ok, true);
   });
   assert.deepEqual(keptPrivateIds(), []);
+});
+
+test('service_worker notes at its start since when private ids are kept, and never writes over it', async () => {
+  assert.ok(Number.isFinite(trackedSinceAtStart) && trackedSinceAtStart <= Date.now());
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE, 5);
+  await startTrackingPrivateDownloads();
+  assert.equal(localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE), 5);
+});
+
+test('service_worker drops the private id of an erased download', async () => {
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS, [11, 12]);
+  downloadErasedHandlers.forEach((handler) => handler(11));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(keptPrivateIds(), [12]);
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
 });

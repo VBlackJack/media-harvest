@@ -117,6 +117,8 @@ import {
   getDownloadHistory,
   recordDownloadHistory,
   rememberPrivateDownloadId,
+  forgetPrivateDownloadId,
+  startTrackingPrivateDownloads,
   removeDownloadHistoryEntry,
   updateDownloadHistoryEntry
 } from './download_history.js';
@@ -258,6 +260,7 @@ const callerFollowedRequests = new Map();
 pruneOrphanedSessionDnrRules().catch(() => {});
 // Not awaited: the start of the worker must not depend on it.
 downloadTracker.settleOrphanedRetries().catch(() => {});
+startTrackingPrivateDownloads();
 
 /**
  * Returns true when a runtime message sender belongs to an extension page or the SW itself.
@@ -1259,6 +1262,7 @@ chrome.downloads.onChanged.addListener((delta) => {
 if (chrome.downloads.onErased) {
   chrome.downloads.onErased.addListener((downloadId) => {
     downloadTracker.handleErased(downloadId);
+    forgetPrivateDownloadId(downloadId);
   });
 }
 

@@ -225,3 +225,39 @@ export function rememberPrivateDownloadId(downloadId) {
     .catch(() => {});
   return privateIdWriteChain;
 }
+
+/**
+ * Drops the id of an erased download: Chromium hands it out again once its download list is cleared.
+ * @param {number} downloadId
+ * @returns {Promise<void>}
+ */
+export function forgetPrivateDownloadId(downloadId) {
+  privateIdWriteChain = privateIdWriteChain
+    .then(async () => {
+      const key = STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS;
+      const stored = await chrome.storage.local.get(key);
+      const ids = Array.isArray(stored[key]) ? stored[key] : [];
+      if (ids.includes(downloadId)) {
+        await chrome.storage.local.set({ [key]: ids.filter((id) => id !== downloadId) });
+      }
+    })
+    .catch(() => {});
+  return privateIdWriteChain;
+}
+
+/**
+ * Notes, once, since when private download ids are kept.
+ * @returns {Promise<void>}
+ */
+export function startTrackingPrivateDownloads() {
+  privateIdWriteChain = privateIdWriteChain
+    .then(async () => {
+      const key = STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE;
+      const stored = await chrome.storage.local.get(key);
+      if (stored[key] === undefined) {
+        await chrome.storage.local.set({ [key]: Date.now() });
+      }
+    })
+    .catch(() => {});
+  return privateIdWriteChain;
+}

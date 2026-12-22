@@ -21,10 +21,10 @@ import { DOWNLOAD_STATES, LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../config/
  * which alone knows the address behind an assembled file. A converted or audio-only copy is not the file.
  * @param {object[]} downloads Items of chrome.downloads.search.
  * @param {object[]} history Entries of the download history.
- * @param {Set<number>} privateIds Browser downloads asked for by a private window.
+ * @param {(item: object) => boolean} mayBePrivate Tells the browser downloads that must not be reported.
  * @returns {Map<string, number>} Address to the time of its latest download.
  */
-function indexDownloads(downloads, history, privateIds) {
+function indexDownloads(downloads, history, mayBePrivate) {
   const index = new Map();
   const add = (url, time) => {
     if (url && time > (index.get(url) || 0)) {
@@ -33,7 +33,7 @@ function indexDownloads(downloads, history, privateIds) {
   };
   for (const item of downloads) {
     // The address asked for, not finalUrl: a card holds the address before any redirect.
-    if (item.state === DOWNLOAD_STATES.COMPLETE && !item.incognito && !privateIds.has(item.id)) {
+    if (item.state === DOWNLOAD_STATES.COMPLETE && !item.incognito && !mayBePrivate(item)) {
       add(item.url, Date.parse(item.endTime || item.startTime));
     }
   }
@@ -43,6 +43,23 @@ function indexDownloads(downloads, history, privateIds) {
     }
   }
   return index;
+}
+
+/**
+ * Tells which browser downloads may come from a private window without saying so: those of this
+ * extension that it kept the id of, or made before it kept any. The others are marked by the browser.
+ * @param {object | null} stored Values read from storage.
+ * @param {string | undefined} ownId Id of the extension.
+ * @returns {(item: object) => boolean}
+ */
+function privateDownloadTest(stored, ownId) {
+  const ids = new Set(stored?.[STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]);
+  const since = stored?.[STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE];
+  return (item) => ids.has(item.id) || (
+    Boolean(item.byExtensionId)
+    && (!ownId || item.byExtensionId === ownId)
+    && !(Number.isFinite(since) && Date.parse(item.startTime) >= since)
+  );
 }
 
 /**
@@ -66,7 +83,7 @@ export async function readDownloaded(chromeApi) {
       limit: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS
     }), []);
     const stored = await attempt(() => chromeApi.storage.local.get(
-      [STORAGE_KEYS.DOWNLOADED_CLEARED_AT, STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]
+      [STORAGE_KEYS.DOWNLOADED_CLEARED_AT, STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS, STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE]
     ), null);
     return { downloads, stored };
   };
@@ -79,7 +96,7 @@ export async function readDownloaded(chromeApi) {
     index: indexDownloads(
       stored ? downloads : [],
       history,
-      new Set(stored?.[STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS])
+      privateDownloadTest(stored, chromeApi.runtime?.id)
     ),
     clearedAt: Number(stored?.[STORAGE_KEYS.DOWNLOADED_CLEARED_AT]) || 0
   };

@@ -496,6 +496,8 @@ export const STORAGE_KEYS = Object.freeze({
    * Nothing else about them is kept.
    */
   PRIVATE_DOWNLOAD_IDS: 'private_download_ids',
+  /** Since when those ids are kept: an older download of the extension may have been private. */
+  PRIVATE_DOWNLOADS_SINCE: 'private_downloads_tracked_since',
   /** Session storage, one key per tracked download. */
   DOWNLOAD_TRACK_PREFIX: 'download_track_',
   /** Session storage, one key per tab: failed downloads no popup has shown yet. */

@@ -95,3 +95,34 @@ test('downloaded index survives a failing or missing source and reads the clear 
   assert.equal(none.clearedAt, 0);
   await saveClearedAt({ storage: { local: { set: broken } } }, 7);
 });
+
+const SINCE = Date.parse('2026-09-15T00:00:00.000Z');
+
+async function markedSince(since, ownId = 'own') {
+  const by = (url, byExtensionId, startTime) => item(url, { byExtensionId, startTime });
+  const api = fakeApi({
+    downloads: [
+      by('https://a.test/own-old', 'own', '2026-09-01T00:00:00.000Z'),
+      by('https://a.test/own-new', 'own', '2026-10-01T00:00:00.000Z'),
+      by('https://a.test/browser-old', undefined, '2026-09-01T00:00:00.000Z'),
+      by('https://a.test/other-old', 'other', '2026-09-01T00:00:00.000Z')
+    ],
+    stored: since === undefined ? {} : { [STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE]: since }
+  });
+  api.runtime.id = ownId;
+  const { index } = await readDownloaded(api);
+  return [...index.keys()].map((url) => url.slice('https://a.test/'.length)).sort();
+}
+
+test('downloaded index skips the own downloads made before private ids were kept', async () => {
+  assert.deepEqual(await markedSince(SINCE), ['browser-old', 'other-old', 'own-new']);
+});
+
+test('downloaded index skips every own download when it is unknown since when ids are kept', async () => {
+  assert.deepEqual(await markedSince(undefined), ['browser-old', 'other-old']);
+  assert.deepEqual(await markedSince('yesterday'), ['browser-old', 'other-old']);
+});
+
+test('downloaded index takes any extension download for its own when it cannot know its id', async () => {
+  assert.deepEqual(await markedSince(SINCE, null), ['browser-old', 'own-new']);
+});
