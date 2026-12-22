@@ -82,7 +82,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 ## Permissions
 
-- `downloads` - Triggers and tracks file downloads (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`) shows a downloaded file in its folder (`.show`), and gives our own files their name when the browser asks for it (`.onDeterminingFilename`, Chromium). The "Downloaded" badge compares the page with the last completed downloads of the browser, on this computer only.
+- `downloads` - Triggers and tracks file downloads (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`), shows a downloaded file in its folder (`.show`), removes the refused entry after a successful second attempt (`.erase`), and gives our own files their name when the browser asks for it (`.onDeterminingFilename`, Chromium). The "Downloaded" badge compares the page with the last completed downloads of the browser, on this computer only.
 - `webRequest` + `<all_urls>` - Observes media response headers (`Content-Type`, `Content-Length`, `Content-Range`) and main-frame navigations per tab.
 - `activeTab` + `scripting` - Scans DOM media on demand when the popup opens.
 - `storage` - Stores transient per-tab state in `chrome.storage.session`, filter/sort view state in `chrome.storage.local`, and user preferences in `chrome.storage.sync`.

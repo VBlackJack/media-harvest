@@ -50,7 +50,7 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ### Added
 - **One folder per page:** a new filename template, `Page folder ({page title}/{name}.{ext})`, puts the files of a page in a folder named after its title, or after its site when the page has no title. A ZIP archive itself is not put in the folder. When the browser refuses the folder, the file is saved without it.
-- **"Downloaded" badge:** the card of a file already saved says so, with the date. It relies on the downloads the browser remembers and on the history, never on private windows, and Clear history removes it. Files saved with an earlier version are marked only when they are still in the history. The file can still be downloaded again.
+- **"Downloaded" badge:** the card of a file already saved says so, with the date. It relies on the downloads the browser remembers and on the history, never on private windows, and Clear history removes it. Files saved by Media Harvest before this version are not marked, even when they are still in the history: earlier versions did not record whether a download had really ended. The file can still be downloaded again.
 - **Name of the file saved by the companion:** the popup shows it when the download ends (host `1.4.0`).
 - **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
 - **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.

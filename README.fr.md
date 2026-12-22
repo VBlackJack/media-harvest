@@ -82,7 +82,7 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 
 ## Permissions
 
-- `downloads` - Déclenche et suit les téléchargements (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`), montre un fichier téléchargé dans son dossier (`.show`) et donne leur nom à nos propres fichiers quand le navigateur le demande (`.onDeterminingFilename`, Chromium). Le badge "Téléchargé" compare la page aux derniers téléchargements terminés du navigateur, sur cet ordinateur uniquement.
+- `downloads` - Déclenche et suit les téléchargements (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`), montre un fichier téléchargé dans son dossier (`.show`), retire l'entrée refusée après une seconde tentative réussie (`.erase`) et donne leur nom à nos propres fichiers quand le navigateur le demande (`.onDeterminingFilename`, Chromium). Le badge "Déjà téléchargé" compare la page aux derniers téléchargements terminés du navigateur, sur cet ordinateur uniquement.
 - `webRequest` + `<all_urls>` - Lit les en-têtes média (`Content-Type`, `Content-Length`, `Content-Range`) et les navigations principales par onglet.
 - `activeTab` + `scripting` - Analyse le DOM média à la demande lors de l'ouverture de la popup.
 - `storage` - Stocke l'état transitoire d'onglet dans `chrome.storage.session`, le dernier filtre/tri dans `chrome.storage.local` et les préférences utilisateur dans `chrome.storage.sync`.
