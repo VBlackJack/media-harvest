@@ -31,9 +31,14 @@
    *   maxShadowScanRoots?: number,
    *   maxScanCanvases?: number,
    *   maxScanCanvasPixels?: number,
-   *   maxScanCanvasAttempts?: number
+   *   maxScanCanvasAttempts?: number,
+   *   maxAlternateUrls?: number,
+   *   lazyImageSrcAttributes?: Array<string>,
+   *   lazyImageSrcsetAttributes?: Array<string>,
+   *   lazySourceSrcsetAttributes?: Array<string>,
+   *   maxRejectedImageUrls?: number
    * }} config
-   * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object> }}
+   * @returns {{ pageTitle: string, pageUrl: string, hasBlobVideo: boolean, videoElements: Array<object>, items: Array<object>, rejectedImageUrls: Array<string> }}
    */
   window.__mediaHarvestScan = function scanPageMedia(config) {
     const {
@@ -52,16 +57,25 @@
       maxScanCanvasPixels = 4096 * 4096,
       // Local copy of LIMITS.MAX_SCAN_CANVAS_ATTEMPTS: tainted canvases that throw still count here.
       maxScanCanvasAttempts = 32,
+      // Local copy of LIMITS.MAX_ALTERNATE_URLS_PER_IMAGE.
+      maxAlternateUrls = 16,
+      // Local copies of the LAZY_*_ATTRIBUTES lists: where script loaders keep the real address.
+      lazyImageSrcAttributes = ['data-src', 'data-original', 'data-lazy-src'],
+      lazyImageSrcsetAttributes = ['data-srcset', 'data-lazy-srcset'],
+      lazySourceSrcsetAttributes = ['data-srcset'],
+      // Local copy of LIMITS.MAX_REJECTED_IMAGE_URLS.
+      maxRejectedImageUrls = 500,
       maxSvgItems = 80,
       minSvgDimensionPx = 12,
       minRasterDataUriLength = 200
     } = config;
     const extSet = new Set(directExtensions);
     const subtitleExtSet = new Set(subtitleExtensions);
-    const seen = new Set();
+    const seen = new Map();
     const seenSvgMarkup = new Set();
     const items = [];
     const videoElements = [];
+    const rejectedImageUrls = new Set();
     let hasBlobVideo = false;
 
     const isSafeHttpUrl = (url) => typeof url === 'string'
@@ -104,11 +118,30 @@
       }
     };
 
-    const parseBestSrcsetCandidate = (rawSrcset) => {
-      if (!rawSrcset || typeof rawSrcset !== 'string') {
-        return { url: '', score: -1 };
+    // Image addresses resolve like the browser resolves them, so they compare with currentSrc.
+    const toImageUrl = (raw) => {
+      if (!raw || typeof raw !== 'string') {
+        return '';
       }
-      let best = { url: '', score: -1 };
+      try {
+        return new URL(raw, document.baseURI || window.location.href).href;
+      } catch {
+        return '';
+      }
+    };
+
+    // Lazy attributes also carry templates, flags and inline placeholders, which are not addresses.
+    const isTemplateValue = (raw) => /[{[]|%7b/i.test(raw);
+    const isLazyAddress = (raw) => !/\s/.test(raw)
+      && !isTemplateValue(raw)
+      && !/^(?:data|blob|javascript):/i.test(raw)
+      && /[/.]/.test(raw);
+
+    const parseSrcset = (rawSrcset, accept = () => true) => {
+      const candidates = [];
+      if (!rawSrcset || typeof rawSrcset !== 'string') {
+        return candidates;
+      }
       let cursor = 0;
       const len = rawSrcset.length;
       while (cursor < len) {
@@ -136,21 +169,38 @@
           }
           descriptor = rawSrcset.slice(descStart, cursor).trim();
         }
+        // A candidate without descriptor counts as 1x.
         let score = 1;
+        let width = 0;
+        let density = 1;
         const wMatch = /^(\d+(?:\.\d+)?)w$/i.exec(descriptor);
         const xMatch = /^(\d+(?:\.\d+)?)x$/i.exec(descriptor);
         if (wMatch) {
-          score = Number.parseFloat(wMatch[1]);
+          width = Number.parseFloat(wMatch[1]);
+          score = width;
         } else if (xMatch) {
-          score = Number.parseFloat(xMatch[1]) * 1000;
+          density = Number.parseFloat(xMatch[1]);
+          score = density * 1000;
         }
-        const resolved = toAbsoluteUrl(candidateUrl);
-        if (isSafeHttpUrl(resolved) && score > best.score) {
-          best = { url: resolved, score };
+        const resolved = toImageUrl(candidateUrl);
+        if (accept(candidateUrl) && isSafeHttpUrl(resolved)) {
+          candidates.push({ url: resolved, score, width, density });
         }
       }
-      return best;
+      return candidates;
     };
+
+    // Highest score first, one entry per address; the sort is stable, so the first declared wins a tie.
+    const rankCandidates = (candidates) => {
+      const byUrl = new Map();
+      for (const candidate of [...candidates].sort((a, b) => b.score - a.score)) {
+        if (!byUrl.has(candidate.url)) {
+          byUrl.set(candidate.url, candidate);
+        }
+      }
+      return [...byUrl.values()];
+    };
+
 
     const addItem = (url, type, meta = {}) => {
       if (!url) {
@@ -166,10 +216,11 @@
       if (!isSafeHttpUrl(url) && !allowDataImage) {
         return;
       }
-      if (seen.has(url)) {
+      const listed = seen.get(url);
+      if (listed) {
+        addAlternates(listed, meta.alternateUrls);
         return;
       }
-      seen.add(url);
       const entry = {
         url,
         type,
@@ -195,7 +246,19 @@
       if (meta.suggestedFilename) {
         entry.suggestedFilename = meta.suggestedFilename;
       }
+      addAlternates(entry, meta.alternateUrls);
+      seen.set(url, entry);
       items.push(entry);
+    };
+
+    // Other declared addresses of the same picture: the caller drops their network copies.
+    const addAlternates = (entry, urls) => {
+      if (!urls || urls.length === 0) {
+        return;
+      }
+      const merged = new Set([...(entry.alternateUrls || []), ...urls]);
+      merged.delete(entry.url);
+      entry.alternateUrls = [...merged].slice(0, maxAlternateUrls);
     };
 
     const collectRoots = () => {
@@ -290,33 +353,164 @@
       }
     }
 
+    // Dimensions of a declared candidate, given the one the image currently displays.
+    const candidateDimensions = (img, candidate, current) => {
+      if (candidate === current) {
+        return { width: img.naturalWidth || img.width || 0, height: img.naturalHeight || img.height || 0 };
+      }
+      const naturalWidth = img.naturalWidth || 0;
+      const naturalHeight = img.naturalHeight || 0;
+      if (!naturalWidth || !naturalHeight) {
+        return { width: 0, height: 0 };
+      }
+      if (candidate.width) {
+        return { width: candidate.width, height: Math.round((candidate.width * naturalHeight) / naturalWidth) };
+      }
+      const ratio = candidate.density / (current && !current.width ? current.density : 1);
+      return { width: Math.round(naturalWidth * ratio), height: Math.round(naturalHeight * ratio) };
+    };
+
+    const collectImageSources = (img) => {
+      const picture = typeof img.closest === 'function' ? img.closest('picture') : null;
+      if (!picture || typeof picture.querySelectorAll !== 'function') {
+        return [];
+      }
+      const sources = new Set();
+      for (const attribute of ['srcset', ...lazySourceSrcsetAttributes]) {
+        for (const sourceEl of picture.querySelectorAll(`source[${attribute}]`) || []) {
+          sources.add(sourceEl);
+        }
+      }
+      return [...sources];
+    };
+
+    const parseLazySrcsets = (element, attributes) => attributes.flatMap((attribute) => {
+      const raw = element.getAttribute(attribute) || '';
+      return isTemplateValue(raw)
+        ? []
+        : parseSrcset(raw, isLazyAddress).map((candidate) => ({ ...candidate, lazy: true }));
+    });
+
+    const lazySingleCandidates = (img) => {
+      const urls = lazyImageSrcAttributes
+        .map((attribute) => (img.getAttribute(attribute) || '').trim())
+        .filter(isLazyAddress)
+        .map(toImageUrl)
+        .filter(isSafeHttpUrl);
+      return [...new Set(urls)].map((url) => ({ url, score: 1, width: 0, density: 1, lazy: true }));
+    };
+
+    // Nothing is loaded at a lazy address, so only the page can tell its size.
+    const lazyDimensions = (img, candidate) => {
+      const [attrWidth, attrHeight] = ['width', 'height'].map((name) => {
+        const raw = (img.getAttribute(name) || '').trim();
+        return /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : 0;
+      });
+      const known = attrWidth > 0 && attrHeight > 0;
+      if (candidate.width) {
+        return { width: candidate.width, height: known ? Math.round((candidate.width * attrHeight) / attrWidth) : 0 };
+      }
+      return known ? { width: attrWidth, height: attrHeight } : { width: 0, height: 0 };
+    };
+
+    const isBelowMinimum = (width, height) => width > 0 && height > 0
+      && (width < minImageDimensionPx || height < minImageDimensionPx);
+
+    const addImageCandidate = (img, group, candidate, title, current) => {
+      const lazy = candidate.lazy && candidate !== current;
+      const dimensions = lazy ? lazyDimensions(img, candidate) : candidateDimensions(img, candidate, current);
+      if (lazy && isBelowMinimum(dimensions.width, dimensions.height)) {
+        return;
+      }
+      addItem(candidate.url, mediaTypes.IMAGE, {
+        ...dimensions,
+        title,
+        alternateUrls: group.filter((other) => other !== candidate).map((other) => other.url)
+      });
+    };
+
+    // Only a loaded image proves what its address holds: the network capture can then drop it too.
+    const rejectDisplayed = (img, url) => {
+      if (img.complete !== false && isBelowMinimum(img.naturalWidth || 0, img.naturalHeight || 0)
+        && isSafeHttpUrl(url) && rejectedImageUrls.size < maxRejectedImageUrls) {
+        rejectedImageUrls.add(url);
+      }
+    };
+
     for (const img of queryAllRoots('img')) {
       const width = img.naturalWidth || img.width || 0;
       const height = img.naturalHeight || img.height || 0;
-      if (width > 0 && height > 0 && (width < minImageDimensionPx || height < minImageDimensionPx)) {
-        continue;
-      }
       const title = img.getAttribute('alt') || document.title || '';
-      let bestCandidate = parseBestSrcsetCandidate(img.getAttribute('srcset'));
-      if (typeof img.closest === 'function') {
-        const picture = img.closest('picture');
-        if (picture && typeof picture.querySelectorAll === 'function') {
-          for (const sourceEl of picture.querySelectorAll('source[srcset]')) {
-            const candidate = parseBestSrcsetCandidate(sourceEl.getAttribute('srcset'));
-            if (candidate.score > bestCandidate.score) {
-              bestCandidate = candidate;
-            }
-          }
+      const displayedUrl = toImageUrl(img.currentSrc || img.getAttribute('src'));
+
+      // Sources without media are the same picture in other sizes or formats; with media they are art direction.
+      const declared = parseSrcset(img.getAttribute('srcset'));
+      const lazySet = parseLazySrcsets(img, lazyImageSrcsetAttributes);
+      let singles = lazySingleCandidates(img);
+      const artSources = [];
+      for (const sourceEl of collectImageSources(img)) {
+        const fromSrcset = parseSrcset(sourceEl.getAttribute('srcset'));
+        const fromLazy = parseLazySrcsets(sourceEl, lazySourceSrcsetAttributes);
+        if ((sourceEl.getAttribute('media') || '').trim()) {
+          artSources.push({ fromSrcset, fromLazy });
+        } else {
+          declared.push(...fromSrcset);
+          lazySet.push(...fromLazy);
         }
       }
-      if (bestCandidate.url) {
-        addItem(bestCandidate.url, mediaTypes.IMAGE, { width, height, title });
+
+      // A tiny or inline image standing in for a lazy address is not media of the page.
+      const declaredUrls = new Set(declared.map((candidate) => candidate.url));
+      const hasPendingAddress = [...lazySet, ...singles, ...artSources.flatMap((source) => source.fromLazy)]
+        .some((candidate) => candidate.url !== displayedUrl && !declaredUrls.has(candidate.url));
+      const isPlaceholder = hasPendingAddress
+        && (!displayedUrl || displayedUrl.startsWith('data:') || isBelowMinimum(width, height));
+      if (isBelowMinimum(width, height)) {
+        rejectDisplayed(img, displayedUrl);
+        if (!isPlaceholder) {
+          continue;
+        }
       }
-      addItem(toAbsoluteUrl(img.currentSrc || img.getAttribute('src')), mediaTypes.IMAGE, {
-        width,
-        height,
-        title
-      });
+
+      const ranked = rankCandidates(isPlaceholder ? lazySet : [...declared, ...lazySet]);
+      singles = singles.filter((single) => single.url !== displayedUrl
+        && !ranked.some((candidate) => candidate.url === single.url));
+      // Without any size to compare, the lazy address is the picture itself.
+      if (ranked.length === 0 && singles.length > 0) {
+        ranked.push(singles.shift());
+      }
+      const current = isPlaceholder ? undefined : ranked.find((candidate) => candidate.url === displayedUrl);
+      if (ranked.length > 0) {
+        addImageCandidate(img, ranked, ranked[0], title, current);
+      }
+
+      // One extra card at most: the source on screen, else the largest one.
+      const artGroups = artSources
+        .map(({ fromSrcset, fromLazy }) => rankCandidates(
+          isPlaceholder && fromLazy.length > 0 ? fromLazy : [...fromSrcset, ...fromLazy]
+        ))
+        .filter((group) => group.length > 0);
+      const shownArt = artGroups.find((group) => group.some((candidate) => candidate.url === displayedUrl));
+      const art = shownArt || artGroups.sort((a, b) => b[0].score - a[0].score)[0];
+      if (art) {
+        const shown = art.find((candidate) => candidate.url === displayedUrl);
+        if (shown || art[0].lazy) {
+          addImageCandidate(img, art, art[0], title, shown);
+        } else {
+          // Another crop than the one on screen: its aspect ratio is unknown.
+          addItem(art[0].url, mediaTypes.IMAGE, { title, alternateUrls: art.slice(1).map((other) => other.url) });
+        }
+      }
+
+      // A lazy address no declared candidate covers may be another original: it keeps its own card.
+      for (const single of singles) {
+        addImageCandidate(img, [single], single, title);
+      }
+
+      // So does an address that was not declared, such as a larger original in src.
+      if (!isPlaceholder && !current && !shownArt) {
+        addItem(displayedUrl, mediaTypes.IMAGE, { width, height, title });
+      }
     }
 
     let serializedCanvases = 0;
@@ -686,7 +880,8 @@
       pageUrl: window.location.href,
       hasBlobVideo,
       videoElements,
-      items
+      items,
+      rejectedImageUrls: [...rejectedImageUrls]
     };
   };
 })();

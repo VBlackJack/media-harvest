@@ -4712,3 +4712,99 @@ test('service_worker names a popup animated export like the download of the same
   assert.equal(resp.ok, true);
   assert.equal(downloads[downloads.length - 1].filename, 'GIF/example.com/summit.gif');
 });
+
+const IMAGE_CDN = 'https://img.example.com';
+
+function domImage(url, extra = {}) {
+  return { url, type: 'image', source: 'dom', width: 0, height: 0, title: 'Photo', ...extra };
+}
+
+function networkImage(url, extra = {}) {
+  return { url, type: 'image', source: 'network', ext: 'webp', mimeType: 'image/webp', sizeBytes: 5000, ...extra };
+}
+
+/** Runs GET_MEDIA_FOR_TAB over the given scan results, one per frame, and stored network items. */
+async function mediaFromFrames(tabId, frames, networkItems = []) {
+  const realExecuteScript = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => frames.map((frame, frameId) => ({
+    frameId,
+    result: { pageTitle: 'Gallery', pageUrl: 'https://example.com/g', videoElements: [], items: [], ...frame }
+  }));
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}${tabId}`, networkItems);
+  try {
+    return await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
+      tabId,
+      tabUrl: 'https://example.com/g'
+    });
+  } finally {
+    globalThis.chrome.scripting.executeScript = realExecuteScript;
+  }
+}
+
+test('service_worker drops the network copy of an alternate and lets the card inherit its MIME type', async () => {
+  const best = `${IMAGE_CDN}/photo?w=1600`;
+  const low = `${IMAGE_CDN}/photo?w=400`;
+  const other = `${IMAGE_CDN}/photo?w=800`;
+  const resp = await mediaFromFrames(
+    301,
+    [{ items: [domImage(best, { alternateUrls: [low] })] }, { items: [domImage(best, { alternateUrls: [other] })] }],
+    [networkImage(low), networkImage(other)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [best]);
+  assert.equal(resp.items[0].ext, 'webp');
+  assert.equal(resp.items[0].mimeType, 'image/webp');
+  assert.equal(resp.items[0].sizeBytes || 0, 0);
+  assert.equal('alternateUrls' in resp.items[0], false);
+});
+
+test('service_worker keeps a network copy that another DOM entry names itself', async () => {
+  const best = `${IMAGE_CDN}/k-1600.jpg`;
+  const low = `${IMAGE_CDN}/k-400.jpg`;
+  const resp = await mediaFromFrames(
+    302,
+    [{ items: [domImage(best, { alternateUrls: [low] }), domImage(low)] }],
+    [networkImage(low)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [best, low].sort());
+});
+
+test('service_worker names an image of unknown extension from its format parameter, else jpg', async () => {
+  const resp = await mediaFromFrames(303, [{
+    items: [
+      domImage(`${IMAGE_CDN}/photo-1?w=1600`),
+      domImage(`${IMAGE_CDN}/photo-2?fm=PNG`),
+      domImage(`${IMAGE_CDN}/photo-3?format=jpeg`),
+      domImage(`${IMAGE_CDN}/photo-4?fmt=exe`)
+    ]
+  }]);
+  assert.deepEqual(resp.items.map((item) => item.ext), ['jpg', 'png', 'jpg', 'jpg']);
+  assert.equal(resp.items[0].suggestedFilename, 'photo-1.jpg');
+});
+
+test('service_worker drops a network image rejected for its displayed size', async () => {
+  const icon = `${IMAGE_CDN}/icon.png`;
+  const unseen = `${IMAGE_CDN}/unseen.png`;
+  const resp = await mediaFromFrames(
+    304,
+    [{ rejectedImageUrls: [icon] }],
+    [networkImage(icon), networkImage(unseen)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [unseen]);
+});
+
+test('service_worker keeps a rejected image that another frame lists or names as an alternate', async () => {
+  const shown = `${IMAGE_CDN}/logo.png`;
+  const covered = `${IMAGE_CDN}/logo-small.png`;
+  const large = `${IMAGE_CDN}/logo-large.png`;
+  const resp = await mediaFromFrames(
+    305,
+    [
+      { rejectedImageUrls: [shown, covered] },
+      { items: [domImage(shown), domImage(large, { alternateUrls: [covered] })] }
+    ],
+    [networkImage(shown), networkImage(covered)]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url).sort(), [large, shown].sort());
+  assert.equal(resp.items.find((item) => item.url === large).mimeType, 'image/webp');
+});
