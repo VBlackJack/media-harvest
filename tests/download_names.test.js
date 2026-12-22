@@ -124,6 +124,23 @@ test('a known download id wins over the address', (t) => {
   assert.deepEqual(determine(event, ownItem(2, BLOB_URL)).answers, [answer('second.mp4')]);
 });
 
+test('a name bound to another download is not given by its address', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { event, names } = setup();
+  names.expect(BLOB_URL, 'first.mp4').started(1);
+  names.expect(BLOB_URL, 'second.mp4');
+  assert.deepEqual(determine(event, ownItem(2, BLOB_URL)).answers, [answer('second.mp4')]);
+  assert.deepEqual(determine(event, ownItem(1, BLOB_URL)).answers, [answer('first.mp4')]);
+});
+
+test('the only waiting name is not given to another download', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { event, names } = setup();
+  names.expect(BLOB_URL, 'first.mp4').started(1);
+  assert.deepEqual(determine(event, ownItem(2, 'https://z.example.com/')).answers, []);
+  assert.deepEqual(determine(event, ownItem(1, BLOB_URL)).answers, [answer('first.mp4')]);
+});
+
 test('an unknown address is answered only when one name waits', () => {
   const { event, names } = setup();
   names.expect('https://a.example.com/1.mp4', 'one.mp4');

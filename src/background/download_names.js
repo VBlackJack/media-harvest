@@ -86,9 +86,11 @@ export function createDownloadNames({ downloads, extensionId, timeoutMs }) {
       return;
     }
     const address = normalizeAddress(item.url);
+    // A name bound to another id belongs to that download, whatever its address.
+    const unbound = waiting.filter((candidate) => candidate.downloadId === null);
     const entry = waiting.find((candidate) => candidate.downloadId === item.id)
-      || waiting.find((candidate) => candidate.address === address)
-      || (waiting.length === 1 ? waiting[0] : undefined);
+      || unbound.find((candidate) => candidate.address === address)
+      || (waiting.length === 1 ? unbound[0] : undefined);
     if (!entry) {
       return;
     }
