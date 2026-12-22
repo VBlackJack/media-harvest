@@ -335,12 +335,34 @@
 
   // Videos equipped through the parent fallback: one button each, several may share a host
   const fallbackEntries = new Map();
+  // Number of those videos per host, so that asking about a host costs the same whatever their number
+  const fallbackHostCounts = new Map();
   const resizeObserver = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => positionFallbackEntries())
     : null;
 
   function isFallbackHost(host) {
-    return Array.from(fallbackEntries.values()).some((entry) => entry.host === host);
+    return fallbackHostCounts.has(host);
+  }
+
+  /**
+   * Tells whether two videos are laid out on the same box, one over the other.
+   * @param {Element} video
+   * @param {Element} other
+   * @returns {boolean}
+   */
+  function occupiesSameBox(video, other) {
+    if (typeof video.getBoundingClientRect !== 'function' || typeof other.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    const rect = video.getBoundingClientRect();
+    if (!rect || !(rect.width > 0 && rect.height > 0)) {
+      return false;
+    }
+    const otherRect = other.getBoundingClientRect();
+    const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
+    return ['left', 'top', 'width', 'height']
+      .every((side) => Math.abs((rect[side] || 0) - (otherRect[side] || 0)) <= tolerance);
   }
 
   /**
@@ -351,22 +373,8 @@
    * @returns {boolean}
    */
   function isStackedOnEquippedVideo(video, host) {
-    if (typeof video.getBoundingClientRect !== 'function') {
-      return false;
-    }
-    const rect = video.getBoundingClientRect();
-    if (!rect || !(rect.width > 0 && rect.height > 0)) {
-      return false;
-    }
-    const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
-    return Array.from(fallbackEntries).some(([other, entry]) => {
-      if (entry.host !== host) {
-        return false;
-      }
-      const otherRect = other.getBoundingClientRect();
-      return ['left', 'top', 'width', 'height']
-        .every((side) => Math.abs((rect[side] || 0) - (otherRect[side] || 0)) <= tolerance);
-    });
+    return Array.from(fallbackEntries)
+      .some(([other, entry]) => entry.host === host && occupiesSameBox(video, other));
   }
 
   /**
@@ -437,6 +445,12 @@
         continue;
       }
       fallbackEntries.delete(video);
+      const remaining = fallbackHostCounts.get(host) - 1;
+      if (remaining > 0) {
+        fallbackHostCounts.set(host, remaining);
+      } else {
+        fallbackHostCounts.delete(host);
+      }
       downloads.drop(btn);
       btn.remove();
       qualityWrap.remove();
@@ -534,6 +548,18 @@
   }
 
   /**
+   * @param {Element} host
+   * @param {boolean} isAnimatedImage
+   * @returns {Element[]} the eligible media whose own button host is this host, not one nested in it
+   */
+  function findHeldMedia(host, isAnimatedImage) {
+    const held = isAnimatedImage
+      ? findAnimatedImages(host).filter(isEligibleAnimatedImage)
+      : Array.from(host.querySelectorAll('video')).filter(isEligibleVideo);
+    return held.filter((element) => resolveOverlayHost(element, isAnimatedImage).host === host);
+  }
+
+  /**
    * Finds, at click time, the media a container button stands for: players swap their elements and
    * stack an ad over the content video, so the element seen at creation may be the wrong one.
    * @param {Element} host
@@ -542,28 +568,64 @@
    * @returns {Element}
    */
   function resolveClickedMedia(host, original, isAnimatedImage) {
-    const held = isAnimatedImage
-      ? findAnimatedImages(host).filter(isEligibleAnimatedImage)
-      : Array.from(host.querySelectorAll('video')).filter(isEligibleVideo);
-    return OVERLAY_COMMON.pickActiveElement(held) || original;
+    return OVERLAY_COMMON.pickActiveElement(findHeldMedia(host, isAnimatedImage)) || original;
   }
 
-  // Dedicated containers we equipped. Held here because a page can copy our attribute, not this map.
+  /**
+   * Chooses, at click time, among the videos stacked under a per video button.
+   * @param {Element} host
+   * @param {Element} video the button's own video, listed first so that it wins a tie
+   * @returns {Element}
+   */
+  function resolveStackedVideo(host, video) {
+    const stacked = findHeldMedia(host, false)
+      .filter((other) => other !== video && occupiesSameBox(video, other));
+    return OVERLAY_COMMON.pickActiveElement([video, ...stacked]);
+  }
+
+  // Dedicated containers we equipped. This map is the ownership, the attribute only a marker that the
+  // page can copy or remove.
   let ownedHosts = new WeakMap();
 
   /**
    * Puts back the nodes of a placement that the page removed from its host.
    * @param {Element} host
-   * @param {{ btn: Element, qualityWrap: Element, restores?: number }} placement
+   * @param {{ btn: Element, qualityWrap: Element, closeMenu: () => void, restores?: number }} placement
    */
   function restoreButtons(host, placement) {
-    const missing = [placement.btn, placement.qualityWrap].filter((node) => node.parentNode !== host);
+    const nodes = [placement.btn, placement.qualityWrap];
     const restores = placement.restores || 0;
-    if (missing.length === 0 || restores >= SITE_OVERLAY_CONFIG.MAX_BUTTON_RESTORES) {
+    if (nodes.every((node) => node.parentNode === host) || restores >= SITE_OVERLAY_CONFIG.MAX_BUTTON_RESTORES) {
       return;
     }
     placement.restores = restores + 1;
-    host.append(...missing);
+    placement.closeMenu();
+    // Both are appended again, so that the button stays before its menu in the tab order
+    nodes.forEach((node) => node.remove());
+    host.append(...nodes);
+  }
+
+  /**
+   * @param {Element} host
+   */
+  function markHost(host) {
+    host.setAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR, 'true');
+    host.classList.add(SITE_OVERLAY_CONFIG.HOST_CLASS);
+    if (needsHostPositioning(host)) {
+      host.classList.add(SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
+    }
+  }
+
+  /**
+   * Keeps a placement we own on its host, marker included.
+   * @param {Element} host
+   * @param {object} placement
+   */
+  function maintainPlacement(host, placement) {
+    if (!host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR)) {
+      markHost(host);
+    }
+    restoreButtons(host, placement);
   }
 
   /**
@@ -593,35 +655,30 @@
       if (!host) {
         continue;
       }
-      let hostTaken = host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
-      if (hostTaken && !ownedHosts.has(host) && !isFallbackHost(host)) {
+      const owned = ownedHosts.get(host);
+      if (owned) {
+        maintainPlacement(host, owned);
+        continue;
+      }
+      if (host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR) && !isFallbackHost(host)) {
         removeDeadButtons(host);
-        hostTaken = false;
       }
       if (isFallback) {
         const equipped = fallbackEntries.get(mediaEl);
         if (equipped) {
-          restoreButtons(equipped.host, equipped);
-        }
-        // Per video here: the host only blocks when a dedicated placement already owns it
-        if (equipped || (hostTaken && !isFallbackHost(host)) || isStackedOnEquippedVideo(mediaEl, host)) {
+          maintainPlacement(equipped.host, equipped);
           continue;
         }
-      } else if (hostTaken) {
-        const owned = ownedHosts.get(host);
-        if (owned) {
-          restoreButtons(host, owned);
+        if (isStackedOnEquippedVideo(mediaEl, host)) {
+          continue;
         }
+      } else if (isFallbackHost(host)) {
         continue;
       }
       if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl)) {
         continue;
       }
-      host.setAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR, 'true');
-      host.classList.add(SITE_OVERLAY_CONFIG.HOST_CLASS);
-      if (needsHostPositioning(host)) {
-        host.classList.add(SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
-      }
+      markHost(host);
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
@@ -667,9 +724,9 @@
         labelEl.textContent = msg('x_btn_downloading');
 
         try {
-          // A per video button keeps its own video for as long as that video is on the page
+          // A per video button keeps to its own box for as long as its video is on the page
           const media = isFallback && mediaEl.isConnected !== false
-            ? mediaEl
+            ? resolveStackedVideo(host, mediaEl)
             : resolveClickedMedia(host, mediaEl, isAnimatedImage);
           const rawSrc = isAnimatedImage
             ? resolveAnimatedImageUrl(media)
@@ -785,13 +842,18 @@
         menu.appendChild(optionBtn);
       }
 
+      let closeMenu = () => {
+        qualityWrap.classList.remove('mh-is-open');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+      };
       if (OVERLAY_COMMON && typeof OVERLAY_COMMON.bindQualityMenu === 'function') {
-        OVERLAY_COMMON.bindQualityMenu({
+        const binding = OVERLAY_COMMON.bindQualityMenu({
           qualityWrap,
           toggleBtn,
           menu,
           openClass: 'mh-is-open'
         });
+        closeMenu = () => binding.close(false);
       } else {
         toggleBtn.setAttribute('aria-haspopup', 'menu');
         toggleBtn.addEventListener('click', (event) => {
@@ -808,11 +870,12 @@
       qualityWrap.append(toggleBtn, menu);
       host.append(btn, qualityWrap);
       if (isFallback) {
-        fallbackEntries.set(mediaEl, { host, btn, qualityWrap });
+        fallbackEntries.set(mediaEl, { host, btn, qualityWrap, closeMenu });
+        fallbackHostCounts.set(host, (fallbackHostCounts.get(host) || 0) + 1);
         resizeObserver?.observe(mediaEl);
         resizeObserver?.observe(host);
       } else {
-        ownedHosts.set(host, { btn, qualityWrap });
+        ownedHosts.set(host, { btn, qualityWrap, closeMenu });
       }
     }
     positionFallbackEntries();
@@ -875,6 +938,7 @@
     observedBody = null;
     resizeObserver?.disconnect();
     fallbackEntries.clear();
+    fallbackHostCounts.clear();
     ownedHosts = new WeakMap();
     downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
