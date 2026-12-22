@@ -107,7 +107,7 @@ import {
   removeDownloadHistoryEntry,
   updateDownloadHistoryEntry
 } from './download_history.js';
-import { createDownloadTracker } from './download_tracker.js';
+import { createDownloadTracker, findHistoryDownload } from './download_tracker.js';
 import {
   addToStickerPack,
   clearStickerPack,
@@ -3232,17 +3232,17 @@ async function listDownloadHistory() {
 }
 
 /**
- * Reveals a downloaded file in the system file manager.
- * @param {unknown} downloadId
+ * Reveals the file of a history entry in the system file manager. The entry, not a bare download id,
+ * names it: an id alone may belong to another download by now.
+ * @param {unknown} historyId
  * @returns {Promise<{ ok: boolean, error?: string }>}
  */
-async function showDownloadedFile(downloadId) {
-  if (Number.isInteger(downloadId)) {
-    const [item] = await chrome.downloads.search({ id: downloadId });
-    if (item && item.exists !== false) {
-      await chrome.downloads.show(downloadId);
-      return { ok: true };
-    }
+async function showDownloadedFile(historyId) {
+  const entry = (await getDownloadHistory()).find((candidate) => candidate.id === historyId);
+  const item = entry ? await findHistoryDownload(chrome.downloads, entry) : null;
+  if (item && item.exists !== false) {
+    await chrome.downloads.show(entry.downloadId);
+    return { ok: true };
   }
   return { ok: false, error: DOWNLOAD_FILE_MISSING_ERROR };
 }
@@ -3534,7 +3534,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // Extension pages only: the sender gate above refuses content scripts.
   if (message.type === MESSAGE_TYPES.SHOW_DOWNLOAD) {
-    showDownloadedFile(message.downloadId)
+    showDownloadedFile(message.historyId)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

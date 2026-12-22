@@ -282,7 +282,10 @@ test('a refused download is retried once and announces nothing while the retry r
   h.attempts[0].resolve(8);
   await settle();
   assert.deepEqual(h.erased, [7]);
-  assert.deepEqual(h.patches, [{ id: 'h1', state: DOWNLOAD_STATES.IN_PROGRESS, ok: true, error: '', downloadId: 8 }]);
+  const { downloadIdSetAt, ...patch } = h.patches[0];
+  assert.equal(h.patches.length, 1);
+  assert.deepEqual(patch, { id: 'h1', state: DOWNLOAD_STATES.IN_PROGRESS, ok: true, error: '', downloadId: 8 });
+  assert.ok(downloadIdSetAt > 0);
   assert.deepEqual(h.messages.map((m) => [m.downloadId, m.state, m.requestId]), [[8, DOWNLOAD_STATES.IN_PROGRESS, 'req-1']]);
   assert.equal(h.store.has(trackKey(7)), false);
   assert.equal(h.store.get(trackKey(8)).retry, null);
@@ -322,4 +325,22 @@ test('a private download is never retried', async () => {
   await h.tracker.follow(7, { ...DETAILS, incognito: true, retry: RETRY });
   assert.equal(h.attempts.length, 0);
   assert.equal(h.messages.at(-1).error, DOWNLOAD_ERROR_CODES.FORBIDDEN);
+});
+
+test('a retried entry is compared with the time it received its download id', async () => {
+  const h = createHarness();
+  const written = Date.now() - LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS * 3;
+  h.items.set(8, { state: 'complete', startTime: new Date().toISOString() });
+  await h.tracker.reconcileEntry({ id: 'retried', downloadId: 8, timestamp: written, downloadIdSetAt: Date.now() });
+  assert.deepEqual(h.patches.map((p) => p.state), [DOWNLOAD_STATES.COMPLETE]);
+});
+
+test('the history stores when the download id was set', async () => {
+  localStore.clear();
+  const before = Date.now();
+  await recordDownloadHistory({ url: 'https://cdn.example.com/a.mp4', ok: true, downloadId: 4 });
+  await recordDownloadHistory({ url: 'https://cdn.example.com/b.mp4', ok: false });
+  const [without, withId] = await getDownloadHistory();
+  assert.ok(withId.downloadIdSetAt >= before);
+  assert.equal(without.downloadIdSetAt, 0);
 });

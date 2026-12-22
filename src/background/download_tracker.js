@@ -54,6 +54,25 @@ export function mapDownloadError(reason) {
 }
 
 /**
+ * Finds the browser item of a history entry. Firefox reuses download ids after a restart, so an item
+ * that started well after the entry received its id is another download. Entries written before that
+ * moment was stored fall back to their own time.
+ * @param {{ search: Function }} downloads
+ * @param {{ downloadId?: number | null, downloadIdSetAt?: number, timestamp: number }} entry
+ * @returns {Promise<object | null>}
+ */
+export async function findHistoryDownload(downloads, entry) {
+  if (typeof entry.downloadId !== 'number') {
+    return null;
+  }
+  const found = await downloads.search({ id: entry.downloadId });
+  const item = (Array.isArray(found) && found[0]) || null;
+  const startedAt = item && item.startTime ? Date.parse(item.startTime) : Number.NaN;
+  const idSetAt = entry.downloadIdSetAt || entry.timestamp;
+  return startedAt > idSetAt + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS ? null : item;
+}
+
+/**
  * Builds the history patch and message state of a browser download item seen outside the tracker.
  * @param {{ state?: string, error?: string }} item
  * @returns {{ cancelled: boolean, patch: { state: string, ok: boolean, error: string } | null }}
@@ -198,7 +217,13 @@ export function createDownloadTracker(deps) {
       if (typeof downloads.erase === 'function') {
         await Promise.resolve(downloads.erase({ id: downloadId })).catch(() => {});
       }
-      await patchHistory(record, { state: DOWNLOAD_STATES.IN_PROGRESS, ok: true, error: '', downloadId: nextId });
+      await patchHistory(record, {
+        state: DOWNLOAD_STATES.IN_PROGRESS,
+        ok: true,
+        error: '',
+        downloadId: nextId,
+        downloadIdSetAt: Date.now()
+      });
       announce(nextId, record, DOWNLOAD_STATES.IN_PROGRESS);
     });
     await follow(nextId, {
@@ -357,21 +382,18 @@ export function createDownloadTracker(deps) {
 
   /**
    * Brings a history entry still marked in progress up to date. Never assumes completion: a download
-   * the browser no longer knows ends as UNKNOWN. Firefox reuses ids after a restart, so an item that
-   * started well after the entry was written is another download.
-   * @param {{ id: string, downloadId?: number | null, timestamp: number }} entry
+   * the browser no longer knows ends as UNKNOWN.
+   * @param {{ id: string, downloadId?: number | null, downloadIdSetAt?: number, timestamp: number }} entry
    * @returns {Promise<void>}
    */
   async function reconcileEntry(entry) {
-    const hasId = typeof entry.downloadId === 'number';
-    const record = hasId ? await read(entry.downloadId) : null;
+    const record = typeof entry.downloadId === 'number' ? await read(entry.downloadId) : null;
     if (record && record.historyId === entry.id) {
       await reconcile(entry.downloadId);
       return;
     }
-    const item = hasId ? await searchItem(entry.downloadId) : null;
-    const startedAt = item && item.startTime ? Date.parse(item.startTime) : Number.NaN;
-    if (!item || startedAt > entry.timestamp + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS) {
+    const item = await findHistoryDownload(downloads, entry);
+    if (!item) {
       await updateHistory(entry.id, { state: DOWNLOAD_STATES.UNKNOWN });
       return;
     }

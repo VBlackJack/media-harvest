@@ -509,7 +509,7 @@ export const DOWNLOAD_ERROR_CODES = Object.freeze({
  * Runtime message names. Shapes of the download tracking messages:
  * - DOWNLOAD_STATE_CHANGED { downloadId: number, requestId: string, state: DOWNLOAD_STATES value, error: string }
  *   (never a URL or a file name, because of private windows)
- * - SHOW_DOWNLOAD { downloadId } -> { ok, error? }
+ * - SHOW_DOWNLOAD { historyId: string } -> { ok, error? } (the id of a history entry, not a download id)
  * - OFFSCREEN_BUILD_FILE_BLOB { requestId, url }
  */
 export const MESSAGE_TYPES = Object.freeze({

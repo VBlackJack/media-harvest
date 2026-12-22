@@ -4292,21 +4292,39 @@ test('service_worker reconciles entries in progress before listing the history',
   assert.deepEqual(resp.history.map((entry) => entry.state), [DOWNLOAD_STATES.COMPLETE, DOWNLOAD_STATES.UNKNOWN, undefined]);
 });
 
-test('service_worker SHOW_DOWNLOAD reveals an existing file and reports a missing one', async () => {
+test('service_worker SHOW_DOWNLOAD reveals the file of a history entry and reports a missing one', async () => {
   const originalSearch = globalThis.chrome.downloads.search;
   const shown = [];
+  const now = Date.now();
+  const startedLater = new Date(now + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS * 2).toISOString();
   globalThis.chrome.downloads.show = async (id) => shown.push(id);
+  localStore.set(STORAGE_KEYS.DOWNLOAD_HISTORY, [
+    { id: 'plain', downloadId: 4, timestamp: now },
+    { id: 'retried', downloadId: 5, downloadIdSetAt: now + LIMITS.DOWNLOAD_ID_START_TOLERANCE_MS * 2, timestamp: now },
+    { id: 'no-download', downloadId: null, timestamp: now }
+  ]);
   try {
-    const show = (downloadId, sender) => dispatchRuntimeMessage({ type: MESSAGE_TYPES.SHOW_DOWNLOAD, downloadId }, sender);
-    assert.deepEqual(await show(4), { ok: true });
-    globalThis.chrome.downloads.search = async () => [{ id: 4, exists: false }];
-    assert.deepEqual(await show(4), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
+    const show = (historyId, sender) => dispatchRuntimeMessage({ type: MESSAGE_TYPES.SHOW_DOWNLOAD, historyId }, sender);
+    const missing = { ok: false, error: 'DOWNLOAD_FILE_MISSING' };
+    globalThis.chrome.downloads.search = async ({ id }) => [{ id }];
+    assert.deepEqual(await show('plain'), { ok: true });
+    assert.deepEqual(await show('no-download'), missing);
+    assert.deepEqual(await show('unknown'), missing);
+    assert.deepEqual(await show(undefined), missing);
+
+    globalThis.chrome.downloads.search = async ({ id }) => [{ id, startTime: startedLater }];
+    // The id of "plain" now belongs to a later download; "retried" received its id that late.
+    assert.deepEqual(await show('plain'), missing);
+    assert.deepEqual(await show('retried'), { ok: true });
+
+    globalThis.chrome.downloads.search = async ({ id }) => [{ id, exists: false }];
+    assert.deepEqual(await show('plain'), missing);
     globalThis.chrome.downloads.search = async () => [];
-    assert.deepEqual(await show(4), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
-    assert.deepEqual(await show('4'), { ok: false, error: 'DOWNLOAD_FILE_MISSING' });
-    const fromPage = await show(4, { id: 'test-ext-id', url: 'https://example.com/', tab: { id: 1 } });
+    assert.deepEqual(await show('plain'), missing);
+
+    const fromPage = await show('plain', { id: 'test-ext-id', url: 'https://example.com/', tab: { id: 1 } });
     assert.equal(fromPage.error, 'FORBIDDEN_SENDER');
-    assert.deepEqual(shown, [4]);
+    assert.deepEqual(shown, [4, 5]);
   } finally {
     globalThis.chrome.downloads.search = originalSearch;
     delete globalThis.chrome.downloads.show;

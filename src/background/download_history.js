@@ -77,6 +77,7 @@ export function recordDownloadHistory(entry) {
     rasterSizePx: Number.isFinite(entry.rasterSizePx) ? entry.rasterSizePx : 0,
     svgSymbolId: typeof entry.svgSymbolId === 'string' ? entry.svgSymbolId : '',
     downloadId: typeof entry.downloadId === 'number' ? entry.downloadId : null,
+    downloadIdSetAt: typeof entry.downloadId === 'number' ? Date.now() : 0,
     state: KNOWN_STATES.has(entry.state)
       ? entry.state
       : (entry.ok ? DOWNLOAD_STATES.UNKNOWN : DOWNLOAD_STATES.INTERRUPTED),
@@ -121,7 +122,7 @@ function rewriteHistory(transform) {
 /**
  * Patches one history entry. A no-op when the entry is gone (cleared, deduplicated or over the cap).
  * @param {string} id
- * @param {{ state?: string, ok?: boolean, error?: string, downloadId?: number }} patch
+ * @param {{ state?: string, ok?: boolean, error?: string, downloadId?: number, downloadIdSetAt?: number }} patch
  * @returns {Promise<void>}
  */
 export function updateDownloadHistoryEntry(id, patch) {
