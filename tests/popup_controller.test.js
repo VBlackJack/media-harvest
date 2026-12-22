@@ -4462,3 +4462,357 @@ test('long file names wrap in the banner and in the lightbox status', async () =
   const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
   assert.match(css, /\.banner,\s*\.lightbox-status \{[^}]*overflow-wrap: anywhere;/);
 });
+
+const STATE_PHOTO = { url: 'https://cdn.example.com/photo.jpg', type: 'image', source: 'dom', suggestedFilename: 'site/photo.jpg' };
+const STATE_CLIP = { url: 'https://cdn.example.com/clip.mp4', type: 'video', source: 'dom', suggestedFilename: 'clip.mp4' };
+
+/** A popup opened on a tab whose background holds the given items, builds, failures and queue. */
+async function createStateHarness({
+  items = [STATE_PHOTO, STATE_CLIP], builds = [], recentFailures, queue, respond, renderPageSize,
+  activeTab = () => 12, media
+} = {}) {
+  const sent = [];
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    renderPageSize,
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: activeTab(), url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            const answer = { ok: true, items: items.map((item) => ({ ...item })), recentFailures };
+            return media ? media(msg, answer) : answer;
+          }
+          if (msg.type === MESSAGE_TYPES.GET_ACTIVE_BUILDS) {
+            return { ok: true, builds };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_BATCH_QUEUE_STATE) {
+            return queue ? { ok: true, ...queue } : { ok: true, running: false };
+          }
+          return (respond && respond(msg)) || { ok: true, downloadId: 5 };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const card = (url) => controller.state.cardsByUrl.get(url);
+  const banner = () => controller.els.statusBanner.textContent;
+  const receive = (type, extra) => controller.handleRuntimeMessage({ type, ...extra });
+  const seen = () => sent.filter((msg) => msg.type === MESSAGE_TYPES.FAILURES_SEEN);
+  return { controller, sent, card, banner, receive, seen };
+}
+
+const photoBuild = { requestId: 'req-again', url: STATE_PHOTO.url, done: 0, total: 0 };
+
+test('an image in its second attempt can be cancelled, and the button goes at the end', async () => {
+  const { card, receive, sent } = await createStateHarness({ builds: [photoBuild] });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), false);
+  await entry.cancelBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent.at(-1), { type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: 'req-again' });
+
+  receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-again', url: STATE_PHOTO.url, ok: false, error: 'DOWNLOAD_CANCELLED'
+  });
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), true);
+  assert.equal(entry.downloadBtn.disabled, false);
+});
+
+test('a reopened popup releases the card of a second attempt that fails', async () => {
+  const { controller, card, receive, banner, seen } = await createStateHarness({ builds: [photoBuild] });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.downloadBtn.disabled, true);
+
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, {
+    requestId: 'req-again', state: 'interrupted', error: 'DOWNLOAD_FORBIDDEN'
+  });
+  assert.equal(entry.progressEl.className, 'error-line');
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), true);
+  assert.equal(controller.state.activeBuildsByUrl.size, 0);
+  assert.equal(banner(), '', 'the card on screen carries the failure alone');
+  assert.equal(seen().length, 1);
+});
+
+test('a reopened popup shows the completion of a second attempt, and ignores unknown requests', async () => {
+  const { card, receive, banner } = await createStateHarness({ builds: [photoBuild] });
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: 'req-elsewhere', state: 'interrupted', error: 'X' });
+  assert.equal(banner(), '');
+
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: 'req-again', state: 'complete' });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(banner(), 'popup_status_download_done:photo.jpg');
+});
+
+test('a second attempt failing on a card that is filtered out or not rendered is named in the banner', async () => {
+  const expected = 'popup_status_download_failed_named:clip.mp4,popup_error_download_forbidden';
+  const failure = { requestId: 'req-clip', state: 'interrupted', error: 'DOWNLOAD_FORBIDDEN' };
+  const builds = [{ requestId: 'req-clip', url: STATE_CLIP.url }];
+
+  const filtered = await createStateHarness({ builds });
+  filtered.card(STATE_CLIP.url).card.classList.add('hidden');
+  filtered.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, failure);
+  assert.equal(filtered.banner(), expected);
+  assert.equal(filtered.controller.state.activeBuildsByUrl.size, 0);
+
+  const unrendered = await createStateHarness({ builds, renderPageSize: 1 });
+  assert.equal(unrendered.card(STATE_CLIP.url), undefined);
+  unrendered.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, failure);
+  assert.equal(unrendered.banner(), expected);
+  assert.equal(unrendered.controller.state.activeBuildsByUrl.size, 0);
+});
+
+test('failures kept by the background are written on their card until it is downloaded again', async () => {
+  const { controller, card, banner, seen } = await createStateHarness({
+    recentFailures: [{ requestId: 'f1', url: STATE_PHOTO.url, name: 'photo.jpg', error: 'DOWNLOAD_FORBIDDEN' }]
+  });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.progressEl.className, 'error-line');
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(entry.progressEl.classList.contains('hidden'), false);
+  assert.equal(banner(), '');
+  assert.equal(seen().length, 0);
+
+  controller.state.searchQuery = 'clip';
+  controller.renderList();
+  controller.state.searchQuery = '';
+  controller.renderList();
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+
+  await controller.triggerDownload(entry, entry.item.url);
+  controller.renderList();
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
+});
+
+test('a kept failure reaches a card rendered later', async () => {
+  const { controller, card } = await createStateHarness({
+    renderPageSize: 1,
+    recentFailures: [{ requestId: 'f1', url: STATE_CLIP.url, name: 'clip.mp4', error: 'DOWNLOAD_FORBIDDEN' }]
+  });
+  controller.state.searchQuery = 'clip';
+  controller.renderList();
+  assert.equal(card(STATE_CLIP.url).progressEl.textContent, 'popup_error_download_forbidden');
+});
+
+test('kept failures without a card make one banner, which leaves a running batch alone', async () => {
+  const lost = (name, id) => ({ requestId: id, url: name ? `https://cdn.example.com/${name}` : '', name, error: 'X' });
+  const one = await createStateHarness({ recentFailures: [lost('a.zip', 'f1')] });
+  assert.equal(one.banner(), 'popup_status_recent_failures_named_one:a.zip');
+  const two = await createStateHarness({ recentFailures: [lost('b.zip', 'f2'), lost('a.zip', 'f1')] });
+  assert.equal(two.banner(), 'popup_status_recent_failures_named_other:2,b.zip');
+  const unnamed = await createStateHarness({ recentFailures: [lost('', 'f1')] });
+  assert.equal(unnamed.banner(), 'popup_status_recent_failures_one');
+  const unnamedTwo = await createStateHarness({ recentFailures: [lost('', 'f1'), lost('', 'f2')] });
+  assert.equal(unnamedTwo.banner(), 'popup_status_recent_failures_other:2');
+
+  const busy = await createStateHarness({
+    recentFailures: [lost('a.zip', 'f1')],
+    queue: { running: true, total: 4, completed: 1 }
+  });
+  assert.equal(busy.banner(), 'popup_status_batch_background:2,4');
+  busy.controller.state.knownFailureIds.clear();
+  await busy.controller.loadActiveTabMedia({ showLoading: false });
+  assert.equal(busy.banner(), 'popup_status_batch_background:2,4');
+});
+
+test('a failure shown live is reported as seen', async () => {
+  const refused = await createStateHarness({
+    respond: (msg) => (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA ? { ok: false, error: 'HTTP 403' } : null)
+  });
+  await refused.controller.triggerDownload(refused.card(STATE_PHOTO.url), STATE_PHOTO.url);
+  assert.deepEqual(refused.seen(), [{ type: MESSAGE_TYPES.FAILURES_SEEN, tabId: 12 }]);
+
+  const finished = await createStateHarness({ builds: [photoBuild] });
+  finished.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-again', url: STATE_PHOTO.url, ok: false, error: 'HTTP 403'
+  });
+  assert.equal(finished.seen().length, 1);
+});
+
+test('a truncated batch file keeps its warning on its card and is counted in the summary', async () => {
+  const { controller, card, receive, banner, sent } = await createStateHarness({
+    respond: (msg) => (msg.type === MESSAGE_TYPES.START_BATCH_QUEUE
+      ? { ok: true, running: true, total: 2, completed: 0 }
+      : null)
+  });
+  await controller.executeBatchDownloads(controller.state.items);
+  const [first, second] = sent.find((msg) => msg.type === MESSAGE_TYPES.START_BATCH_QUEUE).items;
+  const progress = (extra) => receive(MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, {
+    running: true, total: 2, completed: 0, startedCount: 0, failedCount: 0, cancelledCount: 0, partialCount: 0, ...extra
+  });
+  progress({ activeRequestId: first.requestId });
+  receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: first.requestId, url: first.url, ok: true, segmentsTruncated: true
+  });
+  const note = `popup_status_stream_truncated:${LIMITS.MAX_DASH_TIMELINE_SEGMENTS}`;
+  progress({ completed: 1, startedCount: 1, partialCount: 1, activeRequestId: second.requestId });
+  assert.equal(card(first.url).progressEl.textContent, note);
+  assert.equal(card(first.url).progressEl.className, 'progress-line is-warning');
+  receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, { requestId: first.requestId, state: 'complete' });
+  assert.equal(card(first.url).progressEl.textContent, note);
+
+  progress({ completed: 2, startedCount: 1, partialCount: 1, cancelledCount: 1, running: false });
+  assert.equal(card(second.url).progressEl.classList.contains('hidden'), true);
+  assert.equal(banner(),
+    'popup_status_batch_started_one, popup_status_batch_cancelled_one. popup_status_batch_incomplete_one');
+  assert.equal(controller.els.statusBanner.classList.contains('banner-warning'), true);
+});
+
+test('a popup reopened during a batch writes its summary from the counters', async () => {
+  const { receive, banner } = await createStateHarness({
+    queue: { running: true, total: 3, completed: 1, startedCount: 1 }
+  });
+  receive(MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, {
+    running: false, total: 3, completed: 3, startedCount: 2, failedCount: 0, cancelledCount: 1, partialCount: 1
+  });
+  assert.equal(banner(),
+    'popup_status_batch_started_other:2, popup_status_batch_cancelled_one. popup_status_batch_incomplete_one');
+});
+
+test('a ZIP holds a recoloured SVG in its new colours', async () => {
+  const icon = { url: 'https://cdn.example.com/icons.svg', type: 'image', ext: 'svg', svgSymbolId: 'star' };
+  const { controller, card, sent } = await createStateHarness({ items: [icon] });
+  card(icon.url).recoloredSvgUrl = 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E';
+  await controller.executeBatchZip(controller.state.items);
+  const [zipped] = sent.find((msg) => msg.type === MESSAGE_TYPES.EXPORT_BATCH_ZIP).payload.items;
+  assert.equal(zipped.url, card(icon.url).recoloredSvgUrl);
+  assert.equal(zipped.symbolId, '');
+});
+
+test('the lightbox reports the progress and failure of its own download', async () => {
+  let answer = null;
+  const { controller, card, receive } = await createStateHarness({
+    respond: (msg) => (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA
+      ? new Promise((resolve) => { answer = resolve; })
+      : null)
+  });
+  const entry = card(STATE_PHOTO.url);
+  controller.openLightbox(entry);
+  const running = controller.triggerDownload(entry, entry.item.url, '', { convertTo: 'png' });
+  const lightboxStatus = () => controller.els.lightboxStatus;
+  assert.equal(lightboxStatus().textContent, 'popup_status_preparing');
+  receive(MESSAGE_TYPES.DOWNLOAD_PROGRESS, {
+    requestId: entry.activeRequestId, url: entry.item.url, done: 1, total: 4
+  });
+  assert.equal(lightboxStatus().textContent, 'popup_status_hls_segments:1,4');
+  answer({ ok: false, error: 'HTTP 403' });
+  await running;
+  assert.equal(lightboxStatus().textContent, 'popup_error_http_status:403');
+  assert.equal(lightboxStatus().classList.contains('is-error'), true);
+});
+
+const PHOTO_FAILURE = { requestId: 'f1', url: STATE_PHOTO.url, name: 'photo.jpg', error: 'DOWNLOAD_FORBIDDEN' };
+
+/** A popup whose media answers are released by the test, one by one, after the opening load. */
+async function createLoadHarness() {
+  let tabId = 12;
+  const pending = [];
+  let held = false;
+  const harness = await createStateHarness({
+    activeTab: () => tabId,
+    media: (msg, answer) => (held
+      ? new Promise((resolve) => {
+        pending.push((recentFailures) => resolve({ ...answer, recentFailures }));
+      })
+      : answer)
+  });
+  held = true;
+  const start = async () => {
+    const done = harness.controller.loadActiveTabMedia({ showLoading: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    return { done, answer: pending.at(-1) };
+  };
+  const errorShown = () => {
+    const { progressEl } = harness.card(STATE_PHOTO.url);
+    return !progressEl.classList.contains('hidden') && progressEl.textContent === 'popup_error_download_forbidden';
+  };
+  const switchTo = (id) => {
+    tabId = id;
+  };
+  return { ...harness, start, errorShown, switchTo };
+}
+
+test('a failure carried by a superseded load is shown by the load that replaces it', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const { start, errorShown } = await createLoadHarness();
+    const loads = [await start(), await start()];
+    for (const index of order) {
+      loads[index].answer(index === 0 ? [PHOTO_FAILURE] : []);
+      await loads[index].done;
+    }
+    assert.equal(errorShown(), true, `answers in the order ${order}`);
+  }
+});
+
+test('a failure of one tab is never shown on another, and waits for its own', async () => {
+  const { start, errorShown, switchTo, banner } = await createLoadHarness();
+  const first = await start();
+  switchTo(13);
+  const second = await start();
+  first.answer([PHOTO_FAILURE]);
+  await first.done;
+  second.answer([]);
+  await second.done;
+  assert.equal(errorShown(), false);
+  assert.equal(banner(), '');
+
+  switchTo(12);
+  const back = await start();
+  back.answer([]);
+  await back.done;
+  assert.equal(errorShown(), true);
+
+  // Both tabs list the file: the card they share drops the error on the other one.
+  switchTo(13);
+  const again = await start();
+  again.answer([]);
+  await again.done;
+  assert.equal(errorShown(), false);
+});
+
+test('a failure received before a later step throws is shown by the next load', async () => {
+  const { controller, start, errorShown } = await createLoadHarness();
+  const failing = await start();
+  const { classList } = controller.els.hintBanner;
+  const add = classList.add;
+  classList.add = () => {
+    classList.add = add;
+    throw new Error('RENDER');
+  };
+  failing.answer([PHOTO_FAILURE]);
+  await failing.done;
+  const next = await start();
+  next.answer([]);
+  await next.done;
+  assert.equal(errorShown(), true);
+});
+
+test('failures of a private window have no id and are each counted', async () => {
+  const unnamed = { requestId: '', url: '', name: '', error: 'X' };
+  const { controller, banner, start } = await createLoadHarness();
+  const first = await start();
+  first.answer([{ ...unnamed }, { ...unnamed }, { ...unnamed }]);
+  await first.done;
+  assert.equal(banner(), 'popup_status_recent_failures_other:3');
+
+  controller.els.statusBanner.textContent = '';
+  const later = await start();
+  later.answer([{ ...unnamed }]);
+  await later.done;
+  assert.equal(banner(), 'popup_status_recent_failures_one');
+});

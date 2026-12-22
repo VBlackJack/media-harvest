@@ -615,6 +615,48 @@
       }
     }
   },
+  "popup_status_batch_started_one": {
+    "message": "1 started",
+    "description": "Part of a batch summary: exactly one file started."
+  },
+  "popup_status_batch_started_other": {
+    "message": "$COUNT$ started",
+    "description": "Part of a batch summary: number of files started.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_cancelled_one": {
+    "message": "1 cancelled",
+    "description": "Part of a batch summary: exactly one file cancelled."
+  },
+  "popup_status_batch_cancelled_other": {
+    "message": "$COUNT$ cancelled",
+    "description": "Part of a batch summary: number of files cancelled.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_incomplete_one": {
+    "message": "1 file is incomplete.",
+    "description": "Part of a batch summary: exactly one file was saved incomplete."
+  },
+  "popup_status_batch_incomplete_other": {
+    "message": "$COUNT$ files are incomplete.",
+    "description": "Part of a batch summary: number of files saved incomplete.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
   "popup_status_filter_empty": {
     "message": "No media matches the current filter or search.",
     "description": "Empty state shown when active filters or search hide all detected media."
@@ -1535,6 +1577,16 @@
     "message": "Remove",
     "description": "Button to remove one item from the sticker pack."
   },
+  "popup_pack_remove_named": {
+    "message": "Remove $NAME$",
+    "description": "Accessible name of the Remove button of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_status_added": {
     "message": "Added to Sticker Pack.",
     "description": "Status banner shown when an item is added to the sticker pack."
@@ -1623,6 +1675,16 @@
     "message": "Clip start offset in seconds",
     "description": "Tooltip for the clip start time input."
   },
+  "popup_pack_trim_start_named": {
+    "message": "Clip start offset in seconds for $NAME$",
+    "description": "Accessible name of the clip start input of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_trim_duration": {
     "message": "Dur (s)",
     "description": "Placeholder for the clip duration in seconds inside the sticker pack list."
@@ -1630,6 +1692,16 @@
   "popup_pack_trim_duration_title": {
     "message": "Clip duration in seconds (clamped to preset max)",
     "description": "Tooltip for the clip duration input."
+  },
+  "popup_pack_trim_duration_named": {
+    "message": "Clip duration in seconds (clamped to preset max) for $NAME$",
+    "description": "Accessible name of the clip duration input of one sticker pack item.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
   },
   "popup_pack_item_mse_hint": {
     "message": "Captured stream: keep its tab open with the video loaded until you export. The pack uses what the tab holds at export time.",
@@ -1956,6 +2028,44 @@
       "reason": {
         "content": "$2",
         "example": "Access denied."
+      }
+    }
+  },
+  "popup_status_recent_failures_one": {
+    "message": "1 download failed.",
+    "description": "Status shown on opening when one unnamed download failed while the popup was closed."
+  },
+  "popup_status_recent_failures_other": {
+    "message": "$COUNT$ downloads failed.",
+    "description": "Status shown on opening when several downloads failed while the popup was closed and the last has no name.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_one": {
+    "message": "Download failed: $NAME$",
+    "description": "Status shown on opening when one download failed while the popup was closed.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_other": {
+    "message": "$COUNT$ downloads failed. Last one: $NAME$",
+    "description": "Status shown on opening when several downloads failed while the popup was closed.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      },
+      "name": {
+        "content": "$2",
+        "example": "clip.mp4"
       }
     }
   },

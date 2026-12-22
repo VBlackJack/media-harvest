@@ -16,21 +16,22 @@
 
 import { LIVE_RECORD_END_REASONS } from '../config/constants.js';
 
-/** End reasons under which a recording stopped before the user asked it to. */
-const EARLY_END_REASONS = new Set(Object.values(LIVE_RECORD_END_REASONS));
+const INCOMPLETE_END_REASONS = new Set([
+  LIVE_RECORD_END_REASONS.SIZE_CAP,
+  LIVE_RECORD_END_REASONS.MULTI_PERIOD,
+  LIVE_RECORD_END_REASONS.FAILED_POLLS
+]);
 
 /**
- * Tells whether a successful download result says that the file is incomplete.
- * @param {{ segmentsTruncated?: unknown, liveEndReason?: unknown, liveSkippedSegments?: unknown,
- *   excludedDurationSec?: unknown } | null | undefined} result
+ * Whether a finished download saved its file with a caveat: cut short, ended early, or with parts
+ * left out.
+ * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number }} [result]
  * @returns {boolean}
  */
 export function hasIncompleteNote(result) {
-  if (!result || typeof result !== 'object') {
-    return false;
-  }
-  return result.segmentsTruncated === true
-    || EARLY_END_REASONS.has(result.liveEndReason)
-    || (Number.isInteger(result.liveSkippedSegments) && result.liveSkippedSegments > 0)
-    || (Number.isFinite(result.excludedDurationSec) && result.excludedDurationSec > 0);
+  const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec } = result || {};
+  return segmentsTruncated === true
+    || INCOMPLETE_END_REASONS.has(liveEndReason)
+    || (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0)
+    || (Number.isFinite(excludedDurationSec) && excludedDurationSec > 0);
 }

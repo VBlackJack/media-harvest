@@ -615,6 +615,48 @@
       }
     }
   },
+  "popup_status_batch_started_one": {
+    "message": "1 lancé",
+    "description": "Partie du résumé d'un lot : un seul fichier lancé."
+  },
+  "popup_status_batch_started_other": {
+    "message": "$COUNT$ lancés",
+    "description": "Partie du résumé d'un lot : nombre de fichiers lancés.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_cancelled_one": {
+    "message": "1 annulé",
+    "description": "Partie du résumé d'un lot : un seul fichier annulé."
+  },
+  "popup_status_batch_cancelled_other": {
+    "message": "$COUNT$ annulés",
+    "description": "Partie du résumé d'un lot : nombre de fichiers annulés.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_batch_incomplete_one": {
+    "message": "1 fichier est incomplet.",
+    "description": "Partie du résumé d'un lot : un seul fichier enregistré incomplet."
+  },
+  "popup_status_batch_incomplete_other": {
+    "message": "$COUNT$ fichiers sont incomplets.",
+    "description": "Partie du résumé d'un lot : nombre de fichiers enregistrés incomplets.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
   "popup_status_filter_empty": {
     "message": "Aucun média ne correspond au filtre ou à la recherche.",
     "description": "État vide lorsque les filtres ou la recherche masquent tous les médias détectés."
@@ -1535,6 +1577,16 @@
     "message": "Retirer",
     "description": "Bouton pour retirer un élément du pack."
   },
+  "popup_pack_remove_named": {
+    "message": "Retirer $NAME$",
+    "description": "Nom accessible du bouton de retrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_status_added": {
     "message": "Ajouté au Pack Stickers.",
     "description": "Message affiché lorsqu'un média est ajouté au pack."
@@ -1623,6 +1675,16 @@
     "message": "Décalage de début de l'extrait en secondes",
     "description": "Infobulle du champ de début d'extrait."
   },
+  "popup_pack_trim_start_named": {
+    "message": "Début de l'extrait en secondes pour $NAME$",
+    "description": "Nom accessible du champ de début d'extrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
   "popup_pack_trim_duration": {
     "message": "Durée (s)",
     "description": "Indication du champ de durée d'extrait en secondes."
@@ -1630,6 +1692,16 @@
   "popup_pack_trim_duration_title": {
     "message": "Durée de l'extrait en secondes (plafonnée par le preset)",
     "description": "Infobulle du champ de durée d'extrait."
+  },
+  "popup_pack_trim_duration_named": {
+    "message": "Durée de l'extrait en secondes (limitée au maximum du préréglage) pour $NAME$",
+    "description": "Nom accessible du champ de durée d'extrait d'un élément du pack de stickers.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
   },
   "popup_pack_item_mse_hint": {
     "message": "Flux capturé : gardez son onglet ouvert avec la vidéo chargée jusqu'à l'export. Le pack utilise ce que contient l'onglet au moment de l'export.",
@@ -1956,6 +2028,44 @@
       "reason": {
         "content": "$2",
         "example": "Access denied."
+      }
+    }
+  },
+  "popup_status_recent_failures_one": {
+    "message": "1 téléchargement a échoué.",
+    "description": "Statut affiché à l'ouverture quand un téléchargement sans nom a échoué pendant que la fenêtre était fermée."
+  },
+  "popup_status_recent_failures_other": {
+    "message": "$COUNT$ téléchargements ont échoué.",
+    "description": "Statut affiché à l'ouverture quand plusieurs téléchargements ont échoué pendant que la fenêtre était fermée et que le dernier n'a pas de nom.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_one": {
+    "message": "Échec du téléchargement : $NAME$",
+    "description": "Statut affiché à l'ouverture quand un téléchargement a échoué pendant que la fenêtre était fermée.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      }
+    }
+  },
+  "popup_status_recent_failures_named_other": {
+    "message": "$COUNT$ téléchargements ont échoué. Dernier : $NAME$",
+    "description": "Statut affiché à l'ouverture quand plusieurs téléchargements ont échoué pendant que la fenêtre était fermée.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      },
+      "name": {
+        "content": "$2",
+        "example": "clip.mp4"
       }
     }
   },
