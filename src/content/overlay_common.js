@@ -38,9 +38,17 @@
     ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
     ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk']
   ]);
-  // A paused video this many times larger than a silent playing one outranks it: a preview is at most
-  // half as wide and half as high as the video it previews
+  // A video this many times larger than a silent choice outranks it: a preview or a thumbnail is at most
+  // half as wide and half as high as the video beside it
   const PREVIEW_AREA_RATIO = 4;
+  // Order of preference among videos nobody is listening to
+  const SILENT_TIERS = Object.freeze({
+    PLAYING: 1,
+    STARTED: 2,
+    FINISHED: 3,
+    PLAYING_ANIMATION: 4,
+    UNTOUCHED: 5
+  });
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -290,17 +298,37 @@
   }
 
   /**
-   * Chooses the media a shared button stands for, among those on screen (picture in picture included)
-   * when any is: the largest one playing with sound, else the largest silent playing one unless it looks
-   * like a preview beside a much larger paused video, else the largest one, an ended one last.
+   * Ranks a candidate that nobody is listening to: the lower the tier, the likelier it is the one watched.
+   * @param {{ element: Element, playing: boolean }} candidate
+   * @param {(element: Element) => boolean} isAnimatedImage
+   * @returns {number}
+   */
+  function silentTier({ element, playing }, isAnimatedImage) {
+    if (playing) {
+      // An animated image plays by itself, so playing says nothing about what the user watches
+      return isAnimatedImage(element) ? SILENT_TIERS.PLAYING_ANIMATION : SILENT_TIERS.PLAYING;
+    }
+    if (element.ended) {
+      return SILENT_TIERS.FINISHED;
+    }
+    return element.currentTime > 0 ? SILENT_TIERS.STARTED : SILENT_TIERS.UNTOUCHED;
+  }
+
+  /**
+   * Chooses the media a shared button stands for. The picture in picture one is the user's own choice.
+   * Else, among those on screen when any is: the largest one playing with sound; else the best silent
+   * tier, then the largest visible area, then the first, unless another is so much larger that the
+   * chosen one can only be its preview or thumbnail.
    * @param {Element[]} elements
    * @param {{ width: number, height: number }} [viewport]
-   * @param {{ isAnyPlayingPreferred?: boolean }} [options] set where no preview exists: a silent playing
-   *   video then beats every paused one
+   * @param {{ isAnimatedImage?: (element: Element) => boolean }} [options]
    * @returns {Element | null}
    */
-  function pickActiveElement(elements, viewport = readViewport(), { isAnyPlayingPreferred = false } = {}) {
+  function pickActiveElement(elements, viewport = readViewport(), { isAnimatedImage = () => false } = {}) {
     const floating = typeof document !== 'undefined' ? document.pictureInPictureElement : null;
+    if (floating && elements.includes(floating)) {
+      return floating;
+    }
     const measured = elements.map((element) => ({
       element,
       visible: visibleArea(element, viewport),
@@ -308,25 +336,22 @@
       // Strictly false: an image has no playback state and must not count as playing
       playing: element.paused === false && !element.ended
     }));
-    const onScreen = measured.filter((item) => item.visible > 0 || item.element === floating);
+    const onScreen = measured.filter((item) => item.visible > 0);
     const candidates = onScreen.length > 0 ? onScreen : measured;
-    const playing = candidates.filter((item) => item.playing);
-    const audible = largestCandidate(playing.filter((item) => item.element.muted !== true && item.element.volume !== 0));
+    const audible = largestCandidate(candidates.filter((item) => item.playing
+      && item.element.muted !== true && item.element.volume !== 0));
     if (audible) {
       return audible.element;
     }
-    const idle = candidates.filter((item) => !item.playing);
-    const resumable = idle.filter((item) => !item.element.ended);
-    const silent = largestCandidate(playing);
-    if (silent) {
-      // A floating video was chosen by the user: whatever its box on the page, it is no preview
-      const main = isAnyPlayingPreferred || silent.element === floating
-        ? undefined
-        : largestCandidate(resumable.filter((item) => item.box >= silent.box * PREVIEW_AREA_RATIO), 'box');
-      return (main || silent).element;
+    const tiers = candidates.map((item) => silentTier(item, isAnimatedImage));
+    const best = Math.min(...tiers);
+    const chosen = largestCandidate(candidates.filter((_, index) => tiers[index] === best));
+    if (!chosen) {
+      return null;
     }
-    const still = largestCandidate(resumable) || largestCandidate(idle);
-    return still ? still.element : null;
+    const dominant = largestCandidate(candidates.filter((item) => item !== chosen && item.box > 0
+      && item.box >= chosen.box * PREVIEW_AREA_RATIO), 'box');
+    return (dominant || chosen).element;
   }
 
   /**

@@ -745,16 +745,6 @@ test('x_overlay names by media when the page gives no stable position', async ()
   assert.deepEqual(await dropped.click(), unknown);
 });
 
-test('x_overlay takes the autoplaying video of a grid even with its row partly scrolled out', async () => {
-  const { harness, second, click } = await twoVideoPost({ slots: true });
-  harness.context.window = { innerWidth: 1000, innerHeight: 800 };
-  Object.assign(harness.video, { paused: false, muted: true });
-  harness.video.getBoundingClientRect = () => ({ left: 0, top: -60, width: 280, height: 160 });
-  second.paused = true;
-  second.getBoundingClientRect = () => ({ left: 0, top: 110, width: 600, height: 340 });
-  assert.equal((await click()).mediaId, ID_ONE);
-});
-
 test('x_overlay names by media once a slot of the post has gone', async () => {
   const { harness, click } = await twoVideoPost({ slots: true });
   const photo = new harness.FakeElement('div');

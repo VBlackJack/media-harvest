@@ -185,6 +185,17 @@
     return hasShrunk || known.videos > 1 ? { ...several, isPositionUnknown: true } : several;
   }
 
+  /**
+   * Tells whether a video of a post is an animated GIF, which the page serves as a looping video.
+   * @param {Element} article
+   * @param {Element} video
+   * @returns {boolean}
+   */
+  function isGifVideo(article, video) {
+    const { directSrc, posterUrl } = extractTweetMetadata(article, video);
+    return [directSrc, posterUrl].some((url) => OVERLAY_CONFIG.GIF_MEDIA_ID_PATTERN.test(url));
+  }
+
   const resetTimers = new WeakMap();
   // Pending request ids live in script memory so the page cannot read or forge them
   const pendingRequestIds = new WeakMap();
@@ -328,7 +339,9 @@
         try {
           // One button serves every video of the post: the one the user is on is chosen now
           const videos = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
-          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos, undefined, { isAnyPlayingPreferred: true });
+          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos, undefined, {
+            isAnimatedImage: (video) => isGifVideo(article, video)
+          });
           const payload = extractTweetMetadata(article, currentVideo);
           payload.requestId = requestId;
           if (currentVideo) {
