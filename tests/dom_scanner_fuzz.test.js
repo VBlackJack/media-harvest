@@ -90,9 +90,37 @@ function buildCase(minimum) {
   const attrs = {};
   const media = [];
   let imgList = null;
-  let source = null;
+  let sources = [];
   let src = '';
-  if (chance(0.25)) {
+  const formats = chance(0.2);
+  if (formats) {
+    // The same picture in two or three formats, the last one being the <img> itself.
+    const kind = pick(kinds);
+    const widths = [...new Set([sizeAround(), sizeAround()])];
+    const densities = pick([[1], [1, 2], [2], [1, 1.5, 3]]);
+    const sameList = () => {
+      if (kind === 'bare') {
+        return [{ url: file('main', base), density: 1, text: '' }];
+      }
+      if (kind === 'w') {
+        return widths.map((width) => ({ url: file('main', width), width, text: ` ${width}w` }));
+      }
+      return densities.map((density) => ({
+        url: file('main', Math.round(base * density)),
+        density,
+        text: density === 1 && densities.length > 1 ? '' : ` ${density}x`
+      }));
+    };
+    sources = chance(0.5) ? [sameList(), sameList()] : [sameList()];
+    src = file('main', kind === 'w' ? widths[0] : base);
+    if (kind !== 'bare') {
+      imgList = sameList();
+    }
+    if (chance(0.5)) {
+      // A dark mode variant of the same picture.
+      media.push([{ url: file('dark', base), density: 1, text: '' }]);
+    }
+  } else if (chance(0.25)) {
     src = pick(['data:image/gif;base64,R0lGODlhAQABAAAAACw=', '']);
     if (chance(0.6)) {
       attrs['data-src'] = file('main', sizeAround());
@@ -113,26 +141,30 @@ function buildCase(minimum) {
       imgList = list('main', aspect, pick(kinds));
     }
     if (chance(0.3)) {
-      source = list('main', aspect, pick(kinds));
+      sources = [list('main', aspect, pick(kinds))];
     }
     if (chance(0.25)) {
       media.push(list('art', pick([0.5, 1, 1.5]), pick(kinds)));
     }
-    if (!src && !imgList && !source) {
+    if (!src && !imgList && sources.length === 0) {
       src = file('main', sizeAround());
     }
     if (chance(0.08)) {
       const at = (density, text) => ({ url: file('main', Math.round(base * density)), density, text });
       src = file('main', base);
       imgList = [at(2, ' 2x')];
-      source = [at(1, ''), at(2, ' 2x')];
+      sources = [[at(1, ''), at(2, ' 2x')]];
     }
   }
-  // Beside x descriptors, src and a bare candidate are the 1x file of the picture.
-  const lists = [imgList, source].filter(Boolean);
-  if (lists.some((entries) => entries.some((entry) => entry.text.endsWith('x'))) && !(imgList && imgList[0].width)) {
+  // A candidate without descriptor is the 1x file of the picture, and so is src unless widths are listed.
+  const lists = [imgList, ...sources].filter(Boolean);
+  const hasWidths = lists.some((entries) => entries.some((entry) => entry.width));
+  const hasOneX = lists.some((entries) => entries.some((entry) => !entry.text || entry.text.endsWith('x')));
+  if (hasOneX) {
     const bare = lists.filter((entries) => entries.length === 1 && !entries[0].text).map((entries) => entries[0].url);
-    for (const url of [src, ...bare]) {
+    // Beside an x list of the <img> itself, src is its 1x file whatever the sources declare.
+    const srcIsOneX = imgList ? !imgList.some((entry) => entry.width) : !hasWidths;
+    for (const url of srcIsOneX ? [src, ...bare] : bare) {
       if (files.has(url)) {
         files.set(url, { crop: 'main', width: base, height: Math.round(base * aspect) });
       }
@@ -146,7 +178,8 @@ function buildCase(minimum) {
   }
 
   const artShown = media.length > 0 && chance(0.4) ? media[0] : null;
-  const shownList = artShown || (source && chance(0.75) ? source : imgList);
+  const source = sources.length > 0 && (formats || chance(0.75)) ? pick(sources) : null;
+  const shownList = artShown || source || imgList;
   let chosen = { url: src, density: 1 };
   if (shownList) {
     const options = [...shownList];
@@ -165,12 +198,12 @@ function buildCase(minimum) {
     naturalHeight = Math.round(real.height / density);
   }
 
-  const sources = [
+  const elements = [
     ...media.map((entries) => element({ media: '(min-width: 600px)', srcset: textOf(entries) })),
-    ...(source ? [element({ srcset: textOf(source) })] : [])
+    ...sources.map((entries) => element({ srcset: textOf(entries) }))
   ];
   const pictureElement = {
-    querySelectorAll: (selector) => sources.filter((entry) => entry.getAttribute(selector.slice(7, -1)) !== null)
+    querySelectorAll: (selector) => elements.filter((entry) => entry.getAttribute(selector.slice(7, -1)) !== null)
   };
   const width = Number(attrs.width || 0) || naturalWidth || (chance(0.3) ? pick([16, 50, 400]) : 0);
   const img = element(attrs, {
@@ -180,7 +213,7 @@ function buildCase(minimum) {
     width,
     height: Number(attrs.height || 0) || naturalHeight || width,
     complete: loaded,
-    closest: (selector) => (selector === 'picture' && sources.length > 0 ? pictureElement : null)
+    closest: (selector) => (selector === 'picture' && elements.length > 0 ? pictureElement : null)
   });
   const onScreen = loaded ? chosen.url : '';
   const network = [...files.keys()].filter((url) => url === onScreen || chance(0.3));
@@ -190,7 +223,8 @@ function buildCase(minimum) {
     network,
     onScreen,
     minimum,
-    markup: { ...attrs, source: source && textOf(source), media: media.map(textOf), onScreen, naturalWidth, loaded }
+    formats,
+    markup: { ...attrs, sources: sources.map(textOf), media: media.map(textOf), onScreen, naturalWidth, loaded }
   };
 }
 
@@ -247,4 +281,11 @@ test('dom_scanner gives no sized card to a file clearly below the minimum', () =
     const file = files.get(card.url);
     return file && card.width > 0 && card.height > 0 && !reaches(file, minimum * CLEARLY_BELOW);
   })?.url || ''), []);
+});
+
+test('dom_scanner gives one card to a picture offered in several formats', () => {
+  // A picture that has not loaded has nothing on screen to tell its src from the other formats.
+  assert.deepEqual(offenders(({ files, formats, onScreen }, { cards }) => (
+    formats && onScreen && cards.filter((card) => files.get(card.url)?.crop === 'main')[1]?.url
+  )), []);
 });

@@ -873,8 +873,8 @@ test('dom_scanner lets the displayed candidate win a tie', () => {
       closest: pictureOf([{ srcset: `${CDN}/800.jpg` }])
     })
   ]);
-  // Neither declares a size, so the other one keeps a card too: it could be the larger file.
-  assert.deepEqual(urlsOf(result), [`${CDN}/800.jpg`, `${CDN}/400.jpg`]);
+  // A candidate without descriptor is 1x everywhere: both are the same size.
+  assert.deepEqual(urlsOf(result), [`${CDN}/800.jpg`]);
 });
 
 test('dom_scanner applies the inline SVG minimum to SVG images', () => {
@@ -927,4 +927,100 @@ test('dom_scanner gives no card to a candidate beaten in its own list when a lar
     )
   ]);
   assert.deepEqual(urlsOf(result), [`${CDN}/q_3000.jpg`]);
+});
+
+const FORMATS = ['avif', 'webp'];
+
+/** AVIF and WebP sources before a JPEG <img>, the AVIF file on screen, each list built by the caller. */
+function threeFormats(name, srcsetOf, imgAttrs, side, extra = {}) {
+  return withAttrs(
+    { ...imgAttrs },
+    {
+      currentSrc: `${CDN}/${name}.avif`,
+      naturalWidth: side,
+      naturalHeight: side,
+      closest: pictureOf(FORMATS.map((ext) => ({ type: `image/${ext}`, srcset: srcsetOf(ext) }))),
+      ...extra
+    }
+  );
+}
+
+const bareFormats = (name, side) => threeFormats(name, (ext) => `${CDN}/${name}.${ext}`, { src: `${CDN}/${name}.jpg` }, side);
+const numbered = (count) => Array.from({ length: count }, (_, index) => `n${index}`);
+
+test('dom_scanner lists one card per photo of a three format page', () => {
+  const names = numbered(40);
+  const result = scanImages(names.map((name) => bareFormats(name, 640)));
+  assert.deepEqual(urlsOf(result), names.map((name) => `${CDN}/${name}.avif`));
+});
+
+test('dom_scanner lists none of the small icons of a three format page', () => {
+  const result = scanImages(numbered(30).map((name) => bareFormats(name, 24)), { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), []);
+});
+
+test('dom_scanner prefers the displayed bare candidate to a 1x of another list', () => {
+  const result = scanImages([
+    picture({ srcset: `${CDN}/t.jpg 1x` }, `${CDN}/t.webp`, 400, { closest: pictureOf([{ srcset: `${CDN}/t.webp` }]) })
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/t.webp`]);
+});
+
+test('dom_scanner hides the dark variant of a small icon, and keeps the one of a large picture', () => {
+  const themed = (name, side) => picture({ src: `${CDN}/${name}.png` }, `${CDN}/${name}.png`, side, {
+    closest: pictureOf([{ media: '(prefers-color-scheme: dark)', srcset: `${CDN}/${name}-dark.png` }])
+  });
+  const icon = scanImages([themed('icon', 24)], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(icon), []);
+  const large = scanImages([themed('photo', 640)], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(large), [`${CDN}/photo-dark.png`, `${CDN}/photo.png`]);
+});
+
+test('dom_scanner lists one card for three formats with 2x candidates on a 2x screen', () => {
+  const on2x = (name, side) => threeFormats(
+    name,
+    (ext) => `${CDN}/${name}.${ext}, ${CDN}/${name}@2x.${ext} 2x`,
+    { src: `${CDN}/${name}.jpg`, srcset: `${CDN}/${name}@2x.jpg 2x` },
+    side,
+    { currentSrc: `${CDN}/${name}@2x.avif` }
+  );
+  assert.deepEqual(sizesOf(scanImages([on2x('r', 300)])), [[`${CDN}/r@2x.avif`, 600, 600]]);
+  assert.deepEqual(urlsOf(scanImages([on2x('r', 24)], { minImageDimensionPx: 64 })), []);
+});
+
+test('dom_scanner lists one card for three formats with width lists', () => {
+  const widths = (name, ext) => `${CDN}/${name}-400.${ext} 400w, ${CDN}/${name}-800.${ext} 800w`;
+  const result = scanImages([threeFormats(
+    'v', (ext) => widths('v', ext), { srcset: widths('v', 'jpg') }, 400, { currentSrc: `${CDN}/v-400.avif` }
+  )]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/v-800.jpg`, 800, 800]]);
+});
+
+/** The same three formats before the browser has chosen one, as with loading="lazy" off screen. */
+function unloadedFormats(name, box) {
+  return threeFormats(name, (ext) => `${CDN}/${name}.${ext}`, { src: `${CDN}/${name}.jpg` }, 0, {
+    currentSrc: '',
+    complete: false,
+    width: box,
+    height: box
+  });
+}
+
+test('dom_scanner lists one card for a three format picture that has not loaded', () => {
+  const result = scanImages([unloadedFormats('lazy', 640)], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), [`${CDN}/lazy.avif`]);
+});
+
+test('dom_scanner hides a small three format icon that has not loaded, as its box says', () => {
+  const result = scanImages([unloadedFormats('dot', 24)], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), []);
+});
+
+test('dom_scanner hides the dark variant of a small picture declared with widths', () => {
+  const result = scanImages([
+    picture({ srcset: `${CDN}/w-16.png 16w, ${CDN}/w-32.png 32w` }, `${CDN}/w-32.png`, 32, {
+      closest: pictureOf([{ media: '(prefers-color-scheme: dark)', srcset: `${CDN}/w-dark.png` }])
+    })
+  ], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), []);
 });

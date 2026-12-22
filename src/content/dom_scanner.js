@@ -206,8 +206,11 @@
     // Highest score first, one entry per address. The picture on screen wins a tie, then the first declared.
     const rankCandidates = (candidates, displayedUrl) => {
       const byUrl = new Map();
+      // A candidate without descriptor is 1x: it ties with the 1x ones unless widths are also in play.
+      const hasWidths = candidates.some((candidate) => candidate.width);
+      const scoreOf = (candidate) => (candidate.bare && !candidate.lazy && !hasWidths ? 1000 : candidate.score);
       const onScreen = (candidate) => Number(candidate.url === displayedUrl);
-      for (const candidate of [...candidates].sort((a, b) => b.score - a.score || onScreen(b) - onScreen(a))) {
+      for (const candidate of [...candidates].sort((a, b) => scoreOf(b) - scoreOf(a) || onScreen(b) - onScreen(a))) {
         if (!byUrl.has(candidate.url)) {
           byUrl.set(candidate.url, candidate);
         }
@@ -372,12 +375,10 @@
     const isSameCrop = (candidate, displayedUrl, shown) => candidate.url === displayedUrl
       || candidate.crop === (shown && shown.crop);
 
-    // Densities carry the natural size over to a candidate when both are stated on the same scale: an
-    // explicit x, or the same list. Beside a w candidate the natural size is only a layout size.
-    const isSameScale = (candidate, displayedUrl, shown) => candidate.url === displayedUrl
-      ? !(shown && shown.width)
-      : isSameCrop(candidate, displayedUrl, shown) && !(shown && shown.width)
-        && (!candidate.bare || Boolean(shown && candidate.list === shown.list));
+    // Densities carry the natural size over to a candidate, and one without descriptor is 1x everywhere.
+    // Beside a w candidate the natural size is only a layout size.
+    const isSameScale = (candidate, displayedUrl, shown) => !(shown && shown.width)
+      && isSameCrop(candidate, displayedUrl, shown);
 
     // The natural size of a chosen candidate is divided by its density, so it is never reported as is.
     const candidateDimensions = (img, candidate, displayedUrl, shown) => {
@@ -466,11 +467,22 @@
       }
       const naturalWidth = img.naturalWidth || 0;
       const naturalHeight = img.naturalHeight || 0;
+      // A variant for another media that declares no width is the same picture at the size on screen,
+      // unless an inline stand-in is what shows. A width on screen states that size itself.
+      if (candidate.bare && candidate.crop && shown && shown.width && candidate.crop !== shown.crop) {
+        return isKnownBelow(img, shown, displayedUrl, shown);
+      }
       const comparable = candidate.width
         ? isSameCrop(candidate, displayedUrl, shown)
-        : isSameScale(candidate, displayedUrl, shown);
-      if (!naturalWidth || !naturalHeight || !comparable) {
+        : isSameScale(candidate, displayedUrl, shown)
+          || (!(shown && shown.width) && !displayedUrl.startsWith('data:'));
+      if (!comparable) {
         return false;
+      }
+      // Before anything has loaded, the layout box is all there is to judge a candidate without width.
+      if (!naturalWidth || !naturalHeight) {
+        return !candidate.width && isBelowMinimum(
+          (img.width || 0) * candidate.density, (img.height || 0) * candidate.density, minimum);
       }
       if (candidate.width) {
         const exact = naturalWidth === candidate.width;
@@ -482,8 +494,7 @@
         || (naturalHeight + doubt) * candidate.density < minimum;
     };
 
-    // Whether the descriptors say that other is no larger than best. A bare candidate only counts as 1x
-    // beside the others of its own list.
+    // Whether the descriptors say that other is no larger than best.
     const isCoveredBy = (other, best) => {
       if (Boolean(other.width) !== Boolean(best.width)) {
         return false;
@@ -491,7 +502,9 @@
       if (other.width) {
         return other.width <= best.width;
       }
-      if ((other.bare || best.bare) && (other.list !== best.list || (other.bare && best.bare))) {
+      // Nothing is loaded at a lazy address: without a descriptor it says nothing about another list.
+      if ((other.lazy || best.lazy) && (other.bare || best.bare)
+        && (other.list !== best.list || (other.bare && best.bare))) {
         return false;
       }
       return other.density <= best.density;
@@ -627,7 +640,7 @@
           continue;
         }
         // Another crop than the one on screen: only a declared width tells anything about its size.
-        const best = art.find((candidate) => !candidate.width || candidate.width >= minimumFor(candidate.url));
+        const best = art.find((candidate) => !isKnownBelow(img, candidate, displayedUrl, shown));
         if (best) {
           addItem(best.url, mediaTypes.IMAGE, { title, alternateUrls: coveredUrls(art, best) });
         }
@@ -638,8 +651,11 @@
         addImageCandidate(img, [single], title, displayedUrl, shown);
       }
 
-      // So does an address that was not declared, such as a larger original in src.
-      if (!isPlaceholder && !current && !shownArt && !shownBelow) {
+      // So does an address that was not declared, such as a larger original in src. Before the browser has
+      // chosen, the src behind 1x sources is only the same picture in the fallback format.
+      const isFallbackFormat = !img.currentSrc && ownSet.length === 0
+        && declared.some((candidate) => !candidate.width && candidate.density === 1);
+      if (!isPlaceholder && !current && !shownArt && !shownBelow && !isFallbackFormat) {
         addItem(displayedUrl, mediaTypes.IMAGE, { width, height, title });
       }
     }
