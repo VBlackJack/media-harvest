@@ -15,6 +15,7 @@
  */
 
 import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
+import { hasIncompleteNote } from '../shared/download_notes.js';
 
 /**
  * Creates a Service Worker-hosted resilient batch download queue that continues
@@ -52,6 +53,8 @@ export function createBackgroundBatchQueue(deps) {
     completed: 0,
     startedCount: 0,
     failedCount: 0,
+    cancelledCount: 0,
+    partialCount: 0,
     lastError: ''
   };
 
@@ -63,6 +66,8 @@ export function createBackgroundBatchQueue(deps) {
       completed: state.completed,
       startedCount: state.startedCount,
       failedCount: state.failedCount,
+      cancelledCount: state.cancelledCount,
+      partialCount: state.partialCount,
       lastError: state.lastError,
       aborted: state.abortRequested
     };
@@ -99,6 +104,8 @@ export function createBackgroundBatchQueue(deps) {
     state.completed = 0;
     state.startedCount = 0;
     state.failedCount = 0;
+    state.cancelledCount = 0;
+    state.partialCount = 0;
     state.lastError = '';
     const releaseKeepAlive = holdKeepAlive();
 
@@ -112,11 +119,18 @@ export function createBackgroundBatchQueue(deps) {
         state.activeRequestId = reqId;
         notifyProgress(getSnapshot());
         try {
-          await executeItem({ ...item, requestId: reqId });
+          const result = await executeItem({ ...item, requestId: reqId });
           state.startedCount += 1;
+          if (hasIncompleteNote(result)) {
+            state.partialCount += 1;
+          }
         } catch (err) {
-          state.failedCount += 1;
-          state.lastError = (err && err.message) || 'DOWNLOAD_FAILED';
+          if (err && err.message === 'DOWNLOAD_CANCELLED') {
+            state.cancelledCount += 1;
+          } else {
+            state.failedCount += 1;
+            state.lastError = (err && err.message) || 'DOWNLOAD_FAILED';
+          }
         } finally {
           state.completed += 1;
           state.activeRequestId = '';

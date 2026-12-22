@@ -128,3 +128,41 @@ test('the queue caps the number of items', async () => {
   assert.equal(result.total, LIMITS.MAX_BATCH_QUEUE_ITEMS);
   assert.ok(LIMITS.MAX_BATCH_QUEUE_ITEMS <= LIMITS.MAX_TRACKED_DOWNLOADS, 'a batch must not evict its own transfers');
 });
+
+test('createBackgroundBatchQueue counts a cancelled item apart from the failures', async () => {
+  const queue = createBackgroundBatchQueue({
+    delayMs: 0,
+    notifyProgress: () => {},
+    executeItem: async (item) => {
+      throw new Error(item.error);
+    }
+  });
+
+  const result = await queue.start([{ error: 'HTTP_503' }, { error: 'DOWNLOAD_CANCELLED' }]);
+
+  assert.equal(result.cancelledCount, 1);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.lastError, 'HTTP_503');
+});
+
+test('createBackgroundBatchQueue counts an incomplete file as started and partial, and resets per batch', async () => {
+  const queue = createBackgroundBatchQueue({
+    delayMs: 0,
+    notifyProgress: () => {},
+    executeItem: async (item) => ({ downloadId: 1, ...item.notes })
+  });
+
+  const result = await queue.start([
+    { notes: { segmentsTruncated: true } },
+    { notes: { liveEndReason: 'size_cap' } },
+    { notes: { liveEndReason: 'failed_polls' } },
+    { notes: { liveEndReason: 'multi_period' } },
+    { notes: { liveSkippedSegments: 2 } },
+    { notes: { excludedDurationSec: 12.5 } },
+    { notes: { liveSkippedSegments: 0, excludedDurationSec: 0 } }
+  ]);
+
+  assert.equal(result.startedCount, 7);
+  assert.equal(result.partialCount, 6);
+  assert.equal((await queue.start([{ notes: {} }])).partialCount, 0);
+});
