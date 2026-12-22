@@ -827,6 +827,46 @@ input:focus-visible {
   color: var(--danger);
 }
 
+.progress-line.is-done {
+  color: var(--success);
+}
+
+.progress-bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.progress-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.progress-bar.is-indeterminate .progress-bar-fill {
+  width: 40%;
+  animation: progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes progress-slide {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(250%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar.is-indeterminate .progress-bar-fill {
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+}
+
 .image-filters-bar {
   display: flex;
   gap: 4px;

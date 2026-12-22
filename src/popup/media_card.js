@@ -529,6 +529,43 @@ function resolveAudioExtractCapabilities(entry, meta, context = {}) {
 }
 
 /**
+ * Shows the progress bar of a card. An unknown total (NaN) gives an indeterminate bar.
+ * @param {object} entry
+ * @param {number} percent
+ */
+export function setProgressBar(entry, percent) {
+  const bar = entry && entry.progressBar;
+  if (!bar) {
+    return;
+  }
+  const known = Number.isFinite(percent);
+  const value = known ? String(Math.max(0, Math.min(100, Math.round(percent)))) : '';
+  for (const [name, attr] of [['aria-valuemin', '0'], ['aria-valuemax', '100'], ['aria-valuenow', value]]) {
+    if (known) {
+      bar.setAttribute(name, attr);
+    } else {
+      bar.removeAttribute(name);
+    }
+  }
+  bar.classList.toggle('is-indeterminate', !known);
+  const fill = bar.children[0];
+  if (fill && fill.style) {
+    fill.style.width = known ? `${value}%` : '';
+  }
+  bar.classList.remove('hidden');
+}
+
+/**
+ * Hides the progress bar of a card.
+ * @param {object} entry
+ */
+export function hideProgressBar(entry) {
+  if (entry && entry.progressBar) {
+    entry.progressBar.classList.add('hidden');
+  }
+}
+
+/**
  * Shows the More button only while its menu holds an available action.
  * @param {object} entry
  */
@@ -1293,6 +1330,17 @@ export function createMediaCard(item, context = {}) {
   // Not a live region: it is rewritten on every tick. The popup announces milestones
   // through its dedicated status announcer instead.
   card.appendChild(progressEl);
+
+  // A sibling of the text line, whose class and content are rewritten on every state change.
+  const progressBar = doc.createElement('div');
+  progressBar.className = 'progress-bar hidden';
+  progressBar.setAttribute('role', 'progressbar');
+  progressBar.setAttribute('aria-label', translate('popup_progress_label'));
+  const progressFill = doc.createElement('span');
+  progressFill.className = 'progress-bar-fill';
+  progressBar.appendChild(progressFill);
+  card.appendChild(progressBar);
+  entry.progressBar = progressBar;
 
   entry.downloadBtn = downloadBtn;
   entry.saveLargeBtn = saveLargeBtn;

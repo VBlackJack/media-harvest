@@ -19,6 +19,7 @@ import {
   AUDIO_EXPORT_FORMATS,
   COMPANION_DEFAULT_AUDIO_FORMAT,
   DEFAULT_FILENAMES,
+  DOWNLOAD_STATES,
   DEFAULT_SETTINGS,
   HOST_ACCESS_ORIGINS,
   IMAGE_CONVERT_FORMATS,
@@ -45,6 +46,8 @@ import {
   markInspectionFailed,
   refreshAudioExtractButton,
   refreshMoreButton,
+  setProgressBar,
+  hideProgressBar,
   renderBadges,
   updateCardEntry,
   updateStreamLimitWarning
@@ -71,6 +74,7 @@ import {
   revokeCardPreviewBlob
 } from './preview_player.js';
 import { handleBatchProgress, applyBatchSnapshot, isBatchRequestId, runBatchDownloads } from './batch_runner.js';
+import { createDownloadOutcomeTracker } from './download_outcome.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
 import { createPackController } from './pack_controller.js';
@@ -306,6 +310,7 @@ export function createPopupController(deps = {}) {
    * segments, then excluded stream periods (content left out on purpose, the file is otherwise
    * complete). Unknown or absent notes keep the plain success message.
    * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number, liveCapBytes?: number }} [result]
+   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
    */
   function showDownloadSuccessStatus(result = {}) {
     const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result || {};
@@ -315,7 +320,7 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
       // The cap a recording ran under can exceed the default when it was spooled to disk.
@@ -325,15 +330,15 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.MULTI_PERIOD) {
       setStatusBanner(translateFn('popup_status_live_stopped_multi_period'), false, { warning: true });
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
       setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
-      return;
+      return true;
     }
     if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
       setStatusBanner(
@@ -341,7 +346,7 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (typeof excludedDurationSec === 'number' && Number.isFinite(excludedDurationSec) && excludedDurationSec > 0) {
       setStatusBanner(
@@ -349,12 +354,14 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     setStatusBanner(translateFn('popup_status_download_started'));
+    return false;
   }
 
   const announcedProgressBuckets = new Map();
+  const outcomes = createDownloadOutcomeTracker();
 
   /**
    * Announces a progress message only when it enters a new milestone bucket
@@ -1061,7 +1068,89 @@ export function createPopupController(deps = {}) {
       isHls: isHlsItem(entry.item)
     });
     entry.progressEl.classList.remove('hidden');
+    setProgressBar(entry, build.isLiveRecord ? Number.NaN : progressPercent(build.done, build.total));
     announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
+  }
+
+  /**
+   * Shows on a card what the browser says about the download it started.
+   * @param {object} entry
+   * @param {{ state: string, error: string, name: string, hasNote: boolean }} record
+   */
+  function renderDownloadOutcome(entry, record) {
+    const { progressEl, downloadBtn } = entry;
+    hideProgressBar(entry);
+    downloadBtn.disabled = record.state === DOWNLOAD_STATES.IN_PROGRESS;
+    progressEl.classList.remove('hidden');
+    if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
+      progressEl.className = 'progress-line';
+      progressEl.textContent = translateFn('popup_card_state_in_progress');
+    } else if (record.state === DOWNLOAD_STATES.COMPLETE) {
+      progressEl.className = 'progress-line is-done';
+      progressEl.textContent = translateFn('popup_card_state_done');
+      // A truncated or partial file keeps its warning.
+      if (!record.hasNote) {
+        setStatusBanner(translateFn('popup_status_download_done', [record.name]));
+      }
+    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+      progressEl.className = 'error-line';
+      progressEl.textContent = localizeError(record.error, translateFn);
+      if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
+        setStatusBanner('');
+      }
+      announceStatus(progressEl.textContent);
+    } else {
+      progressEl.classList.add('hidden');
+      progressEl.textContent = '';
+      if (record.state === DOWNLOAD_STATES.CANCELLED) {
+        setStatusBanner(translateFn('popup_status_download_cancelled'));
+      }
+    }
+  }
+
+  /**
+   * Records a DOWNLOAD_STATE_CHANGED message against the card that started the download.
+   * @param {{ requestId?: string, state: string, error?: string }} message
+   */
+  function handleDownloadStateChanged(message) {
+    const { requestId } = message;
+    if (!requestId) {
+      return;
+    }
+    const record = outcomes.get(requestId);
+    if (!record) {
+      // The answer to the download request is still on its way.
+      if (state.localPendingRequestIds.has(requestId)) {
+        outcomes.hold(message);
+      }
+      return;
+    }
+    const error = message.error || '';
+    if (record.state === message.state && record.error === error) {
+      return;
+    }
+    record.state = message.state;
+    record.error = error;
+    const entry = state.cardsByUrl.get(record.url);
+    if (entry && entry.trackedRequestId === requestId) {
+      renderDownloadOutcome(entry, record);
+    }
+  }
+
+  /**
+   * Follows a download the browser accepted until its real end.
+   * @param {object} entry
+   * @param {string} requestId
+   * @param {{ name: string, hasNote: boolean }} details
+   */
+  function trackDownload(entry, requestId, { name, hasNote }) {
+    const record = { url: entry.item.url, name, hasNote, state: DOWNLOAD_STATES.IN_PROGRESS, error: '' };
+    const early = outcomes.track(requestId, record);
+    entry.trackedRequestId = requestId;
+    renderDownloadOutcome(entry, record);
+    if (early) {
+      handleDownloadStateChanged(early);
+    }
   }
 
   /**
@@ -1109,6 +1198,7 @@ export function createPopupController(deps = {}) {
     );
     const requestId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     entry.activeRequestId = requestId;
+    entry.trackedRequestId = '';
     entry.showingCapWarning = false;
     state.localPendingRequestIds.add(requestId);
     setStatusBanner('');
@@ -1131,11 +1221,14 @@ export function createPopupController(deps = {}) {
         : translateFn(isHlsItem(item) ? 'popup_status_hls_preparing' : 'popup_status_preparing'))
       : '';
     progressEl.classList.toggle('hidden', !isOffscreenBuild);
+    hideProgressBar(entry);
     if (isOffscreenBuild) {
+      setProgressBar(entry, Number.NaN);
       announceProgress(requestId, 0, progressEl.textContent);
     }
 
     let failed = false;
+    let accepted = null;
     try {
       const effectiveUrl = entry.recoloredSvgUrl || item.url;
       const response = await chromeApi.runtime.sendMessage({
@@ -1169,9 +1262,13 @@ export function createPopupController(deps = {}) {
       if (!response || !response.ok) {
         throw new Error((response && response.error) || 'DOWNLOAD_FAILED');
       }
-      showDownloadSuccessStatus(response);
+      const hasNote = showDownloadSuccessStatus(response);
       if (isOffscreenBuild) {
         progressEl.classList.add('hidden');
+      }
+      if (typeof response.downloadId === 'number') {
+        const target = options.filenameOverride || item.suggestedFilename || DEFAULT_FILENAMES.BASE;
+        accepted = { name: target.split(/[\\/]/).pop(), hasNote };
       }
     } catch (err) {
       failed = true;
@@ -1189,6 +1286,7 @@ export function createPopupController(deps = {}) {
     } finally {
       state.localPendingRequestIds.delete(requestId);
       resetProgressAnnouncement(requestId);
+      hideProgressBar(entry);
       if (entry.activeRequestId === requestId) {
         entry.activeRequestId = '';
       }
@@ -1208,7 +1306,9 @@ export function createPopupController(deps = {}) {
       if (entry.audioExtractBtn) {
         entry.audioExtractBtn.disabled = false;
       }
-      if (!failed) {
+      if (accepted) {
+        trackDownload(entry, requestId, accepted);
+      } else if (!failed) {
         updateStreamLimitWarning(entry, cardContext);
       }
     }
@@ -1789,6 +1889,7 @@ export function createPopupController(deps = {}) {
           setAriaDisabled(entry.cancelBtn, false);
         }
         entry.progressEl.classList.add('hidden');
+        hideProgressBar(entry);
       }
       entry.card.classList.remove('hidden');
       return entry;
@@ -2440,6 +2541,7 @@ export function createPopupController(deps = {}) {
         isHls: isHlsItem(entry.item)
       });
       entry.progressEl.classList.remove('hidden');
+      setProgressBar(entry, progressOpts.isLiveRecord ? Number.NaN : progressPercent(message.done, message.total));
       announceProgress(
         message.requestId || entry.activeRequestId,
         progressPercent(message.done, message.total),
@@ -2450,6 +2552,11 @@ export function createPopupController(deps = {}) {
 
     if (message.type === MESSAGE_TYPES.BATCH_QUEUE_PROGRESS) {
       handleBatchProgress(batchSnapshotDeps(message));
+      return;
+    }
+
+    if (message.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
+      handleDownloadStateChanged(message);
       return;
     }
 
@@ -2466,6 +2573,10 @@ export function createPopupController(deps = {}) {
         state.activeBuildsByUrl.delete(message.url);
       }
       if (message.requestId && state.localPendingRequestIds.has(message.requestId)) {
+        return;
+      }
+      // A second attempt of a refused file also reports here: its outcome is already followed.
+      if (message.ok && outcomes.get(message.requestId)) {
         return;
       }
       if (state.activeTabCapture && message.requestId === state.activeTabCapture.requestId) {
@@ -2488,6 +2599,7 @@ export function createPopupController(deps = {}) {
         entry.activeRequestId = '';
       }
       resetProgressAnnouncement(message.requestId);
+      hideProgressBar(entry);
       entry.downloadBtn.disabled = false;
       moveFocusOutOf(entry.stopRecordBtn, entry.downloadBtn);
       moveFocusOutOf(entry.cancelBtn, entry.downloadBtn);

@@ -3770,3 +3770,141 @@ test('a batch item finishing does not replace the batch progress banner', async 
   release();
   await queue.settled();
 });
+
+const OUTCOME_STREAM_URL = 'https://cdn.example.com/show.m3u8';
+const OUTCOME_FILE_URL = 'https://cdn.example.com/photo.jpg';
+
+async function createOutcomeHarness(respond = () => ({ ok: true, downloadId: 5 })) {
+  const sent = [];
+  let controller;
+  controller = createPopupController({
+    documentRef: createFakePopupDocument(),
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return {
+              ok: true,
+              items: [
+                { url: OUTCOME_STREAM_URL, type: 'stream', isStream: true, source: 'network', suggestedFilename: 'show.mp4' },
+                { url: OUTCOME_FILE_URL, type: 'image', source: 'dom', suggestedFilename: 'site/photo.jpg' }
+              ]
+            };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+            sent.push(msg.payload);
+            return respond(msg.payload, controller);
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const entry = controller.state.cardsByUrl.get(OUTCOME_FILE_URL);
+  const stateChanged = (state, extra = {}) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: 5,
+    requestId: sent.at(-1).requestId,
+    state,
+    error: '',
+    ...extra
+  });
+  return { controller, entry, sent, stateChanged };
+}
+
+test('a download stays "in progress" until the browser says it completed', async () => {
+  const { controller, entry, stateChanged } = await createOutcomeHarness();
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
+  assert.equal(entry.downloadBtn.disabled, true);
+
+  stateChanged('complete');
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_done:photo.jpg');
+});
+
+test('a state received before the answer to the request is applied afterwards', async () => {
+  const { controller, entry } = await createOutcomeHarness((payload, current) => {
+    current.handleRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+      downloadId: 5,
+      requestId: payload.requestId,
+      state: 'interrupted',
+      error: 'DOWNLOAD_FORBIDDEN'
+    });
+    return { ok: true, downloadId: 5 };
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(entry.progressEl.className, 'error-line');
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(controller.els.statusBanner.textContent, '');
+});
+
+test('a second attempt is followed under the same request and success is reported once', async () => {
+  const { controller, entry, sent, stateChanged } = await createOutcomeHarness();
+  await controller.triggerDownload(entry, entry.item.url);
+  stateChanged('in_progress', { downloadId: 6 });
+  stateChanged('complete', { downloadId: 6 });
+  controller.els.statusBanner.textContent = 'untouched';
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, ok: true
+  });
+  stateChanged('complete', { downloadId: 6 });
+  assert.equal(controller.els.statusBanner.textContent, 'untouched');
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+});
+
+test('a cancelled download frees the card, and a truncated one keeps its warning', async () => {
+  const cancelled = await createOutcomeHarness();
+  await cancelled.controller.triggerDownload(cancelled.entry, cancelled.entry.item.url);
+  cancelled.stateChanged('cancelled');
+  assert.equal(cancelled.entry.progressEl.classList.contains('hidden'), true);
+  assert.equal(cancelled.entry.downloadBtn.disabled, false);
+  assert.equal(cancelled.controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+
+  const truncated = await createOutcomeHarness(() => ({ ok: true, downloadId: 5, segmentsTruncated: true }));
+  await truncated.controller.triggerDownload(truncated.entry, truncated.entry.item.url);
+  truncated.stateChanged('complete');
+  assert.match(truncated.controller.els.statusBanner.textContent, /^popup_status_stream_truncated:/);
+});
+
+test('stream progress is exposed by a progress bar, indeterminate for live recordings', async () => {
+  const { controller } = await createOutcomeHarness();
+  const entry = controller.state.cardsByUrl.get(OUTCOME_STREAM_URL);
+  const bar = entry.progressBar;
+  assert.equal(bar.getAttribute('role'), 'progressbar');
+  assert.equal(bar.getAttribute('aria-label'), 'popup_progress_label');
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  const progress = (extra) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: 'req-9', url: OUTCOME_STREAM_URL, ...extra
+  });
+  progress({ done: 1, total: 4 });
+  progress({ done: 3, total: 4 });
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.equal(bar.getAttribute('aria-valuenow'), '75');
+  assert.equal(bar.getAttribute('aria-valuemax'), '100');
+
+  progress({ done: 5, total: 0, isLiveRecord: true, bytes: 10 });
+  assert.equal(bar.classList.contains('is-indeterminate'), true);
+  assert.equal(bar.getAttribute('aria-valuenow'), null);
+
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: 'req-9', url: OUTCOME_STREAM_URL, ok: true
+  });
+  assert.equal(bar.classList.contains('hidden'), true);
+});
