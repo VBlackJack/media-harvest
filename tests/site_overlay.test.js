@@ -136,6 +136,13 @@ function createSiteHarness({
       return node;
     }
 
+    insertBefore(node, reference) {
+      node.parentElement = this;
+      node.parentNode = this;
+      this.children.splice(this.children.indexOf(reference), 0, node);
+      return node;
+    }
+
     remove() {
       if (this.parentNode) {
         this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
@@ -1109,4 +1116,23 @@ test('site_overlay sends the video that plays among those stacked under one butt
   const [btn] = byClass(harness, 'mh-site-download-btn');
   await btn.dispatchEvent(trustedClick());
   assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/v1.mp4');
+});
+
+test('site_overlay leaves the menu in place when only the button was removed', async () => {
+  const harness = createSiteHarness();
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  const [wrap] = byClass(harness, 'mh-site-quality-wrap');
+  await wrap.children[0].dispatchEvent(trustedClick());
+  let detached = 0;
+  const remove = wrap.remove.bind(wrap);
+  wrap.remove = () => {
+    detached += 1;
+    remove();
+  };
+
+  btn.remove();
+  reEnable(harness);
+  assert.deepEqual(harness.playerHost.children.filter((c) => c === btn || c === wrap), [btn, wrap]);
+  assert.equal(detached, 0);
+  assert.equal(wrap.classList.contains('mh-is-open'), true);
 });

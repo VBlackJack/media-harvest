@@ -593,16 +593,22 @@
    * @param {{ btn: Element, qualityWrap: Element, closeMenu: () => void, restores?: number }} placement
    */
   function restoreButtons(host, placement) {
-    const nodes = [placement.btn, placement.qualityWrap];
+    const { btn, qualityWrap } = placement;
+    const isButtonGone = btn.parentNode !== host;
+    const isMenuGone = qualityWrap.parentNode !== host;
     const restores = placement.restores || 0;
-    if (nodes.every((node) => node.parentNode === host) || restores >= SITE_OVERLAY_CONFIG.MAX_BUTTON_RESTORES) {
+    if ((!isButtonGone && !isMenuGone) || restores >= SITE_OVERLAY_CONFIG.MAX_BUTTON_RESTORES) {
       return;
     }
     placement.restores = restores + 1;
+    // Only what left is put back: moving a node in place would drop the focus inside it. The button
+    // stays before its menu in the tab order.
+    if (!isMenuGone) {
+      host.insertBefore(btn, qualityWrap);
+      return;
+    }
     placement.closeMenu();
-    // Both are appended again, so that the button stays before its menu in the tab order
-    nodes.forEach((node) => node.remove());
-    host.append(...nodes);
+    host.append(...(isButtonGone ? [btn, qualityWrap] : [qualityWrap]));
   }
 
   /**
