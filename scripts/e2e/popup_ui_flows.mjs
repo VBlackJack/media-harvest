@@ -78,7 +78,7 @@ const POPUP_CARD_TIMEOUT_MS = 20000;
 const POPUP_EXPORT_TIMEOUT_MS = 120000;
 const POPUP_UI_TIMEOUT_MS = 10000;
 const TAB_ACTIVE_TIMEOUT_MS = 10000;
-const BATCH_FINISH_TIMEOUT_MS = 10000;
+const BATCH_FINISH_TIMEOUT_MS = 60000;
 /** Files started before the popup is closed: the rest must come from the background queue. */
 const BATCH_STARTED_BEFORE_CLOSE = 2;
 const BATCH_URL_MARKER = '/batch/image_';

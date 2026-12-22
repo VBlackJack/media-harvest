@@ -100,7 +100,7 @@ export const PATH_IMAGE_B = '/img/b.png';
 /** Page showing enough direct images for a batch that is still running when its popup closes. */
 export const PATH_BATCH_PAGE = '/batch/page.html';
 export const BATCH_PAGE_TITLE = 'batch fixture';
-export const BATCH_IMAGE_COUNT = 12;
+export const BATCH_IMAGE_COUNT = 30;
 const BATCH_IMAGE_PATH = /^\/batch\/image_(\d+)\.png$/;
 /** Above the minimum size the extension lists. */
 const BATCH_IMAGE = Object.freeze({ width: 96, height: 80, color: Object.freeze([30, 160, 60]) });
