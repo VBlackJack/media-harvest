@@ -2557,6 +2557,7 @@ export function createPopupController(deps = {}) {
 
     if (message.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
       handleDownloadStateChanged(message);
+      historyCtrl.scheduleRefresh();
       return;
     }
 

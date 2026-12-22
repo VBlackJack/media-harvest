@@ -1204,7 +1204,12 @@ input:focus-visible {
   background: var(--bg);
 }
 
+.history-item > .btn {
+  flex-shrink: 0;
+}
+
 .history-item-info {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;

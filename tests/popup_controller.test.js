@@ -3908,3 +3908,104 @@ test('stream progress is exposed by a progress bar, indeterminate for live recor
   });
   assert.equal(bar.classList.contains('hidden'), true);
 });
+
+function createHistoryHarness(entries, answer = () => ({ ok: true })) {
+  const doc = createFakePopupDocument();
+  const sent = [];
+  const banners = [];
+  const els = {
+    historyList: doc.createElement('ul'),
+    historyEmpty: doc.createElement('p'),
+    historyDrawer: doc.createElement('section'),
+    historyToggleBtn: doc.createElement('button')
+  };
+  const controller = createHistoryController({
+    doc,
+    els,
+    sendMessage: async (msg) => {
+      sent.push(msg);
+      return msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY ? { ok: true, history: entries } : answer(msg);
+    },
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    setStatusBanner: (text) => banners.push(text)
+  });
+  const row = (idx) => els.historyList.children[idx];
+  const statusOf = (idx) => row(idx).children[0].children[1].textContent;
+  const buttonOf = (idx, cls) => row(idx).children.find((c) => String(c.className).includes(cls));
+  return { doc, els, controller, sent, banners, statusOf, buttonOf };
+}
+
+test('history reports the recorded state, and falls back to ok for older entries', async () => {
+  const entry = (extra) => ({ url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true, ...extra });
+  const { controller, statusOf } = createHistoryHarness([
+    entry({ id: '1', state: 'in_progress' }),
+    entry({ id: '2', state: 'complete' }),
+    entry({ id: '3', state: 'interrupted', ok: false, error: 'DOWNLOAD_FORBIDDEN' }),
+    entry({ id: '4', state: 'unknown' }),
+    entry({ id: '5' })
+  ]);
+  await controller.refreshHistory();
+  assert.deepEqual([0, 1, 2, 3, 4].map(statusOf), [
+    'popup_history_status_in_progress',
+    'popup_history_status_done',
+    'popup_history_status_error_detail:popup_error_download_forbidden',
+    'popup_history_status_unknown',
+    'popup_history_status_done'
+  ]);
+});
+
+test('a completed entry can be shown in its folder, by history id', async () => {
+  const base = { url: 'https://cdn.example.com/a.mp4', filename: 'dir/a.mp4', ok: true };
+  const { controller, sent, banners, buttonOf } = createHistoryHarness([
+    { ...base, id: 'h1', state: 'complete', downloadId: 7 },
+    { ...base, id: 'h2', state: 'in_progress', downloadId: 8 },
+    { ...base, id: 'h3', state: 'complete', downloadId: null }
+  ], () => ({ ok: false, error: 'DOWNLOAD_FILE_MISSING' }));
+  await controller.refreshHistory();
+  assert.equal(buttonOf(1, 'history-show-btn'), undefined);
+  assert.equal(buttonOf(2, 'history-show-btn'), undefined);
+
+  const show = buttonOf(0, 'history-show-btn');
+  assert.equal(show.getAttribute('aria-label'), 'popup_history_show_named:a.mp4');
+  await show.dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent.at(-1), { type: MESSAGE_TYPES.SHOW_DOWNLOAD, historyId: 'h1' });
+  assert.deepEqual(banners, ['popup_error_file_missing']);
+});
+
+test('retrying a converted download replays the conversion', async () => {
+  const { controller, sent, buttonOf } = createHistoryHarness([{
+    id: 'h1', url: 'https://cdn.example.com/a.webp', filename: 'a.png', ok: false,
+    convertTo: 'png', rasterSizePx: 512, svgSymbolId: 'star', tabId: 4
+  }]);
+  await controller.refreshHistory();
+  await buttonOf(0, 'history-retry-btn').dispatchEvent({ type: 'click' });
+  const { payload } = sent.find((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA);
+  assert.equal(payload.convertTo, 'png');
+  assert.equal(payload.rasterSizePx, 512);
+  assert.equal(payload.svgSymbolId, 'star');
+  assert.equal(payload.tabId, 4);
+  assert.ok(payload.requestId);
+});
+
+test('state changes redraw the open drawer once and keep focus on its button', async () => {
+  const entries = [{ id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true, state: 'complete', downloadId: 7 }];
+  const { doc, els, controller, sent, buttonOf } = createHistoryHarness(entries);
+  await controller.refreshHistory();
+  const before = buttonOf(0, 'history-show-btn');
+  doc.activeElement = before;
+  let focused = null;
+  const create = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = create(tag);
+    node.focus = () => { focused = node; };
+    return node;
+  };
+  sent.length = 0;
+  await Promise.all([controller.scheduleRefresh(), controller.scheduleRefresh()]);
+  assert.equal(sent.length, 1);
+  assert.ok(focused === buttonOf(0, 'history-show-btn'));
+
+  els.historyDrawer.classList.add('hidden');
+  await controller.scheduleRefresh();
+  assert.equal(sent.length, 1);
+});
