@@ -47,6 +47,9 @@
     OFFSET_TOP_PROPERTY: '--mh-overlay-top',
     OFFSET_RIGHT_PROPERTY: '--mh-overlay-right',
     BEST_QUALITY: 'best',
+    // Ad videos of the common ad SDKs (Google IMA, its JW Player plugin, YouTube's ad layer). Taken
+    // from the known structure of these SDKs, not from a check on live pages.
+    AD_VIDEO_SELECTOR: 'video[title="Advertisement"], .ima-ad-container, .jw-plugin-googima, .video-ads',
     IMAGE_TAG_SELECTOR: 'img'
   });
 
@@ -560,6 +563,33 @@
   }
 
   /**
+   * @param {Element} video
+   * @returns {boolean} whether an ad SDK marks the video as its own
+   */
+  function isAdVideo(video) {
+    return typeof video.closest === 'function' && Boolean(video.closest(SITE_OVERLAY_CONFIG.AD_VIDEO_SELECTOR));
+  }
+
+  /**
+   * A click during an ad means the content: ad videos count only when there is nothing else.
+   * @param {Element[]} videos
+   * @returns {Element[]}
+   */
+  function withoutAds(videos) {
+    const content = videos.filter((video) => !isAdVideo(video));
+    return content.length > 0 ? content : videos;
+  }
+
+  /**
+   * @param {Element} ad
+   * @returns {boolean} whether the ad is laid over a content video, which then carries the button
+   */
+  function isAdOverContent(ad) {
+    return isAdVideo(ad) && Array.from(document.querySelectorAll('video'))
+      .some((video) => !isAdVideo(video) && isEligibleVideo(video) && occupiesSameBox(ad, video));
+  }
+
+  /**
    * Finds, at click time, the media a container button stands for: players swap their elements and
    * stack an ad over the content video, so the element seen at creation may be the wrong one.
    * @param {Element} host
@@ -568,7 +598,8 @@
    * @returns {Element}
    */
   function resolveClickedMedia(host, original, isAnimatedImage) {
-    return OVERLAY_COMMON.pickActiveElement(findHeldMedia(host, isAnimatedImage)) || original;
+    const held = findHeldMedia(host, isAnimatedImage);
+    return OVERLAY_COMMON.pickActiveElement(isAnimatedImage ? held : withoutAds(held)) || original;
   }
 
   /**
@@ -580,7 +611,7 @@
   function resolveStackedVideo(host, video) {
     const stacked = findHeldMedia(host, false)
       .filter((other) => other !== video && occupiesSameBox(video, other));
-    return OVERLAY_COMMON.pickActiveElement([video, ...stacked]);
+    return OVERLAY_COMMON.pickActiveElement(withoutAds([video, ...stacked]));
   }
 
   // Dedicated containers we equipped. This map is the ownership, the attribute only a marker that the
@@ -681,7 +712,7 @@
       } else if (isFallbackHost(host)) {
         continue;
       }
-      if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl)) {
+      if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl) || isAdOverContent(mediaEl)) {
         continue;
       }
       markHost(host);

@@ -29,6 +29,9 @@ const VIEWPORT = { width: 1000, height: 800 };
  * Other selectors match nothing.
  */
 function matches(element, selector) {
+  if (selector.includes(', ')) {
+    return selector.split(', ').some((one) => matches(element, one));
+  }
   const parts = /^([a-z0-9-]*)(?:\.([\w-]+))?(?:\[([\w-]+)(?:(\*?=)"([^"]*)")?\])?$/i.exec(selector);
   if (!parts) {
     return false;
@@ -143,8 +146,9 @@ const STATES = {
   image: {}
 };
 
-const media = (state, width, height, { top = 0, left = 0, gif = false, floating = false } = {}) => (
-  { state, rect: { top, left, width, height }, gif, floating }
+// ad: "title" marks the video itself, a class name wraps it in an ad container
+const media = (state, width, height, { top = 0, left = 0, gif = false, floating = false, ad = '' } = {}) => (
+  { state, rect: { top, left, width, height }, gif, floating, ad }
 );
 
 const sourceOf = ({ state, gif }, index) => {
@@ -160,7 +164,13 @@ const sourceOf = ({ state, gif }, index) => {
 function mount(row, parent) {
   return row.media.map((spec, index) => {
     const source = sourceOf(spec, index);
-    const node = element(spec.state === 'image' ? 'img' : 'video', parent, { src: source });
+    let holder = parent;
+    if (spec.ad && spec.ad !== 'title') {
+      holder = element('div', parent);
+      holder.className = spec.ad;
+    }
+    const attributes = spec.ad === 'title' ? { src: source, title: 'Advertisement' } : { src: source };
+    const node = element(spec.state === 'image' ? 'img' : 'video', holder, attributes);
     return Object.assign(node, STATES[spec.state], { rect: spec.rect, currentSrc: source, src: source });
   });
 }
@@ -261,7 +271,18 @@ const beside = (state, extra = {}) => media(state, 400, 300, { left: 500, ...ext
 const floating = (state) => media(state, 0, 0, { floating: true });
 const gridCell = (state, column, top) => media(state, 400, 300, { left: column * 400, top });
 
+const ad = (state, marker = 'title') => media(state, 640, 360, { ad: marker });
+
 const ROWS = [
+  ['pre-roll ad over a content not started', [main('fresh'), ad('muted')], 0, ['site', 'stacked']],
+  ['mid-roll ad with sound over the content', [main('started'), ad('audible')], 0, ['site', 'stacked']],
+  ['ad listed before the content', [ad('audible'), main('started')], 1, ['site', 'stacked']],
+  ['IMA ad container', [main('started'), ad('audible', 'ima-ad-container')], 0, ['site']],
+  ['JW Player IMA plugin', [main('started'), ad('audible', 'jw-plugin-googima')], 0, ['site']],
+  ['YouTube ad layer', [main('started'), ad('audible', 'video-ads')], 0, ['site']],
+  ['no marker on the video over the content, tier rule', [main('fresh'), main('muted')], 1, ['site', 'stacked']],
+  ['paused video beside a looping GIF not flagged muted',
+    [half('started'), beside('audible', { gif: true })], 0, ['x']],
   ['main started beside a muted preview', [main('started'), small('muted')], 0, ['site']],
   ['main never started beside a muted preview', [main('fresh'), small('muted')], 0, ['site']],
   ['main ended beside a thumbnail', [main('ended'), small('fresh')], 0, ['site']],
@@ -306,7 +327,9 @@ const ROWS = [
 test('the button of several media downloads the one watched, from every entry point', async () => {
   const failures = [];
   for (const row of ROWS) {
-    for (const entry of ['shared', ...row.entries]) {
+    // The shared function knows nothing of ads: it is the site overlay that leaves them out
+    const entries = row.media.some((spec) => spec.ad) ? row.entries : ['shared', ...row.entries];
+    for (const entry of entries) {
       const actual = await ENTRIES[entry](row);
       const expected = sourceOf(row.media[row.expected], row.expected);
       if (actual !== expected) {
@@ -318,4 +341,13 @@ test('the button of several media downloads the one watched, from every entry po
   const page = createPage(ROWS[0], 'example.com');
   page.run('overlay_common.js');
   assert.equal(page.sandbox.__mediaHarvestOverlayCommon.pickActiveElement([], VIEWPORT), null);
+});
+
+test('an ad video over a content video gets no button of its own', () => {
+  const page = createPage({ media: [] }, 'example.com');
+  const player = element('div', page.body);
+  mount({ media: [main('started'), ad('audible', 'ima-ad-container')] }, player);
+  page.run('overlay_common.js');
+  page.run('site_overlay.js');
+  assert.equal(page.body.querySelectorAll('.mh-site-download-btn').length, 1);
 });

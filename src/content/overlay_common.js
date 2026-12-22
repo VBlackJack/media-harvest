@@ -338,8 +338,9 @@
     }));
     const onScreen = measured.filter((item) => item.visible > 0);
     const candidates = onScreen.length > 0 ? onScreen : measured;
+    // An animated image has no sound to be heard, whatever its mute flag says
     const audible = largestCandidate(candidates.filter((item) => item.playing
-      && item.element.muted !== true && item.element.volume !== 0));
+      && item.element.muted !== true && item.element.volume !== 0 && !isAnimatedImage(item.element)));
     if (audible) {
       return audible.element;
     }

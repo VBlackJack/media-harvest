@@ -187,6 +187,10 @@ function createSiteHarness({
     }
 
     closest(selector) {
+      if (selector.includes('Advertisement')) {
+        // Only the ad marker used by these tests
+        return this.getAttribute('title') === 'Advertisement' ? this : null;
+      }
       if (this.strictClosest) {
         // Image targets: only tag selectors match real ancestors (e.g. a surrounding <main>)
         for (let node = this.parentElement; node; node = node.parentElement) {
@@ -907,9 +911,14 @@ test('site_overlay resolves the video of a container button at click: replaced, 
   await btn.dispatchEvent(trustedClick());
   assert.equal(sent(), 'https://cdn.example.com/content.mp4');
 
-  addVideo(harness, 'https://cdn.example.com/ad.mp4', { paused: false, ended: false });
+  const ad = addVideo(harness, 'https://cdn.example.com/ad.mp4', { paused: false, ended: false });
   await btn.dispatchEvent(trustedClick());
+  // No marker: nothing tells it apart from content, and the playing one wins
   assert.equal(sent(), 'https://cdn.example.com/ad.mp4');
+
+  ad.setAttribute('title', 'Advertisement');
+  await btn.dispatchEvent(trustedClick());
+  assert.equal(sent(), 'https://cdn.example.com/content.mp4');
   assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
 });
 
