@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-/** Upper bound of the downloads whose outcome is still followed by one popup session. */
-export const MAX_REMEMBERED_DOWNLOADS = 50;
+import { LIMITS } from '../config/constants.js';
 
 /**
  * Adds a value to a map that forgets its oldest entry beyond the bound.
@@ -26,7 +25,7 @@ export const MAX_REMEMBERED_DOWNLOADS = 50;
 function remember(map, key, value) {
   map.delete(key);
   map.set(key, value);
-  if (map.size > MAX_REMEMBERED_DOWNLOADS) {
+  if (map.size > LIMITS.MAX_TRACKED_DOWNLOADS) {
     map.delete(map.keys().next().value);
   }
 }

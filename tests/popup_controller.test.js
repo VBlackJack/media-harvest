@@ -4114,3 +4114,114 @@ test('the success banner names the file the browser really saved', async () => {
   assert.deepEqual(searched, [{ id: 6 }]);
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_done:photo (1).jpg');
 });
+
+/** A batch of three images going through the real queue; `refused` files are rejected at start. */
+async function createBatchOutcomeHarness(refused = []) {
+  const urls = ['a', 'b', 'c'].map((n) => `https://cdn.example.com/${n}.jpg`);
+  const banners = [];
+  const payloads = [];
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: async (msg) => {
+      payloads.push(msg.payload);
+      return refused.includes(msg.payload.url)
+        ? { ok: false, error: 'DOWNLOAD_FORBIDDEN' }
+        : { ok: true, downloadId: payloads.length };
+    },
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
+  controller = createPopupController({
+    documentRef: createFakePopupDocument(),
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/gallery' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: urls.map((url) => ({ url, type: 'image', source: 'dom' })) };
+          }
+          return queue.handle(msg) || { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const banner = controller.els.statusBanner;
+  let text = banner.textContent;
+  Object.defineProperty(banner, 'textContent', {
+    get: () => text,
+    set: (value) => {
+      text = value;
+      banners.push(value);
+    }
+  });
+  const run = async () => {
+    await controller.executeBatchDownloads(controller.state.items);
+    await queue.settled();
+  };
+  const card = (idx) => controller.state.cardsByUrl.get(urls[idx]);
+  const change = (idx, state, error = '') => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: idx + 1,
+    requestId: payloads.find((p) => p.url === urls[idx]).requestId,
+    state,
+    error
+  });
+  const rewritten = () => new Promise((resolve) => setTimeout(resolve, 200));
+  return { controller, banner, banners, run, card, change, rewritten };
+}
+
+test('batch cards show each file as in progress, downloaded or refused without a banner per file', async () => {
+  const { banner, run, card, change } = await createBatchOutcomeHarness(['https://cdn.example.com/c.jpg']);
+  await run();
+  assert.equal(card(0).progressEl.textContent, 'popup_card_state_in_progress');
+  assert.equal(card(2).progressEl.className, 'error-line');
+  assert.equal(card(2).progressEl.textContent, 'popup_error_download_forbidden');
+  const summary = banner.textContent;
+  assert.equal(summary, 'popup_status_batch_partial:2,1,popup_error_download_forbidden');
+
+  change(0, 'complete');
+  assert.equal(card(0).progressEl.textContent, 'popup_card_state_done');
+  assert.equal(banner.textContent, summary);
+});
+
+test('files refused after the batch ended are counted and the summary rewritten once', async () => {
+  const { banner, banners, run, card, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  assert.equal(banner.textContent, 'popup_status_download_started');
+  banners.length = 0;
+
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  change(1, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(card(1).progressEl.textContent, 'popup_error_download_forbidden');
+  await rewritten();
+  assert.deepEqual(banners, ['popup_status_batch_partial:1,2,popup_error_download_forbidden']);
+
+  change(2, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+  assert.equal(banner.textContent, 'popup_error_download_forbidden');
+
+  change(0, 'in_progress');
+  change(1, 'complete');
+  change(2, 'complete');
+  await rewritten();
+  assert.equal(banner.textContent, 'popup_status_download_started');
+});
+
+test('a late failure does not overwrite a banner that replaced the batch summary', async () => {
+  const { controller, banner, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  controller.els.statusBanner.textContent = 'something newer';
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+  assert.equal(banner.textContent, 'something newer');
+});

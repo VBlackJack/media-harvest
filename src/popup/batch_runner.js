@@ -58,14 +58,13 @@ export function isBatchRequestId(requestId) {
 
 /**
  * Picks the final banner of a batch from the counters of the background queue.
- * @param {object} snapshot
- * @param {object} state
+ * @param {{ startedCount: number, failedCount: number, lastError: string, aborted: boolean, capped: boolean }} summary
  * @param {Function} translateFn
  * @returns {[string, boolean, object?]} setStatusBanner arguments
  */
-function describeBatchOutcome(snapshot, state, translateFn) {
-  const { startedCount, failedCount, lastError } = snapshot;
-  if (state.batchAbortRequested || snapshot.aborted) {
+export function describeBatchOutcome(summary, translateFn) {
+  const { startedCount, failedCount, lastError } = summary;
+  if (summary.aborted) {
     return [translateFn(startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'), false];
   }
   if (failedCount > 0 && startedCount > 0) {
@@ -81,7 +80,7 @@ function describeBatchOutcome(snapshot, state, translateFn) {
   if (failedCount > 0) {
     return [localizeError(lastError, translateFn), true];
   }
-  if (state.batchCapped) {
+  if (summary.capped) {
     return [
       translateFn('popup_status_batch_capped', [String(LIMITS.MAX_BATCH_QUEUE_ITEMS)]),
       false,
@@ -117,9 +116,10 @@ function releaseBatch({ state, renderList }) {
  * @param {Function} options.translateFn
  * @param {Function} [options.setStatusBanner]
  * @param {Function} [options.renderList]
+ * @param {Function} [options.onSummary] Publishes the final banner in place of the default.
  * @returns {object | null} The final summary once the batch has ended, else null.
  */
-export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBanner, renderList }) {
+export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBanner, renderList, onSummary }) {
   if (!snapshot) {
     return null;
   }
@@ -152,9 +152,14 @@ export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBann
     startedCount: snapshot.startedCount || 0,
     failedCount: snapshot.failedCount || 0,
     lastError: snapshot.lastError || '',
-    aborted: Boolean(state.batchAbortRequested || snapshot.aborted)
+    aborted: Boolean(state.batchAbortRequested || snapshot.aborted),
+    capped: Boolean(state.batchCapped)
   };
-  banner(...describeBatchOutcome({ ...summary }, state, translateFn));
+  if (typeof onSummary === 'function') {
+    onSummary(summary);
+  } else {
+    banner(...describeBatchOutcome(summary, translateFn));
+  }
   releaseBatch({ state, renderList });
   return summary;
 }
@@ -181,6 +186,8 @@ export function handleBatchProgress(options) {
  * @param {Function} [options.hideBatchConfirm]
  * @param {Function} [options.renderList]
  * @param {Function} [options.isFolderFilenameTemplate]
+ * @param {Function} [options.registerItems] Receives the payloads before they are sent.
+ * @param {Function} [options.onSummary]
  * @returns {Promise<{ accepted: boolean }>}
  */
 export async function runBatchDownloads({
@@ -191,7 +198,9 @@ export async function runBatchDownloads({
   setStatusBanner,
   hideBatchConfirm,
   renderList,
-  isFolderFilenameTemplate
+  isFolderFilenameTemplate,
+  registerItems,
+  onSummary
 }) {
   if (state.batchRunning || !batchItems || batchItems.length === 0) {
     return { accepted: false };
@@ -217,6 +226,10 @@ export async function runBatchDownloads({
     allowFolders,
     requestId: `${BATCH_REQUEST_PREFIX}${stamp}_${index}_${Math.random().toString(36).slice(2, 8)}`
   }));
+
+  if (typeof registerItems === 'function') {
+    registerItems(payloads.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS));
+  }
 
   let response;
   try {
@@ -247,7 +260,7 @@ export async function runBatchDownloads({
     }
     // Progress messages are newer than the answer to the start request.
     if (!state.batchProgressSeen) {
-      applyBatchSnapshot({ snapshot: response, state, translateFn, setStatusBanner, renderList });
+      applyBatchSnapshot({ snapshot: response, state, translateFn, setStatusBanner, renderList, onSummary });
     }
   }
   return { accepted: true };

@@ -74,7 +74,7 @@ import {
   closeCardPreview,
   revokeCardPreviewBlob
 } from './preview_player.js';
-import { handleBatchProgress, applyBatchSnapshot, isBatchRequestId, runBatchDownloads } from './batch_runner.js';
+import { handleBatchProgress, applyBatchSnapshot, describeBatchOutcome, isBatchRequestId, runBatchDownloads } from './batch_runner.js';
 import { createDownloadOutcomeTracker } from './download_outcome.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
@@ -171,6 +171,9 @@ export function collectPopupElements(doc) {
     filterBtns: Array.from(doc.querySelectorAll('.filter-btn'))
   };
 }
+
+/** Several late failures of a batch rewrite its summary, and announce it, once. */
+const BATCH_SUMMARY_COALESCE_MS = 150;
 
 /**
  * Last segment of a path, whichever separator it uses.
@@ -373,6 +376,8 @@ export function createPopupController(deps = {}) {
 
   const announcedProgressBuckets = new Map();
   const outcomes = createDownloadOutcomeTracker();
+  /** The last batch this popup queued, whose files may still fail after the queue has ended. */
+  let currentBatch = null;
 
   /**
    * Announces a progress message only when it enters a new milestone bucket
@@ -1111,10 +1116,12 @@ export function createPopupController(deps = {}) {
   /**
    * Shows on a card what the browser says about the download it started.
    * @param {object} entry
-   * @param {{ state: string, error: string, name: string, hasNote: boolean }} record
+   * @param {{ state: string, error: string, name: string, hasNote: boolean, batch?: object }} record
+   *   A batch file changes its card only: the batch speaks once for all of them.
    */
   function renderDownloadOutcome(entry, record) {
     const { progressEl, downloadBtn } = entry;
+    const silent = Boolean(record.batch);
     hideProgressBar(entry);
     downloadBtn.disabled = record.state === DOWNLOAD_STATES.IN_PROGRESS;
     progressEl.classList.remove('hidden');
@@ -1125,12 +1132,15 @@ export function createPopupController(deps = {}) {
       progressEl.className = 'progress-line is-done';
       progressEl.textContent = translateFn('popup_card_state_done');
       // A truncated or partial file keeps its warning.
-      if (!record.hasNote) {
+      if (!record.hasNote && !silent) {
         announceDownloaded(record);
       }
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
+      if (silent) {
+        return;
+      }
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
         setStatusBanner('');
       }
@@ -1138,7 +1148,7 @@ export function createPopupController(deps = {}) {
     } else {
       progressEl.classList.add('hidden');
       progressEl.textContent = '';
-      if (record.state === DOWNLOAD_STATES.CANCELLED) {
+      if (record.state === DOWNLOAD_STATES.CANCELLED && !silent) {
         setStatusBanner(translateFn('popup_status_download_cancelled'));
       }
     }
@@ -1170,6 +1180,25 @@ export function createPopupController(deps = {}) {
     if (typeof message.downloadId === 'number') {
       record.downloadId = message.downloadId;
     }
+    if (record.batch) {
+      if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+        record.batch.failures.set(requestId, record.error);
+      } else {
+        record.batch.failures.delete(requestId);
+      }
+      if (record.batch === currentBatch && currentBatch.summary) {
+        scheduleSummaryRewrite(currentBatch);
+      }
+    }
+    showTrackedOutcome(requestId, record);
+  }
+
+  /**
+   * Renders a record on its card, when that card still follows this request.
+   * @param {string} requestId
+   * @param {object} record
+   */
+  function showTrackedOutcome(requestId, record) {
     const entry = state.cardsByUrl.get(record.url);
     if (entry && entry.trackedRequestId === requestId) {
       renderDownloadOutcome(entry, record);
@@ -2284,7 +2313,9 @@ export function createPopupController(deps = {}) {
       setStatusBanner,
       hideBatchConfirm,
       renderList,
-      isFolderFilenameTemplate
+      isFolderFilenameTemplate,
+      registerItems: registerBatchItems,
+      onSummary: publishBatchSummary
     });
   }
 
@@ -2294,7 +2325,105 @@ export function createPopupController(deps = {}) {
    * @returns {object}
    */
   function batchSnapshotDeps(snapshot) {
-    return { snapshot, state, translateFn, setStatusBanner, renderList };
+    return { snapshot, state, translateFn, setStatusBanner, renderList, onSummary: publishBatchSummary };
+  }
+
+  /**
+   * Prepares to follow each file of a batch. Nothing is shown until the queue reaches it.
+   * @param {Array<{ url: string, filename?: string, requestId: string }>} payloads
+   */
+  function registerBatchItems(payloads) {
+    currentBatch = {
+      activeRequestId: '',
+      startedCount: 0,
+      failedCount: 0,
+      failures: new Map(),
+      summary: null,
+      bannerText: '',
+      rewriteTimer: null
+    };
+    for (const { url, filename, requestId } of payloads) {
+      outcomes.track(requestId, {
+        url,
+        name: filename || DEFAULT_FILENAMES.BASE,
+        hasNote: false,
+        downloadId: null,
+        state: null,
+        error: '',
+        batch: currentBatch
+      });
+      const entry = state.cardsByUrl.get(url);
+      if (entry) {
+        entry.trackedRequestId = requestId;
+      }
+    }
+  }
+
+  /**
+   * Reads from the queue counters what became of the file it just finished handing to the browser:
+   * a download that stays in progress announces nothing by itself.
+   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, lastError?: string }} snapshot
+   */
+  function followBatchQueue(snapshot) {
+    const batch = currentBatch;
+    if (!batch || batch.summary) {
+      return;
+    }
+    const finishedId = batch.activeRequestId;
+    if (finishedId && snapshot.activeRequestId !== finishedId) {
+      const record = outcomes.get(finishedId);
+      if (record && record.state === null) {
+        if (snapshot.startedCount > batch.startedCount) {
+          record.state = DOWNLOAD_STATES.IN_PROGRESS;
+          showTrackedOutcome(finishedId, record);
+        } else if (snapshot.failedCount > batch.failedCount && !isCancelledErrorCode(snapshot.lastError)) {
+          // Already counted by the queue, so it is not added to the late failures.
+          record.state = DOWNLOAD_STATES.INTERRUPTED;
+          record.error = snapshot.lastError;
+          showTrackedOutcome(finishedId, record);
+        }
+      }
+    }
+    batch.activeRequestId = snapshot.activeRequestId || '';
+    batch.startedCount = snapshot.startedCount || 0;
+    batch.failedCount = snapshot.failedCount || 0;
+  }
+
+  /**
+   * Writes the summary of a batch, moving the files refused after they started to the failures.
+   * @param {object} summary
+   */
+  function publishBatchSummary(summary) {
+    const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
+    const adjusted = late.length === 0 ? summary : {
+      ...summary,
+      aborted: false,
+      startedCount: Math.max(0, summary.startedCount - late.length),
+      // A stopped queue counts the file it cancelled as failed: that one is not a failure.
+      failedCount: (summary.aborted ? 0 : summary.failedCount) + late.length,
+      lastError: late.at(-1)
+    };
+    setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
+    if (currentBatch) {
+      currentBatch.summary = summary;
+      currentBatch.bannerText = els.statusBanner.textContent;
+    }
+  }
+
+  /**
+   * Rewrites the summary once for a burst of late state changes, unless something replaced it.
+   * @param {object} batch
+   */
+  function scheduleSummaryRewrite(batch) {
+    if (batch.rewriteTimer !== null) {
+      return;
+    }
+    batch.rewriteTimer = setTimeout(() => {
+      batch.rewriteTimer = null;
+      if (batch === currentBatch && els.statusBanner.textContent === batch.bannerText) {
+        publishBatchSummary(batch.summary);
+      }
+    }, BATCH_SUMMARY_COALESCE_MS);
   }
 
   /**
@@ -2592,6 +2721,7 @@ export function createPopupController(deps = {}) {
     }
 
     if (message.type === MESSAGE_TYPES.BATCH_QUEUE_PROGRESS) {
+      followBatchQueue(message);
       handleBatchProgress(batchSnapshotDeps(message));
       return;
     }
@@ -2618,7 +2748,8 @@ export function createPopupController(deps = {}) {
         return;
       }
       // A second attempt of a refused file also reports here: its outcome is already followed.
-      if (message.ok && outcomes.get(message.requestId)) {
+      const tracked = outcomes.get(message.requestId);
+      if (message.ok && tracked && !tracked.batch) {
         return;
       }
       if (state.activeTabCapture && message.requestId === state.activeTabCapture.requestId) {
@@ -2655,7 +2786,9 @@ export function createPopupController(deps = {}) {
         setAriaDisabled(entry.cancelBtn, false);
       }
       const fromBatch = isBatchRequestId(message.requestId);
-      if (message.ok) {
+      if (message.ok && tracked && tracked.state) {
+        renderDownloadOutcome(entry, tracked);
+      } else if (message.ok) {
         entry.progressEl.classList.add('hidden');
         if (!fromBatch) {
           showDownloadSuccessStatus(message);
