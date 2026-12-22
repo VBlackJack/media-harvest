@@ -292,6 +292,8 @@ export const LIMITS = Object.freeze({
   DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
   /** Shortest delay between two progress messages of a single file fetch. */
   FILE_FETCH_PROGRESS_INTERVAL_MS: 500,
+  /** Second attempts fetched at once; each one holds a whole file in memory and a host connection. */
+  MAX_CONCURRENT_FILE_FETCHES: 2,
   MAX_STICKER_PACK_ITEMS: 200,
   WHATSAPP_PACK_MAX_ITEMS: 30,
   WHATSAPP_TRAY_ICON_PX: 96,

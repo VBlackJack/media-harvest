@@ -3150,6 +3150,48 @@ function handleMseBlobMessage(message, sender = null) {
   return { ok: false, error: 'INVALID_ACTION' };
 }
 
+let activeFileFetches = 0;
+/** Resume callbacks of the file fetches waiting for a slot, oldest first. */
+const fileFetchWaiters = [];
+
+/**
+ * Waits for one of the LIMITS.MAX_CONCURRENT_FILE_FETCHES slots. A cancel removes a waiting caller at
+ * once. Every resolved call must be matched by releaseFileFetchSlot.
+ * @param {AbortSignal} signal
+ * @returns {Promise<void>}
+ */
+function acquireFileFetchSlot(signal) {
+  if (activeFileFetches < LIMITS.MAX_CONCURRENT_FILE_FETCHES) {
+    activeFileFetches += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      fileFetchWaiters.splice(fileFetchWaiters.indexOf(resume), 1);
+      reject(new Error(CANCEL_REASON));
+    };
+    function resume() {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    fileFetchWaiters.push(resume);
+  });
+}
+
+/**
+ * Hands the slot to the oldest waiting fetch, or frees it.
+ * @returns {void}
+ */
+function releaseFileFetchSlot() {
+  const next = fileFetchWaiters.shift();
+  if (next) {
+    next();
+  } else {
+    activeFileFetches -= 1;
+  }
+}
+
 /**
  * Fetches one file as it is and exposes it as a Blob URL. Used when the browser's own download was
  * refused: a fetch from here runs under the Referer rule of the job.
@@ -3164,7 +3206,11 @@ async function buildFileBlob({ requestId, url }) {
   activeBuildControllers.set(requestId, buildController);
   let contentType = '';
   let lastProgressAt = 0;
+  let hasSlot = false;
   try {
+    // The request and its timeout only start with a slot: waiting here costs nothing.
+    await acquireFileFetchSlot(buildController.signal);
+    hasSlot = true;
     const buf = await fetchWithManagedTimeout(url, {
       responseMode: 'buffer',
       cancelSignal: buildController.signal,
@@ -3191,6 +3237,9 @@ async function buildFileBlob({ requestId, url }) {
     activeBlobUrls.add(blobUrl);
     return { blobUrl, byteLength: blob.size };
   } finally {
+    if (hasSlot) {
+      releaseFileFetchSlot();
+    }
     buildController.abort(BUILD_FINISHED_REASON);
     activeBuildControllers.delete(requestId);
   }

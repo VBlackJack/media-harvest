@@ -16,7 +16,7 @@
 
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { DOWNLOAD_ERROR_CODES, MESSAGE_TYPES, OFFSCREEN_MESSAGE_TARGET } from '../src/config/constants.js';
+import { DOWNLOAD_ERROR_CODES, LIMITS, MESSAGE_TYPES, OFFSCREEN_MESSAGE_TARGET } from '../src/config/constants.js';
 
 const prevChrome = globalThis.chrome;
 const prevFetch = globalThis.fetch;
@@ -102,4 +102,62 @@ test('cancelling aborts the fetch', async () => {
     () => {}
   );
   assert.deepEqual(await pending, { ok: false, error: 'DOWNLOAD_CANCELLED' });
+});
+
+/** Holds every request until the test answers it. */
+function serveByHand() {
+  const open = [];
+  let peak = 0;
+  let inFlight = 0;
+  globalThis.fetch = (url) => new Promise((resolve) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    open.push({
+      url,
+      answer: (status = 200) => {
+        inFlight -= 1;
+        resolve(new Response('data', { status }));
+      }
+    });
+  });
+  return { open, peak: () => peak };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+const cancel = (requestId) => dispatchOffscreenMessage(
+  { target: OFFSCREEN_MESSAGE_TARGET, type: MESSAGE_TYPES.OFFSCREEN_CANCEL_BUILD, requestId },
+  {},
+  () => {}
+);
+
+test('no more than the allowed number of files is fetched at once', async () => {
+  const server = serveByHand();
+  const results = [0, 1, 2, 3, 4, 5].map((i) => build(`https://cdn.example.com/${i}.mp4`, `req-many-${i}`));
+  await settle();
+  assert.equal(server.open.length, LIMITS.MAX_CONCURRENT_FILE_FETCHES);
+
+  // A waiting one is cancelled without waiting for a slot and without any request.
+  cancel('req-many-5');
+  assert.deepEqual(await results[5], { ok: false, error: 'DOWNLOAD_CANCELLED' });
+
+  // A refused one frees its slot like a successful one.
+  server.open[0].answer(403);
+  for (let next = 1; next < 5; next += 1) {
+    await settle();
+    server.open[next].answer();
+  }
+  const outcomes = await Promise.all(results.slice(0, 5));
+  assert.deepEqual(outcomes.map((r) => r.ok), [false, true, true, true, true]);
+  assert.equal(server.open.length, 5);
+  assert.equal(server.peak(), LIMITS.MAX_CONCURRENT_FILE_FETCHES);
+});
+
+test('every slot is free again after successes, failures and cancels', async () => {
+  const server = serveByHand();
+  const pending = [build('https://cdn.example.com/x.mp4', 'req-x'), build('https://cdn.example.com/y.mp4', 'req-y')];
+  await settle();
+  assert.equal(server.open.length, 2);
+  server.open.forEach((request) => request.answer());
+  await Promise.all(pending);
 });
