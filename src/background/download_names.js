@@ -19,6 +19,7 @@
  * onDeterminingFilename, the name given to downloads.download is dropped unless we give it again
  * from a listener of our own. That listener erases the names others gave to their downloads, so it
  * is registered only while a name of ours waits. Names stay in memory: private windows.
+ * Among listening extensions the one updated last decides: one updated after us still erases the name.
  */
 
 const IGNORED_HANDLE = Object.freeze({ started: () => {}, drop: () => {} });
