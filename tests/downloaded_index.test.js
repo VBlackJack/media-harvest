@@ -67,10 +67,13 @@ test('downloaded index takes complete history entries, never a converted or audi
 });
 
 test('downloaded index skips the downloads a private window asked for', async () => {
-  const { index } = await readDownloaded(fakeApi({
-    downloads: [item('https://a.test/private.jpg', { id: 7 }), item('https://a.test/normal.jpg', { id: 8 })],
-    stored: { [STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]: [7] }
-  }));
+  const own = (url, id) => item(url, { id, byExtensionId: 'own', startTime: '2026-10-01T10:00:00.000Z' });
+  const api = fakeApi({
+    downloads: [own('https://a.test/private.jpg', 7), own('https://a.test/normal.jpg', 8)],
+    stored: { [STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]: [7], [STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE]: 0 }
+  });
+  api.runtime.id = 'own';
+  const { index } = await readDownloaded(api);
   assert.deepEqual([...index.keys()], ['https://a.test/normal.jpg']);
 });
 
@@ -105,7 +108,8 @@ async function markedSince(since, ownId = 'own') {
       by('https://a.test/own-old', 'own', '2026-09-01T00:00:00.000Z'),
       by('https://a.test/own-new', 'own', '2026-10-01T00:00:00.000Z'),
       by('https://a.test/browser-old', undefined, '2026-09-01T00:00:00.000Z'),
-      by('https://a.test/other-old', 'other', '2026-09-01T00:00:00.000Z')
+      by('https://a.test/other-old', 'other', '2026-09-01T00:00:00.000Z'),
+      by('https://a.test/other-new', 'other', '2026-10-01T00:00:00.000Z')
     ],
     stored: since === undefined ? {} : { [STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE]: since }
   });
@@ -115,14 +119,23 @@ async function markedSince(since, ownId = 'own') {
 }
 
 test('downloaded index skips the own downloads made before private ids were kept', async () => {
-  assert.deepEqual(await markedSince(SINCE), ['browser-old', 'other-old', 'own-new']);
+  assert.deepEqual(await markedSince(SINCE), ['browser-old', 'own-new']);
 });
 
 test('downloaded index skips every own download when it is unknown since when ids are kept', async () => {
-  assert.deepEqual(await markedSince(undefined), ['browser-old', 'other-old']);
-  assert.deepEqual(await markedSince('yesterday'), ['browser-old', 'other-old']);
+  assert.deepEqual(await markedSince(undefined), ['browser-old']);
+  assert.deepEqual(await markedSince('yesterday'), ['browser-old']);
 });
 
-test('downloaded index takes any extension download for its own when it cannot know its id', async () => {
-  assert.deepEqual(await markedSince(SINCE, null), ['browser-old', 'own-new']);
+test('downloaded index reports no extension download when it cannot know its own id', async () => {
+  assert.deepEqual(await markedSince(SINCE, null), ['browser-old']);
+});
+
+test('downloaded index does not mark an address another extension id downloaded, even recently', async () => {
+  const api = fakeApi({
+    downloads: [item('https://a.test/x.jpg', { byExtensionId: 'previous-copy' })],
+    stored: { [STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE]: SINCE }
+  });
+  api.runtime.id = 'own';
+  assert.deepEqual([...(await readDownloaded(api)).index], []);
 });

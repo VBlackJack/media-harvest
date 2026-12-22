@@ -46,8 +46,8 @@ function indexDownloads(downloads, history, mayBePrivate) {
 }
 
 /**
- * Tells which browser downloads may come from a private window without saying so: those of this
- * extension that it kept the id of, or made before it kept any. The others are marked by the browser.
+ * Tells which browser downloads must not be reported: of those an extension made, only this one's are,
+ * when started since private ids are kept and not among them; the browser marks its own private ones.
  * @param {object | null} stored Values read from storage.
  * @param {string | undefined} ownId Id of the extension.
  * @returns {(item: object) => boolean}
@@ -55,10 +55,11 @@ function indexDownloads(downloads, history, mayBePrivate) {
 function privateDownloadTest(stored, ownId) {
   const ids = new Set(stored?.[STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]);
   const since = stored?.[STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE];
-  return (item) => ids.has(item.id) || (
-    Boolean(item.byExtensionId)
-    && (!ownId || item.byExtensionId === ownId)
-    && !(Number.isFinite(since) && Date.parse(item.startTime) >= since)
+  return (item) => Boolean(item.byExtensionId) && !(
+    item.byExtensionId === ownId
+    && Number.isFinite(since)
+    && Date.parse(item.startTime) >= since
+    && !ids.has(item.id)
   );
 }
 
