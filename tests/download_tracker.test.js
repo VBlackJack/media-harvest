@@ -424,3 +424,12 @@ test('a starting worker settles the retries a stopped one left, not its own', as
   assert.equal(second.store.get(trackKey(7)).retrying, false);
   assert.equal(second.attempts.length, 0);
 });
+
+test('closing the browser interrupts a download and keeps its entry', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'USER_SHUTDOWN'));
+  assert.deepEqual(h.removed, []);
+  assert.deepEqual(h.patches.map((p) => [p.state, p.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.GENERIC]]);
+});

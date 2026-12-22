@@ -485,7 +485,7 @@ export const DOWNLOAD_STATES = Object.freeze({
 });
 
 /** Interrupt reasons of chrome.downloads that mean the download was abandoned, not that it failed. */
-export const BROWSER_DOWNLOAD_CANCEL_REASONS = Object.freeze(['USER_CANCELED', 'USER_SHUTDOWN']);
+export const BROWSER_DOWNLOAD_CANCEL_REASONS = Object.freeze(['USER_CANCELED']);
 
 /** Interrupt reason of a download the server refused, typically by hotlink protection. */
 export const BROWSER_DOWNLOAD_FORBIDDEN_REASON = 'SERVER_FORBIDDEN';
