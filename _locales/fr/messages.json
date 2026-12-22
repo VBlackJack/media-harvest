@@ -487,6 +487,20 @@
     "message": "Vidéo seule (WebM)",
     "description": "Badge indiquant qu'un flux DASH WebM exclut l'audio séparé."
   },
+  "popup_badge_downloaded": {
+    "message": "Déjà téléchargé",
+    "description": "Badge d'une carte dont le fichier a déjà été téléchargé."
+  },
+  "popup_badge_downloaded_on": {
+    "message": "Déjà téléchargé le $DATE$",
+    "description": "Info-bulle et texte accessible du badge de fichier déjà téléchargé.",
+    "placeholders": {
+      "date": {
+        "content": "$1",
+        "example": "22/12/2026"
+      }
+    }
+  },
   "popup_badge_exceeds_limit": {
     "message": "Dépasse $LIMIT_MB$ Mo",
     "description": "Badge d'alerte lorsque la taille estimée dépasse le plafond mémoire.",
@@ -772,6 +786,10 @@
   "options_template_date_folder": {
     "message": "Dossier date ({AAAA-MM-JJ}/{nom}.{ext})",
     "description": "Modèle regroupant les fichiers dans un sous-dossier par date ISO."
+  },
+  "options_template_title_folder": {
+    "message": "Dossier par page ({titre de la page}/{nom}.{ext})",
+    "description": "Modèle regroupant les fichiers dans un sous-dossier au titre de la page."
   },
   "site_btn_aria_download": {
     "message": "Télécharger la vidéo depuis ce lecteur",

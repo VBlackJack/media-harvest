@@ -208,6 +208,10 @@ export const LIMITS = Object.freeze({
   MIN_IMAGE_BYTES: 1024,
   MIN_VIDEO_BYTES: 1024,
   MAX_FILENAME_LENGTH: 96,
+  /** Page folder of the title template: short enough to leave the file name its room in a path. */
+  MAX_PAGE_FOLDER_LENGTH: 60,
+  /** How much of a page title is read to name its folder: a page may give one of any length. */
+  MAX_PAGE_TITLE_LENGTH: 512,
   /** Linux file systems refuse a name above 255 bytes; the margin covers a browser suffix such as " (1)". */
   MAX_FILENAME_LEAF_BYTES: 240,
   HLS_FETCH_CONCURRENCY: 4,
@@ -312,6 +316,8 @@ export const LIMITS = Object.freeze({
   MAX_DOWNLOAD_HISTORY: 15,
   /** Entries of running downloads kept beside them. */
   MAX_RUNNING_DOWNLOAD_HISTORY: 30,
+  /** Most recent completed browser downloads the popup reads to mark the files already saved. */
+  MAX_DOWNLOADED_SEARCH_RESULTS: 1000,
   /** Recent failed downloads kept per tab until a popup shows them. */
   MAX_TAB_FAILURES: 10,
   /**
@@ -483,6 +489,15 @@ export const STORAGE_KEYS = Object.freeze({
   USER_SETTINGS: 'user_settings',
   POPUP_UI_STATE: 'popup_ui_state',
   DOWNLOAD_HISTORY: 'download_history',
+  /** When the history was last cleared: older downloads are no longer marked on the cards. */
+  DOWNLOADED_CLEARED_AT: 'downloaded_cleared_at',
+  /**
+   * Ids of the browser downloads asked for by a private window: Chromium does not mark them itself.
+   * Nothing else about them is kept.
+   */
+  PRIVATE_DOWNLOAD_IDS: 'private_download_ids',
+  /** Since when those ids are kept: an older download of the extension may have been private. */
+  PRIVATE_DOWNLOADS_SINCE: 'private_downloads_tracked_since',
   /** Session storage, one key per tracked download. */
   DOWNLOAD_TRACK_PREFIX: 'download_track_',
   /** Session storage, one key per tab: failed downloads no popup has shown yet. */
@@ -717,7 +732,8 @@ export const FILENAME_TEMPLATES = Object.freeze({
   HOST_STEM: 'host_stem',
   DATE_STEM: 'date_stem',
   HOST_FOLDER: 'host_folder',
-  DATE_FOLDER: 'date_folder'
+  DATE_FOLDER: 'date_folder',
+  TITLE_FOLDER: 'title_folder'
 });
 
 export const DOWNLOAD_CATEGORIES = Object.freeze({
@@ -881,6 +897,10 @@ export const FILENAME_RULES = Object.freeze({
   MAX_TITLE_WITH_SUFFIX_LENGTH: 72,
   /** Unread counter some sites put before the page title; "(500) Days of Summer" is not one. */
   NOTIFICATION_COUNTER_PATTERN: /^\(\d{1,2}\+?\)\s+/,
+  /** Unread counters and play markers before a page title, which would give one page several folders. */
+  PAGE_TITLE_PREFIX_PATTERN: /^\s*(?:(?:\(\d+\+?\)|\[\d+\+?\])\s+|[\u25B6\u25BA\u23F5]\uFE0F?\s*)+/,
+  /** Endings the browser refuses on a folder name; the dot is replaced. */
+  BLOCKED_FOLDER_EXTENSION_PATTERN: /\.(lnk|local|scf)$/i,
   /** Endpoint names whose real file name may sit in the query string. */
   ENDPOINT_WORDS: Object.freeze(['image', 'img', 'photo', 'file', 'download', 'media']),
   ENDPOINT_NAME_PARAMS: Object.freeze(['url', 'src', 'file', 'filename']),

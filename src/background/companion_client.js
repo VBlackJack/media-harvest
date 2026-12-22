@@ -31,7 +31,7 @@ import {
   VIDEO_EXTENSIONS
 } from '../config/constants.js';
 import { isHttpUrl, sanitizeFilename } from '../shared/media_classifier.js';
-import { loadSettings } from '../shared/settings.js';
+import { getTemplateLeafName, loadSettings } from '../shared/settings.js';
 
 const activeCompanionPorts = new Map();
 const ALLOWED_QUALITIES = new Set(Object.values(QUALITY_PREFERENCES));
@@ -320,7 +320,10 @@ export async function downloadWithCompanion(payload) {
     : '';
   // The host strips the last dot-suffix of the stem it receives, so the stem is always sent with a placeholder extension.
   const safeFilename = typeof payload.filename === 'string' && payload.filename.trim()
-    ? sanitizeFilename(stripKnownMediaExtension(payload.filename.trim()), DEFAULT_FILENAMES.FALLBACK_EXT)
+    ? sanitizeFilename(
+        stripKnownMediaExtension(getTemplateLeafName(payload.filename.trim(), settings.filenameTemplate)),
+        DEFAULT_FILENAMES.FALLBACK_EXT
+      )
     : '';
   const rawQuality = typeof payload.quality === 'string' ? payload.quality.trim().toLowerCase() : '';
   const safeQuality = ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : QUALITY_PREFERENCES.BEST;

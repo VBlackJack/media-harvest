@@ -537,3 +537,9 @@ test('popup export payloads take the name of a listed card from suggestedFilenam
     assert.equal(packItem.filename, suggestedFilename);
   }
 });
+
+test('matchesSearch reads the file name without the folder of its template', () => {
+  const item = { suggestedFilename: 'Alpine_winter/beach.jpg', url: 'https://cdn.example.com/1.jpg', ext: 'jpg' };
+  assert.equal(matchesSearch(item, 'alpine'), false);
+  assert.equal(matchesSearch(item, 'beach'), true);
+});

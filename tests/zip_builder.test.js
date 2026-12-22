@@ -153,3 +153,8 @@ test('sanitizeZipEntryName never leaves a lone surrogate when the stem cut falls
   assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(cleaned), false);
   assert.ok(cleaned.endsWith('.png'));
 });
+
+test('ZIP entries stay flat when the listed name carries a page folder', () => {
+  const name = resolveZipEntryFilename('Holiday/photo.jpg', 'jpg', 0, 1, 'original');
+  assert.equal(sanitizeZipEntryName(name, 0), 'photo.jpg');
+});

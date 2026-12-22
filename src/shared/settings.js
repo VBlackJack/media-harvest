@@ -261,13 +261,19 @@ function formatTemplateDate(context) {
  * Applies a filename template to a derived stem and source URL context.
  * Folder templates produce "<folder>/<stem>" using forward slashes for Chrome downloads.
  * @param {string} template
- * @param {{ stem: string, pageUrl?: string, mediaUrl?: string, now?: Date }} context
+ * @param {{ stem: string, pageUrl?: string, mediaUrl?: string, pageFolder?: string, now?: Date }} context
+ *   pageFolder is the cleaned page title of the title template; without it the site host is the folder.
  * @returns {string}
  */
 export function applyFilenameTemplate(template, context) {
   const rawStem = (context && context.stem) || DEFAULT_FILENAMES.BASE;
   // The title must never add folder levels: only the template itself may.
   const stem = String(rawStem).replace(/[/\\]/g, '_');
+  if (template === FILENAME_TEMPLATES.TITLE_FOLDER) {
+    const folder = (context && context.pageFolder) || extractTemplateHost(context);
+    return folder ? `${folder}/${stem}` : stem;
+  }
+
   if (template === FILENAME_TEMPLATES.HOST_STEM || template === FILENAME_TEMPLATES.HOST_FOLDER) {
     const host = extractTemplateHost(context);
     if (!host) {
@@ -292,7 +298,20 @@ export function applyFilenameTemplate(template, context) {
  * @returns {boolean}
  */
 export function isFolderFilenameTemplate(template) {
-  return template === FILENAME_TEMPLATES.HOST_FOLDER || template === FILENAME_TEMPLATES.DATE_FOLDER;
+  return template === FILENAME_TEMPLATES.HOST_FOLDER
+    || template === FILENAME_TEMPLATES.DATE_FOLDER
+    || template === FILENAME_TEMPLATES.TITLE_FOLDER;
+}
+
+/**
+ * Drops the template folder of a name, for a destination that takes a bare file name: a folder left
+ * in it would become a prefix and push the quality or order suffix past the length cap.
+ * @param {string} name
+ * @param {string} template
+ * @returns {string}
+ */
+export function getTemplateLeafName(name, template) {
+  return isFolderFilenameTemplate(template) ? name.slice(name.lastIndexOf('/') + 1) : name;
 }
 
 /**

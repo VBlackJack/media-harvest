@@ -33,6 +33,7 @@ const tabRemovedHandlers = [];
 // When set, a session.set call whose entries make this predicate true rejects like a full quota.
 let sessionSetFailure = null;
 const downloadChangedHandlers = [];
+const downloadErasedHandlers = [];
 const downloads = [];
 const cancelledDownloads = [];
 const offscreenMessages = [];
@@ -193,6 +194,9 @@ globalThis.chrome = {
     search: async ({ id }) => [{ id, state: downloadSearchState }],
     onChanged: {
       addListener: (fn) => downloadChangedHandlers.push(fn)
+    },
+    onErased: {
+      addListener: (fn) => downloadErasedHandlers.push(fn)
     }
   },
   runtime: {
@@ -231,6 +235,9 @@ globalThis.chrome = {
 };
 
 await import('../src/background/service_worker.js');
+await new Promise((resolve) => setTimeout(resolve, 0));
+const trackedSinceAtStart = localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE);
+const { startTrackingPrivateDownloads } = await import('../src/background/download_history.js');
 const { cancelCompanionDownload, resetCompanionStatusCache } = await import('../src/background/companion_client.js');
 
 function dispatchRuntimeMessage(message, sender = {}) {
@@ -5393,4 +5400,231 @@ test('service_worker hands the failures of a tab that is now on a restricted pag
   );
   assert.equal(answer.error, 'RESTRICTED_PAGE');
   assert.deepEqual(answer.recentFailures.map((f) => f.requestId), ['dl-kept']);
+});
+
+const TITLE_SETTINGS = { filenameTemplate: FILENAME_TEMPLATES.TITLE_FOLDER };
+const PAGE_URL = 'https://www.example.com/watch';
+const PAGE_TAB = { id: 4310, url: PAGE_URL, title: '(3) Alpes : hiver' };
+const CLIP_URL = 'https://cdn.example.com/media/clip.mp4';
+
+async function listWithFrames(frames) {
+  const originalExecute = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async () => frames.map(({ frameId, pageTitle, items = [] }) => ({
+    frameId,
+    result: { pageTitle, pageUrl: PAGE_URL, hasBlobVideo: false, videoElements: [], items }
+  }));
+  try {
+    const resp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: 4310, tabUrl: PAGE_URL });
+    assert.equal(resp.ok, true);
+    return resp.items.map((item) => item.suggestedFilename);
+  } finally {
+    globalThis.chrome.scripting.executeScript = originalExecute;
+  }
+}
+
+const listedImage = { url: 'https://cdn.example.com/a/beach.jpg', type: 'image', title: '' };
+
+test('service_worker names the page folder after the top frame, never after an embedded one', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+  const frames = [
+    { frameId: 7, pageTitle: 'Advert', items: [listedImage] },
+    { frameId: 0, pageTitle: '(12+) Alpes' }
+  ];
+  assert.deepEqual(await listWithFrames(frames), ['Alpes/beach.jpg']);
+  assert.deepEqual(await listWithFrames([frames[0], { frameId: 0, pageTitle: '' }]), ['example.com/beach.jpg']);
+});
+
+test('service_worker takes the folder of the site and X buttons from the tab title', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+  const site = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+    payload: { requestId: 'title_site', title: 'A post heading', pageUrl: PAGE_URL, directVideoUrl: CLIP_URL }
+  }, { tab: PAGE_TAB });
+  assert.equal(site.ok, true);
+  assert.equal(lastDownload().filename, 'Alpes_hiver/A_post_heading.mp4');
+
+  const tweet = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+    payload: { requestId: 'title_x', directSrc: CLIP_URL, authorHandle: 'ada', tweetId: '99' }
+  }, { tab: PAGE_TAB });
+  assert.equal(tweet.ok, true);
+  assert.equal(lastDownload().filename, 'Alpes_hiver/ada_99.mp4');
+});
+
+test('service_worker puts a tab capture in the folder of the title it sends', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+  globalThis.chrome.tabCapture = { getMediaStreamId: async () => 'stream-title' };
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/cap', outputExtension: 'webm' });
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_TAB_CAPTURE,
+      payload: { tabId: 4310, tabUrl: PAGE_URL, title: '(2) Live show', requestId: 'title_cap' }
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(lastDownload().filename, 'Live_show/Live_show.webm');
+  } finally {
+    delete globalThis.chrome.tabCapture;
+  }
+});
+
+test('service_worker keeps the page folder under the type folder, with Save As and on retry from history', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, { ...FOLDER_SETTINGS, ...TITLE_SETTINGS, downloadFolderImage: 'Media/Images' });
+  const payload = { url: 'https://cdn.example.com/a/beach.jpg', filename: 'Alpes/beach.jpg', allowFolders: true, saveAs: true };
+  const resp = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload });
+  assert.equal(resp.ok, true);
+  assert.equal(lastDownload().filename, 'Media/Images/Alpes/beach.jpg');
+  assert.equal(lastDownload().saveAs, true);
+
+  const history = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  const { url, filename } = history.history[0];
+  const again = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: { url, filename } });
+  assert.equal(again.ok, true);
+  assert.equal(lastDownload().filename, 'Media/Images/Alpes/beach.jpg');
+});
+
+test('service_worker keeps the page folder on a second attempt and on animated exports', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+  const run = await runForbiddenDownload(
+    { ok: true, blobUrl: 'blob:chrome-extension://id/file' },
+    { filename: 'Alpes/clip.mp4' }
+  );
+  assert.equal(run.resp.ok, true);
+  assert.deepEqual(downloads.map((entry) => entry.filename), ['Alpes/clip.mp4', 'Alpes/clip.mp4']);
+
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/gif', outputExtension: 'gif' });
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+    payload: { requestId: 'title_gif', title: 'Loop', pageUrl: PAGE_URL, directVideoUrl: CLIP_URL, animatedPreset: 'gif' }
+  }, { tab: PAGE_TAB });
+  assert.equal(resp.ok, true);
+  assert.equal(lastDownload().filename, 'Alpes_hiver/Loop.gif');
+});
+
+test('service_worker names a private window download like any other and records nothing', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+  const resp = await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+    payload: { requestId: 'title_private', title: 'Clip', pageUrl: PAGE_URL, directVideoUrl: CLIP_URL }
+  }, { tab: { ...PAGE_TAB, incognito: true } });
+  assert.equal(resp.ok, true);
+  assert.equal(lastDownload().filename, 'Alpes_hiver/Clip.mp4');
+  const history = await dispatchRuntimeMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY });
+  assert.equal(history.history.length, 0);
+});
+
+test('service_worker ends on the bare file name when the browser refuses every folder', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  globalThis.chrome.downloads.download = async (opts) => {
+    attempts.push(opts.filename);
+    if (opts.filename.includes('/')) {
+      throw new Error('Invalid filename');
+    }
+    return originalDownload(opts);
+  };
+  try {
+    const send = () => dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: CLIP_URL, filename: 'Alpes/clip.mp4' }
+    });
+    syncStore.set(STORAGE_KEYS.USER_SETTINGS, { ...FOLDER_SETTINGS, ...TITLE_SETTINGS });
+    assert.equal((await send()).ok, true);
+    assert.deepEqual(attempts, ['Videos/Alpes/clip.mp4', 'Alpes/clip.mp4', 'clip.mp4']);
+
+    attempts.length = 0;
+    syncStore.set(STORAGE_KEYS.USER_SETTINGS, TITLE_SETTINGS);
+    assert.equal((await send()).ok, true);
+    assert.deepEqual(attempts, ['Alpes/clip.mp4', 'clip.mp4']);
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+});
+
+test('service_worker sends the stream saver and the companion the file name without its folder', async () => {
+  const title = 'T'.repeat(62);
+  const suffixes = ['720p', '1080p', '001', '002'];
+  const expected = suffixes.map((suffix) => `${title}_${suffix}.mp4`);
+  globalThis.chrome.tabs.create = async (opts) => ({ id: 709, ...opts });
+  try {
+    for (const template of [
+      FILENAME_TEMPLATES.TITLE_FOLDER, FILENAME_TEMPLATES.HOST_FOLDER, FILENAME_TEMPLATES.DATE_FOLDER
+    ]) {
+      syncStore.set(STORAGE_KEYS.USER_SETTINGS, { filenameTemplate: template });
+      nativeMessages.length = 0;
+      const saved = [];
+      for (const suffix of suffixes) {
+        const filename = `${'f'.repeat(60)}/${title}_${suffix}.mp4`;
+        const job = await dispatchRuntimeMessage({
+          type: MESSAGE_TYPES.OPEN_STREAM_SAVER,
+          payload: { url: 'https://cdn.example.com/huge.m3u8', filename }
+        });
+        saved.push(sessionStore.get(`${STORAGE_KEYS.STREAM_SAVER_JOB_PREFIX}${job.jobId}`).suggestedFilename);
+        await dispatchRuntimeMessage({
+          type: MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION,
+          payload: { url: 'https://vimeo.com/123456', filename }
+        });
+      }
+      assert.deepEqual(saved, expected, template);
+      const sent = nativeMessages.filter((entry) => entry.msg.action === 'download').map((entry) => entry.msg.filename);
+      // The companion gets a placeholder extension, which the host strips.
+      assert.deepEqual(sent, suffixes.map((suffix) => `${title}_${suffix}.bin`), template);
+    }
+  } finally {
+    delete globalThis.chrome.tabs.create;
+  }
+});
+
+const keptPrivateIds = () => localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS) || [];
+
+test('service_worker keeps the id, and only the id, of a direct download a private window asked for', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+  try {
+    const normal = await download('dl-normal');
+    assert.equal(normal.ok, true);
+    assert.deepEqual(keptPrivateIds(), []);
+
+    const flagged = await download('dl-private', { privateOrigin: true });
+    assert.deepEqual(keptPrivateIds(), [flagged.downloadId]);
+
+    globalThis.chrome.tabs.get = async () => { throw new Error('No tab with id'); };
+    const unreadable = await download('dl-unreadable');
+    assert.deepEqual(keptPrivateIds(), [flagged.downloadId, unreadable.downloadId]);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+});
+
+test('service_worker keeps no more private download ids than the popup reads', async () => {
+  const full = Array.from({ length: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS }, (_, i) => -1 - i);
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS, full);
+  const answers = await Promise.all(['dl-one', 'dl-two'].map((id) => download(id, { privateOrigin: true })));
+  const kept = keptPrivateIds();
+  assert.equal(kept.length, LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS);
+  assert.deepEqual(kept.slice(-2).sort(), answers.map((answer) => answer.downloadId).sort());
+  assert.equal(kept[0], full[2]);
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+});
+
+test('service_worker keeps no private download id on Firefox, which marks them itself', async () => {
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+  await asFirefox(async () => {
+    assert.equal((await download('dl-ff-kept', { privateOrigin: true })).ok, true);
+  });
+  assert.deepEqual(keptPrivateIds(), []);
+});
+
+test('service_worker notes at its start since when private ids are kept, and never writes over it', async () => {
+  assert.ok(Number.isFinite(trackedSinceAtStart) && trackedSinceAtStart <= Date.now());
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE, 5);
+  await startTrackingPrivateDownloads();
+  assert.equal(localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOADS_SINCE), 5);
+});
+
+test('service_worker drops the private id of an erased download', async () => {
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS, [11, 12]);
+  downloadErasedHandlers.forEach((handler) => handler(11));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(keptPrivateIds(), [12]);
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
 });

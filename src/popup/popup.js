@@ -80,6 +80,7 @@ import { createDownloadOutcomeTracker } from './download_outcome.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
 import { createPackController } from './pack_controller.js';
+import { readDownloaded, saveClearedAt } from './downloaded_index.js';
 
 /**
  * Resolves popup DOM element references from the active document.
@@ -290,6 +291,11 @@ export function createPopupController(deps = {}) {
     summaryBanner: '',
     // The listed tab is a private one: downloads started from its list stay private.
     listPrivate: false,
+    // Addresses saved before, and the history clear that hides the older ones.
+    downloaded: new Map(),
+    downloadedClearedAt: 0,
+    downloadedReadCount: 0,
+    downloadedTimer: null,
     requestTabs: new Map(),
     // Until the queue has answered, a running batch may be about to take the banner.
     batchStateKnown: false,
@@ -1491,6 +1497,11 @@ export function createPopupController(deps = {}) {
    */
   async function sendForDrawer(message) {
     const response = await send(message);
+    if (message.type === MESSAGE_TYPES.CLEAR_DOWNLOAD_HISTORY && response?.ok !== false) {
+      state.downloadedClearedAt = Date.now();
+      saveClearedAt(chromeApi, state.downloadedClearedAt);
+      renderDownloadedMarks();
+    }
     const { requestId, url } = message.payload || {};
     if (response && !response.ok && requestId && !isCancelledErrorCode(response.error)) {
       markFailuresSeen([requestId]);
@@ -2234,8 +2245,45 @@ export function createPopupController(deps = {}) {
     }
   }
 
+  /**
+   * When a card's file was last saved, or 0 when it must not say so: a private list never does.
+   * @param {string} url
+   * @returns {number}
+   */
+  function getDownloadedAt(url) {
+    const time = state.listPrivate ? 0 : state.downloaded.get(url) || 0;
+    return time > state.downloadedClearedAt ? time : 0;
+  }
+
+  function renderDownloadedMarks() {
+    for (const entry of state.cardsByUrl.values()) {
+      renderBadges(entry.badgesEl, entry.item, entry, cardContext);
+    }
+  }
+
+  /**
+   * Reads what was already downloaded and marks the cards. The list never waits for it.
+   * @returns {Promise<void>}
+   */
+  async function refreshDownloadedMarks() {
+    if (state.listPrivate) {
+      return;
+    }
+    state.downloadedReadCount += 1;
+    const read = state.downloadedReadCount;
+    const { index, clearedAt } = await readDownloaded(chromeApi);
+    if (read !== state.downloadedReadCount) {
+      return;
+    }
+    state.downloaded = index;
+    state.downloadedClearedAt = Math.max(clearedAt, state.downloadedClearedAt);
+    renderDownloadedMarks();
+  }
+
   const cardContext = {
     documentRef: doc,
+    getDownloadedAt,
+    formatDate: (time) => new Date(time).toLocaleDateString(getLangFn()),
     translateFn,
     hlsMetaByUrl: state.hlsMetaByUrl,
     getSettings: () => state.settings,
@@ -2670,6 +2718,7 @@ export function createPopupController(deps = {}) {
       state.firstLoadSettled = true;
       updateCounts();
       renderList();
+      refreshDownloadedMarks();
       state.shownLoadGeneration = generation;
       presentRecentFailures();
     } catch (err) {
@@ -3412,6 +3461,11 @@ export function createPopupController(deps = {}) {
     if (message.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
       handleDownloadStateChanged(message);
       historyCtrl.scheduleRefresh();
+      // The message names no file: what is saved is read again, once for a burst of completions.
+      if (message.state === DOWNLOAD_STATES.COMPLETE) {
+        clearTimeout(state.downloadedTimer);
+        state.downloadedTimer = setTimeout(refreshDownloadedMarks, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
+      }
       return;
     }
 
