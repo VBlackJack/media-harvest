@@ -4319,7 +4319,7 @@ test('a late refusal the batch summary no longer covers goes to the banner', asy
   replaced.card(0).card.classList.add('hidden');
   replaced.controller.els.statusBanner.textContent = 'something newer';
   replaced.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
-  assert.equal(replaced.banner.textContent, 'popup_error_download_forbidden');
+  assert.equal(replaced.banner.textContent, 'popup_status_download_failed_named:media,popup_error_download_forbidden');
 
   const newer = await createBatchOutcomeHarness();
   await newer.run();
@@ -4328,7 +4328,7 @@ test('a late refusal the batch summary no longer covers goes to the banner', asy
   });
   newer.card(0).card.classList.add('hidden');
   newer.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
-  assert.equal(newer.banner.textContent, 'popup_error_download_forbidden');
+  assert.equal(newer.banner.textContent, 'popup_status_download_failed_named:media,popup_error_download_forbidden');
 });
 
 test('the popup height follows the screen, not its own viewport', async () => {
@@ -4419,11 +4419,11 @@ test('a failure no card can show goes to the banner and the lightbox, announced 
     const announcer = controller.els.statusAnnouncer;
     Object.defineProperty(announcer, 'textContent', { get: () => '', set: () => { announced += 1; } });
     stateChanged('interrupted', { error: 'DOWNLOAD_FORBIDDEN' });
-    assert.equal(controller.els.statusBanner.textContent, 'popup_error_download_forbidden', name);
+    assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_failed_named:photo.jpg,popup_error_download_forbidden', name);
     assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true, name);
     assert.equal(announced, 1, name);
     if (name === 'the lightbox') {
-      assert.equal(controller.els.lightboxStatus.textContent, 'popup_error_download_forbidden');
+      assert.equal(controller.els.lightboxStatus.textContent, 'popup_status_download_failed_named:photo.jpg,popup_error_download_forbidden');
     }
   }
 });

@@ -1945,6 +1945,20 @@
       }
     }
   },
+  "popup_status_download_failed_named": {
+    "message": "$NAME$: $REASON$",
+    "description": "Status shown when a file failed and no card on screen can say so.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "clip.mp4"
+      },
+      "reason": {
+        "content": "$2",
+        "example": "Access denied."
+      }
+    }
+  },
   "popup_card_state_in_progress": {
     "message": "Downloading...",
     "description": "State shown on a media card while its file downloads."

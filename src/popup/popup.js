@@ -1253,7 +1253,10 @@ export function createPopupController(deps = {}) {
     const alone = !batch || batch !== currentBatch
       || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText);
     if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
-      setStatusBanner(localizeError(record.error, translateFn), true);
+      setStatusBanner(translateFn('popup_status_download_failed_named', [
+        leafName(record.name),
+        localizeError(record.error, translateFn)
+      ]), true);
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
         setStatusBanner('');
