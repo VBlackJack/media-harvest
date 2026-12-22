@@ -260,6 +260,7 @@ function createSiteHarness({
   let mutationCallback = null;
   const doc = {
     title: 'YouTube Watch Page',
+    documentElement: new FakeElement('html'),
     body: new FakeElement('body'),
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
@@ -288,11 +289,14 @@ function createSiteHarness({
   };
   doc.body.appendChild(imageCount > 0 ? mainEl : playerHost);
 
+  const observed = [];
   class FakeMutationObserver {
     constructor(callback) {
       mutationCallback = callback;
     }
-    observe() {}
+    observe(target, options) {
+      observed.push({ target, options: { ...options } });
+    }
     disconnect() {}
   }
 
@@ -357,6 +361,8 @@ function createSiteHarness({
 
   return {
     FakeElement,
+    doc,
+    observed,
     resize,
     playerHost,
     imageHosts,
@@ -972,3 +978,24 @@ for (const [name, make] of [
     assert.equal(harness.sentMessages.length, 1);
   });
 }
+
+test('site_overlay follows a replaced <body> and equips it at once', () => {
+  const harness = createSiteHarness({ timers: createFakeClock() });
+  const root = harness.doc.documentElement;
+  assert.deepEqual(harness.observed.map((call) => [call.target, call.options]), [
+    [root, { childList: true }],
+    [harness.doc.body, { childList: true, subtree: true }]
+  ]);
+
+  // The clock never moves: only an immediate attach pass can bring these nodes back
+  harness.playerHost.children.filter((c) => c.tagName === 'BUTTON' || c.tagName === 'DIV').forEach((c) => c.remove());
+  harness.doc.body = new harness.FakeElement('body');
+  harness.fireMutation();
+
+  assert.deepEqual(harness.observed.at(-1), { target: harness.doc.body, options: { childList: true, subtree: true } });
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
+
+  const calls = harness.observed.length;
+  harness.fireMutation();
+  assert.equal(harness.observed.length, calls);
+});

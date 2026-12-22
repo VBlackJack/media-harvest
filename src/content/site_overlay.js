@@ -833,7 +833,22 @@
     attachButtons();
   }
 
+  let observedBody = null;
+
+  /**
+   * Observes the current body, which some sites replace as a whole on navigation.
+   */
+  function observeBody() {
+    observedBody = document.body;
+    observer.observe(observedBody, { childList: true, subtree: true });
+  }
+
   const observer = new MutationObserver(() => {
+    if (document.body && document.body !== observedBody) {
+      observeBody();
+      runPendingAttach();
+      return;
+    }
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MS);
     if (maxWaitTimer === null) {
@@ -843,8 +858,12 @@
 
   function enableOverlay() {
     isEnabled = true;
+    // Direct children only: enough to see a new body, and blind to our own insertions
+    if (document.documentElement) {
+      observer.observe(document.documentElement, { childList: true });
+    }
     if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true });
+      observeBody();
       attachButtons();
     }
   }
@@ -853,6 +872,7 @@
     isEnabled = false;
     cancelPendingAttach();
     observer.disconnect();
+    observedBody = null;
     resizeObserver?.disconnect();
     fallbackEntries.clear();
     ownedHosts = new WeakMap();
