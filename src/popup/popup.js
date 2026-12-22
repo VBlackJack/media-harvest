@@ -269,7 +269,11 @@ export function createPopupController(deps = {}) {
     activeBuildsByUrl: new Map(),
     recentFailures: new Map(),
     knownFailureIds: new Set(),
-    seenFailureIds: new Set(),
+    // Private failures have no id: these count the acknowledgements sent and answered for them.
+    anonymousAcksSent: 0,
+    anonymousAcksSettled: 0,
+    // Until the queue has answered, a running batch may be about to take the banner.
+    batchStateKnown: false,
     activeTabPrivate: false,
     // Failures received and not shown yet, by tab: the background hands each of them out only once.
     heldFailuresByTab: new Map(),
@@ -1328,28 +1332,40 @@ export function createPopupController(deps = {}) {
    */
   function showFailureBanner(record) {
     const reason = localizeError(record.error, translateFn);
-    setStatusBanner(translateFn('popup_status_download_failed_named', [leafName(record.name), reason]), true);
+    setStatusBanner(record.name
+      ? translateFn('popup_status_download_failed_named', [leafName(record.name), reason])
+      : reason, true);
   }
 
   /**
    * Tells the background which failures the user has been shown, so that only those are forgotten.
-   * @param {string[]} requestIds
+   * @param {string[]} requestIds An empty id stands for one private failure.
    */
   function markFailuresSeen(requestIds) {
-    const fresh = requestIds.filter((requestId) => requestId && !state.seenFailureIds.has(requestId));
     // A popup page left in a background tab shows nothing to anyone.
-    if (typeof state.activeTabId !== 'number' || fresh.length === 0 || doc.visibilityState === 'hidden') {
+    if (typeof state.activeTabId !== 'number' || doc.visibilityState === 'hidden') {
+      return;
+    }
+    const fresh = requestIds.filter((requestId) => !requestId || !state.knownFailureIds.has(requestId));
+    if (fresh.length === 0) {
       return;
     }
     for (const requestId of fresh) {
-      state.seenFailureIds.add(requestId);
+      if (requestId) {
+        state.knownFailureIds.add(requestId);
+      }
     }
+    // The background keeps a private failure without its id: an empty one stands for it.
+    const sent = fresh.slice(-LIMITS.MAX_TAB_FAILURES).map((id) => (state.activeTabPrivate ? '' : id));
+    const anonymous = sent.filter((id) => !id).length;
+    state.anonymousAcksSent += anonymous;
     Promise.resolve(chromeApi.runtime.sendMessage({
       type: MESSAGE_TYPES.FAILURES_SEEN,
       tabId: state.activeTabId,
-      // The background keeps a private failure without its id: an empty one stands for it.
-      requestIds: fresh.slice(-LIMITS.MAX_TAB_FAILURES).map((id) => (state.activeTabPrivate ? '' : id))
-    })).catch(() => {});
+      requestIds: sent
+    })).catch(() => {}).finally(() => {
+      state.anonymousAcksSettled += anonymous;
+    });
   }
 
   /**
@@ -1372,15 +1388,11 @@ export function createPopupController(deps = {}) {
 
   /**
    * Shows a failure of a single request where the user can see it, and only then marks it seen: on
-   * its card when that is on screen, else in the banner under the file name. With neither, it stays
-   * kept for a later opening.
+   * its card when that is on screen, else in the banner, under the file name when it has one.
    * @param {{ requestId: string, entry?: object | null, name?: string, error: string }} failure
    */
   function reportFailure({ requestId, entry, name, error }) {
     if (!isCardShown(entry)) {
-      if (!name) {
-        return;
-      }
       showFailureBanner({ name, error });
     }
     markFailuresSeen([requestId]);
@@ -1452,62 +1464,99 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Keeps the failures of an answer until a load of their tab is on screen, whatever becomes of the
-   * load that asked for them.
+   * Keeps the failures of an answer until they are on screen, whatever becomes of the load that
+   * asked for them. The background still has them: an answer repeats what was not acknowledged.
    * @param {number} tabId
-   * @param {Array<object>} [failures] Newest first.
+   * @param {Array<object> | undefined} failures Newest first.
+   * @param {number} settledBefore Private acknowledgements already answered when the list was asked.
    */
-  function holdRecentFailures(tabId, failures) {
+  function holdRecentFailures(tabId, failures, settledBefore) {
     if (!Array.isArray(failures) || failures.length === 0) {
       return;
     }
     const held = state.heldFailuresByTab.get(tabId) || [];
+    const answered = failures.filter((failure) => failure && !state.knownFailureIds.has(failure.requestId));
+    // Private failures cannot be told apart: those acknowledged while the list was on its way are
+    // left out. One too many left out is still kept by the background, so nothing is lost.
+    const inFlight = state.anonymousAcksSent - settledBefore;
+    const unnamed = answered.filter((failure) => !failure.requestId).slice(inFlight);
+    const heldUnnamed = held.filter((failure) => !failure.requestId);
+    const named = new Map();
+    for (const failure of [...answered, ...held]) {
+      if (failure.requestId && !named.has(failure.requestId)) {
+        named.set(failure.requestId, failure);
+      }
+    }
     state.heldFailuresByTab.delete(tabId);
-    state.heldFailuresByTab.set(tabId, [...failures, ...held].slice(0, LIMITS.MAX_TAB_FAILURES));
+    state.heldFailuresByTab.set(tabId, [
+      ...named.values(),
+      ...(unnamed.length >= heldUnnamed.length ? unnamed : heldUnnamed)
+    ].slice(0, LIMITS.MAX_TAB_FAILURES));
     if (state.heldFailuresByTab.size > LIMITS.MAX_TAB_FAILURES) {
       state.heldFailuresByTab.delete(state.heldFailuresByTab.keys().next().value);
     }
   }
 
   /**
-   * Takes in the failures held for the displayed tab, once its list is up to date: on their card
-   * when the file is listed, otherwise in one banner naming the latest of them.
+   * Shows the failures held for the displayed tab, once its list is up to date: on their card when
+   * it is on screen, otherwise in one banner naming the latest of them. Only what was shown is
+   * acknowledged; a banner that a batch or a capture has to keep waits for its end.
+   * @param {{ append?: boolean }} [options={}] append keeps the banner text that ends a batch or capture
    */
-  function applyRecentFailures() {
+  function presentRecentFailures({ append = false } = {}) {
     const tabId = state.activeTabId;
     if (state.shownLoadGeneration !== state.loadGeneration || !state.heldFailuresByTab.has(tabId)) {
       return;
     }
+    const failures = state.heldFailuresByTab.get(tabId)
+      .filter((failure) => !state.knownFailureIds.has(failure.requestId));
     // Oldest first, so that the latest failure of a file is the one that stays.
-    const failures = [...state.heldFailuresByTab.get(tabId)].reverse();
-    state.heldFailuresByTab.delete(tabId);
-    const unlisted = [];
-    for (const failure of failures) {
-      // A private window gives no id: those failures cannot be told apart, so each one counts.
-      if (!failure || (failure.requestId && state.knownFailureIds.has(failure.requestId))) {
-        continue;
-      }
-      if (failure.requestId) {
-        state.knownFailureIds.add(failure.requestId);
-      }
+    for (const failure of [...failures].reverse()) {
       if (failure.url && state.items.some((item) => item.url === failure.url)) {
         state.recentFailures.set(failure.url, { ...failure, tabId });
-      } else {
-        unlisted.push(failure);
       }
     }
     for (const entry of state.cardsByUrl.values()) {
       showRecentFailure(entry);
     }
-    if (unlisted.length === 0 || state.batchRunning || state.activeTabCapture) {
+    const shown = [];
+    const offCard = [];
+    for (const failure of failures) {
+      const entry = failure.url ? state.cardsByUrl.get(failure.url) : null;
+      // A newer attempt on that card has taken over: its own status is what there is to see.
+      if (entry && (entry.activeRequestId || entry.trackedRequestId || isCardShown(entry))) {
+        shown.push(failure);
+      } else {
+        offCard.push(failure);
+      }
+    }
+    const busy = !state.batchStateKnown || state.batchRunning || Boolean(state.activeTabCapture);
+    if (offCard.length > 0 && !busy) {
+      showKeptFailuresBanner(offCard, append);
+      shown.push(...offCard);
+    }
+    // A hidden page keeps them all, and shows them again once it is looked at.
+    if (doc.visibilityState === 'hidden') {
       return;
     }
-    const { name } = unlisted.at(-1);
-    const plural = unlisted.length === 1 ? 'one' : 'other';
-    const args = unlisted.length === 1 ? [] : [String(unlisted.length)];
-    setStatusBanner(name
+    state.heldFailuresByTab.set(tabId, failures.filter((failure) => !shown.includes(failure)));
+    markFailuresSeen(shown.map((failure) => failure.requestId));
+  }
+
+  /**
+   * Says in one banner that downloads failed, naming the latest of them when it has a name.
+   * @param {Array<{ name: string }>} failures Newest first, at least one.
+   * @param {boolean} append
+   */
+  function showKeptFailuresBanner(failures, append) {
+    const { name } = failures[0];
+    const plural = failures.length === 1 ? 'one' : 'other';
+    const args = failures.length === 1 ? [] : [String(failures.length)];
+    const text = name
       ? translateFn(`popup_status_recent_failures_named_${plural}`, [...args, leafName(name)])
-      : translateFn(`popup_status_recent_failures_${plural}`, args), true);
+      : translateFn(`popup_status_recent_failures_${plural}`, args);
+    const before = append ? els.statusBanner.textContent : '';
+    setStatusBanner(before ? `${before} ${text}` : text, true);
   }
 
   /**
@@ -1552,11 +1601,8 @@ export function createPopupController(deps = {}) {
       return;
     }
     if (alone && unseen) {
-      // A file without a name cannot be told apart: it stays kept for a later opening.
-      if (record.name) {
-        showFailureBanner(record);
-        markFailuresSeen([requestId]);
-      }
+      showFailureBanner(record);
+      markFailuresSeen([requestId]);
       return;
     }
     if (followed && isCardShown(entry)) {
@@ -2440,16 +2486,16 @@ export function createPopupController(deps = {}) {
       state.activeTabTitle = tab.title || '';
       state.activeTabPrivate = Boolean(tab.incognito);
 
+      const settledBefore = state.anonymousAcksSettled;
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
         tabId: tab.id,
         tabUrl: state.activeTabUrl
       });
-      // Before any way out: the background no longer holds what this answer carries.
-      holdRecentFailures(tab.id, response && response.recentFailures);
+      // Before any way out: a later answer for another tab would not carry these.
+      holdRecentFailures(tab.id, response && response.recentFailures, settledBefore);
       if (generation !== state.loadGeneration) {
-        // A newer load may already be on screen, without the failures this one took.
-        applyRecentFailures();
+        presentRecentFailures();
         return;
       }
 
@@ -2504,7 +2550,7 @@ export function createPopupController(deps = {}) {
       updateCounts();
       renderList();
       state.shownLoadGeneration = generation;
-      applyRecentFailures();
+      presentRecentFailures();
     } catch (err) {
       if (generation !== state.loadGeneration) {
         return;
@@ -2823,10 +2869,19 @@ export function createPopupController(deps = {}) {
         setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
       }
     }
-    if (currentBatch) {
-      currentBatch.summary = summary;
-      currentBatch.bannerText = els.statusBanner.textContent;
+    const batch = currentBatch;
+    if (batch) {
+      batch.summary = summary;
+      batch.bannerText = els.statusBanner.textContent;
     }
+    // The queue is released right after this returns: what it held back can be told then.
+    queueMicrotask(() => {
+      const untouched = batch && els.statusBanner.textContent === batch.bannerText;
+      presentRecentFailures({ append: true });
+      if (untouched) {
+        batch.bannerText = els.statusBanner.textContent;
+      }
+    });
   }
 
   /**
@@ -3117,6 +3172,7 @@ export function createPopupController(deps = {}) {
       if (state.activeTabCapture && state.activeTabCapture.requestId === requestId) {
         state.activeTabCapture = null;
         updateTabCaptureUi();
+        presentRecentFailures({ append: true });
       }
     }
   }
@@ -3284,6 +3340,7 @@ export function createPopupController(deps = {}) {
           setStatusBanner(localizeError(message.error, translateFn), true);
           markFailuresSeen([message.requestId]);
         }
+        presentRecentFailures({ append: true });
         return;
       }
       const finishedUrl = tracked ? tracked.url : message.url;
@@ -3293,13 +3350,16 @@ export function createPopupController(deps = {}) {
       const entry = findCardEntryForBuild(message.requestId, finishedUrl);
       const archive = isArchiveRequestId(message.requestId);
       const failed = !message.ok && message.error !== 'DOWNLOAD_CANCELLED';
+      const item = entry ? entry.item : state.items.find((candidate) => candidate.url === finishedUrl);
+      // Every popup hears this: only one that knows the file, or its archive, has something to say.
+      const own = archive ? Boolean(entry) : Boolean(entry || item || tracked);
       // A running batch speaks for its files: a failure without a card waits for its summary.
-      if (failed && !archive && (isCardShown(entry) || !(fromBatch && state.batchRunning))) {
-        const item = entry ? entry.item : state.items.find((candidate) => candidate.url === finishedUrl);
+      if (failed && own && (isCardShown(entry) || !(fromBatch && state.batchRunning))) {
         reportFailure({
           requestId: message.requestId,
-          entry,
-          name: (tracked && tracked.name) || (item && item.suggestedFilename) || '',
+          // The card of an archive only carried its progress: the banner tells the failure.
+          entry: archive ? null : entry,
+          name: archive ? '' : ((tracked && tracked.name) || (item && item.suggestedFilename) || ''),
           error: message.error
         });
       }
@@ -3514,6 +3574,9 @@ export function createPopupController(deps = {}) {
    * @returns {Promise<void>}
    */
   async function init() {
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', () => presentRecentFailures());
+    }
     doc.documentElement.lang = getLangFn();
     applyI18nFn(doc);
 
@@ -3906,6 +3969,8 @@ export function createPopupController(deps = {}) {
     refreshHostAccess();
     await loadActiveTabMedia();
     await restoreBatchState();
+    state.batchStateKnown = true;
+    presentRecentFailures({ append: true });
   }
 
   return {

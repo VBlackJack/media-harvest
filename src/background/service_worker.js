@@ -574,17 +574,14 @@ function forgetShownFailures(tabId, requestIds) {
 }
 
 /**
- * Removes and returns the failures of a tab: they are being shown. The caller refreshes the badge.
+ * Returns the failures of a tab and keeps them: only a page that has shown one says it is seen.
  * @param {number} tabId
  * @returns {Promise<Array<object>>}
  */
-async function takeTabFailures(tabId) {
+async function listTabFailures(tabId) {
   let failures = [];
   await enqueueTabWrite(tabId, async () => {
     failures = await readTabFailures(tabId);
-    if (failures.length > 0) {
-      await writeTabFailures(tabId, []);
-    }
   }).catch(() => {});
   return failures;
 }
@@ -1408,7 +1405,7 @@ async function collectMediaForTab(tabId, tabUrl) {
     };
   });
 
-  const recentFailures = await takeTabFailures(tabId);
+  const recentFailures = await listTabFailures(tabId);
   await updateTabBadge(tabId, merged);
 
   return {

@@ -4751,7 +4751,7 @@ function download(requestId, extra = {}) {
   }, extensionPage());
 }
 
-test('service_worker keeps the failures of a tab, marks the badge and hands them to the popup once', async () => {
+test('service_worker hands the failures of a tab to every popup until one says it showed them', async () => {
   await withRefusingDownloads('NETWORK_DOWN', () => download('dl-a'));
 
   assert.deepEqual(storedFailures(), [{
@@ -4762,8 +4762,14 @@ test('service_worker keeps the failures of a tab, marks the badge and hands them
   const listing = { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'https://example.com/watch' };
   const first = await dispatchRuntimeMessage(listing);
   assert.deepEqual(first.recentFailures.map((f) => f.requestId), ['dl-a']);
-  assert.equal(badgeText, '1');
+  // A popup closed before it rendered has shown nothing: the next one gets the same.
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+  assert.deepEqual((await dispatchRuntimeMessage(listing)).recentFailures, first.recentFailures);
+  await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: ['dl-a'] }, extensionPage()
+  );
   assert.deepEqual((await dispatchRuntimeMessage(listing)).recentFailures, []);
+  assert.equal(badgeText, '1');
 });
 
 test('service_worker keeps nothing identifying of a private failure', async () => {
