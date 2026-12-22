@@ -54,6 +54,15 @@ export function mapDownloadError(reason) {
 }
 
 /**
+ * Firefox reports a paused download as interrupted, with USER_CANCELED as its error. It is not over.
+ * @param {{ state?: string, paused?: boolean }} item
+ * @returns {boolean}
+ */
+function isPaused(item) {
+  return item.state === DOWNLOAD_STATES.INTERRUPTED && item.paused === true;
+}
+
+/**
  * Finds the browser item of a history entry. Firefox reuses download ids after a restart, so an item
  * that started well after the entry received its id is another download. Entries written before that
  * moment was stored fall back to their own time.
@@ -81,7 +90,7 @@ function describeBrowserItem(item) {
   if (item.state === DOWNLOAD_STATES.COMPLETE) {
     return { cancelled: false, patch: { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' } };
   }
-  if (item.state !== DOWNLOAD_STATES.INTERRUPTED) {
+  if (item.state !== DOWNLOAD_STATES.INTERRUPTED || isPaused(item)) {
     return { cancelled: false, patch: null };
   }
   if (CANCEL_REASONS.has(item.error)) {
@@ -313,7 +322,7 @@ export function createDownloadTracker(deps) {
         announce(downloadId, record, DOWNLOAD_STATES.UNKNOWN);
         return;
       }
-      if (BROWSER_STATES.has(item.state)) {
+      if (BROWSER_STATES.has(item.state) && !isPaused(item)) {
         await apply(downloadId, record, item.state, item.error);
       }
     });
@@ -345,13 +354,16 @@ export function createDownloadTracker(deps) {
 
   /**
    * Handles a chrome.downloads.onChanged delta.
-   * @param {{ id: number, state?: { current?: string }, error?: { current?: string } }} delta
+   * @param {{ id: number, state?: { current?: string }, error?: { current?: string },
+   *   paused?: { current?: boolean } }} delta
    * @returns {Promise<void>}
    */
   function handleChanged(delta) {
     const state = delta && delta.state && delta.state.current;
+    const paused = delta && delta.paused && delta.paused.current;
     if (!BROWSER_STATES.has(state)) {
-      return Promise.resolve();
+      // Cancelling a paused download may change the paused flag only: read where it stands.
+      return paused === false ? reconcile(delta.id) : Promise.resolve();
     }
     return enqueue(delta.id, async () => {
       const record = await read(delta.id);
@@ -359,9 +371,18 @@ export function createDownloadTracker(deps) {
         return;
       }
       let reason = delta.error && delta.error.current;
-      if (state === DOWNLOAD_STATES.INTERRUPTED && !reason) {
-        const item = await searchItem(delta.id);
-        reason = item && item.error;
+      if (state === DOWNLOAD_STATES.INTERRUPTED) {
+        if (paused === true) {
+          return;
+        }
+        // Without the flag or the reason in the delta, only the item tells a pause from a cancel.
+        if (paused === undefined || !reason) {
+          const item = await searchItem(delta.id);
+          if (item && item.paused === true) {
+            return;
+          }
+          reason = reason || (item && item.error);
+        }
       }
       await apply(delta.id, record, state, reason);
     });

@@ -344,3 +344,53 @@ test('the history stores when the download id was set', async () => {
   assert.ok(withId.downloadIdSetAt >= before);
   assert.equal(without.downloadIdSetAt, 0);
 });
+
+/** The deltas and the item Firefox 162 reports around a pause and a resume. */
+const PAUSE_DELTAS = Object.freeze([
+  { id: 7, state: { current: 'interrupted' }, paused: { current: true }, canResume: { current: true } },
+  { id: 7, error: { current: 'USER_CANCELED' } }
+]);
+const PAUSED_ITEM = Object.freeze({ state: 'interrupted', paused: true, error: 'USER_CANCELED' });
+
+test('a paused download keeps its record and history entry until it completes', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, PAUSED_ITEM);
+  for (const delta of PAUSE_DELTAS) {
+    await h.tracker.handleChanged(delta);
+  }
+  await h.tracker.reconcile(7);
+  await h.tracker.reconcileEntry({ id: 'h1', downloadId: 7, timestamp: Date.now() });
+  await h.tracker.reconcileEntry({ id: 'other', downloadId: 7, timestamp: Date.now() });
+  assert.deepEqual([h.removed, h.patches, h.messages], [[], [], []]);
+
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.handleChanged({ id: 7, state: { current: 'in_progress' }, paused: { current: false } });
+  await h.tracker.handleChanged(changed(7, 'complete'));
+  assert.deepEqual(h.patches.map((p) => p.state), [DOWNLOAD_STATES.COMPLETE]);
+  assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.COMPLETE]);
+});
+
+test('a pause announced by the delta alone or by the item alone changes nothing', async () => {
+  for (const [delta, item] of [
+    [PAUSE_DELTAS[0], { state: 'in_progress' }],
+    [changed(7, 'interrupted', 'USER_CANCELED'), PAUSED_ITEM]
+  ]) {
+    const h = createHarness();
+    h.items.set(7, { state: 'in_progress' });
+    await h.tracker.follow(7, DETAILS);
+    h.items.set(7, item);
+    await h.tracker.handleChanged(delta);
+    assert.deepEqual([h.removed, h.messages], [[], []]);
+  }
+});
+
+test('cancelling a paused download removes the entry', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, { state: 'interrupted', paused: false, error: 'USER_CANCELED' });
+  await h.tracker.handleChanged({ id: 7, paused: { current: false } });
+  assert.deepEqual(h.removed, ['h1']);
+});
