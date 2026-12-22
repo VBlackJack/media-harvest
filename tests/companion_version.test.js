@@ -72,6 +72,10 @@ test('host version thresholds are ordered and the shipped host satisfies the rec
   assert.equal(isHostVersionBelow(shipped[1], NATIVE_HOST.RECOMMENDED_HOST_VERSION), false);
 });
 
+test('hosts that could skip a file of the same name are offered an update', () => {
+  assert.equal(isHostVersionBelow('1.3.2', NATIVE_HOST.RECOMMENDED_HOST_VERSION), true);
+});
+
 test('COMPANION_OUTDATED maps to a locale key that exists in every locale, with the new Options keys', () => {
   const key = localizeError('COMPANION_OUTDATED', (k) => k);
   assert.equal(key, 'popup_error_companion_outdated');
