@@ -619,6 +619,28 @@ for index, run in enumerate((one_shot, streamed)):
 `, 'PY_PURGE_OK');
 });
 
+test('companion host completes a minimal PATH with the usual tool folders outside Windows', (t) => {
+  runStagingScenario(t, `
+present = {'/opt/homebrew/bin', '/usr/local/bin', '/home/u/.local/bin'}
+env = {'PATH': '/usr/bin:/usr/local/bin'}
+mod.extend_search_path(env, '/home/u', platform='darwin', is_dir=present.__contains__)
+assert env['PATH'] == '/usr/bin:/usr/local/bin:/opt/homebrew/bin:/home/u/.local/bin', env
+env = {'PATH': '/usr/bin'}
+mod.extend_search_path(env, '/home/u', platform='linux', is_dir=lambda path: False)
+assert env == {'PATH': '/usr/bin'}, env
+env = {'PATH': 'C:\\\\Windows'}
+mod.extend_search_path(env, '/home/u', platform='win32', is_dir=lambda path: True)
+assert env == {'PATH': 'C:\\\\Windows'}, env
+
+# Done when the host starts, not at import.
+calls = []
+mod.extend_search_path = lambda env, home: calls.append((env is os.environ, home))
+sys.stdin = io.TextIOWrapper(io.BytesIO())
+mod.main()
+assert calls == [(True, os.path.expanduser('~'))], calls
+`, 'PY_PATH_OK');
+});
+
 test('companion host never hands its Native Messaging stdin to a child process', (t) => {
   // On Windows a child that inherits the pipe the host is reading from can hang before it starts.
   runStagingScenario(t, `

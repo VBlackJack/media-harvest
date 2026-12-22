@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import queue
 import re
 import shutil
@@ -61,6 +62,10 @@ MOVE_RETRY_SECONDS = 0.5
 MAX_NAME_ATTEMPTS = 10000
 # Format id and extension that yt-dlp appends to the stem, e.g. '.f137.mp4'.
 FORMAT_AND_EXTENSION_RE = re.compile(r'(\.f[\w-]+)?\.[^.]+$')
+# Browsers started from the Dock or a desktop launcher get a minimal PATH (not on Windows).
+EXTRA_PATH_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
+EXTRA_HOME_PATH_DIR = '.local/bin'
+POSIX_PATH_SEPARATOR = ':'
 RESTRICTED_STEM_UNSAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
 VERSION_QUERY_TIMEOUT_SECONDS = 10
 PROCESS_KILL_WAIT_SECONDS = 5
@@ -207,6 +212,18 @@ def resolve_output_dir(base_dir=None):
     root = Path(base_dir) if base_dir else (resolve_downloads_root() / DOWNLOAD_SUBFOLDER)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def extend_search_path(env, home, platform=sys.platform, is_dir=os.path.isdir):
+    """Appends the usual tool folders that exist and are missing from env['PATH'] (not on Windows)."""
+    if platform == PLATFORM_WINDOWS:
+        return
+    current = env.get('PATH', os.defpath)
+    entries = [entry for entry in current.split(POSIX_PATH_SEPARATOR) if entry]
+    candidates = (*EXTRA_PATH_DIRS, posixpath.join(str(home), EXTRA_HOME_PATH_DIR))
+    missing = [path for path in candidates if path not in entries and is_dir(path)]
+    if missing:
+        env['PATH'] = POSIX_PATH_SEPARATOR.join(entries + missing)
 
 
 def create_staging_dir(out_dir):
@@ -1120,6 +1137,7 @@ def stream_download(
 
 
 def main():
+    extend_search_path(os.environ, os.path.expanduser('~'))
     stdin_queue = queue.Queue()
 
     def stdin_reader():
