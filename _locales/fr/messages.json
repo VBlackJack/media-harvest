@@ -773,6 +773,10 @@
     "message": "Dossier date ({AAAA-MM-JJ}/{nom}.{ext})",
     "description": "Modèle regroupant les fichiers dans un sous-dossier par date ISO."
   },
+  "options_template_title_folder": {
+    "message": "Dossier par page ({titre de la page}/{nom}.{ext})",
+    "description": "Modèle regroupant les fichiers dans un sous-dossier au titre de la page."
+  },
   "site_btn_aria_download": {
     "message": "Télécharger la vidéo depuis ce lecteur",
     "description": "Libellé accessible du bouton flottant de téléchargement vidéo sur les sites sociaux pris en charge."

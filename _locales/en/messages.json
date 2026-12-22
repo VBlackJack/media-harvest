@@ -773,6 +773,10 @@
     "message": "Date folder ({YYYY-MM-DD}/{name}.{ext})",
     "description": "Filename template grouped into a subfolder by ISO date."
   },
+  "options_template_title_folder": {
+    "message": "Page folder ({page title}/{name}.{ext})",
+    "description": "Filename template grouped into a subfolder by page title."
+  },
   "site_btn_aria_download": {
     "message": "Download video from this player",
     "description": "Accessible label for the floating video download overlay button on supported social sites."

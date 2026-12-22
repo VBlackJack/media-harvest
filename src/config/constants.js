@@ -208,6 +208,8 @@ export const LIMITS = Object.freeze({
   MIN_IMAGE_BYTES: 1024,
   MIN_VIDEO_BYTES: 1024,
   MAX_FILENAME_LENGTH: 96,
+  /** Page folder of the title template: short enough to leave the file name its room in a path. */
+  MAX_PAGE_FOLDER_LENGTH: 60,
   /** Linux file systems refuse a name above 255 bytes; the margin covers a browser suffix such as " (1)". */
   MAX_FILENAME_LEAF_BYTES: 240,
   HLS_FETCH_CONCURRENCY: 4,
@@ -717,7 +719,8 @@ export const FILENAME_TEMPLATES = Object.freeze({
   HOST_STEM: 'host_stem',
   DATE_STEM: 'date_stem',
   HOST_FOLDER: 'host_folder',
-  DATE_FOLDER: 'date_folder'
+  DATE_FOLDER: 'date_folder',
+  TITLE_FOLDER: 'title_folder'
 });
 
 export const DOWNLOAD_CATEGORIES = Object.freeze({
@@ -881,6 +884,10 @@ export const FILENAME_RULES = Object.freeze({
   MAX_TITLE_WITH_SUFFIX_LENGTH: 72,
   /** Unread counter some sites put before the page title; "(500) Days of Summer" is not one. */
   NOTIFICATION_COUNTER_PATTERN: /^\(\d{1,2}\+?\)\s+/,
+  /** Unread counters and play markers before a page title, which would give one page several folders. */
+  PAGE_TITLE_PREFIX_PATTERN: /^\s*(?:(?:\(\d+\+?\)|\[\d+\+?\])\s+|[\u25B6\u25BA\u23F5]\uFE0F?\s*)+/,
+  /** Endings the browser refuses on a folder name; the dot is replaced. */
+  BLOCKED_FOLDER_EXTENSION_PATTERN: /\.(lnk|local|scf)$/i,
   /** Endpoint names whose real file name may sit in the query string. */
   ENDPOINT_WORDS: Object.freeze(['image', 'img', 'photo', 'file', 'download', 'media']),
   ENDPOINT_NAME_PARAMS: Object.freeze(['url', 'src', 'file', 'filename']),

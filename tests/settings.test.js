@@ -16,6 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {
   AUDIO_EXPORT_FORMATS,
   DEFAULT_SETTINGS,
@@ -271,5 +272,23 @@ test('loadSettingsStrict normalizes stored settings and falls back to defaults w
     assert.equal(loaded.defaultQuality, DEFAULT_SETTINGS.defaultQuality);
   } finally {
     globalThis.chrome = prevChrome;
+  }
+});
+
+test('applyFilenameTemplate puts the file in the page folder, else in the site folder, else nowhere', () => {
+  const template = FILENAME_TEMPLATES.TITLE_FOLDER;
+  const context = { stem: 'a/b', pageUrl: 'https://www.x.com/user' };
+  assert.equal(applyFilenameTemplate(template, { ...context, pageFolder: 'Holiday' }), 'Holiday/a_b');
+  assert.equal(applyFilenameTemplate(template, { ...context, pageFolder: '' }), 'x.com/a_b');
+  assert.equal(applyFilenameTemplate(template, { stem: 'clip' }), 'clip');
+  assert.equal(isFolderFilenameTemplate(template), true);
+  assert.equal(normalizeSettings({ filenameTemplate: template }).filenameTemplate, template);
+  assert.equal(normalizeSettings({ filenameTemplate: 'page_folder' }).filenameTemplate, FILENAME_TEMPLATES.DEFAULT);
+});
+
+test('options page offers every filename template', async () => {
+  const html = await readFile(new URL('../src/options/options.html', import.meta.url), 'utf8');
+  for (const template of Object.values(FILENAME_TEMPLATES)) {
+    assert.ok(html.includes(`<option value="${template}"`), template);
   }
 });

@@ -32,6 +32,7 @@ import {
   isRasterImageDataUrl,
   isSvgDataUrl,
   normalizeMimeType,
+  buildPageFolderName,
   sanitizeFilename
 } from '../src/shared/media_classifier.js';
 import { FILENAME_RULES, FILENAME_TEMPLATES, LIMITS, MEDIA_SOURCES, MEDIA_TYPES } from '../src/config/constants.js';
@@ -528,4 +529,32 @@ test('sanitizeFilename handles a long run of dots in linear time', () => {
   sanitizeFilename(`a${'.'.repeat(100000)}a`, 'jpg');
   // Linear work takes milliseconds and a quadratic scan many seconds: the bound is very wide.
   assert.ok(Date.now() - started < 4000);
+});
+
+test('buildPageFolderName removes counters and play markers and cleans the rest', () => {
+  for (const prefix of ['(3) ', '(12+) ', '(128) ', '[2] ', '\u25B6 ', '\u25B6\uFE0F (4) ']) {
+    assert.equal(buildPageFolderName(`${prefix}Holiday photos`), 'Holiday_photos', JSON.stringify(prefix));
+  }
+  assert.equal(buildPageFolderName('(500) Days: of/Summer\\..'), 'Days_of_Summer');
+  assert.equal(buildPageFolderName('CON'), '_CON');
+});
+
+test('buildPageFolderName cuts to the folder limit without a trailing separator or half a pair', () => {
+  const head = 'a'.repeat(LIMITS.MAX_PAGE_FOLDER_LENGTH - 1);
+  for (const tail of ['. tail', ' tail', '_tail', '\u{1F600}tail']) {
+    assert.equal(buildPageFolderName(`${head}${tail}`), head, JSON.stringify(tail));
+  }
+});
+
+test('buildPageFolderName defuses the endings a browser refuses on a folder', () => {
+  assert.equal(buildPageFolderName('Shortcut.lnk'), 'Shortcut_lnk');
+  assert.equal(buildPageFolderName('printer.LOCAL'), 'printer_LOCAL');
+  assert.equal(buildPageFolderName('desk.scf'), 'desk_scf');
+});
+
+test('buildPageFolderName gives nothing for an unusable title', () => {
+  const address = 'https://www.example.com/watch?v=1';
+  for (const title of ['', '   ', '(3) ', '...', 'example.com/watch?v=1', 'www.example.com/watch?v=1', address]) {
+    assert.equal(buildPageFolderName(title, [address]), '', JSON.stringify(title));
+  }
 });

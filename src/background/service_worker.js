@@ -80,7 +80,8 @@ import {
   readImageFormatExtension,
   resolveMediaSizeBytes,
   resolveNamingTitle,
-  sanitizeFilename
+  sanitizeFilename,
+  buildPageFolderName
 } from '../shared/media_classifier.js';
 import { attachVideoPreviews, extractMediaId } from '../shared/preview_matcher.js';
 import {
@@ -132,6 +133,7 @@ import { createBackgroundBatchQueue } from './batch_queue.js';
 import { createOffscreenTransport } from './offscreen_transport.js';
 import {
   applyFilenameTemplate,
+  getTemplateLeafName,
   isFolderFilenameTemplate,
   loadSettings
 } from '../shared/settings.js';
@@ -1268,6 +1270,7 @@ if (chrome.downloads.onErased) {
 async function scanTabDom(tabId, tabUrl, settings) {
   const domResult = {
     pageTitle: '',
+    topFrameTitle: '',
     pageUrl: tabUrl,
     hasBlobVideo: false,
     videoElements: [],
@@ -1343,6 +1346,9 @@ async function scanTabDom(tabId, tabUrl, settings) {
         if (!domResult.pageTitle && res.pageTitle) {
           domResult.pageTitle = res.pageTitle;
         }
+        if (frameExec.frameId === 0) {
+          domResult.topFrameTitle = res.pageTitle || '';
+        }
         if (res.hasBlobVideo) {
           domResult.hasBlobVideo = true;
         }
@@ -1410,6 +1416,8 @@ async function collectMediaForTab(tabId, tabUrl) {
     normalizedDomItems,
     domResult.rejectedImageUrls
   );
+  // One folder for the whole list, and never the title of an embedded frame.
+  const pageFolder = buildPageFolderName(domResult.topFrameTitle, [tabUrl]);
   const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
     const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
       ? { ...entry, ext: readImageFormatExtension(entry.url) }
@@ -1419,7 +1427,8 @@ async function collectMediaForTab(tabId, tabUrl) {
       : deriveFilenameStem(item.url, resolveNamingTitle(item.title, domResult.pageTitle), tabUrl, { mediaType: item.type });
     const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
       stem: baseStem,
-      pageUrl: tabUrl
+      pageUrl: tabUrl,
+      pageFolder
     });
     // A guessed extension only names the file: stored on the item, it would skip a requested conversion.
     const nameExt = item.ext || (item.type === MEDIA_TYPES.IMAGE ? FALLBACK_IMAGE_EXTENSION : '');
@@ -1780,7 +1789,8 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab 
     : deriveFilenameStem(chosen.url, '', pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
-    pageUrl: pageUrl || chosen.url
+    pageUrl: pageUrl || chosen.url,
+    pageFolder: buildPageFolderName(senderTab?.title, [pageUrl, senderTab?.url])
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
     allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
@@ -1908,30 +1918,32 @@ async function downloadWithFolderFallback(options, plainFilename, folder) {
 }
 
 /**
- * The download call of downloadWithFolderFallback, with its single retry without the folder.
+ * The download call of downloadWithFolderFallback. A name the browser refuses is tried again without
+ * the category folder, then as the bare file name, so that no folder ever loses a file.
  * @param {{ url: string, saveAs: boolean }} options
  * @param {string} plainFilename
  * @param {string} folder
  * @returns {Promise<number | undefined>}
  */
 async function requestDownload(options, plainFilename, folder) {
-  const filename = applyDownloadFolder(plainFilename, folder);
-  if (filename === plainFilename) {
-    return chrome.downloads.download({ ...options, filename });
-  }
-  try {
-    const downloadId = await chrome.downloads.download({ ...options, filename });
-    if (typeof downloadId === 'number') {
-      return downloadId;
+  const leafName = plainFilename.slice(plainFilename.lastIndexOf('/') + 1);
+  const names = [...new Set([applyDownloadFolder(plainFilename, folder), plainFilename, leafName])];
+  const lastName = names.pop();
+  for (const filename of names) {
+    try {
+      const downloadId = await chrome.downloads.download({ ...options, filename });
+      if (typeof downloadId === 'number') {
+        return downloadId;
+      }
+    } catch (err) {
+      // Only a filename rejection is retried; user cancels and other errors propagate
+      const message = err && err.message ? String(err.message) : String(err || '');
+      if (!FILENAME_ERROR_PATTERN.test(message)) {
+        throw err;
+      }
     }
-  } catch (err) {
-    // Only a filename rejection is retried; user cancels and other errors propagate
-    const message = err && err.message ? String(err.message) : String(err || '');
-    if (!FILENAME_ERROR_PATTERN.test(message)) {
-      throw err;
-    }
   }
-  return chrome.downloads.download({ ...options, filename: plainFilename });
+  return chrome.downloads.download({ ...options, filename: lastName });
 }
 
 /**
@@ -2554,7 +2566,8 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', sen
     || deriveFilenameStem(chosen.url, cleanMediaTitle(chosen.title), pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
-    pageUrl: pageUrl || chosen.url
+    pageUrl: pageUrl || chosen.url,
+    pageFolder: buildPageFolderName(senderTab?.title, [pageUrl, senderTab?.url])
   });
   const filename = sanitizeFilename(templatedStem, chosen.ext || DEFAULT_FILENAMES.HLS_FMP4_EXT, {
     allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
@@ -2733,7 +2746,8 @@ async function handleStartTabCapture(payload) {
   const settings = await loadSettings().catch(() => ({}));
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: rawTitle,
-    pageUrl: tabUrl
+    pageUrl: tabUrl,
+    pageFolder: buildPageFolderName(payload.title, [tabUrl])
   });
 
   return executeOffscreenBlobDownload({
@@ -3274,7 +3288,10 @@ async function handleOpenStreamSaver(payload) {
     audioUrl: typeof payload.audioUrl === 'string' ? payload.audioUrl : '',
     isStream: Boolean(payload.isStream),
     referer: typeof payload.referer === 'string' ? payload.referer : '',
-    suggestedFilename: sanitizeFilename(rawStem, DEFAULT_FILENAMES.HLS_FMP4_EXT),
+    suggestedFilename: sanitizeFilename(
+      getTemplateLeafName(rawStem, settings.filenameTemplate),
+      DEFAULT_FILENAMES.HLS_FMP4_EXT
+    ),
     qualityPreference: settings.defaultQuality,
     concurrency: settings.hlsFetchConcurrency,
     pickerOptions: getStreamSaverPickerOptions(settings)
