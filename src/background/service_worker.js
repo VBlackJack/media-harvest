@@ -26,6 +26,7 @@ import {
   DOWNLOAD_CATEGORIES,
   DOWNLOAD_FILE_MISSING_ERROR,
   DOWNLOAD_STATES,
+  FILENAME_TEMPLATES,
   GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
   FALLBACK_IMAGE_EXTENSION,
@@ -115,6 +116,7 @@ import {
   clearDownloadHistory,
   getDownloadHistory,
   recordDownloadHistory,
+  rememberPrivateDownloadId,
   removeDownloadHistoryEntry,
   updateDownloadHistoryEntry
 } from './download_history.js';
@@ -1964,7 +1966,7 @@ async function requestDownload(options, plainFilename, folder) {
  * @param {object} payload
  * @param {string} rawStem
  * @param {string} requestId
- * @param {boolean} privateOrigin The download comes from a private window.
+ * @param {boolean | null} privateOrigin The download comes from a private window; null when unknown.
  * @returns {Promise<{ downloadId: number, requestId: string, retry: object | null }>} retry describes
  *   the second attempt open to a refused download, or null.
  */
@@ -1996,6 +1998,11 @@ async function startDirectDownload(payload, rawStem, requestId, privateOrigin) {
       directFilename,
       getDownloadFolder(settings, downloadCategory)
     );
+    // Chromium reports a download the worker started as a normal one, whatever window asked for it.
+    // Firefox is told, and numbers its downloads anew after a restart.
+    if (privateOrigin !== false && !isFirefoxBrowser() && typeof downloadId === 'number') {
+      await rememberPrivateDownloadId(downloadId);
+    }
     if (ruleId !== null) {
       await attachDownloadDnrRule(downloadId, ruleId);
     }
@@ -3342,7 +3349,7 @@ async function handleOpenStreamSaver(payload) {
  * @param {string} rawStem
  * @param {string} requestId
  * @param {boolean} mseTarget
- * @param {boolean} privateOrigin
+ * @param {boolean | null} privateOrigin null when the tab can no longer be read.
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
 async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, privateOrigin) {
@@ -3493,7 +3500,7 @@ async function handleDownloadMedia(rawPayload, senderTab) {
     failure: { url: payload.url, name: historyBase.filename }
   });
   try {
-    result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, incognito);
+    result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, originFlag);
   } catch (err) {
     const error = err && err.message ? err.message : 'DOWNLOAD_FAILED';
     if (!incognito && error !== 'DOWNLOAD_CANCELLED') {

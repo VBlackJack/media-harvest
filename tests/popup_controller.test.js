@@ -5332,7 +5332,7 @@ function savedItem(url) {
 async function createDownloadedHarness({ downloads = [], history = [], stored = {}, privateOrigin = false, search, meta = {} } = {}) {
   const doc = createFakePopupDocument();
   const reads = { search: 0, history: 0 };
-  const saved = { downloads, history, stored };
+  const saved = { downloads, history, stored, privateOrigin };
   const items = [
     { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', source: 'dom', suggestedFilename: 'a.jpg' },
     { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', source: 'dom', suggestedFilename: 'b.jpg' },
@@ -5352,7 +5352,7 @@ async function createDownloadedHarness({ downloads = [], history = [], stored = 
       runtime: {
         sendMessage: async (msg) => {
           if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
-            return { ok: true, items, privateOrigin };
+            return { ok: true, items, privateOrigin: saved.privateOrigin };
           }
           if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
             reads.history += 1;
@@ -5366,7 +5366,9 @@ async function createDownloadedHarness({ downloads = [], history = [], stored = 
       },
       storage: {
         local: {
-          get: async (key) => (key in saved.stored ? { [key]: saved.stored[key] } : {}),
+          get: async (keys) => Object.fromEntries(
+            [keys].flat().filter((key) => key in saved.stored).map((key) => [key, saved.stored[key]])
+          ),
           set: async (values) => Object.assign(saved.stored, values)
         }
       }
@@ -5446,4 +5448,29 @@ test('clearing the history removes the marks and older downloads stay unmarked',
 
   const next = await createDownloadedHarness({ downloads: [savedItem(A_URL)], stored: first.saved.stored });
   assert.ok(!next.mark(A_URL));
+});
+
+test('a tab that turns private after its marks were loaded shows none', async () => {
+  const { controller, mark, saved } = await createDownloadedHarness({ downloads: [savedItem(A_URL)] });
+  assert.ok(mark(A_URL));
+  saved.privateOrigin = true;
+  await controller.loadActiveTabMedia();
+  await settle();
+  assert.ok(!mark(A_URL));
+});
+
+test('the late answer of an older read of what was downloaded is ignored', async () => {
+  const pending = [];
+  const { controller, mark } = await createDownloadedHarness({
+    search: () => new Promise((resolve) => pending.push(resolve))
+  });
+  await controller.loadActiveTabMedia();
+  await settle();
+  assert.equal(pending.length, 2);
+  pending[1]([savedItem(B_URL)]);
+  await settle();
+  pending[0]([savedItem(A_URL)]);
+  await settle();
+  assert.ok(mark(B_URL));
+  assert.ok(!mark(A_URL));
 });

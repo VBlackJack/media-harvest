@@ -491,6 +491,11 @@ export const STORAGE_KEYS = Object.freeze({
   DOWNLOAD_HISTORY: 'download_history',
   /** When the history was last cleared: older downloads are no longer marked on the cards. */
   DOWNLOADED_CLEARED_AT: 'downloaded_cleared_at',
+  /**
+   * Ids of the browser downloads asked for by a private window: Chromium does not mark them itself.
+   * Nothing else about them is kept.
+   */
+  PRIVATE_DOWNLOAD_IDS: 'private_download_ids',
   /** Session storage, one key per tracked download. */
   DOWNLOAD_TRACK_PREFIX: 'download_track_',
   /** Session storage, one key per tab: failed downloads no popup has shown yet. */

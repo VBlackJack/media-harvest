@@ -66,6 +66,21 @@ test('downloaded index takes complete history entries, never a converted or audi
   assert.deepEqual([...index.keys()], ['https://a.test/master.m3u8']);
 });
 
+test('downloaded index skips the downloads a private window asked for', async () => {
+  const { index } = await readDownloaded(fakeApi({
+    downloads: [item('https://a.test/private.jpg', { id: 7 }), item('https://a.test/normal.jpg', { id: 8 })],
+    stored: { [STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]: [7] }
+  }));
+  assert.deepEqual([...index.keys()], ['https://a.test/normal.jpg']);
+});
+
+test('downloaded index reports no browser download when the private ids cannot be read', async () => {
+  const api = fakeApi({ downloads: [item('https://a.test/x.jpg')], history: [entry('https://a.test/h.mp4')] });
+  api.storage.local.get = async () => { throw new Error('boom'); };
+  const { index } = await readDownloaded(api);
+  assert.deepEqual([...index.keys()], ['https://a.test/h.mp4']);
+});
+
 test('downloaded index survives a failing or missing source and reads the clear time', async () => {
   const api = fakeApi({ history: [entry('https://a.test/h.mp4')], stored: { [STORAGE_KEYS.DOWNLOADED_CLEARED_AT]: 42 } });
   delete api.downloads;

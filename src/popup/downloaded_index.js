@@ -21,9 +21,10 @@ import { DOWNLOAD_STATES, LIMITS, MESSAGE_TYPES, STORAGE_KEYS } from '../config/
  * which alone knows the address behind an assembled file. A converted or audio-only copy is not the file.
  * @param {object[]} downloads Items of chrome.downloads.search.
  * @param {object[]} history Entries of the download history.
+ * @param {Set<number>} privateIds Browser downloads asked for by a private window.
  * @returns {Map<string, number>} Address to the time of its latest download.
  */
-function indexDownloads(downloads, history) {
+function indexDownloads(downloads, history, privateIds) {
   const index = new Map();
   const add = (url, time) => {
     if (url && time > (index.get(url) || 0)) {
@@ -32,7 +33,7 @@ function indexDownloads(downloads, history) {
   };
   for (const item of downloads) {
     // The address asked for, not finalUrl: a card holds the address before any redirect.
-    if (item.state === DOWNLOAD_STATES.COMPLETE && !item.incognito) {
+    if (item.state === DOWNLOAD_STATES.COMPLETE && !item.incognito && !privateIds.has(item.id)) {
       add(item.url, Date.parse(item.endTime || item.startTime));
     }
   }
@@ -57,18 +58,30 @@ export async function readDownloaded(chromeApi) {
       return fallback;
     }
   };
-  const [downloads, history, stored] = await Promise.all([
-    attempt(() => chromeApi.downloads.search({
+  // The private ids are read after the search: the worker keeps one as soon as its download exists.
+  const readBrowser = async () => {
+    const downloads = await attempt(() => chromeApi.downloads.search({
       state: DOWNLOAD_STATES.COMPLETE,
       orderBy: ['-startTime'],
       limit: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS
-    }), []),
-    attempt(async () => (await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY })).history, []),
-    attempt(() => chromeApi.storage.local.get(STORAGE_KEYS.DOWNLOADED_CLEARED_AT), {})
+    }), []);
+    const stored = await attempt(() => chromeApi.storage.local.get(
+      [STORAGE_KEYS.DOWNLOADED_CLEARED_AT, STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS]
+    ), null);
+    return { downloads, stored };
+  };
+  const [{ downloads, stored }, history] = await Promise.all([
+    readBrowser(),
+    attempt(async () => (await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_DOWNLOAD_HISTORY })).history, [])
   ]);
+  // Without the private ids any browser download may be one of them: none is reported.
   return {
-    index: indexDownloads(downloads, history),
-    clearedAt: Number(stored[STORAGE_KEYS.DOWNLOADED_CLEARED_AT]) || 0
+    index: indexDownloads(
+      stored ? downloads : [],
+      history,
+      new Set(stored?.[STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS])
+    ),
+    clearedAt: Number(stored?.[STORAGE_KEYS.DOWNLOADED_CLEARED_AT]) || 0
   };
 }
 

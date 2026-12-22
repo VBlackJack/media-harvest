@@ -17,6 +17,7 @@
 import { DOWNLOAD_STATES, LIMITS, STORAGE_KEYS } from '../config/constants.js';
 
 let historyWriteChain = Promise.resolve();
+let privateIdWriteChain = Promise.resolve();
 
 const KNOWN_STATES = new Set(Object.values(DOWNLOAD_STATES));
 
@@ -204,4 +205,23 @@ export function removeDownloadHistoryEntry(id) {
   return rewriteHistory((list) => (
     list.some((entry) => entry.id === id) ? list.filter((entry) => entry.id !== id) : null
   ));
+}
+
+/**
+ * Keeps the id of a browser download asked for by a private window, so that no card reports it. The
+ * oldest ids are dropped beyond what the popup reads.
+ * @param {number} downloadId
+ * @returns {Promise<void>}
+ */
+export function rememberPrivateDownloadId(downloadId) {
+  privateIdWriteChain = privateIdWriteChain
+    .then(async () => {
+      const key = STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS;
+      const stored = await chrome.storage.local.get(key);
+      const ids = Array.isArray(stored[key]) ? stored[key] : [];
+      await chrome.storage.local.set({ [key]: [...ids, downloadId].slice(-LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS) });
+    })
+    // The download has started: a full or missing storage must not report it as failed.
+    .catch(() => {});
+  return privateIdWriteChain;
 }

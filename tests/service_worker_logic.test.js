@@ -5566,3 +5566,43 @@ test('service_worker sends the stream saver and the companion the file name with
     delete globalThis.chrome.tabs.create;
   }
 });
+
+const keptPrivateIds = () => localStore.get(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS) || [];
+
+test('service_worker keeps the id, and only the id, of a direct download a private window asked for', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+  try {
+    const normal = await download('dl-normal');
+    assert.equal(normal.ok, true);
+    assert.deepEqual(keptPrivateIds(), []);
+
+    const flagged = await download('dl-private', { privateOrigin: true });
+    assert.deepEqual(keptPrivateIds(), [flagged.downloadId]);
+
+    globalThis.chrome.tabs.get = async () => { throw new Error('No tab with id'); };
+    const unreadable = await download('dl-unreadable');
+    assert.deepEqual(keptPrivateIds(), [flagged.downloadId, unreadable.downloadId]);
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+});
+
+test('service_worker keeps no more private download ids than the popup reads', async () => {
+  const full = Array.from({ length: LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS }, (_, i) => -1 - i);
+  localStore.set(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS, full);
+  const answers = await Promise.all(['dl-one', 'dl-two'].map((id) => download(id, { privateOrigin: true })));
+  const kept = keptPrivateIds();
+  assert.equal(kept.length, LIMITS.MAX_DOWNLOADED_SEARCH_RESULTS);
+  assert.deepEqual(kept.slice(-2).sort(), answers.map((answer) => answer.downloadId).sort());
+  assert.equal(kept[0], full[2]);
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+});
+
+test('service_worker keeps no private download id on Firefox, which marks them itself', async () => {
+  localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
+  await asFirefox(async () => {
+    assert.equal((await download('dl-ff-kept', { privateOrigin: true })).ok, true);
+  });
+  assert.deepEqual(keptPrivateIds(), []);
+});
