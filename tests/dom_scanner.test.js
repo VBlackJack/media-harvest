@@ -832,3 +832,61 @@ test('dom_scanner reads the declared widths of a picture that has not loaded yet
   ]);
   assert.deepEqual(urlsOf(result), [`${CDN}/a-2000.jpg`, `${CDN}/a.jpg`]);
 });
+
+/** A loaded picture showing one address, as the browser reports it. */
+function picture(attrs, currentSrc, side, extra = {}) {
+  return withAttrs(attrs, { currentSrc, naturalWidth: side, naturalHeight: side, ...extra });
+}
+
+test('dom_scanner hides a picture no size of which reaches the minimum', () => {
+  const tiny = [
+    picture({ src: `${CDN}/icon.png` }, `${CDN}/icon.webp`, 24, {
+      closest: pictureOf([{ type: 'image/webp', srcset: `${CDN}/icon.webp` }])
+    }),
+    // A 2x screen: the 45 px file is reported as 23 px wide.
+    picture({ src: `${CDN}/23px.png`, srcset: `${CDN}/45px.png 2x` }, `${CDN}/45px.png`, 23),
+    picture({ srcset: `${CDN}/s16.png 16w, ${CDN}/s32.png 32w` }, `${CDN}/s32.png`, 32),
+    picture({ srcset: `${CDN}/pixel.gif` }, `${CDN}/pixel.gif`, 1)
+  ];
+  const result = scanImages(tiny, { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), []);
+  assert.deepEqual(result.rejectedImageUrls, [
+    `${CDN}/icon.webp`, `${CDN}/45px.png`, `${CDN}/s32.png`, `${CDN}/pixel.gif`
+  ]);
+});
+
+test('dom_scanner lists the large candidate of a picture whose displayed file is too small', () => {
+  for (const [small, large, side, minImageDimensionPx] of [
+    ['50px.jpg', '100px.jpg', 50, 64], ['220px.jpg', '440px.jpg', 220, 300]
+  ]) {
+    const result = scanImages(
+      [picture({ src: `${CDN}/${small}`, srcset: `${CDN}/${large} 2x` }, `${CDN}/${small}`, side)],
+      { minImageDimensionPx }
+    );
+    assert.deepEqual(sizesOf(result), [[`${CDN}/${large}`, side * 2, side * 2]]);
+  }
+});
+
+test('dom_scanner lets the displayed candidate win a tie', () => {
+  const result = scanImages([
+    picture({ srcset: `${CDN}/400.jpg` }, `${CDN}/800.jpg`, 800, {
+      closest: pictureOf([{ srcset: `${CDN}/800.jpg` }])
+    })
+  ]);
+  // Neither declares a size, so the other one keeps a card too: it could be the larger file.
+  assert.deepEqual(urlsOf(result), [`${CDN}/800.jpg`, `${CDN}/400.jpg`]);
+});
+
+test('dom_scanner applies the inline SVG minimum to SVG images', () => {
+  const result = scanImages([
+    picture({ src: `${CDN}/dot.svg` }, `${CDN}/dot.svg`, 1),
+    picture({ src: `${CDN}/mark.svg` }, `${CDN}/mark.svg`, 16)
+  ], { minImageDimensionPx: 64, minSvgDimensionPx: 12 });
+  assert.deepEqual(urlsOf(result), [`${CDN}/mark.svg`]);
+});
+
+test('dom_scanner keeps a large data: picture that also has a lazy address', () => {
+  const inline = `data:image/png;base64,${'A'.repeat(240)}`;
+  const result = scanImages([picture({ src: inline, 'data-src': `${CDN}/other.jpg` }, inline, 900)]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/other.jpg`, inline]);
+});
