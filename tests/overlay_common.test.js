@@ -23,8 +23,7 @@ import { pathToFileURL } from 'node:url';
 
 const SOURCE = path.resolve(import.meta.dirname, '..', 'src/content/overlay_common.js');
 
-function loadOverlayCommon() {
-  const sandbox = {};
+function loadOverlayCommon(sandbox = {}) {
   vm.runInNewContext(fs.readFileSync(SOURCE, 'utf8'), sandbox, { filename: pathToFileURL(SOURCE).href });
   return sandbox.__mediaHarvestOverlayCommon;
 }
@@ -75,4 +74,41 @@ test('pickActiveElement never prefers a small muted preview or an off screen vid
   assert.equal(pickActiveElement([large, small], VIEWPORT), small);
   const tied = box(0, 640, 360, playing({ muted: true }));
   assert.equal(pickActiveElement([main, tied], VIEWPORT), tied);
+});
+
+const playingBox = (top, width, height, extra = {}) => box(top, width, height, { paused: false, ended: false, ...extra });
+const pausedBox = (top, width, height) => box(top, width, height, { paused: true, ended: false });
+
+test('pickActiveElement keeps a silent playing video over an ended ad left larger', () => {
+  const { pickActiveElement } = loadOverlayCommon();
+  const content = playingBox(0, 480, 360, { muted: true });
+  const ad = box(0, 640, 360, { paused: true, ended: true });
+  assert.equal(pickActiveElement([ad, content], VIEWPORT), content);
+});
+
+test('pickActiveElement treats a silent playing video as a preview only beside one four times larger', () => {
+  const { pickActiveElement } = loadOverlayCommon();
+  const main = pausedBox(0, 640, 360);
+  const preview = playingBox(400, 224, 144, { muted: true });
+  assert.equal(pickActiveElement([main, preview], VIEWPORT), main);
+  assert.equal(pickActiveElement([main, preview], VIEWPORT, { isAnyPlayingPreferred: true }), preview);
+  const half = playingBox(400, 480, 270, { muted: true });
+  assert.equal(pickActiveElement([main, half], VIEWPORT), half);
+});
+
+test('pickActiveElement counts a video at volume zero as silent', () => {
+  const { pickActiveElement } = loadOverlayCommon();
+  const small = playingBox(400, 224, 144, { muted: false, volume: 0 });
+  const large = playingBox(0, 400, 300, { muted: true });
+  assert.equal(pickActiveElement([small, large], VIEWPORT), large);
+});
+
+test('pickActiveElement takes the picture in picture video wherever its box is', () => {
+  const sandbox = { document: {} };
+  const { pickActiveElement } = loadOverlayCommon(sandbox);
+  const shown = pausedBox(0, 640, 360);
+  for (const floating of [playingBox(0, 0, 0, { volume: 1 }), playingBox(3000, 640, 360), playingBox(0, 0, 0, { muted: true })]) {
+    sandbox.document.pictureInPictureElement = floating;
+    assert.equal(pickActiveElement([shown, floating], VIEWPORT), floating);
+  }
 });

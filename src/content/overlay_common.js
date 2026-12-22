@@ -38,6 +38,9 @@
     ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
     ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk']
   ]);
+  // A paused video this many times larger than a silent playing one outranks it: a preview is at most
+  // half as wide and half as high as the video it previews
+  const PREVIEW_AREA_RATIO = 4;
   const openMenus = new Set();
   let globalDismissBound = false;
 
@@ -266,39 +269,64 @@
   }
 
   /**
-   * @param {{ element: Element, area: number }[]} candidates
-   * @returns {{ element: Element, area: number } | undefined} the largest one, the first among equals
+   * @param {{ visible: number, box: number }[]} candidates
+   * @param {'visible' | 'box'} [measure]
+   * @returns {object | undefined} the largest one, the first among equals
    */
-  function largestCandidate(candidates) {
-    return candidates.reduce((best, item) => (item.area > best.area ? item : best), candidates[0]);
+  function largestCandidate(candidates, measure = 'visible') {
+    return candidates.reduce((best, item) => (item[measure] > best[measure] ? item : best), candidates[0]);
   }
 
   /**
-   * Chooses the media a shared button stands for, among those on screen when any is: the largest one
-   * playing with sound, else the largest of all, a muted playing one winning a tie, else the first.
-   * A muted preview that plays by itself never outranks a larger video.
+   * @param {Element} element
+   * @returns {number} area of the element's whole rectangle, on screen or not
+   */
+  function boxArea(element) {
+    if (typeof element.getBoundingClientRect !== 'function') {
+      return 0;
+    }
+    const rect = element.getBoundingClientRect();
+    return (rect.width || 0) * (rect.height || 0);
+  }
+
+  /**
+   * Chooses the media a shared button stands for, among those on screen (picture in picture included)
+   * when any is: the largest one playing with sound, else the largest silent playing one unless it looks
+   * like a preview beside a much larger paused video, else the largest one, an ended one last.
    * @param {Element[]} elements
    * @param {{ width: number, height: number }} [viewport]
+   * @param {{ isAnyPlayingPreferred?: boolean }} [options] set where no preview exists: a silent playing
+   *   video then beats every paused one
    * @returns {Element | null}
    */
-  function pickActiveElement(elements, viewport = readViewport()) {
+  function pickActiveElement(elements, viewport = readViewport(), { isAnyPlayingPreferred = false } = {}) {
+    const floating = typeof document !== 'undefined' ? document.pictureInPictureElement : null;
     const measured = elements.map((element) => ({
       element,
-      area: visibleArea(element, viewport),
+      visible: visibleArea(element, viewport),
+      box: boxArea(element),
       // Strictly false: an image has no playback state and must not count as playing
       playing: element.paused === false && !element.ended
     }));
-    const onScreen = measured.filter((item) => item.area > 0);
+    const onScreen = measured.filter((item) => item.visible > 0 || item.element === floating);
     const candidates = onScreen.length > 0 ? onScreen : measured;
     const playing = candidates.filter((item) => item.playing);
-    const audible = largestCandidate(playing.filter((item) => item.element.muted !== true));
+    const audible = largestCandidate(playing.filter((item) => item.element.muted !== true && item.element.volume !== 0));
     if (audible) {
       return audible.element;
     }
-    const muted = largestCandidate(playing);
-    const idle = largestCandidate(candidates.filter((item) => !item.playing));
-    const chosen = muted && !(idle && idle.area > muted.area) ? muted : idle;
-    return chosen ? chosen.element : null;
+    const idle = candidates.filter((item) => !item.playing);
+    const resumable = idle.filter((item) => !item.element.ended);
+    const silent = largestCandidate(playing);
+    if (silent) {
+      // A floating video was chosen by the user: whatever its box on the page, it is no preview
+      const main = isAnyPlayingPreferred || silent.element === floating
+        ? undefined
+        : largestCandidate(resumable.filter((item) => item.box >= silent.box * PREVIEW_AREA_RATIO), 'box');
+      return (main || silent).element;
+    }
+    const still = largestCandidate(resumable) || largestCandidate(idle);
+    return still ? still.element : null;
   }
 
   /**

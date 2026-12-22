@@ -137,24 +137,31 @@
     };
   }
 
-  // Media ids of the videos seen in each post: the page unmounts videos, the post still holds them
-  const seenVideoIds = new Map();
+  // What was seen of each post: the page unmounts videos and slots, the post still holds them
+  const seenPosts = new Map();
 
   /**
-   * Records the videos currently mounted in a post.
+   * Records the videos and media slots currently mounted in a post.
    * @param {Element} article
    * @param {Element[]} videos
-   * @returns {number} how many videos the post is known to hold
+   * @returns {{ videos: number, slots: number }} the most of each the post is known to hold
    */
-  function rememberVideos(article, videos) {
-    let known = videos.length;
+  function rememberPost(article, videos) {
+    const slotCount = findDirectTweetElements(article, OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR).length;
+    const known = { videos: videos.length, slots: slotCount };
     for (const video of videos) {
       const { tweetId, mediaId } = extractTweetMetadata(article, video);
-      if (tweetId && mediaId) {
-        const ids = seenVideoIds.get(tweetId) || new Set();
-        seenVideoIds.set(tweetId, ids.add(mediaId));
-        known = Math.max(known, ids.size);
+      if (!tweetId) {
+        continue;
       }
+      const post = seenPosts.get(tweetId) || { ids: new Set(), slots: 0 };
+      seenPosts.set(tweetId, post);
+      if (mediaId) {
+        post.ids.add(mediaId);
+      }
+      post.slots = Math.max(post.slots, slotCount);
+      known.videos = Math.max(known.videos, post.ids.size);
+      known.slots = Math.max(known.slots, post.slots);
     }
     return known;
   }
@@ -163,18 +170,19 @@
    * Describes which video of its post is being downloaded, without relying on what is mounted.
    * @param {Element} article
    * @param {Element} video
-   * @param {number} known videos the post is known to hold
+   * @param {{ videos: number, slots: number }} known what the post is known to hold
    * @returns {{ hasSeveralVideos?: boolean, videoIndex?: number, videoCount?: number, isPositionUnknown?: boolean }}
    */
   function describeVideoPosition(article, video, known) {
     const slots = findDirectTweetElements(article, OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR);
     const position = slots.indexOf(video.closest(OVERLAY_CONFIG.MEDIA_SLOT_SELECTOR)) + 1;
-    const several = known > 1 ? { hasSeveralVideos: true } : {};
-    // Fewer slots than known videos: the page dropped some, so a position would shift
-    if (position > 0 && slots.length >= known) {
+    const several = known.videos > 1 ? { hasSeveralVideos: true } : {};
+    // Fewer slots than were seen, or than known videos: the page dropped some, so positions have shifted
+    const hasShrunk = slots.length < known.slots;
+    if (position > 0 && !hasShrunk && slots.length >= known.videos) {
       return { ...several, videoIndex: position, videoCount: slots.length };
     }
-    return known > 1 ? { ...several, isPositionUnknown: true } : several;
+    return hasShrunk || known.videos > 1 ? { ...several, isPositionUnknown: true } : several;
   }
 
   const resetTimers = new WeakMap();
@@ -272,7 +280,7 @@
       if (mounted.length === 0) {
         continue;
       }
-      rememberVideos(article, mounted);
+      rememberPost(article, mounted);
       const actionBar = findDirectTweetElement(article, OVERLAY_CONFIG.ACTION_GROUP_SELECTOR);
       if (!actionBar || actionBar.hasAttribute(OVERLAY_CONFIG.BUTTON_ATTR)) {
         continue;
@@ -320,11 +328,11 @@
         try {
           // One button serves every video of the post: the one the user is on is chosen now
           const videos = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
-          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos);
+          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos, undefined, { isAnyPlayingPreferred: true });
           const payload = extractTweetMetadata(article, currentVideo);
           payload.requestId = requestId;
           if (currentVideo) {
-            Object.assign(payload, describeVideoPosition(article, currentVideo, rememberVideos(article, videos)));
+            Object.assign(payload, describeVideoPosition(article, currentVideo, rememberPost(article, videos)));
           }
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;
