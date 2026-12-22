@@ -241,6 +241,8 @@ export async function runBatchDownloads({
   }
 
   let response;
+  // A cancel answered meanwhile says nothing: the queue may not have started yet.
+  state.batchStartPending = true;
   try {
     response = await chromeApi.runtime.sendMessage({
       type: MESSAGE_TYPES.START_BATCH_QUEUE,
@@ -249,6 +251,7 @@ export async function runBatchDownloads({
   } catch (err) {
     response = { ok: false, error: (err && err.message) || 'DOWNLOAD_FAILED' };
   }
+  state.batchStartPending = false;
   if (!response || !response.ok) {
     // Nothing was queued: keep the selection so the user can try again.
     state.batchRunning = false;

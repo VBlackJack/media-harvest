@@ -4333,3 +4333,26 @@ test('a failure no card can show goes to the banner and the lightbox, announced 
     }
   }
 });
+
+test('Stop releases the controls when the queue died with its worker', async () => {
+  const items = ['a', 'b'].map((n) => ({ url: `https://cdn.example.com/${n}.jpg`, type: 'image', source: 'dom' }));
+  const idle = { ok: true, running: false, total: 0, completed: 0, startedCount: 0, failedCount: 0 };
+  const controller = await createSimpleHarness({
+    items,
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.START_BATCH_QUEUE) {
+        return { ok: true, running: true, total: 2, completed: 0 };
+      }
+      return msg.type === MESSAGE_TYPES.CANCEL_BATCH_QUEUE ? idle : undefined;
+    }
+  });
+  const { els } = controller;
+  await controller.executeBatchDownloads(items);
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), false);
+
+  await els.stopBatchBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), true);
+  assert.equal(controller.state.batchRunning, false);
+  assert.equal(els.statusBanner.textContent, 'popup_status_download_cancelled');
+});

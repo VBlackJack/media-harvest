@@ -2495,6 +2495,21 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Applies the answer to a cancel request. A queue that no longer runs (its worker died) releases
+   * the controls; its counters are then empty, so the last ones seen are used.
+   * @param {object} response
+   */
+  function applyCancelAnswer(response) {
+    if (!response || !response.ok || state.batchStartPending) {
+      return;
+    }
+    const lost = !response.running && !response.total && currentBatch;
+    applyBatchSnapshot(batchSnapshotDeps(lost
+      ? { ...response, startedCount: currentBatch.startedCount, failedCount: currentBatch.failedCount }
+      : response));
+  }
+
+  /**
    * Picks up a batch still running in the background after the popup was closed.
    * @returns {Promise<void>}
    */
@@ -3290,7 +3305,9 @@ export function createPopupController(deps = {}) {
       state.batchAbortRequested = true;
       // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
       setAriaDisabled(els.stopBatchBtn, true);
-      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE }).catch(() => {});
+      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
+        .then(applyCancelAnswer)
+        .catch(() => {});
     });
 
     // Tab capture needs both the tabCapture API and the offscreen document API (absent on Firefox).
