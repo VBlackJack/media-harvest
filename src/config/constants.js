@@ -285,7 +285,10 @@ export const LIMITS = Object.freeze({
   /** Event page keep-alive ping period; Firefox idles an event page after 30 s without extension API activity. */
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
+  /** Finished entries kept in the download history. */
   MAX_DOWNLOAD_HISTORY: 15,
+  /** Entries of running downloads kept beside them. */
+  MAX_RUNNING_DOWNLOAD_HISTORY: 30,
   /**
    * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
    * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.

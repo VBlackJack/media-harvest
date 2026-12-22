@@ -490,3 +490,60 @@ test('a resumed download whose start time was rewritten is still found once comp
   const entry = { downloadId: 7, downloadIdSetAt: idSetAt, timestamp: idSetAt, ...h.patches.at(-1) };
   assert.ok(await findHistoryDownload(h.deps.downloads, entry));
 });
+
+const SAME_FILE = Object.freeze({ url: 'https://cdn.example.com/again.mp4', filename: 'again.mp4', ok: true });
+const historyStates = async () => (await getDownloadHistory()).map((e) => [e.id, e.state]);
+
+test('a new attempt keeps the completed entry of the same file until it completes itself', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS } = DOWNLOAD_STATES;
+  const done = await recordDownloadHistory({ ...SAME_FILE, state: COMPLETE });
+  const cancelled = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  assert.deepEqual(await historyStates(), [[cancelled, IN_PROGRESS], [done, COMPLETE]]);
+  await removeDownloadHistoryEntry(cancelled);
+  assert.deepEqual(await historyStates(), [[done, COMPLETE]]);
+
+  const next = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  await updateDownloadHistoryEntry(next, { state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[next, COMPLETE]]);
+
+  const direct = await recordDownloadHistory({ ...SAME_FILE, state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[direct, COMPLETE]]);
+});
+
+test('a new attempt replaces a failed entry and keeps a running one', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS, INTERRUPTED } = DOWNLOAD_STATES;
+  const running = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  await recordDownloadHistory({ ...SAME_FILE, ok: false, state: INTERRUPTED });
+  const next = await recordDownloadHistory({ ...SAME_FILE, state: IN_PROGRESS });
+  assert.deepEqual(await historyStates(), [[next, IN_PROGRESS], [running, IN_PROGRESS]]);
+
+  await updateDownloadHistoryEntry(next, { state: COMPLETE });
+  assert.deepEqual(await historyStates(), [[next, COMPLETE], [running, IN_PROGRESS]]);
+});
+
+test('running downloads never push a finished one out, and are capped on their own', async () => {
+  localStore.clear();
+  const { COMPLETE, IN_PROGRESS } = DOWNLOAD_STATES;
+  const record = (name, state) => recordDownloadHistory({ url: `https://cdn.example.com/${name}`, ok: true, state });
+  const done = await record('done', COMPLETE);
+  const running = [];
+  for (let i = 0; i <= LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY; i += 1) {
+    running.push(await record(`run${i}`, IN_PROGRESS));
+  }
+  let ids = (await getDownloadHistory()).map((e) => e.id);
+  assert.equal(ids.length, LIMITS.MAX_RUNNING_DOWNLOAD_HISTORY + 1);
+  assert.ok(ids.includes(done));
+  assert.ok(!ids.includes(running[0]));
+
+  for (let i = 0; i < LIMITS.MAX_DOWNLOAD_HISTORY; i += 1) {
+    await record(`finished${i}`, COMPLETE);
+  }
+  // The oldest running one completes: it stays, and the cap drops the oldest finished entry.
+  await updateDownloadHistoryEntry(running[1], { state: COMPLETE });
+  ids = (await getDownloadHistory()).map((e) => e.id);
+  assert.ok(ids.includes(running[1]));
+  assert.ok(!ids.includes(done));
+  assert.equal((await getDownloadHistory()).filter((e) => e.state === COMPLETE).length, LIMITS.MAX_DOWNLOAD_HISTORY);
+});
