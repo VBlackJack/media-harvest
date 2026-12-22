@@ -3776,13 +3776,14 @@ test('a batch item finishing does not replace the batch progress banner', async 
 const OUTCOME_STREAM_URL = 'https://cdn.example.com/show.m3u8';
 const OUTCOME_FILE_URL = 'https://cdn.example.com/photo.jpg';
 
-async function createOutcomeHarness(respond = () => ({ ok: true, downloadId: 5 })) {
+async function createOutcomeHarness(respond = () => ({ ok: true, downloadId: 5 }), downloads = undefined) {
   const sent = [];
   let controller;
   controller = createPopupController({
     documentRef: createFakePopupDocument(),
     windowRef: { addEventListener: () => {} },
     chromeApi: {
+      downloads,
       tabs: {
         query: async () => [{ id: 12, url: 'https://example.com/page' }],
         onUpdated: { addListener: () => {}, removeListener: () => {} },
@@ -4097,4 +4098,19 @@ test('the secondary filter row keeps a gap under the separator above it', async 
   const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
   const rule = css.match(/\.image-filters-bar \{\r?\n {2}display[^}]*\}/)[0];
   assert.match(rule, /padding: 6px 12px;/);
+});
+
+test('the success banner names the file the browser really saved', async () => {
+  const searched = [];
+  const { controller, entry, stateChanged } = await createOutcomeHarness(undefined, {
+    search: async (query) => {
+      searched.push(query);
+      return [{ filename: 'C:\\Users\\me\\Downloads\\photo (1).jpg' }];
+    }
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  stateChanged('complete', { downloadId: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(searched, [{ id: 6 }]);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_done:photo (1).jpg');
 });

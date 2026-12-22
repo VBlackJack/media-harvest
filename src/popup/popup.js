@@ -173,6 +173,15 @@ export function collectPopupElements(doc) {
 }
 
 /**
+ * Last segment of a path, whichever separator it uses.
+ * @param {string} path
+ * @returns {string}
+ */
+function leafName(path) {
+  return String(path).split(/[\\/]/).pop();
+}
+
+/**
  * Creates the popup controller managing tab media state, filtering, sorting, previews, and downloads.
  * @param {object} [deps={}]
  * @returns {object}
@@ -1083,6 +1092,23 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Names the finished file in the banner. The browser knows the name it really saved (a stream or
+   * a conversion changes the extension); the suggested name is the fallback.
+   * @param {{ name: string, downloadId: number }} record
+   * @returns {Promise<void> | void}
+   */
+  function announceDownloaded(record) {
+    const show = (name) => setStatusBanner(translateFn('popup_status_download_done', [leafName(name)]));
+    if (!chromeApi.downloads || typeof chromeApi.downloads.search !== 'function') {
+      show(record.name);
+      return undefined;
+    }
+    return Promise.resolve(chromeApi.downloads.search({ id: record.downloadId }))
+      .then((found) => show((Array.isArray(found) && found[0] && found[0].filename) || record.name))
+      .catch(() => show(record.name));
+  }
+
+  /**
    * Shows on a card what the browser says about the download it started.
    * @param {object} entry
    * @param {{ state: string, error: string, name: string, hasNote: boolean }} record
@@ -1100,7 +1126,7 @@ export function createPopupController(deps = {}) {
       progressEl.textContent = translateFn('popup_card_state_done');
       // A truncated or partial file keeps its warning.
       if (!record.hasNote) {
-        setStatusBanner(translateFn('popup_status_download_done', [record.name]));
+        announceDownloaded(record);
       }
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
@@ -1141,6 +1167,9 @@ export function createPopupController(deps = {}) {
     }
     record.state = message.state;
     record.error = error;
+    if (typeof message.downloadId === 'number') {
+      record.downloadId = message.downloadId;
+    }
     const entry = state.cardsByUrl.get(record.url);
     if (entry && entry.trackedRequestId === requestId) {
       renderDownloadOutcome(entry, record);
@@ -1151,10 +1180,10 @@ export function createPopupController(deps = {}) {
    * Follows a download the browser accepted until its real end.
    * @param {object} entry
    * @param {string} requestId
-   * @param {{ name: string, hasNote: boolean }} details
+   * @param {{ name: string, hasNote: boolean, downloadId: number }} details
    */
-  function trackDownload(entry, requestId, { name, hasNote }) {
-    const record = { url: entry.item.url, name, hasNote, state: DOWNLOAD_STATES.IN_PROGRESS, error: '' };
+  function trackDownload(entry, requestId, { name, hasNote, downloadId }) {
+    const record = { url: entry.item.url, name, hasNote, downloadId, state: DOWNLOAD_STATES.IN_PROGRESS, error: '' };
     const early = outcomes.track(requestId, record);
     entry.trackedRequestId = requestId;
     renderDownloadOutcome(entry, record);
@@ -1278,7 +1307,7 @@ export function createPopupController(deps = {}) {
       }
       if (typeof response.downloadId === 'number') {
         const target = options.filenameOverride || item.suggestedFilename || DEFAULT_FILENAMES.BASE;
-        accepted = { name: target.split(/[\\/]/).pop(), hasNote };
+        accepted = { name: target, hasNote, downloadId: response.downloadId };
       }
     } catch (err) {
       failed = true;
