@@ -176,6 +176,15 @@ export function collectPopupElements(doc) {
 const BATCH_SUMMARY_COALESCE_MS = 150;
 
 /**
+ * Height of the action popup. A short screen caps it lower: the value must come from the screen,
+ * because a cap taken from the popup's own viewport keeps it small once it has shrunk.
+ */
+const POPUP_MAX_HEIGHT_PX = 560;
+const POPUP_MIN_HEIGHT_PX = 320;
+/** Tab strip, address and bookmarks bars standing between the screen edge and the popup. */
+const BROWSER_CHROME_HEIGHT_PX = 120;
+
+/**
  * Last segment of a path, whichever separator it uses.
  * @param {string} path
  * @returns {string}
@@ -2434,6 +2443,21 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Fits the popup to a screen too short for its normal height, so that only the list scrolls.
+   */
+  function applyScreenHeightCap() {
+    const available = Number(win.screen && win.screen.availHeight);
+    const style = doc.documentElement && doc.documentElement.style;
+    if (!(available > 0) || !style || typeof style.setProperty !== 'function') {
+      return;
+    }
+    const fitting = Math.max(POPUP_MIN_HEIGHT_PX, available - BROWSER_CHROME_HEIGHT_PX);
+    if (fitting < POPUP_MAX_HEIGHT_PX) {
+      style.setProperty('--popup-max-height', `${fitting}px`);
+    }
+  }
+
+  /**
    * Picks up a batch still running in the background after the popup was closed.
    * @returns {Promise<void>}
    */
@@ -3339,6 +3363,7 @@ export function createPopupController(deps = {}) {
       doc.addEventListener('keydown', handleGlobalKeyDown);
     }
 
+    applyScreenHeightCap();
     try {
       state.settings = await loadSettingsFn();
     } catch {

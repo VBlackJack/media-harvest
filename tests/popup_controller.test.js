@@ -4236,3 +4236,22 @@ test('a batch file completing after the summary does not announce the summary ag
   await rewritten();
   assert.deepEqual(banners, []);
 });
+
+test('the popup height follows the screen, not its own viewport', async () => {
+  const capFor = async (availHeight) => {
+    const doc = createFakePopupDocument();
+    const properties = new Map();
+    doc.documentElement = { style: { setProperty: (name, value) => properties.set(name, value) } };
+    await createSimpleHarness({
+      items: [],
+      deps: { documentRef: doc, windowRef: { addEventListener: () => {}, screen: { availHeight } } }
+    });
+    return properties.get('--popup-max-height');
+  };
+  assert.equal(await capFor(600), '480px');
+  assert.equal(await capFor(1040), undefined);
+
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /max-height: var\(--popup-max-height\);/);
+  assert.doesNotMatch(css, /\(max-height: 559px\)/);
+});
