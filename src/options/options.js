@@ -36,7 +36,8 @@ const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHORTCUT_SETTINGS_URL = 'chrome://extensions/shortcuts';
 // runtime.PlatformOs values served by the shell installer; any other or unknown platform keeps PowerShell.
 const UNIX_PLATFORMS = Object.freeze(['linux', 'mac', 'openbsd']);
-const POWERSHELL_INSTALL_COMMAND = '.\\companion\\install_companion.ps1';
+// The bypass covers this process only: the default policy and downloaded files refuse a bare call.
+const POWERSHELL_INSTALL_COMMAND = 'powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1';
 // Run through bash: the script is not executable in the repository.
 const UNIX_INSTALL_COMMAND = 'bash ./companion/install_companion.sh';
 // Error code of a host that answered but cannot find the yt-dlp executable.

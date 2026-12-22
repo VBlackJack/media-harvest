@@ -469,12 +469,12 @@ test('options companion command passes the extension id on Chromium and none on 
   await chromium.controller.init();
   assert.equal(
     chromium.controller.els.companionCmd.textContent,
-    `.\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+    `powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
   );
 
   const firefox = createController(createFakeDocument(), { chromeRuntimeId: FIREFOX_ID });
   await firefox.controller.init();
-  assert.equal(firefox.controller.els.companionCmd.textContent, '.\\companion\\install_companion.ps1');
+  assert.equal(firefox.controller.els.companionCmd.textContent, 'powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1');
 });
 
 test('options companion install command and hint fit the operating system', async () => {
@@ -509,7 +509,7 @@ test('options companion install command stays PowerShell on Windows and on an un
     await controller.init();
     assert.equal(
       controller.els.companionCmd.textContent,
-      `.\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
+      `powershell -ExecutionPolicy Bypass -File .\\companion\\install_companion.ps1 -ExtensionId ${CHROME_ID}`
     );
     assert.equal(controller.els.companionInstallHint.textContent, '', 'the Windows hint from the markup stays');
   }
