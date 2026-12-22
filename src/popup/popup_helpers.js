@@ -372,7 +372,8 @@ export function matchesSearch(item, rawQuery) {
   }
   const tokens = query.split(/\s+/).filter(Boolean);
   const ext = (item.ext || '').toLowerCase();
-  const fields = [item.suggestedFilename, item.url, item.title, ext];
+  // A folder of the filename template is shared by the whole list: the page title would match every card.
+  const fields = [getLeafFileName(item.suggestedFilename), item.url, item.title, ext];
 
   return tokens.every((token) => {
     if (token.startsWith('ext:')) {
