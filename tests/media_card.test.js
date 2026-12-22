@@ -480,7 +480,7 @@ test('createMediaCard supports HLS subtitles, live stream blocking, audio previe
   assert.equal(copiedUrl, 'https://cdn.example.com/clip.mp4');
   assert.equal(copyableCard.copyBtn.classList.contains('is-copied'), true);
   assert.equal(statusReported, 'popup_action_copied');
-  assert.equal(copyableCard.nameEl.title, 'clip.mp4\nhttps://cdn.example.com/clip.mp4');
+  assert.equal(copyableCard.nameEl.title, 'clip.mp4\nhttps://cdn.example.com/clip.mp4\npopup_badge_network');
 
   // AES-128 badge and browser audio extraction action on stream card
   const audioExtractCalls = [];
@@ -1188,4 +1188,142 @@ test('card labels use the named locale keys and the thumbnail fallback shows the
     suggestedFilename: 'c.vtt'
   }, context);
   assert.equal(subtitle.thumbEl.textContent, 'popup_media_type_subtitle');
+});
+
+test('a stream variant bitrate is shown in kb/s', () => {
+  const context = {
+    documentRef: createFakeDoc(),
+    translateFn: (key, subs) => (subs ? `${key}:${subs.join(',')}` : key),
+    hlsMetaByUrl: new Map(),
+    getSettings: () => DEFAULT_SETTINGS
+  };
+  const entry = createMediaCard({
+    url: 'https://cdn.example.com/rate/master.m3u8',
+    type: 'stream',
+    ext: 'm3u8',
+    isStream: true,
+    source: 'network',
+    suggestedFilename: 'rate.mp4'
+  }, context);
+  applyStreamMetadata(entry, {
+    encrypted: false,
+    isDynamic: false,
+    variants: [{ url: 'https://cdn.example.com/rate/720.m3u8', resolution: '1280x720', bandwidth: 2800000 }],
+    audioTracks: [],
+    subtitles: []
+  }, context);
+  assert.equal(entry.qualitySelect.options[0].textContent, '1280x720 popup_unit_kbps:2800');
+});
+
+const compactContext = (extra = {}) => ({
+  documentRef: createFakeDoc(),
+  translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+  hlsMetaByUrl: new Map(),
+  getSettings: () => DEFAULT_SETTINGS,
+  onExportAnimated: () => {},
+  onAddToPack: () => {},
+  isInPack: () => false,
+  ...extra
+});
+
+const videoItem = () => ({
+  url: 'https://cdn.example.com/clip.mp4',
+  type: 'video',
+  ext: 'mp4',
+  isStream: false,
+  source: 'network',
+  suggestedFilename: 'clip.mp4'
+});
+
+test('the card action line lists the main actions first and ends with More', () => {
+  const entry = createMediaCard(
+    { url: 'https://cdn.example.com/live.m3u8', type: 'stream', isStream: true, source: 'network', suggestedFilename: 'live.mp4' },
+    compactContext()
+  );
+  assert.deepEqual(
+    entry.actionsEl.children,
+    [entry.downloadBtn, entry.stopRecordBtn, entry.cancelBtn, entry.gifExportBtn, entry.packAddBtn, entry.moreBtn]
+  );
+});
+
+test('More opens the secondary actions and stays open across updates', async () => {
+  const context = compactContext();
+  const entry = createMediaCard(videoItem(), context);
+
+  assert.deepEqual(entry.moreBox.children, [entry.previewBtn, entry.copyBtn, entry.audioExtractBtn, entry.companionBtn]);
+  assert.equal(entry.moreBox.classList.contains('hidden'), true);
+  assert.equal(entry.moreBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(entry.moreBtn.getAttribute('aria-controls'), entry.moreBox.id);
+  assert.ok(entry.moreBox.id);
+  assert.equal(entry.moreBtn.title, 'popup_card_more');
+  assert.equal(entry.moreBtn.getAttribute('aria-label'), 'popup_card_more_named:clip.mp4');
+
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), false);
+  assert.equal(entry.moreBtn.getAttribute('aria-expanded'), 'true');
+
+  updateCardEntry(entry, videoItem(), context);
+  assert.equal(entry.moreBox.classList.contains('hidden'), false);
+  assert.equal(entry.moreBtn.getAttribute('aria-expanded'), 'true');
+
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), true);
+});
+
+test('More is hidden while nothing inside is available and returns with stream metadata', () => {
+  const context = compactContext({ writeClipboardFn: async () => {} });
+  const audio = createMediaCard(
+    { url: 'mse://a', type: 'audio', ext: 'm4a', isStream: false, isMse: true, source: 'mse', suggestedFilename: 'a.m4a' },
+    context
+  );
+  assert.deepEqual(audio.moreBox.children, [audio.copyBtn]);
+  assert.equal(audio.moreBtn.classList.contains('hidden'), false);
+  audio.copyBtn.classList.add('hidden');
+  updateCardEntry(audio, audio.item, context);
+  assert.equal(audio.moreBtn.classList.contains('hidden'), true);
+  audio.copyBtn.classList.remove('hidden');
+  applyStreamMetadata(audio, { encrypted: false, isDynamic: false, variants: [], audioTracks: [] }, context);
+  assert.equal(audio.moreBtn.classList.contains('hidden'), false);
+});
+
+test('a standalone subtitle file keeps SRT as a main action', () => {
+  const entry = createMediaCard(
+    { url: 'https://cdn.example.com/s.vtt', type: 'subtitle', ext: 'vtt', isStream: false, source: 'network', suggestedFilename: 's.vtt' },
+    compactContext()
+  );
+  assert.ok(entry.actionsEl.children.includes(entry.subtitleSrtBtn));
+});
+
+test('badges drop the origin, which moves to the file name tooltip, and streams show no playlist size', () => {
+  const context = compactContext();
+  const stream = createMediaCard(
+    { url: 'https://cdn.example.com/m.m3u8', type: 'stream', isStream: true, source: 'network', sizeBytes: 900, suggestedFilename: 'm.mp4' },
+    context
+  );
+  const labels = stream.badgesEl.children.map((badge) => badge.textContent);
+  assert.deepEqual(labels, ['popup_badge_stream']);
+  assert.match(stream.nameEl.title, /popup_badge_network/);
+
+  const video = createMediaCard({ ...videoItem(), source: 'dom', sizeBytes: 2048 }, context);
+  const videoLabels = video.badgesEl.children.map((badge) => badge.textContent);
+  assert.equal(videoLabels.length, 2);
+  assert.equal(videoLabels.includes('popup_badge_dom'), false);
+  assert.match(video.nameEl.title, /popup_badge_dom/);
+});
+
+test('Save large appears when an update reveals that a progressive video is oversized', () => {
+  const context = compactContext();
+  const entry = createMediaCard(videoItem(), context);
+  assert.equal(entry.saveLargeBtn.classList.contains('hidden'), true);
+
+  updateCardEntry(entry, { ...videoItem(), sizeBytes: LIMITS.MAX_HLS_BUFFER_BYTES + 1 }, context);
+  assert.equal(entry.saveLargeBtn.classList.contains('hidden'), false);
+});
+
+test('a previewable thumbnail without a poster shows a play marker', () => {
+  const context = compactContext();
+  const marked = (entry) => entry.thumbEl.children.some((child) => child.classList.contains('thumb-play'));
+  assert.equal(marked(createMediaCard(videoItem(), context)), true);
+  assert.equal(marked(createMediaCard({ ...videoItem(), type: 'audio', ext: 'mp3' }, context)), true);
+  assert.equal(marked(createMediaCard({ ...videoItem(), isMse: true }, context)), false);
 });

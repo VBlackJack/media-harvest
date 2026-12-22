@@ -245,3 +245,15 @@ test('host access banner i18n keys exist with non-empty messages in en and fr', 
     }
   }
 });
+
+test('no locale file defines the same message key twice', () => {
+  // JSON.parse keeps the last definition silently, so the raw text is scanned.
+  for (const lang of ['en', 'fr']) {
+    const raw = fs.readFileSync(path.join(ROOT, `_locales/${lang}/messages.json`), 'utf8');
+    const keys = [...raw.matchAll(/^ {2}"([A-Za-z0-9_@]+)"\s*:/gm)].map((match) => match[1]);
+    assert.equal(new Set(keys).size, Object.keys(JSON.parse(raw)).length, `the scan sees every ${lang} key`);
+    const seen = new Set();
+    const duplicates = keys.filter((key) => seen.size === seen.add(key).size);
+    assert.deepEqual(duplicates, [], `duplicate keys in ${lang}`);
+  }
+});

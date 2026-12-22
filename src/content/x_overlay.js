@@ -135,6 +135,49 @@
   const pendingRequestIds = new WeakMap();
   const activeButtonsByRequestId = new Map();
 
+  const downloads = OVERLAY_COMMON.createDownloadTracker();
+
+  /**
+   * Cancels the pending restoration of a button's idle label.
+   * @param {HTMLButtonElement} btn
+   */
+  function clearResetTimer(btn) {
+    clearTimeout(resetTimers.get(btn));
+    resetTimers.delete(btn);
+  }
+
+  /**
+   * Shows a resting label at once: "Started" while the end state is unknown, or the idle label.
+   * @param {HTMLButtonElement} btn
+   * @param {HTMLSpanElement} labelEl
+   * @param {string} text
+   */
+  function showButtonLabel(btn, labelEl, text) {
+    clearResetTimer(btn);
+    labelEl.textContent = text;
+    btn.title = '';
+    btn.classList.remove('mh-is-cancelable', 'mh-is-error');
+  }
+
+  /**
+   * Builds the callbacks through which the download tracker updates one button.
+   * @param {HTMLButtonElement} btn
+   * @param {HTMLSpanElement} labelEl
+   * @returns {{ started: Function, idle: Function, done: Function, failed: Function, cancelled: Function }}
+   */
+  function createDownloadView(btn, labelEl) {
+    return {
+      started: () => showButtonLabel(btn, labelEl, msg('x_btn_started')),
+      idle: () => showButtonLabel(btn, labelEl, msg('x_btn_download')),
+      done: (note) => flashButtonState(btn, labelEl, msg(note ? 'x_btn_done_partial' : 'x_btn_done'), false, note),
+      failed: (errorCode) => {
+        const errInfo = formatOverlayError(errorCode);
+        flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+      },
+      cancelled: () => flashButtonState(btn, labelEl, msg('x_btn_cancelled'), false)
+    };
+  }
+
   /**
    * Updates the button text and schedules automatic restoration to idle state.
    * @param {HTMLButtonElement} btn
@@ -144,10 +187,7 @@
    * @param {string} [tooltipText='']
    */
   function flashButtonState(btn, labelEl, labelText, isError, tooltipText = '') {
-    const existingTimer = resetTimers.get(btn);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-    }
+    clearResetTimer(btn);
     labelEl.textContent = labelText;
     btn.title = tooltipText;
     btn.classList.toggle('mh-is-error', isError);
@@ -168,7 +208,7 @@
   function formatOverlayError(errorCode) {
     const label = OVERLAY_COMMON.formatOverlayError(errorCode, msg);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
-    return { label, isError, tooltip: label };
+    return { label, isError, tooltip: OVERLAY_COMMON.formatOverlayErrorTooltip(errorCode, msg) };
   }
 
   let isEnabled = true;
@@ -193,6 +233,7 @@
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
+      OVERLAY_COMMON.markOverlayUi(btn);
       btn.type = 'button';
       btn.className = OVERLAY_CONFIG.BUTTON_CLASS;
       const labelEl = document.createElement('span');
@@ -218,6 +259,9 @@
         }
 
         const requestId = `x_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const view = createDownloadView(btn, labelEl);
+        downloads.begin(btn, requestId, view);
+        clearResetTimer(btn);
         pendingRequestIds.set(btn, requestId);
         activeButtonsByRequestId.set(requestId, { btn, labelEl });
         btn.disabled = true;
@@ -244,19 +288,17 @@
           });
 
           if (!response || !response.ok) {
-            const errInfo = formatOverlayError(response && response.error ? response.error : '');
-            flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+            downloads.drop(btn);
+            view.failed(response && response.error ? response.error : '');
             return;
           }
-          const completionNote = OVERLAY_COMMON.formatCompletionNote(response, msg);
-          if (completionNote) {
-            flashButtonState(btn, labelEl, msg('x_btn_done_partial'), false, completionNote);
-          } else {
-            flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          // "ok" only means the browser accepted the download: the end state comes in a later message
+          if (!downloads.started(requestId, OVERLAY_COMMON.formatCompletionNote(response, msg))) {
+            view.idle();
           }
         } catch (err) {
-          const errInfo = formatOverlayError(err && err.message ? err.message : '');
-          flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+          downloads.drop(btn);
+          view.failed(err && err.message ? err.message : '');
         } finally {
           activeButtonsByRequestId.delete(requestId);
           pendingRequestIds.delete(btn);
@@ -276,6 +318,7 @@
 
       const qualityWrap = document.createElement('div');
       qualityWrap.className = OVERLAY_CONFIG.QUALITY_WRAP_CLASS;
+      OVERLAY_COMMON.markOverlayUi(qualityWrap);
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
@@ -396,6 +439,7 @@
     isEnabled = false;
     cancelPendingAttach();
     observer.disconnect();
+    downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();
     }
@@ -465,6 +509,9 @@
 
   if (chrome && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message) => {
+      if (downloads.receive(message)) {
+        return false;
+      }
       if (!message || message.type !== OVERLAY_CONFIG.PROGRESS_MESSAGE_TYPE || !message.requestId) {
         return false;
       }

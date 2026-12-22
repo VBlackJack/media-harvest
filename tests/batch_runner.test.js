@@ -16,8 +16,28 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runBatchDownloads } from '../src/popup/batch_runner.js';
-import { IMAGE_CONVERT_FORMATS, MESSAGE_TYPES } from '../src/config/constants.js';
+import { handleBatchProgress, runBatchDownloads } from '../src/popup/batch_runner.js';
+import { createFakeBatchQueue } from './fake_batch_queue.js';
+import { IMAGE_CONVERT_FORMATS, LIMITS, MESSAGE_TYPES } from '../src/config/constants.js';
+
+/** Runs a batch through the fake queue and resolves with the summary the popup computed. */
+async function runQueuedBatch(options) {
+  const { state, chromeApi } = options;
+  let summary = null;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    stopRequested: () => state.batchAbortRequested,
+    onProgress: (message) => {
+      summary = handleBatchProgress({ ...options, snapshot: message }) || summary;
+    }
+  });
+  await runBatchDownloads({
+    ...options,
+    chromeApi: { runtime: { sendMessage: async (msg) => queue.handle(msg) } }
+  });
+  await queue.settled();
+  return summary;
+}
 
 test('runBatchDownloads exits early on empty batch or active running batch', async () => {
   const state = { batchRunning: false, batchAbortRequested: false };
@@ -27,7 +47,7 @@ test('runBatchDownloads exits early on empty batch or active running batch', asy
     chromeApi: {},
     translateFn: (k) => k
   });
-  assert.equal(resEmpty.startedCount, 0);
+  assert.equal(resEmpty.accepted, false);
 
   state.batchRunning = true;
   const resRunning = await runBatchDownloads({
@@ -36,7 +56,7 @@ test('runBatchDownloads exits early on empty batch or active running batch', asy
     chromeApi: {},
     translateFn: (k) => k
   });
-  assert.equal(resRunning.startedCount, 0);
+  assert.equal(resRunning.accepted, false);
 });
 
 test('runBatchDownloads executes downloads sequentially and summarizes success', async () => {
@@ -67,7 +87,7 @@ test('runBatchDownloads executes downloads sequentially and summarizes success',
     { url: 'https://example.com/v2.mp4', suggestedFilename: 'v2.mp4', ext: 'mp4' }
   ];
 
-  const result = await runBatchDownloads({
+  const result = await runQueuedBatch({
     batchItems,
     state,
     chromeApi,
@@ -119,7 +139,7 @@ test('runBatchDownloads forwards the item media type as mediaType', async () => 
     { url: 'https://example.com/n.bin', ext: 'bin', suggestedFilename: 'n.bin' }
   ];
 
-  await runBatchDownloads({
+  await runQueuedBatch({
     batchItems,
     state,
     chromeApi,
@@ -164,7 +184,7 @@ test('runBatchDownloads aborts mid-flight when batchAbortRequested is triggered'
     { url: 'https://example.com/v3.mp4', suggestedFilename: 'v3.mp4' }
   ];
 
-  const result = await runBatchDownloads({
+  const result = await runQueuedBatch({
     batchItems,
     state,
     chromeApi,
@@ -208,7 +228,7 @@ test('runBatchDownloads applies selected batch image conversion format only when
     { url: 'https://cdn.example.com/icon.png', type: 'image', ext: 'png', width: 64, height: 64, suggestedFilename: 'icon.png' }
   ];
 
-  const result = await runBatchDownloads({
+  const result = await runQueuedBatch({
     batchItems,
     state,
     chromeApi,
@@ -221,10 +241,11 @@ test('runBatchDownloads applies selected batch image conversion format only when
   assert.equal(sentMessages[0].payload.convertTo, 'png');
   assert.equal(sentMessages[0].payload.rasterSizePx, 1024);
   assert.equal(sentMessages[0].payload.filename, 'hero.png');
-  assert.ok(sentMessages[0].payload.requestId);
+  assert.match(sentMessages[0].payload.requestId, /^batch_/);
   assert.equal(sentMessages[1].payload.convertTo, '');
   assert.equal(sentMessages[1].payload.filename, 'icon.png');
-  assert.equal(sentMessages[1].payload.requestId, '');
+  assert.match(sentMessages[1].payload.requestId, /^batch_/);
+  assert.notEqual(sentMessages[1].payload.requestId, sentMessages[0].payload.requestId);
 });
 
 test('runBatchDownloads reports "batch stopped" when stopped after items started, and "cancelled" when nothing started', async () => {
@@ -243,7 +264,7 @@ test('runBatchDownloads reports "batch stopped" when stopped after items started
 
   const startedState = makeState();
   const startedBanners = [];
-  await runBatchDownloads({
+  await runQueuedBatch({
     batchItems,
     state: startedState,
     chromeApi: { runtime: { sendMessage: async () => { startedState.batchAbortRequested = true; return { ok: true }; } } },
@@ -255,7 +276,7 @@ test('runBatchDownloads reports "batch stopped" when stopped after items started
 
   const idleState = makeState();
   const idleBanners = [];
-  await runBatchDownloads({
+  await runQueuedBatch({
     batchItems,
     state: idleState,
     chromeApi: { runtime: { sendMessage: async () => { idleState.batchAbortRequested = true; return { ok: false, error: 'DOWNLOAD_FAILED' }; } } },
@@ -264,4 +285,97 @@ test('runBatchDownloads reports "batch stopped" when stopped after items started
     batchDelayMs: 0
   });
   assert.equal(idleBanners.at(-1), 'popup_status_download_cancelled');
+});
+
+test('runBatchDownloads hands the whole batch to the background queue in one message and does not wait for it', async () => {
+  const sent = [];
+  const state = {
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    activeTabId: 3,
+    cardsByUrl: new Map(),
+    selectedUrls: new Set()
+  };
+  await runBatchDownloads({
+    batchItems: [{ url: 'https://example.com/1.jpg' }, { url: 'https://example.com/2.jpg' }],
+    state,
+    chromeApi: {
+      runtime: {
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          return { ok: true, running: true, total: 2, completed: 0 };
+        }
+      }
+    },
+    translateFn: (k) => k
+  });
+
+  assert.deepEqual(sent.map((m) => m.type), [MESSAGE_TYPES.START_BATCH_QUEUE]);
+  assert.equal(sent[0].items.length, 2);
+  assert.ok(sent[0].items.every((item) => item.tabId === 3 && item.saveAs === false && item.requestId));
+  assert.equal(state.batchRunning, true);
+});
+
+test('a refused batch keeps the selection and says why; a truncated one says so at the end', async () => {
+  const makeState = () => ({
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    cardsByUrl: new Map(),
+    selectedUrls: new Set(['https://example.com/0.jpg'])
+  });
+  const translateFn = (k) => k;
+
+  const refused = makeState();
+  const refusedBanners = [];
+  await runBatchDownloads({
+    batchItems: [{ url: 'https://example.com/0.jpg' }],
+    state: refused,
+    chromeApi: { runtime: { sendMessage: async () => ({ ok: false, error: 'BATCH_ALREADY_RUNNING' }) } },
+    translateFn,
+    setStatusBanner: (text) => refusedBanners.push(text)
+  });
+  assert.deepEqual(refusedBanners, ['popup_error_batch_running']);
+  assert.equal(refused.batchRunning, false);
+  assert.equal(refused.selectedUrls.size, 1);
+
+  const capped = makeState();
+  const cappedBanners = [];
+  await runQueuedBatch({
+    batchItems: Array.from({ length: LIMITS.MAX_BATCH_QUEUE_ITEMS + 1 }, (_, i) => ({ url: `https://example.com/${i}.jpg` })),
+    state: capped,
+    chromeApi: { runtime: { sendMessage: async () => ({ ok: true }) } },
+    translateFn,
+    setStatusBanner: (text) => cappedBanners.push(text)
+  });
+  assert.equal(cappedBanners.at(-1), 'popup_status_batch_capped');
+});
+
+test('the end of a batch only unticks the files it queued', async () => {
+  const translateFn = (k) => k;
+  const makeState = () => ({
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    cardsByUrl: new Map(),
+    selectedUrls: new Set(['https://example.com/queued.jpg', 'https://example.com/other.jpg'])
+  });
+  const batchItems = [{ url: 'https://example.com/queued.jpg' }];
+
+  const own = makeState();
+  await runQueuedBatch({ batchItems, state: own, chromeApi: { runtime: { sendMessage: async () => ({ ok: true }) } }, translateFn });
+  assert.deepEqual([...own.selectedUrls], ['https://example.com/other.jpg']);
+
+  const adopted = makeState();
+  handleBatchProgress({ snapshot: { running: true, total: 3, completed: 1 }, state: adopted, translateFn });
+  handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: adopted, translateFn });
+  assert.equal(adopted.selectedUrls.size, 2);
+
+  const refused = makeState();
+  const chromeApi = { runtime: { sendMessage: async () => ({ ok: false, error: 'BATCH_ALREADY_RUNNING' }) } };
+  await runBatchDownloads({ batchItems, state: refused, chromeApi, translateFn });
+  handleBatchProgress({ snapshot: { running: true, total: 3, completed: 1 }, state: refused, translateFn });
+  handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: refused, translateFn });
+  assert.equal(refused.selectedUrls.size, 2);
 });

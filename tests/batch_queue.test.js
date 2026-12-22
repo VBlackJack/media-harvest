@@ -17,6 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBackgroundBatchQueue } from '../src/background/batch_queue.js';
+import { LIMITS } from '../src/config/constants.js';
 
 test('createBackgroundBatchQueue executes items sequentially, tracks failures, and emits progress snapshots', async () => {
   const progressEvents = [];
@@ -77,4 +78,53 @@ test('createBackgroundBatchQueue supports mid-flight cancellation and forwards c
   assert.equal(result.aborted, true);
   assert.equal(result.completed, 1);
   assert.equal(cancelledIds.length, 1);
+});
+
+test('the snapshot names the active request and a final stopped snapshot is always sent', async () => {
+  const events = [];
+  const queue = createBackgroundBatchQueue({
+    delayMs: 0,
+    notifyProgress: (snap) => events.push(snap),
+    executeItem: async () => ({})
+  });
+
+  await queue.start([{ url: 'https://cdn.example.com/1.jpg', requestId: 'r1' }]);
+  assert.ok(events.some((snap) => snap.running && snap.activeRequestId === 'r1'));
+  assert.equal(events.at(-1).running, false);
+  assert.equal(events.at(-1).activeRequestId, '');
+
+  events.length = 0;
+  await queue.start([]);
+  assert.equal(events.at(-1).running, false);
+});
+
+test('the queue holds the keep-alive while it runs and releases it, also when items fail', async () => {
+  let holds = 0;
+  const queue = createBackgroundBatchQueue({
+    delayMs: 0,
+    notifyProgress: () => {},
+    holdKeepAlive: () => {
+      holds += 1;
+      return () => {
+        holds -= 1;
+      };
+    },
+    executeItem: async () => {
+      assert.equal(holds, 1);
+      throw new Error('HTTP_503');
+    }
+  });
+
+  const result = await queue.start([{ url: 'https://cdn.example.com/1.jpg' }]);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.lastError, 'HTTP_503');
+  assert.equal(holds, 0);
+});
+
+test('the queue caps the number of items', async () => {
+  const queue = createBackgroundBatchQueue({ delayMs: 0, notifyProgress: () => {}, executeItem: async () => ({}) });
+  const items = Array.from({ length: LIMITS.MAX_BATCH_QUEUE_ITEMS + 5 }, (_, i) => ({ url: `https://cdn.example.com/${i}.jpg` }));
+  const result = await queue.start(items);
+  assert.equal(result.total, LIMITS.MAX_BATCH_QUEUE_ITEMS);
+  assert.ok(LIMITS.MAX_BATCH_QUEUE_ITEMS <= LIMITS.MAX_TRACKED_DOWNLOADS, 'a batch must not evict its own transfers');
 });

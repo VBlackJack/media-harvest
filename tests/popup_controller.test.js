@@ -16,6 +16,7 @@
 
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {
   DEFAULT_SETTINGS,
   HOST_ACCESS_ORIGINS,
@@ -32,6 +33,7 @@ import { createLightboxController } from '../src/popup/lightbox_controller.js';
 import { formatBytes } from '../src/popup/popup_helpers.js';
 import { createHistoryController } from '../src/popup/history_controller.js';
 import { createPopupController } from '../src/popup/popup.js';
+import { createFakeBatchQueue } from './fake_batch_queue.js';
 
 function createFakeNode(tagName, id = '', initialClasses = []) {
   const classes = new Set(initialClasses);
@@ -221,6 +223,8 @@ function createFakePopupDocument() {
   makeTracked('select', 'zipRenameSelect', ['hidden']);
   makeTracked('div', 'selectionBar', ['hidden']);
   makeTracked('button', 'selectAllBtn');
+  makeTracked('div', 'selectionActions', ['hidden']);
+  makeTracked('span', 'selectionCount');
   makeTracked('button', 'clearSelectionBtn', ['hidden']);
   makeTracked('button', 'downloadSelectedBtn');
   makeTracked('button', 'downloadZipBtn');
@@ -255,10 +259,16 @@ function createFakePopupDocument() {
   makeTracked('button', 'tabCaptureBtn');
   makeTracked('span', 'tabCaptureLabel');
   makeTracked('button', 'clearBtn');
+  makeTracked('button', 'packToggleBtn');
+  makeTracked('section', 'packDrawer', ['hidden']);
+  makeTracked('button', 'packClearBtn');
+  makeTracked('ul', 'packList');
+  makeTracked('p', 'packEmpty');
   makeTracked('button', 'historyToggleBtn');
   makeTracked('section', 'historyDrawer', ['hidden']);
   makeTracked('button', 'historyClearBtn');
   makeTracked('ul', 'historyList');
+  makeTracked('div', 'filterBar');
   makeTracked('p', 'historyEmpty', ['hidden']);
   makeTracked('button', 'sidePanelBtn');
   makeTracked('button', 'optionsBtn');
@@ -424,6 +434,10 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
   }));
 
   let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     tabs: {
       query: async () => [{ id: 11, url: 'https://example.com/gallery' }],
@@ -444,7 +458,7 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
           }
           return { ok: true, downloadId: downloadedUrls.length };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
@@ -470,6 +484,7 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
   assert.equal(downloadedUrls.length, 0);
 
   await controller.els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
   assert.equal(downloadedUrls.length, 2);
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_batch_stopped');
 });
@@ -500,6 +515,11 @@ test('popup controller reattaches active builds, handles filtered empty state re
     }
   ];
 
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     tabs: {
       query: async () => [{ id: 15, url: 'https://example.com/feed' }],
@@ -527,12 +547,12 @@ test('popup controller reattaches active builds, handles filtered empty state re
           }
           return { ok: true, downloadId: 9 };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
 
-  const controller = createPopupController({
+  controller = createPopupController({
     documentRef: doc,
     windowRef: { addEventListener: () => {} },
     chromeApi,
@@ -573,6 +593,7 @@ test('popup controller reattaches active builds, handles filtered empty state re
 
   // Batch download reports partial failure count
   await controller.executeBatchDownloads(items.slice(1));
+  await queue.settled();
   assert.equal(
     controller.els.statusBanner.textContent,
     'popup_status_batch_partial:1,1,popup_error_http_status:403'
@@ -618,6 +639,11 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
   const downloadPayloads = [];
   const doc = createFakePopupDocument();
 
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     storage: {
       local: {
@@ -658,12 +684,12 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
           downloadPayloads.push(msg.payload);
           return { ok: true, downloadId: downloadPayloads.length };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
 
-  const controller = createPopupController({
+  controller = createPopupController({
     documentRef: doc,
     windowRef: {
       addEventListener: () => {},
@@ -716,6 +742,7 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
   await coverEntry.selectCheckbox.dispatchEvent({ type: 'change' });
 
   await controller.els.downloadSelectedBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
   assert.equal(downloadPayloads.length, 2);
   assert.equal(downloadPayloads[0].isStream, true);
   assert.equal(downloadPayloads[0].playlistUrl, 'https://cdn.example.com/hls/720.m3u8');
@@ -810,9 +837,10 @@ test('popup controller handles keyboard shortcuts, clear confirmation, and empty
   // Empty state displays both base message and playback guidance hint
   const emptyState = controller.els.mediaList.children.find((c) => c.classList.contains('empty-state'));
   assert.ok(emptyState);
-  assert.equal(emptyState.children.length, 2);
+  assert.equal(emptyState.children.length, 3);
   assert.equal(emptyState.children[0].textContent, 'popup_status_empty');
   assert.equal(emptyState.children[1].textContent, 'popup_status_empty_hint');
+  assert.equal(emptyState.children[2].textContent, 'popup_action_reload_tab');
 });
 
 test('popup controller manages SVG filter, gallery grid persistence, and image conversion', async () => {
@@ -2700,7 +2728,19 @@ async function createBatchFocusHarness() {
     url, type: 'image', isStream: false, source: 'dom', suggestedFilename: `f_${idx}.jpg`
   }));
   let releaseDownload = null;
-  const controller = createPopupController({
+  let controller;
+  const sent = [];
+  const queue = createFakeBatchQueue({
+    download: async () => {
+      await new Promise((resolve) => {
+        releaseDownload = resolve;
+      });
+      return { ok: true, downloadId: 1 };
+    },
+    onProgress: (msg) => controller.handleRuntimeMessage(msg),
+    stopRequested: () => controller.state.batchAbortRequested
+  });
+  controller = createPopupController({
     documentRef: doc,
     windowRef: { addEventListener: () => {} },
     chromeApi: {
@@ -2715,13 +2755,8 @@ async function createBatchFocusHarness() {
           if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
             return { ok: true, items, hasBlobVideo: false };
           }
-          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
-            await new Promise((resolve) => {
-              releaseDownload = resolve;
-            });
-            return { ok: true, downloadId: 1 };
-          }
-          return { ok: true };
+          sent.push(msg);
+          return queue.handle(msg) || { ok: true };
         }
       }
     },
@@ -2740,7 +2775,7 @@ async function createBatchFocusHarness() {
       doc.activeElement = el;
     };
   }
-  return { doc, controller, release: () => releaseDownload && releaseDownload() };
+  return { doc, controller, queue, sent, release: () => releaseDownload && releaseDownload() };
 }
 
 test('batch confirmation: opening focuses Confirm, Cancel and Escape return focus to the opener', async () => {
@@ -2790,7 +2825,7 @@ test('batch confirmation: Download selection opens the prompt on Confirm and Can
 });
 
 test('batch confirmation: after Confirm the Stop button receives focus', async () => {
-  const { doc, controller, release } = await createBatchFocusHarness();
+  const { doc, controller, queue, release } = await createBatchFocusHarness();
   const { els } = controller;
 
   els.downloadAllBtn.focus();
@@ -2803,6 +2838,7 @@ test('batch confirmation: after Confirm the Stop button receives focus', async (
   controller.state.batchAbortRequested = true;
   release();
   await running;
+  await queue.settled();
 });
 
 test('batch confirmation container is a labelled group and Confirm is described by the prompt text', async () => {
@@ -3381,4 +3417,1048 @@ test('the Load more button is removed when a filter empties the list', async () 
   controller.renderList();
   assert.ok(controller.els.mediaList.querySelector('.empty-state'), 'the empty state is shown');
   assert.equal(findLoadMore(), undefined, 'Load more does not stay next to the empty state');
+});
+
+test('a subtitle download carries the page address and tab id for protected playlists', async () => {
+  const sent = [];
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      sent.push(msg);
+      return undefined;
+    }
+  });
+  const item = { url: 'https://cdn.example.com/v/master.m3u8', type: 'stream', isStream: true, suggestedFilename: 'v.mp4' };
+
+  await controller.triggerSubtitleDownload({ item }, 'https://cdn.example.com/v/en.m3u8', 'vtt');
+  await controller.triggerSubtitleDownload(
+    { item: { ...item, referer: 'https://player.example.com/embed' } },
+    'https://cdn.example.com/v/en.m3u8',
+    'srt'
+  );
+
+  const payloads = sent.filter((msg) => msg.type === MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE).map((msg) => msg.payload);
+  assert.deepEqual(
+    payloads.map(({ referer, tabId }) => ({ referer, tabId })),
+    [
+      { referer: 'https://example.com/page', tabId: 21 },
+      { referer: 'https://player.example.com/embed', tabId: 21 }
+    ]
+  );
+});
+
+test('opening one drawer closes the other and disarms its clear confirmation', async () => {
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.GET_STICKER_PACK) {
+        return { ok: true, items: [{ url: 'https://cdn.example.com/a.gif', filename: 'a.gif' }] };
+      }
+      if (msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY) {
+        return { ok: true, history: [{ url: 'https://cdn.example.com/a.gif', filename: 'a.gif' }] };
+      }
+      return undefined;
+    }
+  });
+  const { els } = controller;
+
+  await els.packToggleBtn.dispatchEvent({ type: 'click' });
+  await els.packClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.packClearBtn.classList.contains('btn-danger'), true);
+
+  await els.historyToggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.historyDrawer.classList.contains('hidden'), false);
+  assert.equal(els.packDrawer.classList.contains('hidden'), true);
+  assert.equal(els.packToggleBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(els.packClearBtn.classList.contains('btn-danger'), false);
+
+  await els.historyClearBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.historyClearBtn.classList.contains('btn-danger'), true);
+
+  await els.packToggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.packDrawer.classList.contains('hidden'), false);
+  assert.equal(els.historyDrawer.classList.contains('hidden'), true);
+  assert.equal(els.historyToggleBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(els.historyClearBtn.classList.contains('btn-danger'), false);
+});
+
+test('open drawers keep their height and leave the media list usable', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  const rule = (selector) => css.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))[1];
+  assert.match(rule('.history-drawer'), /flex-shrink: 0;/);
+  assert.match(rule('.media-list'), /min-height: [1-9]\d+px;/);
+});
+
+test('the header holds eight icon buttons, each with a tooltip and an accessible name', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
+  const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
+  const buttons = [...header.matchAll(/<button\b[^>]*>/g)].map((match) => match[0]);
+
+  assert.deepEqual(
+    buttons.map((tag) => tag.match(/id="(\w+)"/)[1]),
+    ['refreshBtn', 'reloadTabBtn', 'tabCaptureBtn', 'clearBtn', 'packToggleBtn', 'historyToggleBtn', 'sidePanelBtn', 'optionsBtn']
+  );
+  for (const tag of buttons) {
+    assert.match(tag, /class="icon-btn[ "]/, tag);
+    assert.match(tag, /data-i18n-title="\w+"/, tag);
+    assert.match(tag, /data-i18n-aria="\w+"/, tag);
+  }
+});
+
+test('the tab capture button is named after what it does in both states', async () => {
+  let release = null;
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => (msg.type === MESSAGE_TYPES.START_TAB_CAPTURE
+      ? new Promise((resolve) => {
+        release = resolve;
+      })
+      : undefined)
+  });
+  const { els } = controller;
+  const names = () => [els.tabCaptureBtn.getAttribute('aria-label'), els.tabCaptureLabel.textContent];
+
+  const capture = controller.toggleTabCapture();
+  assert.deepEqual(names(), ['popup_action_stop_capture', 'popup_action_stop_capture']);
+
+  release({ ok: true });
+  await capture;
+  assert.deepEqual(names(), ['popup_action_capture_tab', 'popup_action_capture_tab']);
+});
+
+const pillOf = (controller, filter) => controller.els.filterBtns.find((btn) => btn.dataset.filter === filter);
+const hiddenPills = (controller) => controller.els.filterBtns
+  .filter((btn) => btn.classList.contains('hidden'))
+  .map((btn) => btn.dataset.filter);
+
+test('category pills with nothing to show are hidden, except All and the active one', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const controller = await createSimpleHarness({ items });
+  assert.deepEqual(hiddenPills(controller), ['videos', 'svg', 'audio', 'subtitles']);
+
+  controller.state.filter = 'audio';
+  controller.state.items = items;
+  await pillOf(controller, 'audio').dispatchEvent({ type: 'click' });
+  assert.equal(pillOf(controller, 'audio').classList.contains('hidden'), false, 'the active pill stays');
+});
+
+test('a focused pill that disappears hands the focus to All', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
+    { url: 'https://cdn.example.com/a.mp3', type: 'audio', ext: 'mp3', isStream: false, source: 'dom' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const audio = pillOf(controller, 'audio');
+  const all = pillOf(controller, 'all');
+  all.focus = () => {
+    fakeDocument.activeElement = all;
+  };
+  fakeDocument.activeElement = audio;
+
+  items.pop();
+  await controller.loadActiveTabMedia({ showLoading: false });
+
+  assert.equal(audio.classList.contains('hidden'), true);
+  assert.equal(pillOf(controller, 'images').classList.contains('hidden'), false, 'only one category is gone');
+  assert.equal(fakeDocument.activeElement, all);
+});
+
+test('no category pill is hidden while the first load is pending', async () => {
+  const doc = createFakePopupDocument();
+  let release;
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: { query: async () => [{ id: 3, url: 'https://example.com/' }] },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+            return { ok: true, items: [], hasBlobVideo: false };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k) => k,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  const starting = controller.init();
+  while (!release) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(hiddenPills(controller), []);
+  release();
+  await starting;
+  assert.deepEqual(hiddenPills(controller), ['videos', 'images', 'svg', 'audio', 'subtitles']);
+});
+
+test('selection actions only appear once something is selected', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
+    { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const { els } = controller;
+  const contextual = ['selectionActions', 'selectionCount', 'clearSelectionBtn', 'zipRenameSelect', 'downloadSelectedBtn', 'downloadZipBtn'];
+  const hidden = () => contextual.filter((name) => els[name].classList.contains('hidden'));
+
+  assert.equal(els.selectionBar.classList.contains('hidden'), false);
+  assert.deepEqual(hidden(), contextual);
+  assert.equal(els.imageConvertSelect.classList.contains('hidden'), false);
+
+  await els.selectAllBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(hidden(), []);
+  assert.equal(els.selectionCount.textContent, 'popup_selection_count_other:2');
+
+  const first = controller.state.cardsByUrl.get(items[0].url);
+  first.selectCheckbox.checked = false;
+  await first.selectCheckbox.dispatchEvent({ type: 'change' });
+  assert.equal(els.selectionCount.textContent, 'popup_selection_count_one');
+
+  els.selectAllBtn.focus = () => {
+    fakeDocument.activeElement = els.selectAllBtn;
+  };
+  fakeDocument.activeElement = els.clearSelectionBtn;
+  await els.clearSelectionBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(hidden(), contextual);
+  assert.equal(fakeDocument.activeElement, els.selectAllBtn);
+});
+
+test('the batch download button explains why streams are left out', async () => {
+  const images = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
+    { url: 'https://cdn.example.com/b.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const stream = { url: 'https://cdn.example.com/s.m3u8', type: 'stream', ext: 'm3u8', isStream: true, source: 'network' };
+
+  const plain = await createSimpleHarness({ items: images });
+  assert.equal(plain.els.downloadAllBtn.title, '');
+  const mixed = await createSimpleHarness({ items: [...images, stream] });
+  assert.equal(mixed.els.downloadAllBtn.title, 'popup_action_download_all_title');
+});
+
+test('the header and the category pills each take a single tab stop', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' }
+  ];
+  const controller = await createSimpleHarness({ items });
+  const { els } = controller;
+  const stops = (buttons) => buttons.filter((btn) => btn.getAttribute('tabindex') === '0').length;
+  const header = [els.refreshBtn, els.reloadTabBtn, els.tabCaptureBtn, els.clearBtn,
+    els.packToggleBtn, els.historyToggleBtn, els.sidePanelBtn, els.optionsBtn];
+
+  assert.equal(stops(header), 1);
+  assert.equal(header.every((btn) => ['0', '-1'].includes(btn.getAttribute('tabindex'))), true);
+  assert.equal(stops(els.filterBtns), 1);
+  assert.equal(pillOf(controller, 'all').getAttribute('tabindex'), '0');
+
+  await pillOf(controller, 'images').dispatchEvent({ type: 'click' });
+  assert.equal(pillOf(controller, 'images').getAttribute('tabindex'), '0', 'the stop follows the active category');
+});
+
+test('the empty state reload button does what the header reload button does', async () => {
+  const sent = [];
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => {
+      sent.push(msg);
+      return undefined;
+    }
+  });
+  const empty = () => controller.els.mediaList.querySelector('.empty-state');
+  const button = empty().children[2];
+
+  controller.renderList();
+  assert.equal(empty().children[2], button, 'the same node survives a re-render, so it keeps the focus');
+
+  await button.dispatchEvent({ type: 'click' });
+  assert.deepEqual(
+    sent.filter((msg) => msg.type === MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB).map((msg) => msg.tabId),
+    [21]
+  );
+});
+
+test('the empty state offers no reload on a page reloading cannot help', async () => {
+  const controller = await createSimpleHarness({
+    items: [],
+    chromeExtra: { tabs: { query: async () => [{ id: 4, url: 'chrome://extensions/' }] } }
+  });
+  const empty = controller.els.mediaList.querySelector('.empty-state');
+  assert.equal(empty.children.length, 2);
+});
+
+test('Reset filters hands the focus to All instead of dropping it with the button', async () => {
+  const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom', suggestedFilename: 'a.jpg' }
+  ];
+  const fakeDocument = createFakePopupDocument();
+  const controller = await createSimpleHarness({ items, deps: { documentRef: fakeDocument } });
+  const all = pillOf(controller, 'all');
+  all.focus = () => {
+    fakeDocument.activeElement = all;
+  };
+  controller.state.searchQuery = 'nothing matches this';
+  controller.renderList();
+  const reset = controller.els.mediaList.querySelector('.empty-state').children[1];
+  fakeDocument.activeElement = reset;
+
+  await reset.dispatchEvent({ type: 'click' });
+  // A boolean check: diffing two fake nodes on failure takes minutes.
+  assert.ok(fakeDocument.activeElement === all);
+});
+
+test('Stop cancels the background queue', async () => {
+  const { controller, queue, sent, release } = await createBatchFocusHarness();
+  const { els } = controller;
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await els.stopBatchBtn.dispatchEvent({ type: 'click' });
+  assert.ok(sent.some((msg) => msg.type === MESSAGE_TYPES.CANCEL_BATCH_QUEUE));
+  release();
+  await queue.settled();
+  assert.equal(els.statusBanner.textContent, 'popup_status_batch_stopped');
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), true);
+});
+
+test('a popup reopened during a batch shows it again with its Stop button', async () => {
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/gallery' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_BATCH_QUEUE_STATE) {
+            return { ok: true, running: true, total: 15, completed: 3, startedCount: 3, failedCount: 0 };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: [], hasBlobVideo: false };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  assert.equal(controller.els.stopBatchBtn.classList.contains('hidden'), false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_batch_background:4,15');
+
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: false, total: 15, completed: 15, startedCount: 15, failedCount: 0
+  });
+  assert.equal(controller.els.stopBatchBtn.classList.contains('hidden'), true);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_started');
+});
+
+test('a batch item finishing does not replace the batch progress banner', async () => {
+  const { controller, queue, sent, release } = await createBatchFocusHarness();
+  const { els } = controller;
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  const [first] = sent.find((msg) => msg.type === MESSAGE_TYPES.START_BATCH_QUEUE).items;
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: first.requestId, url: first.url, ok: true
+  });
+  assert.equal(els.statusBanner.textContent, `popup_status_batch_progress:1,${LIMITS.BATCH_CONFIRM_THRESHOLD}`);
+  controller.state.batchAbortRequested = true;
+  release();
+  await queue.settled();
+});
+
+const OUTCOME_STREAM_URL = 'https://cdn.example.com/show.m3u8';
+const OUTCOME_FILE_URL = 'https://cdn.example.com/photo.jpg';
+
+async function createOutcomeHarness(respond = () => ({ ok: true, downloadId: 5 }), downloads = undefined) {
+  const sent = [];
+  let controller;
+  controller = createPopupController({
+    documentRef: createFakePopupDocument(),
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      downloads,
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return {
+              ok: true,
+              items: [
+                { url: OUTCOME_STREAM_URL, type: 'stream', isStream: true, source: 'network', suggestedFilename: 'show.mp4' },
+                { url: OUTCOME_FILE_URL, type: 'image', source: 'dom', suggestedFilename: 'site/photo.jpg' }
+              ]
+            };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
+            sent.push(msg.payload);
+            return respond(msg.payload, controller);
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const entry = controller.state.cardsByUrl.get(OUTCOME_FILE_URL);
+  const stateChanged = (state, extra = {}) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: 5,
+    requestId: sent.at(-1).requestId,
+    state,
+    error: '',
+    ...extra
+  });
+  return { controller, entry, sent, stateChanged };
+}
+
+test('a download stays "in progress" until the browser says it completed', async () => {
+  const { controller, entry, stateChanged } = await createOutcomeHarness();
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
+  assert.equal(entry.downloadBtn.disabled, false);
+
+  stateChanged('complete');
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_done:photo.jpg');
+});
+
+test('a state received before the answer to the request is applied afterwards', async () => {
+  const { controller, entry } = await createOutcomeHarness((payload, current) => {
+    current.handleRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+      downloadId: 5,
+      requestId: payload.requestId,
+      state: 'interrupted',
+      error: 'DOWNLOAD_FORBIDDEN'
+    });
+    return { ok: true, downloadId: 5 };
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  assert.equal(entry.progressEl.className, 'error-line');
+  assert.equal(entry.progressEl.textContent, 'popup_error_download_forbidden');
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(controller.els.statusBanner.textContent, '');
+});
+
+test('a second attempt is followed under the same request and success is reported once', async () => {
+  const { controller, entry, sent, stateChanged } = await createOutcomeHarness();
+  await controller.triggerDownload(entry, entry.item.url);
+  stateChanged('in_progress', { downloadId: 6 });
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, done: 1, total: 2
+  });
+  // The browser accepted the second file and is still saving it.
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, ok: true
+  });
+  assert.equal(entry.downloadBtn.disabled, false);
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_in_progress');
+  stateChanged('complete', { downloadId: 6 });
+  assert.equal(entry.activeRequestId, '');
+  assert.equal(entry.downloadBtn.disabled, false);
+  // The next refresh must not take the finished card for a vanished build.
+  controller.state.hasActiveBuildSnapshot = true;
+  controller.renderList();
+  assert.equal(entry.progressEl.classList.contains('hidden'), false);
+  controller.els.statusBanner.textContent = 'untouched';
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: sent[0].requestId, url: OUTCOME_FILE_URL, ok: true
+  });
+  stateChanged('complete', { downloadId: 6 });
+  assert.equal(controller.els.statusBanner.textContent, 'untouched');
+  assert.equal(entry.progressEl.textContent, 'popup_card_state_done');
+});
+
+test('a cancelled download frees the card, and a truncated one keeps its warning', async () => {
+  const cancelled = await createOutcomeHarness();
+  await cancelled.controller.triggerDownload(cancelled.entry, cancelled.entry.item.url);
+  cancelled.stateChanged('cancelled');
+  assert.equal(cancelled.entry.progressEl.classList.contains('hidden'), true);
+  assert.equal(cancelled.entry.downloadBtn.disabled, false);
+  assert.equal(cancelled.controller.els.statusBanner.textContent, 'popup_status_download_cancelled');
+
+  const truncated = await createOutcomeHarness(() => ({ ok: true, downloadId: 5, segmentsTruncated: true }));
+  await truncated.controller.triggerDownload(truncated.entry, truncated.entry.item.url);
+  truncated.stateChanged('complete');
+  assert.match(truncated.controller.els.statusBanner.textContent, /^popup_status_stream_truncated:/);
+});
+
+test('stream progress is exposed by a progress bar, indeterminate for live recordings', async () => {
+  const { controller } = await createOutcomeHarness();
+  const entry = controller.state.cardsByUrl.get(OUTCOME_STREAM_URL);
+  const bar = entry.progressBar;
+  assert.equal(bar.getAttribute('role'), 'progressbar');
+  assert.equal(bar.getAttribute('aria-label'), 'popup_progress_label');
+  assert.equal(bar.classList.contains('hidden'), true);
+
+  const progress = (extra) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_PROGRESS, requestId: 'req-9', url: OUTCOME_STREAM_URL, ...extra
+  });
+  progress({ done: 1, total: 4 });
+  progress({ done: 3, total: 4 });
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.equal(bar.getAttribute('aria-valuenow'), '75');
+  assert.equal(bar.getAttribute('aria-valuemax'), '100');
+
+  progress({ done: 5, total: 0, isLiveRecord: true, bytes: 10 });
+  assert.equal(bar.classList.contains('is-indeterminate'), true);
+  assert.equal(bar.getAttribute('aria-valuenow'), null);
+
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: 'req-9', url: OUTCOME_STREAM_URL, ok: true
+  });
+  assert.equal(bar.classList.contains('hidden'), true);
+});
+
+function createHistoryHarness(entries, answer = () => ({ ok: true })) {
+  const doc = createFakePopupDocument();
+  const sent = [];
+  const banners = [];
+  const els = {
+    historyList: doc.createElement('ul'),
+    historyEmpty: doc.createElement('p'),
+    historyDrawer: doc.createElement('section'),
+    historyToggleBtn: doc.createElement('button')
+  };
+  const controller = createHistoryController({
+    doc,
+    els,
+    sendMessage: async (msg) => {
+      sent.push(msg);
+      return msg.type === MESSAGE_TYPES.GET_DOWNLOAD_HISTORY ? { ok: true, history: entries } : answer(msg);
+    },
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    setStatusBanner: (text) => banners.push(text)
+  });
+  const row = (idx) => els.historyList.children[idx];
+  const statusOf = (idx) => row(idx).children[0].children[1].textContent;
+  const buttonOf = (idx, cls) => row(idx).children.find((c) => String(c.className).includes(cls));
+  return { doc, els, controller, sent, banners, statusOf, buttonOf };
+}
+
+test('history reports the recorded state, and falls back to ok for older entries', async () => {
+  const entry = (extra) => ({ url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true, ...extra });
+  const { controller, statusOf } = createHistoryHarness([
+    entry({ id: '1', state: 'in_progress' }),
+    entry({ id: '2', state: 'complete' }),
+    entry({ id: '3', state: 'interrupted', ok: false, error: 'DOWNLOAD_FORBIDDEN' }),
+    entry({ id: '4', state: 'unknown' }),
+    entry({ id: '5' })
+  ]);
+  await controller.refreshHistory();
+  assert.deepEqual([0, 1, 2, 3, 4].map(statusOf), [
+    'popup_history_status_in_progress',
+    'popup_history_status_done',
+    'popup_history_status_error_detail:popup_error_download_forbidden',
+    'popup_history_status_unknown',
+    'popup_history_status_done'
+  ]);
+});
+
+test('a completed entry can be shown in its folder, by history id', async () => {
+  const base = { url: 'https://cdn.example.com/a.mp4', filename: 'dir/a.mp4', ok: true };
+  const { controller, sent, banners, buttonOf } = createHistoryHarness([
+    { ...base, id: 'h1', state: 'complete', downloadId: 7 },
+    { ...base, id: 'h2', state: 'in_progress', downloadId: 8 },
+    { ...base, id: 'h3', state: 'complete', downloadId: null }
+  ], () => ({ ok: false, error: 'DOWNLOAD_FILE_MISSING' }));
+  await controller.refreshHistory();
+  assert.equal(buttonOf(1, 'history-show-btn'), undefined);
+  assert.equal(buttonOf(2, 'history-show-btn'), undefined);
+
+  const show = buttonOf(0, 'history-show-btn');
+  assert.equal(show.getAttribute('aria-label'), 'popup_history_show_named:a.mp4');
+  await show.dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent.at(-1), { type: MESSAGE_TYPES.SHOW_DOWNLOAD, historyId: 'h1' });
+  assert.deepEqual(banners, ['popup_error_file_missing']);
+});
+
+test('retrying a converted download replays the conversion', async () => {
+  const { controller, sent, buttonOf } = createHistoryHarness([{
+    id: 'h1', url: 'https://cdn.example.com/a.webp', filename: 'a.png', ok: false,
+    convertTo: 'png', rasterSizePx: 512, svgSymbolId: 'star', tabId: 4
+  }]);
+  await controller.refreshHistory();
+  await buttonOf(0, 'history-retry-btn').dispatchEvent({ type: 'click' });
+  const { payload } = sent.find((m) => m.type === MESSAGE_TYPES.DOWNLOAD_MEDIA);
+  assert.equal(payload.convertTo, 'png');
+  assert.equal(payload.rasterSizePx, 512);
+  assert.equal(payload.svgSymbolId, 'star');
+  assert.equal(payload.tabId, 4);
+  assert.ok(payload.requestId);
+});
+
+test('state changes redraw the open drawer once and keep focus on its button', async () => {
+  const entries = [{ id: 'h1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', ok: true, state: 'complete', downloadId: 7 }];
+  const { doc, els, controller, sent, buttonOf } = createHistoryHarness(entries);
+  await controller.refreshHistory();
+  const before = buttonOf(0, 'history-show-btn');
+  doc.activeElement = before;
+  let focused = null;
+  const create = doc.createElement;
+  doc.createElement = (tag) => {
+    const node = create(tag);
+    node.focus = () => { focused = node; };
+    return node;
+  };
+  sent.length = 0;
+  await Promise.all([controller.scheduleRefresh(), controller.scheduleRefresh()]);
+  assert.equal(sent.length, 1);
+  assert.ok(focused === buttonOf(0, 'history-show-btn'));
+
+  els.historyDrawer.classList.add('hidden');
+  await controller.scheduleRefresh();
+  assert.equal(sent.length, 1);
+});
+
+test('the More panel stays open while its companion download runs', async () => {
+  let release = null;
+  const doc = createFakePopupDocument();
+  const url = 'https://cdn.example.com/clip.mp4';
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: [{ url, type: 'video', source: 'dom', suggestedFilename: 'clip.mp4' }] };
+          }
+          if (msg.type === MESSAGE_TYPES.CHECK_COMPANION) {
+            return { ok: true, available: true };
+          }
+          if (msg.type === MESSAGE_TYPES.DOWNLOAD_WITH_COMPANION) {
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k) => k,
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const entry = controller.state.cardsByUrl.get(url);
+
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  const running = entry.companionBtn.dispatchEvent({ type: 'click' });
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), false);
+  assert.equal(entry.moreBtn.getAttribute('aria-expanded'), 'true');
+
+  release();
+  await running;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await entry.moreBtn.dispatchEvent({ type: 'click' });
+  assert.equal(entry.moreBox.classList.contains('hidden'), true);
+});
+
+test('the category pills are hidden when nothing at all is detected', async () => {
+  const load = async (items) => {
+    const controller = createPopupController({
+      documentRef: createFakePopupDocument(),
+      windowRef: { addEventListener: () => {} },
+      chromeApi: {
+        tabs: {
+          query: async () => [{ id: 12, url: 'https://example.com/page' }],
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+          onRemoved: { addListener: () => {}, removeListener: () => {} }
+        },
+        runtime: {
+          onMessage: { addListener: () => {} },
+          sendMessage: async (msg) => (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB ? { ok: true, items } : { ok: true })
+        }
+      },
+      loadSettingsFn: async () => DEFAULT_SETTINGS,
+      translateFn: (k) => k,
+      getUiLanguageFn: () => 'en',
+      applyTranslationsFn: () => {}
+    });
+    await controller.init();
+    return controller.els.filterBar.classList.contains('hidden');
+  };
+  assert.equal(await load([]), true);
+  assert.equal(await load([{ url: 'https://cdn.example.com/a.jpg', type: 'image', source: 'dom' }]), false);
+});
+
+test('the secondary filter row keeps a gap under the separator above it', async () => {
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  const rule = css.match(/\.image-filters-bar \{\r?\n {2}display[^}]*\}/)[0];
+  assert.match(rule, /padding: 6px 12px;/);
+});
+
+test('the success banner names the file the browser really saved', async () => {
+  const searched = [];
+  const { controller, entry, stateChanged } = await createOutcomeHarness(undefined, {
+    search: async (query) => {
+      searched.push(query);
+      return [{ filename: 'C:\\Users\\me\\Downloads\\photo (1).jpg' }];
+    }
+  });
+  await controller.triggerDownload(entry, entry.item.url);
+  stateChanged('complete', { downloadId: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(searched, [{ id: 6 }]);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_done:photo (1).jpg');
+});
+
+/** A batch of three images going through the real queue; `refused` files are rejected at start. */
+async function createBatchOutcomeHarness(refused = []) {
+  const urls = ['a', 'b', 'c'].map((n) => `https://cdn.example.com/${n}.jpg`);
+  const banners = [];
+  const payloads = [];
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: async (msg) => {
+      payloads.push(msg.payload);
+      return refused.includes(msg.payload.url)
+        ? { ok: false, error: 'DOWNLOAD_FORBIDDEN' }
+        : { ok: true, downloadId: payloads.length };
+    },
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
+  controller = createPopupController({
+    documentRef: createFakePopupDocument(),
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/gallery' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: urls.map((url) => ({ url, type: 'image', source: 'dom' })) };
+          }
+          return queue.handle(msg) || { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const banner = controller.els.statusBanner;
+  let text = banner.textContent;
+  Object.defineProperty(banner, 'textContent', {
+    get: () => text,
+    set: (value) => {
+      text = value;
+      banners.push(value);
+    }
+  });
+  const run = async () => {
+    await controller.executeBatchDownloads(controller.state.items);
+    await queue.settled();
+  };
+  const card = (idx) => controller.state.cardsByUrl.get(urls[idx]);
+  const change = (idx, state, error = '') => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: idx + 1,
+    requestId: payloads.find((p) => p.url === urls[idx]).requestId,
+    state,
+    error
+  });
+  const rewritten = () => new Promise((resolve) => setTimeout(resolve, 200));
+  return { controller, banner, banners, run, card, change, rewritten };
+}
+
+test('batch cards show each file as in progress, downloaded or refused without a banner per file', async () => {
+  const { banner, run, card, change } = await createBatchOutcomeHarness(['https://cdn.example.com/c.jpg']);
+  await run();
+  assert.equal(card(0).progressEl.textContent, 'popup_card_state_in_progress');
+  assert.equal(card(0).downloadBtn.disabled, false);
+  assert.equal(card(2).progressEl.className, 'error-line');
+  assert.equal(card(2).progressEl.textContent, 'popup_error_download_forbidden');
+  const summary = banner.textContent;
+  assert.equal(summary, 'popup_status_batch_partial:2,1,popup_error_download_forbidden');
+
+  change(0, 'complete');
+  assert.equal(card(0).progressEl.textContent, 'popup_card_state_done');
+  assert.equal(banner.textContent, summary);
+});
+
+test('files refused after the batch ended are counted and the summary rewritten once', async () => {
+  const { banner, banners, run, card, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  assert.equal(banner.textContent, 'popup_status_download_started');
+  banners.length = 0;
+
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  change(1, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(card(1).progressEl.textContent, 'popup_error_download_forbidden');
+  await rewritten();
+  assert.deepEqual(banners, ['popup_status_batch_partial:1,2,popup_error_download_forbidden']);
+
+  change(2, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+  assert.equal(banner.textContent, 'popup_error_download_forbidden');
+
+  change(0, 'in_progress');
+  change(1, 'complete');
+  change(2, 'complete');
+  await rewritten();
+  assert.equal(banner.textContent, 'popup_status_download_started');
+});
+
+test('a late failure does not overwrite a banner that replaced the batch summary', async () => {
+  const { controller, banner, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  controller.els.statusBanner.textContent = 'something newer';
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+  assert.equal(banner.textContent, 'something newer');
+});
+
+test('a batch file completing after the summary does not announce the summary again', async () => {
+  const { banners, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  banners.length = 0;
+  change(0, 'complete');
+  change(1, 'complete');
+  await rewritten();
+  assert.deepEqual(banners, []);
+});
+
+test('an adopted batch does not inherit the late failures of the previous one', async () => {
+  const { controller, banner, run, change, rewritten } = await createBatchOutcomeHarness();
+  await run();
+  change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  await rewritten();
+
+  const progress = (snapshot) => controller.handleRuntimeMessage({ type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, ...snapshot });
+  progress({ running: true, total: 3, completed: 0, startedCount: 0, failedCount: 0 });
+  progress({ running: false, total: 3, completed: 3, startedCount: 3, failedCount: 0 });
+  assert.equal(banner.textContent, 'popup_status_download_started');
+});
+
+test('after Stop the banner keeps its text and counts every file that really failed', async () => {
+  const items = ['a', 'b', 'c'].map((n) => ({ url: `https://cdn.example.com/${n}.jpg`, type: 'image', source: 'dom' }));
+  let ids = [];
+  const controller = await createSimpleHarness({
+    items,
+    onSend: (msg) => {
+      if (msg.type !== MESSAGE_TYPES.START_BATCH_QUEUE) {
+        return undefined;
+      }
+      ids = msg.items.map((item) => item.requestId);
+      return { ok: true, running: true, total: 3, completed: 0 };
+    }
+  });
+  await controller.executeBatchDownloads(items);
+  const progress = (snapshot) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: true, total: 3, completed: 0, ...snapshot
+  });
+  progress({ activeRequestId: ids[0], startedCount: 0, failedCount: 0 });
+  progress({ activeRequestId: ids[1], startedCount: 1, failedCount: 0 });
+  progress({ activeRequestId: ids[2], startedCount: 1, failedCount: 1, lastError: 'DOWNLOAD_FORBIDDEN' });
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: 1,
+    requestId: ids[0],
+    state: 'interrupted',
+    error: 'DOWNLOAD_FORBIDDEN'
+  });
+  progress({ running: false, aborted: true, startedCount: 1, failedCount: 2, lastError: 'DOWNLOAD_CANCELLED' });
+  assert.equal(
+    controller.els.statusBanner.textContent,
+    'popup_status_batch_stopped popup_status_batch_partial:0,2,popup_error_download_forbidden'
+  );
+});
+
+test('a late refusal the batch summary no longer covers goes to the banner', async () => {
+  const replaced = await createBatchOutcomeHarness();
+  await replaced.run();
+  replaced.card(0).card.classList.add('hidden');
+  replaced.controller.els.statusBanner.textContent = 'something newer';
+  replaced.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(replaced.banner.textContent, 'popup_status_download_failed_named:media,popup_error_download_forbidden');
+
+  const newer = await createBatchOutcomeHarness();
+  await newer.run();
+  newer.controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: true, total: 3, completed: 0, startedCount: 0, failedCount: 0
+  });
+  newer.card(0).card.classList.add('hidden');
+  newer.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(newer.banner.textContent, 'popup_status_download_failed_named:media,popup_error_download_forbidden');
+});
+
+test('the popup height follows the screen, not its own viewport', async () => {
+  const capFor = async (availHeight) => {
+    const doc = createFakePopupDocument();
+    const properties = new Map();
+    doc.documentElement = { style: { setProperty: (name, value) => properties.set(name, value) } };
+    await createSimpleHarness({
+      items: [],
+      deps: { documentRef: doc, windowRef: { addEventListener: () => {}, screen: { availHeight } } }
+    });
+    return properties.get('--popup-max-height');
+  };
+  assert.equal(await capFor(600), '480px');
+  assert.equal(await capFor(1040), undefined);
+
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /max-height: var\(--popup-max-height\);/);
+  assert.doesNotMatch(css, /\(max-height: 559px\)/);
+});
+
+test('the side panel button is hidden inside the side panel only', async () => {
+  const surfaceClasses = async (isPopup, tab) => {
+    const doc = createFakePopupDocument();
+    const classes = new Set();
+    doc.documentElement = { classList: { add: (name) => classes.add(name), contains: (name) => classes.has(name) } };
+    const win = { addEventListener: () => {} };
+    await createSimpleHarness({
+      items: [],
+      chromeExtra: {
+        extension: { getViews: () => (isPopup ? [win] : []) },
+        tabs: { query: async () => [{ id: 21, url: 'https://example.com/page' }], getCurrent: async () => tab }
+      },
+      deps: { documentRef: doc, windowRef: win }
+    });
+    return [...classes];
+  };
+  assert.deepEqual(await surfaceClasses(false, undefined), ['is-side-panel']);
+  assert.deepEqual(await surfaceClasses(true, undefined), []);
+  assert.deepEqual(await surfaceClasses(false, { id: 4 }), []);
+
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /\.is-side-panel \.icon-btn\.side-panel-btn \{\s*display: none;/);
+  assert.match(css, /@media \(min-width: 440px\)[\s\S]*?\n {2}\.icon-btn\.side-panel-btn \{\s*display: none;/);
+});
+
+test('above the queue limit the buttons say what is queued, failures keep the notice and the rest stays selected', async () => {
+  const items = Array.from({ length: LIMITS.MAX_BATCH_QUEUE_ITEMS + 2 }, (_, i) => ({
+    url: `https://cdn.example.com/${i}.jpg`, type: 'image', source: 'dom'
+  }));
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: async (msg) => (msg.payload.url.endsWith('/0.jpg')
+      ? { ok: false, error: 'DOWNLOAD_FORBIDDEN' }
+      : { ok: true }),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
+  controller = await createSimpleHarness({ items, onSend: (msg) => queue.handle(msg) });
+  const limit = String(LIMITS.MAX_BATCH_QUEUE_ITEMS);
+  const { els } = controller;
+  assert.equal(els.downloadAllBtn.textContent, `popup_action_download_all:${limit}`);
+
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.batchConfirmText.textContent, `popup_confirm_download_all:${limit}`);
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
+
+  assert.equal(
+    els.statusBanner.textContent,
+    `popup_status_batch_partial:${LIMITS.MAX_BATCH_QUEUE_ITEMS - 1},1,popup_error_download_forbidden popup_status_batch_capped:${limit}`
+  );
+  assert.deepEqual([...controller.state.selectedUrls], items.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url));
+});
+
+test('a failure no card can show goes to the banner and the lightbox, announced once', async () => {
+  const hide = {
+    'a filtered out card': (controller, entry) => entry.card.classList.add('hidden'),
+    'a replaced card': (controller) => controller.state.cardsByUrl.delete(OUTCOME_FILE_URL),
+    'the lightbox': (controller, entry) => {
+      controller.state.lightboxEntry = entry;
+    }
+  };
+  for (const [name, apply] of Object.entries(hide)) {
+    const { controller, entry, stateChanged } = await createOutcomeHarness();
+    await controller.triggerDownload(entry, entry.item.url);
+    apply(controller, entry);
+    let announced = 0;
+    const announcer = controller.els.statusAnnouncer;
+    Object.defineProperty(announcer, 'textContent', { get: () => '', set: () => { announced += 1; } });
+    stateChanged('interrupted', { error: 'DOWNLOAD_FORBIDDEN' });
+    assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_failed_named:photo.jpg,popup_error_download_forbidden', name);
+    assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true, name);
+    assert.equal(announced, 1, name);
+    if (name === 'the lightbox') {
+      assert.equal(controller.els.lightboxStatus.textContent, 'popup_status_download_failed_named:photo.jpg,popup_error_download_forbidden');
+    }
+  }
+});
+
+test('Stop releases the controls when the queue died with its worker', async () => {
+  const items = ['a', 'b'].map((n) => ({ url: `https://cdn.example.com/${n}.jpg`, type: 'image', source: 'dom' }));
+  const idle = { ok: true, running: false, total: 0, completed: 0, startedCount: 0, failedCount: 0 };
+  const controller = await createSimpleHarness({
+    items,
+    onSend: (msg) => {
+      if (msg.type === MESSAGE_TYPES.START_BATCH_QUEUE) {
+        return { ok: true, running: true, total: 2, completed: 0 };
+      }
+      return msg.type === MESSAGE_TYPES.CANCEL_BATCH_QUEUE ? idle : undefined;
+    }
+  });
+  const { els } = controller;
+  await controller.executeBatchDownloads(items);
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), false);
+
+  await els.stopBatchBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), true);
+  assert.equal(controller.state.batchRunning, false);
+  assert.equal(els.statusBanner.textContent, 'popup_status_download_cancelled');
+});
+
+test('a batch progress text is written once per file', async () => {
+  const { banners, run } = await createBatchOutcomeHarness();
+  await run();
+  const progress = banners.filter((text) => text.startsWith('popup_status_batch_progress'));
+  assert.deepEqual(progress, ['1,3', '2,3', '3,3'].map((step) => `popup_status_batch_progress:${step}`));
+});
+
+test('long file names wrap in the banner and in the lightbox status', async () => {
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /\.banner,\s*\.lightbox-status \{[^}]*overflow-wrap: anywhere;/);
 });

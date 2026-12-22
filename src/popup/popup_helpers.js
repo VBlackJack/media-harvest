@@ -64,6 +64,11 @@ const ERROR_KEY_BY_CODE = Object.freeze({
   FFMPEG_NOT_FOUND: 'popup_error_ffmpeg_not_found',
   INVALID_PRESET: 'popup_error_invalid_preset',
   DOWNLOAD_FAILED: 'popup_error_generic_download',
+  DOWNLOAD_FORBIDDEN: 'popup_error_download_forbidden',
+  DOWNLOAD_NETWORK_ERROR: 'popup_error_download_network',
+  DOWNLOAD_SERVER_ERROR: 'popup_error_download_server',
+  DOWNLOAD_DISK_ERROR: 'popup_error_download_disk',
+  DOWNLOAD_FILE_MISSING: 'popup_error_file_missing',
   OFFSCREEN_UNAVAILABLE: 'popup_error_offscreen_unavailable',
   DRM_PROTECTED: 'popup_error_encrypted_stream',
   MIXED_PERIOD_INITS: 'popup_error_mixed_period_inits',
@@ -552,4 +557,58 @@ export function buildStickerPackItem(item, { referer, pageTitle, tabId }) {
     videoMime,
     tabId: typeof tabId === 'number' ? tabId : -1
   };
+}
+
+/** Arrow keys that walk a button group, as a step from the focused button. */
+const ROVING_STEPS = Object.freeze({ ArrowRight: 1, ArrowLeft: -1 });
+
+/**
+ * Turns a row of buttons into a single tab stop walked with the arrow keys, Home and End
+ * (toolbar pattern), so the list below stays a few Tab presses away.
+ * @param {Array<HTMLElement | null>} candidates
+ * @returns {{ sync: (preferred?: HTMLElement | null) => void }}
+ */
+export function createRovingGroup(candidates) {
+  const buttons = candidates.filter(Boolean);
+  let current = null;
+
+  const usable = () => buttons.filter((button) => !button.disabled
+    && !button.classList.contains('hidden')
+    // Buttons removed by a media query have no box at all.
+    && !(typeof button.getClientRects === 'function' && button.getClientRects().length === 0));
+
+  const sync = (preferred = null) => {
+    const available = usable();
+    current = [preferred, current].find((button) => button && available.includes(button))
+      || available[0]
+      || null;
+    for (const button of buttons) {
+      button.setAttribute('tabindex', button === current ? '0' : '-1');
+    }
+  };
+
+  for (const button of buttons) {
+    button.addEventListener('focus', () => sync(button));
+    button.addEventListener('keydown', (event) => {
+      const available = usable();
+      const from = available.indexOf(button);
+      let next = null;
+      if (event.key === 'Home') {
+        next = available[0];
+      } else if (event.key === 'End') {
+        next = available[available.length - 1];
+      } else if (ROVING_STEPS[event.key] && from >= 0) {
+        next = available[(from + ROVING_STEPS[event.key] + available.length) % available.length];
+      }
+      if (!next) {
+        return;
+      }
+      event.preventDefault();
+      sync(next);
+      next.focus();
+    });
+  }
+
+  sync();
+  return { sync };
 }

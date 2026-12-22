@@ -14,11 +14,39 @@
  * limitations under the License.
  */
 
-import { LIMITS, MESSAGE_TYPES } from '../config/constants.js';
+import { DOWNLOAD_STATES, LIMITS, MESSAGE_TYPES } from '../config/constants.js';
 import { isAriaDisabled, localizeError, setAriaDisabled } from './popup_helpers.js';
 
 const ARIA_DISABLED_ATTR = 'aria-disabled';
 const ARIA_TRUE = 'true';
+
+/** Several state changes arriving together redraw the open drawer once. */
+export const HISTORY_REFRESH_COALESCE_MS = 150;
+
+/**
+ * Chooses the status line of a history entry. Entries written before states existed only have `ok`.
+ * @param {object} entry
+ * @param {(key: string, subs?: string[]) => string} translateFn
+ * @returns {{ tone: string, text: string }}
+ */
+function describeHistoryStatus(entry, translateFn) {
+  if (entry.state === DOWNLOAD_STATES.IN_PROGRESS) {
+    return { tone: '', text: translateFn('popup_history_status_in_progress') };
+  }
+  if (entry.state === DOWNLOAD_STATES.UNKNOWN) {
+    return { tone: '', text: translateFn('popup_history_status_unknown') };
+  }
+  const done = entry.state ? entry.state === DOWNLOAD_STATES.COMPLETE : Boolean(entry.ok);
+  if (done) {
+    return { tone: 'is-done', text: translateFn('popup_history_status_done') };
+  }
+  return {
+    tone: 'is-error',
+    text: entry.error
+      ? translateFn('popup_history_status_error_detail', [localizeError(entry.error, translateFn)])
+      : translateFn('popup_history_status_error')
+  };
+}
 
 /**
  * Extracts compact display basename from a saved download filename path.
@@ -58,12 +86,13 @@ function formatHistoryLabel(filename, url) {
  * @returns {object}
  */
 export function createHistoryController({ doc, els, sendMessage, translateFn, setStatusBanner }) {
-  /** Retry buttons mapped to their entry key and url, so focus survives a full re-render. */
+  /** Row buttons mapped to their entry key, url and kind, so focus survives a full re-render. */
   const retryButtonKeys = new WeakMap();
   /** Entry keys whose retry is in flight; guards double submits across re-renders. */
   const retryInFlightKeys = new Set();
   /** Currently rendered retry button per entry key, so the in-flight mark can be cleared after a re-render. */
   const visibleRetryButtons = new Map();
+  let queuedRefresh = null;
 
   /**
    * Stable identity of a history entry across refreshes.
@@ -72,6 +101,33 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
    */
   function historyEntryKey(entry) {
     return String(entry && (entry.id || entry.url) || '');
+  }
+
+  /**
+   * Builds the button revealing a completed download in its folder. The entry id is sent, not the
+   * download id, which Firefox reuses after a restart.
+   * @param {object} entry
+   * @param {string} name
+   * @returns {HTMLElement}
+   */
+  function createShowButton(entry, name) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-compact history-show-btn';
+    button.textContent = translateFn('popup_history_show');
+    button.setAttribute('aria-label', translateFn('popup_history_show_named', [name]));
+    button.addEventListener('click', async () => {
+      try {
+        const response = await sendMessage({ type: MESSAGE_TYPES.SHOW_DOWNLOAD, historyId: entry.id });
+        if (!response || !response.ok) {
+          setStatusBanner(localizeError(response && response.error, translateFn), true);
+        }
+      } catch (err) {
+        setStatusBanner(localizeError(err && err.message, translateFn), true);
+      }
+    });
+    retryButtonKeys.set(button, { key: historyEntryKey(entry), url: entry.url, kind: 'show' });
+    return button;
   }
 
   /**
@@ -86,6 +142,7 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     const focused = activeEl && retryButtonKeys.has(activeEl) ? retryButtonKeys.get(activeEl) : null;
     const focusedKey = focused ? focused.key : null;
     let restoreTarget = null;
+    let sameEntryTarget = null;
     // A retried download is recorded under a new id, so the first same-url button is the fallback match.
     let sameUrlTarget = null;
     visibleRetryButtons.clear();
@@ -115,13 +172,10 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
       nameEl.textContent = formatHistoryLabel(entry.filename, entry.url);
       nameEl.title = entry.filename || entry.url || '';
 
+      const status = describeHistoryStatus(entry, translateFn);
       const statusEl = doc.createElement('span');
-      statusEl.className = `history-item-status ${entry.ok ? 'is-done' : 'is-error'}`;
-      statusEl.textContent = entry.ok
-        ? translateFn('popup_history_status_done')
-        : (entry.error
-          ? translateFn('popup_history_status_error_detail', [localizeError(entry.error, translateFn)])
-          : translateFn('popup_history_status_error'));
+      statusEl.className = `history-item-status ${status.tone}`.trim();
+      statusEl.textContent = status.text;
 
       info.appendChild(nameEl);
       info.appendChild(statusEl);
@@ -144,6 +198,13 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           // aria-disabled (not disabled) keeps the button focusable so keyboard focus survives the retry.
           retryBtn.setAttribute(ARIA_DISABLED_ATTR, ARIA_TRUE);
           try {
+            // Without these the retry would save the original bytes under the converted name.
+            const replayed = {};
+            for (const field of ['convertTo', 'rasterSizePx', 'svgSymbolId', 'tabId']) {
+              if (entry[field] !== undefined && entry[field] !== '') {
+                replayed[field] = entry[field];
+              }
+            }
             const response = await sendMessage({
               type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
               payload: {
@@ -156,7 +217,9 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
                 audioOnly: Boolean(entry.audioOnly),
                 qualityPreference: entry.qualityPreference || '',
                 mediaType: entry.mediaType || '',
-                downloadCategory: entry.downloadCategory || ''
+                downloadCategory: entry.downloadCategory || '',
+                ...replayed,
+                requestId: `retry_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
               }
             });
             if (!response || !response.ok) {
@@ -179,12 +242,23 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
           }
         });
         li.appendChild(retryBtn);
-        retryButtonKeys.set(retryBtn, { key: entryKey, url: entry.url });
+        retryButtonKeys.set(retryBtn, { key: entryKey, url: entry.url, kind: 'retry' });
         visibleRetryButtons.set(entryKey, retryBtn);
         if (focusedKey !== null && entryKey === focusedKey) {
-          restoreTarget = retryBtn;
+          sameEntryTarget = retryBtn;
+          if (focused.kind === 'retry') {
+            restoreTarget = retryBtn;
+          }
         } else if (focused && !sameUrlTarget && entry.url === focused.url) {
           sameUrlTarget = retryBtn;
+        }
+      }
+
+      if (entry.state === DOWNLOAD_STATES.COMPLETE && typeof entry.downloadId === 'number') {
+        const showBtn = createShowButton(entry, nameEl.textContent);
+        li.appendChild(showBtn);
+        if (focused && focused.kind === 'show' && historyEntryKey(entry) === focusedKey) {
+          restoreTarget = showBtn;
         }
       }
 
@@ -192,7 +266,7 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
     }
     if (focusedKey !== null) {
       // The entry may be gone (or no longer retryable): fall back to a control that always exists.
-      const target = restoreTarget || sameUrlTarget || els.historyToggleBtn;
+      const target = restoreTarget || sameEntryTarget || sameUrlTarget || els.historyToggleBtn;
       if (target && typeof target.focus === 'function') {
         target.focus();
       }
@@ -218,6 +292,24 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
       renderHistoryEntries([]);
       setStatusBanner(translateFn('popup_error_history_load'), true);
     }
+  }
+
+  /**
+   * Redraws the open drawer shortly, once for any number of calls made meanwhile.
+   * @returns {Promise<void>}
+   */
+  function scheduleRefresh() {
+    if (!els.historyDrawer || els.historyDrawer.classList.contains('hidden')) {
+      return Promise.resolve();
+    }
+    if (!queuedRefresh) {
+      queuedRefresh = new Promise((resolve) => setTimeout(resolve, HISTORY_REFRESH_COALESCE_MS))
+        .then(() => {
+          queuedRefresh = null;
+          return refreshHistory();
+        });
+    }
+    return queuedRefresh;
   }
 
   let pendingClearConfirm = false;
@@ -295,6 +387,7 @@ export function createHistoryController({ doc, els, sendMessage, translateFn, se
   return {
     renderHistoryEntries,
     refreshHistory,
+    scheduleRefresh,
     bindHistoryEvents,
     resetClearConfirm
   };

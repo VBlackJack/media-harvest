@@ -179,6 +179,8 @@ export const LIMITS = Object.freeze({
   DOWNLOAD_FOLDER_MAX_LENGTH: 64,
   DOWNLOAD_FOLDER_MAX_DEPTH: 3,
   MAX_CAPTURED_PER_TAB: 120,
+  /** Items one batch can queue; the popup announces the cut and keeps the rest selected. */
+  MAX_BATCH_QUEUE_ITEMS: 500,
   MIN_IMAGE_DIMENSION_PX: 64,
   MIN_IMAGE_DIMENSION_MIN_PX: 0,
   MIN_IMAGE_DIMENSION_MAX_PX: 2000,
@@ -284,6 +286,17 @@ export const LIMITS = Object.freeze({
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
   MAX_DOWNLOAD_HISTORY: 15,
+  /**
+   * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
+   * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.
+   */
+  MAX_TRACKED_DOWNLOADS: 1000,
+  /** A browser item starting this long after a history entry was written is another download. */
+  DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
+  /** Shortest delay between two progress messages of a single file fetch. */
+  FILE_FETCH_PROGRESS_INTERVAL_MS: 500,
+  /** Second attempts fetched at once; each one holds a whole file in memory and a host connection. */
+  MAX_CONCURRENT_FILE_FETCHES: 2,
   MAX_STICKER_PACK_ITEMS: 200,
   WHATSAPP_PACK_MAX_ITEMS: 30,
   WHATSAPP_TRAY_ICON_PX: 96,
@@ -421,6 +434,12 @@ export const DNR_CCSLD_PATTERN = /^(co|com|net|org|gov|edu|ac|ne|or|go)\.[a-z]{2
 /** HTTP statuses worth retrying on a segment or manifest fetch. */
 export const RETRYABLE_HTTP_STATUSES = Object.freeze([408, 429]);
 
+/** Status of a response that carries only the requested byte range. */
+export const HTTP_STATUS_PARTIAL_CONTENT = 206;
+export const CONTENT_LENGTH_PATTERN = /^\d+/;
+/** Captures the complete size in "bytes first-last/total"; an unknown total ("*") does not match. */
+export const CONTENT_RANGE_TOTAL_PATTERN = /^bytes\s+\d+-\d+\/(\d+)$/i;
+
 export const STORAGE_KEYS = Object.freeze({
   TAB_MEDIA_PREFIX: 'tab_media_',
   TAB_ROUTE_PREFIX: 'tab_route_',
@@ -432,6 +451,8 @@ export const STORAGE_KEYS = Object.freeze({
   USER_SETTINGS: 'user_settings',
   POPUP_UI_STATE: 'popup_ui_state',
   DOWNLOAD_HISTORY: 'download_history',
+  /** Session storage, one key per tracked download. */
+  DOWNLOAD_TRACK_PREFIX: 'download_track_',
   STICKER_PACK: 'sticker_pack_items'
 });
 
@@ -454,6 +475,46 @@ export const OFFSCREEN_TRANSPORT_MODES = Object.freeze({
 });
 export const STREAM_SAVER_PATH = 'src/saver/stream_saver.html';
 
+/** Lifecycle of a tracked browser download. */
+export const DOWNLOAD_STATES = Object.freeze({
+  IN_PROGRESS: 'in_progress',
+  COMPLETE: 'complete',
+  INTERRUPTED: 'interrupted',
+  CANCELLED: 'cancelled',
+  UNKNOWN: 'unknown'
+});
+
+/** Interrupt reasons of chrome.downloads that mean the download was abandoned, not that it failed. */
+export const BROWSER_DOWNLOAD_CANCEL_REASONS = Object.freeze(['USER_CANCELED']);
+
+/** Interrupt reason of a download the server refused, typically by hotlink protection. */
+export const BROWSER_DOWNLOAD_FORBIDDEN_REASON = 'SERVER_FORBIDDEN';
+
+/** A file request answered with this content type is a refusal page, not the file. */
+export const HTML_MIME_TYPE = 'text/html';
+
+/** Rejection of downloads.download when the user closes the Save As dialog. */
+export const USER_CANCELLED_DOWNLOAD_PATTERN = /download cancell?ed/i;
+
+/** Answer to SHOW_DOWNLOAD when the file is no longer there. */
+export const DOWNLOAD_FILE_MISSING_ERROR = 'DOWNLOAD_FILE_MISSING';
+
+/** Internal error codes of a browser download that did not complete. */
+export const DOWNLOAD_ERROR_CODES = Object.freeze({
+  FORBIDDEN: 'DOWNLOAD_FORBIDDEN',
+  NETWORK: 'DOWNLOAD_NETWORK_ERROR',
+  SERVER: 'DOWNLOAD_SERVER_ERROR',
+  DISK: 'DOWNLOAD_DISK_ERROR',
+  GENERIC: 'DOWNLOAD_FAILED'
+});
+
+/**
+ * Runtime message names. Shapes of the download tracking messages:
+ * - DOWNLOAD_STATE_CHANGED { downloadId: number, requestId: string, state: DOWNLOAD_STATES value, error: string }
+ *   (never a URL or a file name, because of private windows)
+ * - SHOW_DOWNLOAD { historyId: string } -> { ok, error? } (the id of a history entry, not a download id)
+ * - OFFSCREEN_BUILD_FILE_BLOB { requestId, url }
+ */
 export const MESSAGE_TYPES = Object.freeze({
   GET_MEDIA_FOR_TAB: 'GET_MEDIA_FOR_TAB',
   CLEAR_MEDIA_FOR_TAB: 'CLEAR_MEDIA_FOR_TAB',
@@ -510,7 +571,10 @@ export const MESSAGE_TYPES = Object.freeze({
   UPDATE_STICKER_PACK_ITEM: 'UPDATE_STICKER_PACK_ITEM',
   REMOVE_FROM_STICKER_PACK: 'REMOVE_FROM_STICKER_PACK',
   CLEAR_STICKER_PACK: 'CLEAR_STICKER_PACK',
-  STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED'
+  STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED',
+  DOWNLOAD_STATE_CHANGED: 'DOWNLOAD_STATE_CHANGED',
+  SHOW_DOWNLOAD: 'SHOW_DOWNLOAD',
+  OFFSCREEN_BUILD_FILE_BLOB: 'OFFSCREEN_BUILD_FILE_BLOB'
 });
 
 export const ANIMATED_EXPORT_PRESETS = Object.freeze({

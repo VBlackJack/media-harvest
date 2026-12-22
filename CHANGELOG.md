@@ -4,6 +4,30 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A refused or broken download was reported as a success:** when the site answered 403 or the transfer broke off, the popup, the page button and the history only knew that the browser had accepted the request. Every browser download is now followed to its real end (`download_tracker.js`), with one session record per download so a worker restart loses nothing.
+- **Batches stopped when the popup closed:** the loop lived in the popup, although a background queue had existed since 1.5.0 without being used. Measured: closing the popup at 3 of 15 files left 11 or 12 files undownloaded. Batches now run in the background queue: the popup can be closed and reopened, and Stop still works. A batch takes up to 500 files; above that the rest stays selected.
+- **Wrong media sizes:** a partially fetched file (206) showed the size of the part (a 4.96 MB clip listed as 12 KB); the total from `Content-Range` is now used. A stream manifest no longer shows its own size.
+- **`NaN kb/s` for the stream bitrate:** the bitrate of a stream variant is shown again.
+- **Extension icons listed as page media:** the icons of the in-page buttons are no longer detected.
+- **Page button in the page corner:** when the video sits in a larger parent (for example directly in the body), the button is now placed on the video.
+- **Retry of a converted image saved the original bytes under the converted name:** the history now keeps the conversion and replays it.
+- **Subtitle downloads without their page:** they now send the page address and tab.
+- **Pack and History drawers crushed:** they shrank to 31 and 22 pixels at normal popup size. Only one is open at a time now.
+- **Popup dead ends:** the empty page offers Reload tab, focus is kept when the filters are reset, and closing a Save As dialog counts as a cancellation, not an error.
+- **Duplicate locale key:** a key defined twice in both locale files was removed, and a guard now refuses duplicates.
+- **Firefox pause and side panel:** pausing a download is not a cancellation, and a paused assembled download can resume. The side panel button is hidden inside the side panel.
+
+### Added
+- **Second attempt for hotlink-protected files (Chromium):** when the browser download ends with `SERVER_FORBIDDEN` and the page address is known, the extension fetches the file once itself with the page `Referer` and saves it from memory (512 MB cap, two at a time). Not for private windows, Save As, or Firefox.
+- **Real download state:** the history shows the state of each download and offers Show in folder; the card shows a progress bar and the final state.
+- **End-to-end flow:** a batch survives the popup closing.
+- 1366 tests (was 1227): download states from the browser events of Chromium and Firefox (refusal, pause, cancel, shutdown, reused ids, worker restart), second attempt and its two-at-a-time limit, batch queue and summary, history states, sizes of partial responses, page button placement, popup layout and focus, options sections.
+
+### Changed
+- **Popup layout at 400x510:** 3 full cards instead of 1, the first card at 159 px instead of 347, and 11 Tab presses to the first Download instead of 28. The header is one row of named icon buttons, empty category pills are hidden, selection actions appear only when something is selected, and secondary card actions sit behind a "More" button.
+- **Options page:** four titled sections in two columns, with Save and Reset always visible.
+
 ## [1.11.2] - 2026-12-09
 
 ### Fixed

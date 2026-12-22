@@ -248,6 +248,7 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
   const sentMessages = [];
   const observerState = { observeCalls: 0, disconnectCalls: 0 };
   let queryCalls = 0;
+  let lastRequestId = '';
   let mutationCallback = null;
   let sendMessageResponder = async (msg) => {
     sentMessages.push(msg);
@@ -288,7 +289,10 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
         onMessage: {
           addListener: (fn) => runtimeMessageListeners.push(fn)
         },
-        sendMessage: async (msg) => sendMessageResponder(msg)
+        sendMessage: async (msg) => {
+          lastRequestId = msg.payload?.requestId ?? lastRequestId;
+          return sendMessageResponder(msg);
+        }
       },
       storage: {
         sync: {
@@ -309,6 +313,7 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
     body,
     actionBar,
     sentMessages,
+    lastRequestId: () => lastRequestId,
     storageListeners,
     runtimeMessageListeners,
     observerState,
@@ -551,18 +556,83 @@ test('x_overlay shows the partial label with the note as tooltip on a truncated 
 
   harness.setResponder(async () => ({ ok: true, segmentsTruncated: true }));
   await btn.trigger('click');
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.equal(btn.title, 'overlay_note_stream_truncated');
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true, excludedDurationSec: 75 }));
   await btn.trigger('click');
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.equal(btn.title, 'popup_status_periods_excluded:1:15');
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true }));
   await btn.trigger('click');
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done');
   assert.equal(btn.title, '');
+});
+
+test('x_overlay marks its injected roots, never the action bar, so the scanner skips its icons', async () => {
+  const harness = createDomHarness();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+  const wrap = harness.body.querySelectorAll('.mh-x-quality-wrap')[0];
+  assert.equal(btn.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(wrap.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(harness.actionBar.hasAttribute('data-media-harvest-ui'), false);
+});
+
+/** Delivers the end state of the last download request, as the background does. */
+function completeLast(harness, state = 'complete', error = '', requestId = harness.lastRequestId()) {
+  for (const listener of harness.runtimeMessageListeners) {
+    listener({ type: 'DOWNLOAD_STATE_CHANGED', downloadId: 1, requestId, state, error });
+  }
+}
+
+async function stateHarness() {
+  const clock = createFakeClock();
+  const harness = createDomHarness({ timers: clock });
+  // The overlay reads its settings asynchronously before attaching
+  await new Promise((resolve) => setImmediate(resolve));
+  const btn = harness.body.querySelectorAll('.mh-x-download-btn')[0];
+  return { clock, harness, btn, label: () => btn.children[1].textContent };
+}
+
+test('x_overlay follows the download state after ok: started, done, failed with its reason, cancelled', async () => {
+  const { harness, btn, label } = await stateHarness();
+  await btn.trigger('click');
+  assert.equal(label(), 'x_btn_started');
+  assert.equal(btn.disabled, false);
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+
+  await btn.trigger('click');
+  completeLast(harness, 'interrupted', 'DOWNLOAD_NETWORK_ERROR');
+  assert.equal(label(), 'x_btn_error');
+  assert.equal(btn.title, 'popup_error_download_network');
+
+  await btn.trigger('click');
+  completeLast(harness, 'cancelled');
+  assert.equal(label(), 'x_btn_cancelled');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+});
+
+test('x_overlay buffers an early state and returns to idle when none arrives', async () => {
+  const { clock, harness, btn, label } = await stateHarness();
+  harness.setResponder(async () => {
+    completeLast(harness);
+    return { ok: true, downloadId: 1 };
+  });
+  await btn.trigger('click');
+  assert.equal(label(), 'x_btn_done');
+
+  harness.setResponder(async () => ({ ok: true, downloadId: 2 }));
+  const options = harness.body.querySelectorAll('.mh-x-quality-option');
+  await options[3].trigger('click');
+  assert.equal(label(), 'x_btn_started');
+  clock.advance(30000);
+  assert.equal(label(), 'x_btn_download');
 });

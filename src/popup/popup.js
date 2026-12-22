@@ -19,6 +19,7 @@ import {
   AUDIO_EXPORT_FORMATS,
   COMPANION_DEFAULT_AUDIO_FORMAT,
   DEFAULT_FILENAMES,
+  DOWNLOAD_STATES,
   DEFAULT_SETTINGS,
   HOST_ACCESS_ORIGINS,
   IMAGE_CONVERT_FORMATS,
@@ -36,6 +37,7 @@ import {
   ZIP_RENAME_MODES
 } from '../config/constants.js';
 import { applyTranslations, getUiLanguage, t } from '../shared/i18n.js';
+import { isHttpUrl } from '../shared/media_classifier.js';
 import { isFolderFilenameTemplate, loadSettings, normalizeSettings } from '../shared/settings.js';
 import {
   applyStreamMetadata,
@@ -43,6 +45,10 @@ import {
   disarmCancelConfirm,
   markInspectionFailed,
   refreshAudioExtractButton,
+  refreshMoreButton,
+  setProgressBar,
+  hideProgressBar,
+  setCompanionRunning,
   renderBadges,
   updateCardEntry,
   updateStreamLimitWarning
@@ -50,6 +56,7 @@ import {
 import {
   buildAnimatedExportPayload,
   buildStickerPackItem,
+  createRovingGroup,
   formatBytes,
   formatDuration,
   isTabCaptureSupported,
@@ -67,7 +74,8 @@ import {
   closeCardPreview,
   revokeCardPreviewBlob
 } from './preview_player.js';
-import { runBatchDownloads } from './batch_runner.js';
+import { handleBatchProgress, applyBatchSnapshot, describeBatchOutcome, isBatchRequestId, runBatchDownloads } from './batch_runner.js';
+import { createDownloadOutcomeTracker } from './download_outcome.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
 import { createPackController } from './pack_controller.js';
@@ -97,6 +105,8 @@ export function collectPopupElements(doc) {
     imageConvertSelect: doc.getElementById('imageConvertSelect'),
     zipRenameSelect: doc.getElementById('zipRenameSelect'),
     selectionBar: doc.getElementById('selectionBar'),
+    selectionActions: doc.getElementById('selectionActions'),
+    selectionCount: doc.getElementById('selectionCount'),
     selectAllBtn: doc.getElementById('selectAllBtn'),
     clearSelectionBtn: doc.getElementById('clearSelectionBtn'),
     downloadSelectedBtn: doc.getElementById('downloadSelectedBtn'),
@@ -120,6 +130,7 @@ export function collectPopupElements(doc) {
     lightboxStatus: doc.getElementById('lightboxStatus'),
     downloadAllBtn: doc.getElementById('downloadAllBtn'),
     companionPageBtn: doc.getElementById('companionPageBtn'),
+    filterBar: doc.getElementById('filterBar'),
     stopBatchBtn: doc.getElementById('stopBatchBtn'),
     batchConfirmBar: doc.getElementById('batchConfirmBar'),
     batchConfirmText: doc.getElementById('batchConfirmText'),
@@ -161,6 +172,36 @@ export function collectPopupElements(doc) {
   };
 }
 
+/** Several late failures of a batch rewrite its summary, and announce it, once. */
+const BATCH_SUMMARY_COALESCE_MS = 150;
+
+/**
+ * Height of the action popup. A short screen caps it lower: the value must come from the screen,
+ * because a cap taken from the popup's own viewport keeps it small once it has shrunk.
+ */
+const POPUP_MAX_HEIGHT_PX = 560;
+const POPUP_MIN_HEIGHT_PX = 320;
+/** Tab strip, address and bookmarks bars standing between the screen edge and the popup. */
+const BROWSER_CHROME_HEIGHT_PX = 120;
+
+/**
+ * How many of the chosen files one press will really queue, as shown to the user.
+ * @param {number} count
+ * @returns {string}
+ */
+function queueableCount(count) {
+  return String(Math.min(count, LIMITS.MAX_BATCH_QUEUE_ITEMS));
+}
+
+/**
+ * Last segment of a path, whichever separator it uses.
+ * @param {string} path
+ * @returns {string}
+ */
+function leafName(path) {
+  return String(path).split(/[\\/]/).pop();
+}
+
 /**
  * Creates the popup controller managing tab media state, filtering, sorting, previews, and downloads.
  * @param {object} [deps={}]
@@ -175,9 +216,6 @@ export function createPopupController(deps = {}) {
   const translateFn = deps.translateFn || t;
   const getLangFn = deps.getUiLanguageFn || getUiLanguage;
   const applyI18nFn = deps.applyTranslationsFn || applyTranslations;
-  const batchDelayMs = typeof deps.batchDelayMs === 'number'
-    ? deps.batchDelayMs
-    : LIMITS.BATCH_DOWNLOAD_DELAY_MS;
   const searchDebounceMs = typeof deps.searchDebounceMs === 'number' ? deps.searchDebounceMs : 0;
   const renderPageSize = typeof deps.renderPageSize === 'number' && deps.renderPageSize > 0
     ? deps.renderPageSize
@@ -186,6 +224,7 @@ export function createPopupController(deps = {}) {
   // Nodes reused across renders so keyboard focus survives the debounced re-renders.
   let loadMoreBtn = null;
   let emptyResetBtn = null;
+  let emptyReloadBtn = null;
   // Index of the first card to focus after "Load more" revealed new cards, or -1.
   let focusCardIndexAfterRender = -1;
 
@@ -220,13 +259,14 @@ export function createPopupController(deps = {}) {
     refreshDebounceTimer: null,
     loadGeneration: 0,
     lastLoadError: false,
+    // Until a load has settled the counts are unknown, so no category is hidden.
+    firstLoadSettled: false,
     hasActiveBuildSnapshot: false,
     activeBuildsByUrl: new Map(),
     localPendingRequestIds: new Set(),
     hydrationQueue: [],
     hydrationScheduled: false,
     selectedUrls: new Set(),
-    activeBatchRequestId: '',
     batchRunning: false,
     batchAbortRequested: false,
     pendingBatchItems: null,
@@ -236,6 +276,17 @@ export function createPopupController(deps = {}) {
   };
 
   const els = collectPopupElements(doc);
+  const headerGroup = createRovingGroup([
+    els.refreshBtn,
+    els.reloadTabBtn,
+    els.tabCaptureBtn,
+    els.clearBtn,
+    els.packToggleBtn,
+    els.historyToggleBtn,
+    els.sidePanelBtn,
+    els.optionsBtn
+  ]);
+  const filterGroup = createRovingGroup(els.filterBtns);
 
   /**
    * Revokes all temporary preview Blob URLs created during popup interaction.
@@ -291,6 +342,7 @@ export function createPopupController(deps = {}) {
    * segments, then excluded stream periods (content left out on purpose, the file is otherwise
    * complete). Unknown or absent notes keep the plain success message.
    * @param {{ liveEndReason?: string, segmentsTruncated?: boolean, liveSkippedSegments?: number, excludedDurationSec?: number, liveCapBytes?: number }} [result]
+   * @returns {boolean} Whether a caveat was shown instead of the plain success message.
    */
   function showDownloadSuccessStatus(result = {}) {
     const { liveEndReason, segmentsTruncated, liveSkippedSegments, excludedDurationSec, liveCapBytes } = result || {};
@@ -300,7 +352,7 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.SIZE_CAP) {
       // The cap a recording ran under can exceed the default when it was spooled to disk.
@@ -310,15 +362,15 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.MULTI_PERIOD) {
       setStatusBanner(translateFn('popup_status_live_stopped_multi_period'), false, { warning: true });
-      return;
+      return true;
     }
     if (liveEndReason === LIVE_RECORD_END_REASONS.FAILED_POLLS) {
       setStatusBanner(translateFn('popup_status_live_stopped_unreachable'), false, { warning: true });
-      return;
+      return true;
     }
     if (Number.isInteger(liveSkippedSegments) && liveSkippedSegments > 0) {
       setStatusBanner(
@@ -326,7 +378,7 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     if (typeof excludedDurationSec === 'number' && Number.isFinite(excludedDurationSec) && excludedDurationSec > 0) {
       setStatusBanner(
@@ -334,12 +386,16 @@ export function createPopupController(deps = {}) {
         false,
         { warning: true }
       );
-      return;
+      return true;
     }
     setStatusBanner(translateFn('popup_status_download_started'));
+    return false;
   }
 
   const announcedProgressBuckets = new Map();
+  const outcomes = createDownloadOutcomeTracker();
+  /** The last batch this popup queued, whose files may still fail after the queue has ended. */
+  let currentBatch = null;
 
   /**
    * Announces a progress message only when it enters a new milestone bucket
@@ -503,7 +559,7 @@ export function createPopupController(deps = {}) {
   function openBatchConfirm(batchItems, opener) {
     state.pendingBatchItems = batchItems;
     batchConfirmOpener = opener || null;
-    els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [String(batchItems.length)]);
+    els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [queueableCount(batchItems.length)]);
     const visibleNow = getVisibleItems();
     updateBatchControls(visibleNow.filter((item) => !item.isStream), visibleNow);
     if (els.batchConfirmBtn && typeof els.batchConfirmBtn.focus === 'function') {
@@ -705,6 +761,43 @@ export function createPopupController(deps = {}) {
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
     }
+    updateFilterVisibility();
+  }
+
+  /**
+   * Hides the category pills that would open an empty list, keeping "all" and the active one.
+   * A pill that disappears under the focus hands it to "all".
+   */
+  function updateFilterVisibility() {
+    const counters = {
+      videos: els.countVideos,
+      images: els.countImages,
+      svg: els.countSvg,
+      audio: els.countAudio,
+      subtitles: els.countSubtitles
+    };
+    const allBtn = els.filterBtns.find((btn) => btn.dataset.filter === 'all') || null;
+    if (els.filterBar) {
+      // A lone "All 0" pill stretched over the row reads as a primary button.
+      const nothingDetected = state.firstLoadSettled && state.items.length === 0;
+      if (nothingDetected) {
+        moveFocusOutOf(els.filterBar, els.searchInput);
+      }
+      els.filterBar.classList.toggle('hidden', nothingDetected);
+    }
+    for (const btn of els.filterBtns) {
+      const filter = btn.dataset.filter || 'all';
+      const counter = counters[filter];
+      const empty = state.firstLoadSettled
+        && filter !== state.filter
+        && Boolean(counter)
+        && counter.textContent === '0';
+      if (empty) {
+        moveFocusOutOf(btn, allBtn);
+      }
+      btn.classList.toggle('hidden', empty);
+    }
+    filterGroup.sync(els.filterBtns.find((btn) => (btn.dataset.filter || 'all') === state.filter));
   }
 
   /**
@@ -784,6 +877,33 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Shows or hides the controls that act on a selection, moving the focus off any that disappears.
+   * @param {boolean} visible
+   * @param {HTMLElement | null} fallback
+   */
+  function toggleSelectionActions(visible, fallback) {
+    const controls = [
+      els.selectionCount,
+      els.clearSelectionBtn,
+      els.zipRenameSelect,
+      els.downloadSelectedBtn,
+      els.downloadZipBtn
+    ].filter(Boolean);
+    if (!visible) {
+      for (const control of controls) {
+        moveFocusOutOf(control, fallback);
+      }
+      moveFocusOutOf(els.selectionActions, fallback);
+    }
+    for (const control of controls) {
+      control.classList.toggle('hidden', !visible);
+    }
+    if (els.selectionActions) {
+      els.selectionActions.classList.toggle('hidden', !visible);
+    }
+  }
+
+  /**
    * Renders the selection bar and its buttons.
    * @param {Array<object>} visible
    */
@@ -799,6 +919,7 @@ export function createPopupController(deps = {}) {
     const selectableVisible = visible.filter(isItemSelectable);
     if (state.batchRunning || state.pendingBatchItems || selectableVisible.length === 0) {
       moveFocusOutOf(els.selectionBar, els.searchInput);
+      toggleSelectionActions(false, els.searchInput);
       els.selectionBar.classList.add('hidden');
       return;
     }
@@ -814,7 +935,7 @@ export function createPopupController(deps = {}) {
     );
     els.downloadSelectedBtn.textContent = translateFn(
       'popup_action_download_selected',
-      [String(selectedTargets.length)]
+      [queueableCount(selectedTargets.length)]
     );
     els.downloadSelectedBtn.disabled = selectedTargets.length === 0 || Boolean(state.activeZipRequestId);
     if (els.downloadZipBtn) {
@@ -825,14 +946,19 @@ export function createPopupController(deps = {}) {
       );
       els.downloadZipBtn.disabled = selectedZipTargets.length === 0 || Boolean(state.activeZipRequestId);
     }
+    if (els.selectionCount) {
+      els.selectionCount.textContent = selectedTargets.length === 1
+        ? translateFn('popup_selection_count_one')
+        : translateFn('popup_selection_count_other', [String(selectedTargets.length)]);
+    }
+    toggleSelectionActions(state.selectedUrls.size > 0, els.selectAllBtn);
     if (els.zipRenameSelect) {
       const hasZipSelectable = selectableVisible.some((item) => !item.isStream && !item.isMse);
-      els.zipRenameSelect.classList.toggle('hidden', !hasZipSelectable);
+      if (!hasZipSelectable) {
+        els.zipRenameSelect.classList.add('hidden');
+      }
       els.zipRenameSelect.disabled = Boolean(state.batchRunning || state.activeZipRequestId);
       els.zipRenameSelect.value = state.zipRenameMode || ZIP_RENAME_MODES.ORIGINAL;
-    }
-    if (els.clearSelectionBtn) {
-      els.clearSelectionBtn.classList.toggle('hidden', state.selectedUrls.size === 0);
     }
   }
 
@@ -868,7 +994,10 @@ export function createPopupController(deps = {}) {
     }
 
     if (directVisible.length > 1) {
-      els.downloadAllBtn.textContent = translateFn('popup_action_download_all', [String(directVisible.length)]);
+      els.downloadAllBtn.textContent = translateFn('popup_action_download_all', [queueableCount(directVisible.length)]);
+      els.downloadAllBtn.title = visible.length > directVisible.length
+        ? translateFn('popup_action_download_all_title')
+        : '';
       els.downloadAllBtn.classList.remove('hidden');
     } else {
       els.downloadAllBtn.classList.add('hidden');
@@ -899,6 +1028,7 @@ export function createPopupController(deps = {}) {
         state.items.filter((i) => i.type === MEDIA_TYPES.SUBTITLE).length
       );
     }
+    updateFilterVisibility();
   }
 
   /**
@@ -980,7 +1110,175 @@ export function createPopupController(deps = {}) {
       isHls: isHlsItem(entry.item)
     });
     entry.progressEl.classList.remove('hidden');
+    setProgressBar(entry, build.isLiveRecord ? Number.NaN : progressPercent(build.done, build.total));
     announceProgress(build.requestId, progressPercent(build.done, build.total), entry.progressEl.textContent);
+  }
+
+  /**
+   * Names the finished file in the banner. The browser knows the name it really saved (a stream or
+   * a conversion changes the extension); the suggested name is the fallback.
+   * @param {{ name: string, downloadId: number }} record
+   * @returns {Promise<void> | void}
+   */
+  function announceDownloaded(record) {
+    const show = (name) => setStatusBanner(translateFn('popup_status_download_done', [leafName(name)]));
+    if (!chromeApi.downloads || typeof chromeApi.downloads.search !== 'function') {
+      show(record.name);
+      return undefined;
+    }
+    return Promise.resolve(chromeApi.downloads.search({ id: record.downloadId }))
+      .then((found) => show((Array.isArray(found) && found[0] && found[0].filename) || record.name))
+      .catch(() => show(record.name));
+  }
+
+  /**
+   * Forgets the build that progress messages attached to a card, once its download has ended:
+   * left in place, the next list refresh would take the card for a vanished build and clear it.
+   * @param {object} entry
+   */
+  function endCardBuild(entry) {
+    entry.activeRequestId = '';
+    state.activeBuildsByUrl.delete(entry.item.url);
+    for (const button of [entry.stopRecordBtn, entry.cancelBtn]) {
+      if (button) {
+        moveFocusOutOf(button, entry.downloadBtn);
+        button.classList.add('hidden');
+        setAriaDisabled(button, false);
+      }
+    }
+    if (entry.cancelBtn) {
+      disarmCancelConfirm(entry, cardContext);
+    }
+  }
+
+  /**
+   * Shows on a card what the browser says about the download it started.
+   * @param {object} entry
+   * @param {{ state: string, error: string, name: string, hasNote: boolean, batch?: object }} record
+   *   A batch file changes its card only: the batch speaks once for all of them.
+   */
+  function renderDownloadOutcome(entry, record) {
+    const { progressEl, downloadBtn } = entry;
+    const silent = Boolean(record.batch);
+    hideProgressBar(entry);
+    if (record.state !== DOWNLOAD_STATES.IN_PROGRESS && entry.activeRequestId
+      && entry.activeRequestId === entry.trackedRequestId) {
+      endCardBuild(entry);
+    }
+    // A paused download or a missed message must not block the button; a running build still does.
+    if (!entry.activeRequestId) {
+      downloadBtn.disabled = false;
+    }
+    progressEl.classList.remove('hidden');
+    if (record.state === DOWNLOAD_STATES.IN_PROGRESS) {
+      progressEl.className = 'progress-line';
+      progressEl.textContent = translateFn('popup_card_state_in_progress');
+    } else if (record.state === DOWNLOAD_STATES.COMPLETE) {
+      progressEl.className = 'progress-line is-done';
+      progressEl.textContent = translateFn('popup_card_state_done');
+      // A truncated or partial file keeps its warning.
+      if (!record.hasNote && !silent) {
+        announceDownloaded(record);
+      }
+    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+      progressEl.className = 'error-line';
+      progressEl.textContent = localizeError(record.error, translateFn);
+    } else {
+      progressEl.classList.add('hidden');
+      progressEl.textContent = '';
+      if (record.state === DOWNLOAD_STATES.CANCELLED && !silent) {
+        setStatusBanner(translateFn('popup_status_download_cancelled'));
+      }
+    }
+  }
+
+  /**
+   * Records a DOWNLOAD_STATE_CHANGED message against the card that started the download.
+   * @param {{ requestId?: string, state: string, error?: string }} message
+   */
+  function handleDownloadStateChanged(message) {
+    const { requestId } = message;
+    if (!requestId) {
+      return;
+    }
+    const record = outcomes.get(requestId);
+    if (!record) {
+      // The answer to the download request is still on its way.
+      if (state.localPendingRequestIds.has(requestId)) {
+        outcomes.hold(message);
+      }
+      return;
+    }
+    const error = message.error || '';
+    if (record.state === message.state && record.error === error) {
+      return;
+    }
+    record.state = message.state;
+    record.error = error;
+    if (typeof message.downloadId === 'number') {
+      record.downloadId = message.downloadId;
+    }
+    if (record.batch) {
+      const { failures } = record.batch;
+      let changed = false;
+      if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
+        changed = !failures.has(requestId);
+        failures.set(requestId, record.error);
+      } else {
+        changed = failures.delete(requestId);
+      }
+      // A file that merely completes leaves the summary as it is: rewriting it would announce it again.
+      if (changed && record.batch === currentBatch && currentBatch.summary) {
+        scheduleSummaryRewrite(currentBatch);
+      }
+    }
+    showTrackedOutcome(requestId, record);
+  }
+
+  /**
+   * Renders a record on its card, when that card still follows this request.
+   * @param {string} requestId
+   * @param {object} record
+   */
+  function showTrackedOutcome(requestId, record) {
+    const entry = state.cardsByUrl.get(record.url);
+    const followed = Boolean(entry) && entry.trackedRequestId === requestId;
+    if (followed) {
+      renderDownloadOutcome(entry, record);
+    }
+    // A failure must be seen: without a card on screen to carry it, the banner does.
+    const unseen = !followed || state.lightboxEntry || entry.card.classList.contains('hidden');
+    // A batch speaks for its files only while its progress or its summary is what the banner shows.
+    const { batch } = record;
+    const alone = !batch || batch !== currentBatch
+      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText);
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
+      setStatusBanner(translateFn('popup_status_download_failed_named', [
+        leafName(record.name),
+        localizeError(record.error, translateFn)
+      ]), true);
+    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
+      if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
+        setStatusBanner('');
+      }
+      announceStatus(entry.progressEl.textContent);
+    }
+  }
+
+  /**
+   * Follows a download the browser accepted until its real end.
+   * @param {object} entry
+   * @param {string} requestId
+   * @param {{ name: string, hasNote: boolean, downloadId: number }} details
+   */
+  function trackDownload(entry, requestId, { name, hasNote, downloadId }) {
+    const record = { url: entry.item.url, name, hasNote, downloadId, state: DOWNLOAD_STATES.IN_PROGRESS, error: '' };
+    const early = outcomes.track(requestId, record);
+    entry.trackedRequestId = requestId;
+    renderDownloadOutcome(entry, record);
+    if (early) {
+      handleDownloadStateChanged(early);
+    }
   }
 
   /**
@@ -998,6 +1296,11 @@ export function createPopupController(deps = {}) {
     applyActiveFilterUi();
     applyImageFiltersUi();
     persistPopupUiState();
+    // The render below removes the focused Reset button.
+    const allBtn = els.filterBtns.find((btn) => btn.dataset.filter === 'all');
+    if (allBtn && typeof allBtn.focus === 'function') {
+      allBtn.focus();
+    }
     hideBatchConfirm();
     renderList();
   }
@@ -1023,6 +1326,7 @@ export function createPopupController(deps = {}) {
     );
     const requestId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     entry.activeRequestId = requestId;
+    entry.trackedRequestId = '';
     entry.showingCapWarning = false;
     state.localPendingRequestIds.add(requestId);
     setStatusBanner('');
@@ -1045,11 +1349,14 @@ export function createPopupController(deps = {}) {
         : translateFn(isHlsItem(item) ? 'popup_status_hls_preparing' : 'popup_status_preparing'))
       : '';
     progressEl.classList.toggle('hidden', !isOffscreenBuild);
+    hideProgressBar(entry);
     if (isOffscreenBuild) {
+      setProgressBar(entry, Number.NaN);
       announceProgress(requestId, 0, progressEl.textContent);
     }
 
     let failed = false;
+    let accepted = null;
     try {
       const effectiveUrl = entry.recoloredSvgUrl || item.url;
       const response = await chromeApi.runtime.sendMessage({
@@ -1083,9 +1390,13 @@ export function createPopupController(deps = {}) {
       if (!response || !response.ok) {
         throw new Error((response && response.error) || 'DOWNLOAD_FAILED');
       }
-      showDownloadSuccessStatus(response);
+      const hasNote = showDownloadSuccessStatus(response);
       if (isOffscreenBuild) {
         progressEl.classList.add('hidden');
+      }
+      if (typeof response.downloadId === 'number') {
+        const target = options.filenameOverride || item.suggestedFilename || DEFAULT_FILENAMES.BASE;
+        accepted = { name: target, hasNote, downloadId: response.downloadId };
       }
     } catch (err) {
       failed = true;
@@ -1103,6 +1414,7 @@ export function createPopupController(deps = {}) {
     } finally {
       state.localPendingRequestIds.delete(requestId);
       resetProgressAnnouncement(requestId);
+      hideProgressBar(entry);
       if (entry.activeRequestId === requestId) {
         entry.activeRequestId = '';
       }
@@ -1122,7 +1434,9 @@ export function createPopupController(deps = {}) {
       if (entry.audioExtractBtn) {
         entry.audioExtractBtn.disabled = false;
       }
-      if (!failed) {
+      if (accepted) {
+        trackDownload(entry, requestId, accepted);
+      } else if (!failed) {
         updateStreamLimitWarning(entry, cardContext);
       }
     }
@@ -1172,6 +1486,9 @@ export function createPopupController(deps = {}) {
           subtitleUrl,
           subtitleFormat: fmt,
           filename: stem,
+          // Protected playlists only answer to the page that embeds them.
+          referer: entry.item.referer || state.activeTabUrl || '',
+          tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1,
           allowFolders: isFolderFilenameTemplate(state.settings.filenameTemplate),
           saveAs: Boolean(state.settings.promptSaveAs)
         }
@@ -1211,6 +1528,7 @@ export function createPopupController(deps = {}) {
       return;
     }
     state.activeCompanionUrl = resolvedUrl;
+    setCompanionRunning(entry, true);
     const prevCardCompanionLabel = entry && entry.companionBtn ? entry.companionBtn.textContent : '';
     const prevPageCompanionLabel = els.companionPageBtn && !entry ? els.companionPageBtn.textContent : '';
     if (entry && entry.companionBtn) {
@@ -1251,6 +1569,7 @@ export function createPopupController(deps = {}) {
       if (state.activeCompanionUrl === resolvedUrl) {
         state.activeCompanionUrl = '';
       }
+      setCompanionRunning(entry, false);
       if (entry && entry.companionBtn) {
         entry.companionBtn.disabled = false;
         entry.companionBtn.textContent = prevCardCompanionLabel;
@@ -1374,6 +1693,7 @@ export function createPopupController(deps = {}) {
         entry.companionBtn.classList.toggle('hidden', !state.companionAvailable);
       }
       refreshAudioExtractButton(entry, cardContext);
+      refreshMoreButton(entry);
     }
   }
 
@@ -1541,6 +1861,26 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Builds the empty state shortcut to the header "Reload tab" action.
+   * @returns {HTMLButtonElement}
+   */
+  function createEmptyReloadButton() {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-compact empty-reload-btn';
+    button.textContent = translateFn('popup_action_reload_tab');
+    button.title = translateFn('popup_action_reload_tab_title');
+    button.addEventListener('click', () => {
+      // The header button is disabled while a reload is already under way.
+      if (!els.reloadTabBtn.disabled) {
+        return reloadActiveTabAndCapture();
+      }
+      return undefined;
+    });
+    return button;
+  }
+
+  /**
    * Updates banners and reconciles the media card list without destroying active card state.
    */
   function renderList() {
@@ -1617,12 +1957,19 @@ export function createPopupController(deps = {}) {
         }
       } else {
         emptyResetBtn = null;
-        const emptyMsg = doc.createElement('span');
-        emptyMsg.textContent = emptyMsgText;
-        const emptyHint = doc.createElement('span');
-        emptyHint.className = 'empty-state-hint';
-        emptyHint.textContent = translateFn('popup_status_empty_hint');
-        empty.replaceChildren(emptyMsg, emptyHint);
+        // Reloading cannot help on a browser page, which the extension never reads.
+        const canReload = isHttpUrl(state.activeTabUrl);
+        if (canReload && emptyReloadBtn && emptyReloadBtn.parentNode === empty) {
+          empty.children[0].textContent = emptyMsgText;
+        } else {
+          const emptyMsg = doc.createElement('span');
+          emptyMsg.textContent = emptyMsgText;
+          const emptyHint = doc.createElement('span');
+          emptyHint.className = 'empty-state-hint';
+          emptyHint.textContent = translateFn('popup_status_empty_hint');
+          emptyReloadBtn = canReload ? createEmptyReloadButton() : null;
+          empty.replaceChildren(...[emptyMsg, emptyHint, emptyReloadBtn].filter(Boolean));
+        }
       }
       if (!existingEmpty) {
         els.mediaList.appendChild(empty);
@@ -1631,6 +1978,8 @@ export function createPopupController(deps = {}) {
     }
 
     if (existingEmpty) {
+      moveFocusOutOf(emptyReloadBtn, els.searchInput);
+      emptyReloadBtn = null;
       existingEmpty.remove();
     }
 
@@ -1670,6 +2019,7 @@ export function createPopupController(deps = {}) {
           setAriaDisabled(entry.cancelBtn, false);
         }
         entry.progressEl.classList.add('hidden');
+        hideProgressBar(entry);
       }
       entry.card.classList.remove('hidden');
       return entry;
@@ -1829,6 +2179,7 @@ export function createPopupController(deps = {}) {
           setStatusBanner('');
         }
       }
+      state.firstLoadSettled = true;
       updateCounts();
       renderList();
     } catch (err) {
@@ -1837,6 +2188,7 @@ export function createPopupController(deps = {}) {
       }
       state.items = [];
       state.lastLoadError = true;
+      state.firstLoadSettled = true;
       updateCounts();
       renderList();
       setStatusBanner(localizeError(err.message, translateFn), true);
@@ -1949,6 +2301,7 @@ export function createPopupController(deps = {}) {
 
     const targetTabId = state.activeTabId;
     els.reloadTabBtn.disabled = true;
+    headerGroup.sync();
     setStatusBanner(translateFn('popup_status_reloading_tab'));
 
     try {
@@ -2008,7 +2361,7 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Executes a sequential batch of direct and stream downloads with stop support.
+   * Queues a batch of direct and stream downloads in the background.
    * @param {Array<object>} batchItems
    */
   async function executeBatchDownloads(batchItems) {
@@ -2017,12 +2370,215 @@ export function createPopupController(deps = {}) {
       state,
       chromeApi,
       translateFn,
-      setStatusBanner,
+      setStatusBanner: setBatchBanner,
       hideBatchConfirm,
       renderList,
       isFolderFilenameTemplate,
-      batchDelayMs
+      registerItems: registerBatchItems,
+      onSummary: publishBatchSummary
     });
+  }
+
+  /**
+   * Dependencies shared by the two ways the queue state reaches the popup.
+   * @param {object} snapshot
+   * @returns {object}
+   */
+  function batchSnapshotDeps(snapshot) {
+    return { snapshot, state, translateFn, setStatusBanner: setBatchBanner, renderList, onSummary: publishBatchSummary };
+  }
+
+  /**
+   * Prepares to follow each file of a batch. Nothing is shown until the queue reaches it.
+   * @param {Array<{ url: string, filename?: string, requestId: string }>} payloads
+   */
+  function registerBatchItems(payloads) {
+    currentBatch = {
+      activeRequestId: '',
+      startedCount: 0,
+      failedCount: 0,
+      failures: new Map(),
+      summary: null,
+      bannerText: '',
+      rewriteTimer: null
+    };
+    for (const { url, filename, requestId } of payloads) {
+      outcomes.track(requestId, {
+        url,
+        name: filename || DEFAULT_FILENAMES.BASE,
+        hasNote: false,
+        downloadId: null,
+        state: null,
+        error: '',
+        batch: currentBatch
+      });
+      const entry = state.cardsByUrl.get(url);
+      if (entry) {
+        entry.trackedRequestId = requestId;
+      }
+    }
+  }
+
+  /**
+   * Reads from the queue counters what became of the file it just finished handing to the browser:
+   * a download that stays in progress announces nothing by itself.
+   * @param {{ activeRequestId?: string, startedCount?: number, failedCount?: number, lastError?: string }} snapshot
+   */
+  function followBatchQueue(snapshot) {
+    const batch = currentBatch;
+    if (!batch || batch.summary) {
+      return;
+    }
+    const finishedId = batch.activeRequestId;
+    if (finishedId && snapshot.activeRequestId !== finishedId) {
+      const record = outcomes.get(finishedId);
+      if (record && record.state === null) {
+        if (snapshot.startedCount > batch.startedCount) {
+          record.state = DOWNLOAD_STATES.IN_PROGRESS;
+          showTrackedOutcome(finishedId, record);
+        } else if (snapshot.failedCount > batch.failedCount && !isCancelledErrorCode(snapshot.lastError)) {
+          // Already counted by the queue, so it is not added to the late failures.
+          record.state = DOWNLOAD_STATES.INTERRUPTED;
+          record.error = snapshot.lastError;
+          showTrackedOutcome(finishedId, record);
+        }
+      }
+    }
+    batch.activeRequestId = snapshot.activeRequestId || '';
+    batch.startedCount = snapshot.startedCount || 0;
+    batch.failedCount = snapshot.failedCount || 0;
+  }
+
+  /**
+   * Writes the summary of a batch, moving the files refused after they started to the failures.
+   * @param {object} summary
+   */
+  function publishBatchSummary(summary) {
+    const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
+    if (late.length === 0) {
+      setStatusBanner(...describeBatchOutcome(summary, translateFn));
+    } else {
+      // After Stop the queue also counts the file it cancelled, which did not fail.
+      const cancelled = summary.aborted && isCancelledErrorCode(summary.lastError) ? 1 : 0;
+      const adjusted = {
+        ...summary,
+        aborted: false,
+        startedCount: Math.max(0, summary.startedCount - late.length),
+        failedCount: summary.failedCount - cancelled + late.length,
+        lastError: late.at(-1)
+      };
+      if (summary.aborted) {
+        const partial = translateFn('popup_status_batch_partial', [
+          String(adjusted.startedCount),
+          String(adjusted.failedCount),
+          localizeError(adjusted.lastError, translateFn)
+        ]);
+        setStatusBanner(`${translateFn('popup_status_batch_stopped')} ${partial}`, true);
+      } else {
+        setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
+      }
+    }
+    if (currentBatch) {
+      currentBatch.summary = summary;
+      currentBatch.bannerText = els.statusBanner.textContent;
+    }
+  }
+
+  /**
+   * Rewrites the summary once for a burst of late state changes, unless something replaced it.
+   * @param {object} batch
+   */
+  function scheduleSummaryRewrite(batch) {
+    if (batch.rewriteTimer !== null) {
+      return;
+    }
+    batch.rewriteTimer = setTimeout(() => {
+      batch.rewriteTimer = null;
+      if (batch === currentBatch && els.statusBanner.textContent === batch.bannerText) {
+        publishBatchSummary(batch.summary);
+      }
+    }, BATCH_SUMMARY_COALESCE_MS);
+  }
+
+  /**
+   * Fits the popup to a screen too short for its normal height, so that only the list scrolls.
+   */
+  function applyScreenHeightCap() {
+    const available = Number(win.screen && win.screen.availHeight);
+    const style = doc.documentElement && doc.documentElement.style;
+    if (!(available > 0) || !style || typeof style.setProperty !== 'function') {
+      return;
+    }
+    const fitting = Math.max(POPUP_MIN_HEIGHT_PX, available - BROWSER_CHROME_HEIGHT_PX);
+    if (fitting < POPUP_MAX_HEIGHT_PX) {
+      style.setProperty('--popup-max-height', `${fitting}px`);
+    }
+  }
+
+  /**
+   * Marks the document when it is rendered in the side panel: an extension view that is neither the
+   * action popup nor a tab. The button that opens the panel would close it from there.
+   * @returns {Promise<void>}
+   */
+  async function markSidePanel() {
+    const root = doc.documentElement;
+    const views = chromeApi.extension && chromeApi.extension.getViews;
+    if (!root || !root.classList || typeof views !== 'function'
+      || !chromeApi.tabs || typeof chromeApi.tabs.getCurrent !== 'function') {
+      return;
+    }
+    try {
+      if (chromeApi.extension.getViews({ type: 'popup' }).includes(win)) {
+        return;
+      }
+      if (!(await chromeApi.tabs.getCurrent())) {
+        root.classList.add('is-side-panel');
+      }
+    } catch {
+      // Unknown surface: the media queries still apply
+    }
+  }
+
+  /**
+   * Applies the answer to a cancel request. A queue that no longer runs (its worker died) releases
+   * the controls; its counters are then empty, so the last ones seen are used.
+   * @param {object} response
+   */
+  function applyCancelAnswer(response) {
+    if (!response || !response.ok || state.batchStartPending) {
+      return;
+    }
+    const lost = !response.running && !response.total && currentBatch;
+    applyBatchSnapshot(batchSnapshotDeps(lost
+      ? { ...response, startedCount: currentBatch.startedCount, failedCount: currentBatch.failedCount }
+      : response));
+  }
+
+  /**
+   * The queue reports twice per file: an unchanged text is not rewritten, so it is not read again.
+   * @param {string} text
+   * @param {boolean} [isError]
+   * @param {object} [options]
+   */
+  function setBatchBanner(text, isError, options) {
+    if (!text || els.statusBanner.textContent !== text) {
+      setStatusBanner(text, isError, options);
+    }
+  }
+
+  /**
+   * Picks up a batch still running in the background after the popup was closed.
+   * @returns {Promise<void>}
+   */
+  async function restoreBatchState() {
+    try {
+      const response = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
+      if (response && response.ok && response.running) {
+        applyBatchSnapshot(batchSnapshotDeps(response));
+      }
+    } catch {
+      // Without an answer there is no batch to follow
+    }
   }
 
   /**
@@ -2131,10 +2687,13 @@ export function createPopupController(deps = {}) {
         isRecording ? 'popup_action_stop_capture_title' : 'popup_action_capture_tab_title'
       );
     }
+    const label = translateFn(isRecording ? 'popup_action_stop_capture' : 'popup_action_capture_tab');
+    if (els.tabCaptureBtn) {
+      // The label is only visible while recording: the accessible name must follow it.
+      els.tabCaptureBtn.setAttribute('aria-label', label);
+    }
     if (els.tabCaptureLabel) {
-      els.tabCaptureLabel.textContent = translateFn(
-        isRecording ? 'popup_action_stop_capture' : 'popup_action_capture_tab'
-      );
+      els.tabCaptureLabel.textContent = label;
     }
   }
 
@@ -2292,11 +2851,28 @@ export function createPopupController(deps = {}) {
         isHls: isHlsItem(entry.item)
       });
       entry.progressEl.classList.remove('hidden');
+      setProgressBar(entry, progressOpts.isLiveRecord ? Number.NaN : progressPercent(message.done, message.total));
       announceProgress(
         message.requestId || entry.activeRequestId,
         progressPercent(message.done, message.total),
         entry.progressEl.textContent
       );
+      return;
+    }
+
+    if (message.type === MESSAGE_TYPES.BATCH_QUEUE_PROGRESS) {
+      // A queue this popup did not start is about to be adopted: the last batch's failures are not its own.
+      if (message.running && !state.batchRunning) {
+        currentBatch = null;
+      }
+      followBatchQueue(message);
+      handleBatchProgress(batchSnapshotDeps(message));
+      return;
+    }
+
+    if (message.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
+      handleDownloadStateChanged(message);
+      historyCtrl.scheduleRefresh();
       return;
     }
 
@@ -2313,6 +2889,18 @@ export function createPopupController(deps = {}) {
         state.activeBuildsByUrl.delete(message.url);
       }
       if (message.requestId && state.localPendingRequestIds.has(message.requestId)) {
+        return;
+      }
+      // A second attempt of a refused file also reports here: its outcome is already followed.
+      const tracked = outcomes.get(message.requestId);
+      if (message.ok && tracked && !tracked.batch) {
+        // Progress of the second attempt attached a build to the card again, and nothing else ends it.
+        const followed = state.cardsByUrl.get(tracked.url);
+        if (followed && followed.activeRequestId === message.requestId) {
+          endCardBuild(followed);
+          resetProgressAnnouncement(message.requestId);
+          renderDownloadOutcome(followed, tracked);
+        }
         return;
       }
       if (state.activeTabCapture && message.requestId === state.activeTabCapture.requestId) {
@@ -2335,6 +2923,7 @@ export function createPopupController(deps = {}) {
         entry.activeRequestId = '';
       }
       resetProgressAnnouncement(message.requestId);
+      hideProgressBar(entry);
       entry.downloadBtn.disabled = false;
       moveFocusOutOf(entry.stopRecordBtn, entry.downloadBtn);
       moveFocusOutOf(entry.cancelBtn, entry.downloadBtn);
@@ -2347,15 +2936,22 @@ export function createPopupController(deps = {}) {
         entry.cancelBtn.classList.add('hidden');
         setAriaDisabled(entry.cancelBtn, false);
       }
-      if (message.ok) {
+      const fromBatch = isBatchRequestId(message.requestId);
+      if (message.ok && tracked && tracked.state) {
+        renderDownloadOutcome(entry, tracked);
+      } else if (message.ok) {
         entry.progressEl.classList.add('hidden');
-        showDownloadSuccessStatus(message);
+        if (!fromBatch) {
+          showDownloadSuccessStatus(message);
+        }
         updateStreamLimitWarning(entry, cardContext);
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
-        setStatusBanner(translateFn('popup_status_download_cancelled'));
+        if (!fromBatch) {
+          setStatusBanner(translateFn('popup_status_download_cancelled'));
+        }
       } else {
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
@@ -2380,6 +2976,32 @@ export function createPopupController(deps = {}) {
       }, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
     }
   }
+
+  /**
+   * Closes one of the drawers, keeping focus, the toggle state and its armed confirmation in step.
+   * @param {HTMLElement | null} drawer
+   * @param {HTMLElement | null} toggle
+   * @param {{ resetClearConfirm?: Function }} controller
+   * @returns {boolean} false when the drawer was not open
+   */
+  function closeDrawer(drawer, toggle, controller) {
+    if (!drawer || drawer.classList.contains('hidden')) {
+      return false;
+    }
+    moveFocusOutOf(drawer, toggle);
+    drawer.classList.add('hidden');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.classList.remove('is-active');
+    }
+    if (typeof controller.resetClearConfirm === 'function') {
+      controller.resetClearConfirm();
+    }
+    return true;
+  }
+
+  const closePackDrawer = () => closeDrawer(els.packDrawer, els.packToggleBtn, packCtrl);
+  const closeHistoryDrawer = () => closeDrawer(els.historyDrawer, els.historyToggleBtn, historyCtrl);
 
   /**
    * Handles global keyboard navigation: Escape closes previews, dismisses batch confirmations,
@@ -2417,28 +3039,7 @@ export function createPopupController(deps = {}) {
         closeLightbox();
         return;
       }
-      if (els.packDrawer && !els.packDrawer.classList.contains('hidden')) {
-        moveFocusOutOf(els.packDrawer, els.packToggleBtn);
-        els.packDrawer.classList.add('hidden');
-        if (els.packToggleBtn) {
-          els.packToggleBtn.setAttribute('aria-expanded', 'false');
-          els.packToggleBtn.classList.remove('is-active');
-        }
-        if (typeof packCtrl.resetClearConfirm === 'function') {
-          packCtrl.resetClearConfirm();
-        }
-        return;
-      }
-      if (els.historyDrawer && !els.historyDrawer.classList.contains('hidden')) {
-        moveFocusOutOf(els.historyDrawer, els.historyToggleBtn);
-        els.historyDrawer.classList.add('hidden');
-        if (els.historyToggleBtn) {
-          els.historyToggleBtn.setAttribute('aria-expanded', 'false');
-          els.historyToggleBtn.classList.remove('is-active');
-        }
-        if (typeof historyCtrl.resetClearConfirm === 'function') {
-          historyCtrl.resetClearConfirm();
-        }
+      if (closePackDrawer() || closeHistoryDrawer()) {
         return;
       }
       if (state.pendingClearConfirm) {
@@ -2772,12 +3373,9 @@ export function createPopupController(deps = {}) {
       state.batchAbortRequested = true;
       // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
       setAriaDisabled(els.stopBatchBtn, true);
-      if (state.activeBatchRequestId) {
-        chromeApi.runtime.sendMessage({
-          type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
-          requestId: state.activeBatchRequestId
-        }).catch(() => {});
-      }
+      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE })
+        .then(applyCancelAnswer)
+        .catch(() => {});
     });
 
     // Tab capture needs both the tabCapture API and the offscreen document API (absent on Firefox).
@@ -2812,6 +3410,9 @@ export function createPopupController(deps = {}) {
       }
     }
 
+    await markSidePanel();
+    headerGroup.sync();
+
     if (els.optionsBtn) {
       els.optionsBtn.addEventListener('click', () => {
         chromeApi.runtime.openOptionsPage();
@@ -2831,8 +3432,23 @@ export function createPopupController(deps = {}) {
       }
     }
     historyCtrl.bindHistoryEvents();
+    // Only one drawer at a time: two of them would leave no room for the media list.
+    if (els.historyToggleBtn && els.historyDrawer) {
+      // Registered after the history controller, so the drawer already shows its new state here.
+      els.historyToggleBtn.addEventListener('click', () => {
+        if (!els.historyDrawer.classList.contains('hidden')) {
+          closePackDrawer();
+        }
+      });
+    }
     if (els.packToggleBtn) {
-      els.packToggleBtn.addEventListener('click', () => packCtrl.toggleDrawer());
+      els.packToggleBtn.addEventListener('click', () => {
+        const opening = Boolean(els.packDrawer && els.packDrawer.classList.contains('hidden'));
+        if (opening) {
+          closeHistoryDrawer();
+        }
+        return packCtrl.toggleDrawer();
+      });
     }
     if (els.packClearBtn) {
       els.packClearBtn.addEventListener('click', () => packCtrl.clearPack());
@@ -2870,6 +3486,7 @@ export function createPopupController(deps = {}) {
       doc.addEventListener('keydown', handleGlobalKeyDown);
     }
 
+    applyScreenHeightCap();
     try {
       state.settings = await loadSettingsFn();
     } catch {
@@ -2883,6 +3500,7 @@ export function createPopupController(deps = {}) {
     // Fire and forget: refreshHostAccess never rejects and must not delay the media load.
     refreshHostAccess();
     await loadActiveTabMedia();
+    await restoreBatchState();
   }
 
   return {

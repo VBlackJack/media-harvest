@@ -44,19 +44,158 @@ function resolveBatchImageConvertFormat(item, requestedFormat) {
   return normalized;
 }
 
+/** Marks the download requests that belong to a batch, so their card updates stay silent. */
+export const BATCH_REQUEST_PREFIX = 'batch_';
+
 /**
- * Runs a sequential batch of media downloads with status feedback and cancellation support.
+ * Whether a download request was issued by a batch.
+ * @param {unknown} requestId
+ * @returns {boolean}
+ */
+export function isBatchRequestId(requestId) {
+  return typeof requestId === 'string' && requestId.startsWith(BATCH_REQUEST_PREFIX);
+}
+
+/**
+ * Picks the final banner of a batch from the counters of the background queue.
+ * @param {{ startedCount: number, failedCount: number, lastError: string, aborted: boolean, capped: boolean }} summary
+ * @param {Function} translateFn
+ * @returns {[string, boolean, object?]} setStatusBanner arguments
+ */
+export function describeBatchOutcome(summary, translateFn) {
+  const { startedCount, failedCount, lastError } = summary;
+  if (summary.aborted) {
+    return [translateFn(startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'), false];
+  }
+  const capped = summary.capped
+    ? translateFn('popup_status_batch_capped', [String(LIMITS.MAX_BATCH_QUEUE_ITEMS)])
+    : '';
+  if (failedCount > 0) {
+    const failure = startedCount > 0
+      ? translateFn('popup_status_batch_partial', [
+        String(startedCount),
+        String(failedCount),
+        localizeError(lastError, translateFn)
+      ])
+      : localizeError(lastError, translateFn);
+    return [capped ? `${failure} ${capped}` : failure, true];
+  }
+  if (capped) {
+    return [capped, false, { warning: true }];
+  }
+  return [translateFn('popup_status_download_started'), false];
+}
+
+/**
+ * Releases the batch controls. Only the files this popup queued leave the selection: whatever else
+ * the user ticked meanwhile, or in a popup reopened during the batch, stays.
+ * @param {{ state: object, renderList?: Function }} deps
+ */
+function releaseBatch({ state, renderList }) {
+  state.batchRunning = false;
+  state.batchAbortRequested = false;
+  state.batchCapped = false;
+  state.batchBannerKey = '';
+  if (state.selectedUrls) {
+    for (const url of state.batchQueuedUrls || []) {
+      state.selectedUrls.delete(url);
+    }
+    // Files the queue had no room for stay selected, so the next press takes them.
+    for (const url of state.batchUnqueuedUrls || []) {
+      state.selectedUrls.add(url);
+    }
+  }
+  state.batchQueuedUrls = [];
+  state.batchUnqueuedUrls = [];
+  if (typeof renderList === 'function') {
+    renderList();
+  }
+}
+
+/**
+ * Mirrors one state of the background queue into the popup. A running queue this popup did not
+ * start (it was closed and reopened) is adopted so it can still be followed and stopped.
+ * @param {object} options
+ * @param {object} options.snapshot
+ * @param {object} options.state
+ * @param {Function} options.translateFn
+ * @param {Function} [options.setStatusBanner]
+ * @param {Function} [options.renderList]
+ * @param {Function} [options.onSummary] Publishes the final banner in place of the default.
+ * @returns {object | null} The final summary once the batch has ended, else null.
+ */
+export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBanner, renderList, onSummary }) {
+  if (!snapshot) {
+    return null;
+  }
+  const banner = typeof setStatusBanner === 'function' ? setStatusBanner : () => {};
+  if (snapshot.running) {
+    const adopted = !state.batchRunning;
+    if (adopted) {
+      state.batchRunning = true;
+      state.batchAbortRequested = false;
+      state.batchBannerKey = 'popup_status_batch_background';
+      state.batchQueuedUrls = [];
+      state.batchUnqueuedUrls = [];
+    }
+    if (snapshot.aborted) {
+      state.batchAbortRequested = true;
+    } else if (!state.batchAbortRequested && snapshot.total > 0) {
+      const current = Math.min(snapshot.completed + 1, snapshot.total);
+      banner(translateFn(state.batchBannerKey || 'popup_status_batch_progress', [
+        String(current),
+        String(snapshot.total)
+      ]));
+    }
+    if (adopted && typeof renderList === 'function') {
+      renderList();
+    }
+    return null;
+  }
+  if (!state.batchRunning) {
+    return null;
+  }
+  const summary = {
+    startedCount: snapshot.startedCount || 0,
+    failedCount: snapshot.failedCount || 0,
+    lastError: snapshot.lastError || '',
+    aborted: Boolean(state.batchAbortRequested || snapshot.aborted),
+    capped: Boolean(state.batchCapped)
+  };
+  if (typeof onSummary === 'function') {
+    onSummary(summary);
+  } else {
+    banner(...describeBatchOutcome(summary, translateFn));
+  }
+  releaseBatch({ state, renderList });
+  return summary;
+}
+
+/**
+ * Handles a BATCH_QUEUE_PROGRESS message.
+ * @param {object} options Same as applyBatchSnapshot.
+ * @returns {object | null}
+ */
+export function handleBatchProgress(options) {
+  options.state.batchProgressSeen = true;
+  return applyBatchSnapshot(options);
+}
+
+/**
+ * Hands a batch of downloads to the background queue, which keeps running when the popup closes.
+ * Resolves once the queue has accepted or refused the batch, not when the downloads are done.
  * @param {object} options
  * @param {Array<object>} options.batchItems
  * @param {object} options.state
  * @param {object} options.chromeApi
  * @param {Function} options.translateFn
- * @param {Function} options.setStatusBanner
- * @param {Function} options.hideBatchConfirm
- * @param {Function} options.renderList
- * @param {Function} options.isFolderFilenameTemplate
- * @param {number} [options.batchDelayMs=0]
- * @returns {Promise<{ startedCount: number, failedCount: number, lastError: string, aborted: boolean }>}
+ * @param {Function} [options.setStatusBanner]
+ * @param {Function} [options.hideBatchConfirm]
+ * @param {Function} [options.renderList]
+ * @param {Function} [options.isFolderFilenameTemplate]
+ * @param {Function} [options.registerItems] Receives the payloads before they are sent.
+ * @param {Function} [options.onSummary]
+ * @returns {Promise<{ accepted: boolean }>}
  */
 export async function runBatchDownloads({
   batchItems,
@@ -67,14 +206,20 @@ export async function runBatchDownloads({
   hideBatchConfirm,
   renderList,
   isFolderFilenameTemplate,
-  batchDelayMs = 0
+  registerItems,
+  onSummary
 }) {
   if (state.batchRunning || !batchItems || batchItems.length === 0) {
-    return { startedCount: 0, failedCount: 0, lastError: '', aborted: false };
+    return { accepted: false };
   }
 
   state.batchRunning = true;
   state.batchAbortRequested = false;
+  state.batchProgressSeen = false;
+  state.batchBannerKey = 'popup_status_batch_progress';
+  state.batchCapped = batchItems.length > LIMITS.MAX_BATCH_QUEUE_ITEMS;
+  state.batchQueuedUrls = batchItems.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url);
+  state.batchUnqueuedUrls = batchItems.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url);
   if (typeof hideBatchConfirm === 'function') {
     hideBatchConfirm();
   }
@@ -85,132 +230,98 @@ export async function runBatchDownloads({
   const allowFolders = typeof isFolderFilenameTemplate === 'function'
     ? isFolderFilenameTemplate(state.settings.filenameTemplate)
     : false;
-  let startedCount = 0;
-  let failedCount = 0;
-  let lastError = '';
+  const stamp = Date.now();
+  const payloads = batchItems.map((item, index) => buildBatchPayload(item, state, {
+    allowFolders,
+    requestId: `${BATCH_REQUEST_PREFIX}${stamp}_${index}_${Math.random().toString(36).slice(2, 8)}`
+  }));
 
-  let wasAborted = false;
+  if (typeof registerItems === 'function') {
+    registerItems(payloads.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS));
+  }
+
+  let response;
+  // A cancel answered meanwhile says nothing: the queue may not have started yet.
+  state.batchStartPending = true;
   try {
-    for (let i = 0; i < batchItems.length; i += 1) {
-      const item = batchItems[i];
-      if (state.batchAbortRequested) {
-        break;
-      }
-      if (typeof setStatusBanner === 'function') {
-        setStatusBanner(
-          translateFn('popup_status_batch_progress', [String(i + 1), String(batchItems.length)])
-        );
-      }
-      const cardEntry = state.cardsByUrl ? state.cardsByUrl.get(item.url) : null;
-      const selectedPlaylistUrl = cardEntry && cardEntry.qualitySelect && !cardEntry.qualitySelect.classList.contains('hidden')
-        ? cardEntry.qualitySelect.value
-        : item.url;
-      const selectedAudioUrl = cardEntry && cardEntry.audioSelect && !cardEntry.audioSelect.classList.contains('hidden')
-        ? cardEntry.audioSelect.value
-        : '';
-      const convertTo = resolveBatchImageConvertFormat(item, state.imageConvertFormat);
-      const rasterSizePx = convertTo
-        ? (Number(state.imageScalePx) || LIMITS.DEFAULT_SVG_RASTER_SIZE_PX)
-        : 0;
-      const filename = convertTo
-        ? `${(item.suggestedFilename || DEFAULT_FILENAMES.BASE).replace(/\.[^./\\]+$/, '')}.${convertTo}`
-        : item.suggestedFilename;
-      const requestId = (item.isStream || item.isMse || convertTo || item.svgSymbolId)
-        ? `batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-        : '';
-      if (requestId) {
-        state.activeBatchRequestId = requestId;
-        if (state.localPendingRequestIds) {
-          state.localPendingRequestIds.add(requestId);
-        }
-      }
-      try {
-        const response = await chromeApi.runtime.sendMessage({
-          type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
-          payload: {
-            url: item.url,
-            playlistUrl: selectedPlaylistUrl,
-            audioUrl: selectedAudioUrl,
-            convertTo,
-            rasterSizePx,
-            svgSymbolId: item.svgSymbolId || '',
-            width: item.width || 0,
-            height: item.height || 0,
-            isStream: Boolean(item.isStream),
-            isMse: Boolean(item.isMse),
-            mseId: item.mseId || '',
-            frameId: typeof item.frameId === 'number' ? item.frameId : undefined,
-            ext: item.ext || '',
-            mediaType: item.type || '',
-            referer: item.referer || state.activeTabUrl || '',
-            tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1,
-            filename,
-            allowFolders,
-            saveAs: false,
-            requestId
-          }
-        });
-        if (!response || !response.ok) {
-          failedCount += 1;
-          lastError = (response && response.error) || 'DOWNLOAD_FAILED';
-        } else {
-          startedCount += 1;
-        }
-      } catch (err) {
-        failedCount += 1;
-        lastError = (err && err.message) || 'DOWNLOAD_FAILED';
-      } finally {
-        if (requestId && state.localPendingRequestIds) {
-          state.localPendingRequestIds.delete(requestId);
-          if (state.activeBatchRequestId === requestId) {
-            state.activeBatchRequestId = '';
-          }
-        }
-      }
-      if (state.batchAbortRequested) {
-        break;
-      }
-      if (batchDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, batchDelayMs));
-      }
-    }
-
-    if (typeof setStatusBanner === 'function') {
-      if (state.batchAbortRequested) {
-        setStatusBanner(translateFn(
-          startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'
-        ));
-      } else if (failedCount > 0 && startedCount > 0) {
-        setStatusBanner(
-          translateFn('popup_status_batch_partial', [
-            String(startedCount),
-            String(failedCount),
-            localizeError(lastError, translateFn)
-          ]),
-          true
-        );
-      } else if (failedCount > 0) {
-        setStatusBanner(localizeError(lastError, translateFn), true);
-      } else {
-        setStatusBanner(translateFn('popup_status_download_started'));
-      }
-    }
-  } finally {
-    wasAborted = Boolean(state.batchAbortRequested);
-    state.activeBatchRequestId = '';
+    response = await chromeApi.runtime.sendMessage({
+      type: MESSAGE_TYPES.START_BATCH_QUEUE,
+      items: payloads
+    });
+  } catch (err) {
+    response = { ok: false, error: (err && err.message) || 'DOWNLOAD_FAILED' };
+  }
+  state.batchStartPending = false;
+  if (!response || !response.ok) {
+    // Nothing was queued: keep the selection so the user can try again.
     state.batchRunning = false;
     state.batchAbortRequested = false;
-    if (state.selectedUrls && typeof state.selectedUrls.clear === 'function') {
-      state.selectedUrls.clear();
+    state.batchCapped = false;
+    state.batchQueuedUrls = [];
+    state.batchUnqueuedUrls = [];
+    if (typeof setStatusBanner === 'function') {
+      setStatusBanner(localizeError((response && response.error) || 'DOWNLOAD_FAILED', translateFn), true);
     }
     if (typeof renderList === 'function') {
       renderList();
     }
+    return { accepted: false };
   }
+  if (state.batchRunning) {
+    // Stop pressed before the queue existed: the first cancel found nothing to stop.
+    if (state.batchAbortRequested) {
+      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE }).catch(() => {});
+    }
+    // Progress messages are newer than the answer to the start request.
+    if (!state.batchProgressSeen) {
+      applyBatchSnapshot({ snapshot: response, state, translateFn, setStatusBanner, renderList, onSummary });
+    }
+  }
+  return { accepted: true };
+}
+
+/**
+ * Builds the DOWNLOAD_MEDIA payload of one batch item.
+ * @param {object} item
+ * @param {object} state
+ * @param {{ allowFolders: boolean, requestId: string }} options
+ * @returns {object}
+ */
+function buildBatchPayload(item, state, { allowFolders, requestId }) {
+  const cardEntry = state.cardsByUrl ? state.cardsByUrl.get(item.url) : null;
+  const selectedPlaylistUrl = cardEntry && cardEntry.qualitySelect && !cardEntry.qualitySelect.classList.contains('hidden')
+    ? cardEntry.qualitySelect.value
+    : item.url;
+  const selectedAudioUrl = cardEntry && cardEntry.audioSelect && !cardEntry.audioSelect.classList.contains('hidden')
+    ? cardEntry.audioSelect.value
+    : '';
+  const convertTo = resolveBatchImageConvertFormat(item, state.imageConvertFormat);
+  const rasterSizePx = convertTo
+    ? (Number(state.imageScalePx) || LIMITS.DEFAULT_SVG_RASTER_SIZE_PX)
+    : 0;
+  const filename = convertTo
+    ? `${(item.suggestedFilename || DEFAULT_FILENAMES.BASE).replace(/\.[^./\\]+$/, '')}.${convertTo}`
+    : item.suggestedFilename;
   return {
-    startedCount,
-    failedCount,
-    lastError,
-    aborted: wasAborted
+    url: item.url,
+    playlistUrl: selectedPlaylistUrl,
+    audioUrl: selectedAudioUrl,
+    convertTo,
+    rasterSizePx,
+    svgSymbolId: item.svgSymbolId || '',
+    width: item.width || 0,
+    height: item.height || 0,
+    isStream: Boolean(item.isStream),
+    isMse: Boolean(item.isMse),
+    mseId: item.mseId || '',
+    frameId: typeof item.frameId === 'number' ? item.frameId : undefined,
+    ext: item.ext || '',
+    mediaType: item.type || '',
+    referer: item.referer || state.activeTabUrl || '',
+    tabId: typeof state.activeTabId === 'number' ? state.activeTabId : -1,
+    filename,
+    allowFolders,
+    saveAs: false,
+    requestId
   };
 }

@@ -37,6 +37,13 @@
     DEBOUNCE_MAX_WAIT_MS: 2000,
     RESET_DELAY_MS: 2500,
     ICON_SIZE_PX: 14,
+    // Size difference under which a video is considered to fill its parent: keep the plain corner placement
+    FALLBACK_SIZE_TOLERANCE_PX: 16,
+    // A video smaller than this cannot hold the button: keep the plain corner placement
+    MIN_BUTTON_VIDEO_WIDTH_PX: 160,
+    MIN_BUTTON_VIDEO_HEIGHT_PX: 48,
+    OFFSET_TOP_PROPERTY: '--mh-overlay-top',
+    OFFSET_RIGHT_PROPERTY: '--mh-overlay-right',
     BEST_QUALITY: 'best',
     IMAGE_TAG_SELECTOR: 'img'
   });
@@ -202,11 +209,41 @@
     return svg;
   }
 
+  const downloads = OVERLAY_COMMON.createDownloadTracker();
+
+  function clearResetTimer(btn) {
+    clearTimeout(resetTimers.get(btn));
+    resetTimers.delete(btn);
+  }
+
+  /**
+   * Shows a resting label at once: "Started" while the end state is unknown, or the idle label.
+   */
+  function showButtonLabel(btn, labelEl, text) {
+    clearResetTimer(btn);
+    labelEl.textContent = text;
+    btn.title = '';
+    btn.classList.remove('mh-is-cancelable', 'mh-is-error');
+  }
+
+  /**
+   * Builds the callbacks through which the download tracker updates one button.
+   */
+  function createDownloadView(btn, labelEl) {
+    return {
+      started: () => showButtonLabel(btn, labelEl, msg('x_btn_started')),
+      idle: () => showButtonLabel(btn, labelEl, idleLabels.get(btn) || msg('x_btn_download')),
+      done: (note) => flashButtonState(btn, labelEl, msg(note ? 'x_btn_done_partial' : 'x_btn_done'), false, note),
+      failed: (errorCode) => {
+        const errInfo = formatOverlayError(errorCode);
+        flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+      },
+      cancelled: () => flashButtonState(btn, labelEl, msg('x_btn_cancelled'))
+    };
+  }
+
   function flashButtonState(btn, labelEl, text, isError = false, tooltip = '') {
-    const existing = resetTimers.get(btn);
-    if (existing) {
-      clearTimeout(existing);
-    }
+    clearResetTimer(btn);
     labelEl.textContent = text;
     btn.title = tooltip || '';
     btn.classList.remove('mh-is-cancelable');
@@ -223,7 +260,7 @@
   function formatOverlayError(errorCode) {
     const label = OVERLAY_COMMON.formatOverlayError(errorCode, msg);
     const isError = errorCode !== 'DOWNLOAD_CANCELLED';
-    return { label, isError, tooltip: label };
+    return { label, isError, tooltip: OVERLAY_COMMON.formatOverlayErrorTooltip(errorCode, msg) };
   }
 
   /**
@@ -281,16 +318,132 @@
           if (match) {
             // A container shared by several GIFs would carry a single button: use the image's own parent instead
             if (isAnimatedImage && countAnimatedImages(match) > 1) {
-              return video.parentElement || match;
+              return { host: video.parentElement || match, isFallback: false };
             }
-            return match;
+            return { host: match, isFallback: false };
           }
         } catch {
           // Ignore unsupported selector syntax
         }
       }
     }
-    return video.parentElement || null;
+    // A video's bare parent can be far larger than the video (body, column): the button is then offset onto it
+    return { host: video.parentElement || null, isFallback: !isAnimatedImage };
+  }
+
+  // Videos equipped through the parent fallback: one button each, several may share a host
+  const fallbackEntries = new Map();
+  const resizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => positionFallbackEntries())
+    : null;
+
+  function isFallbackHost(host) {
+    return Array.from(fallbackEntries.values()).some((entry) => entry.host === host);
+  }
+
+  /**
+   * Tells whether an equipped video of the same host occupies the same box (stacked preload or
+   * crossfade players): a second button would only cover the first one.
+   * @param {Element} video
+   * @param {Element} host
+   * @returns {boolean}
+   */
+  function isStackedOnEquippedVideo(video, host) {
+    if (typeof video.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    const rect = video.getBoundingClientRect();
+    if (!rect || !(rect.width > 0 && rect.height > 0)) {
+      return false;
+    }
+    const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
+    return Array.from(fallbackEntries).some(([other, entry]) => {
+      if (entry.host !== host) {
+        return false;
+      }
+      const otherRect = other.getBoundingClientRect();
+      return ['left', 'top', 'width', 'height']
+        .every((side) => Math.abs((rect[side] || 0) - (otherRect[side] || 0)) <= tolerance);
+    });
+  }
+
+  /**
+   * Computes how far the video's top right corner lies inside the host's padding box.
+   * @param {Element} video
+   * @param {Element} host
+   * @returns {{ top: number, right: number } | null} null when the plain corner placement applies
+   */
+  function computeFallbackOffsets(video, host) {
+    if (typeof video.getBoundingClientRect !== 'function' || typeof host.getBoundingClientRect !== 'function') {
+      return null;
+    }
+    const inner = video.getBoundingClientRect();
+    const outer = host.getBoundingClientRect();
+    if (inner.width < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_WIDTH_PX
+      || inner.height < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_HEIGHT_PX) {
+      return null;
+    }
+    const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
+    if (outer.width - inner.width <= tolerance && outer.height - inner.height <= tolerance) {
+      return null;
+    }
+    const borderLeft = host.clientLeft || 0;
+    const borderRight = host.offsetWidth > 0 ? host.offsetWidth - host.clientWidth - borderLeft : 0;
+    // A scrolling host moves its absolute children with its content. The body's scroll is the page's own.
+    const scrolls = host !== document.body && host !== document.documentElement;
+    const scrollTop = scrolls ? host.scrollTop || 0 : 0;
+    const scrollLeft = scrolls ? host.scrollLeft || 0 : 0;
+    return {
+      top: Math.round((inner.top || 0) - (outer.top || 0) - (host.clientTop || 0) + scrollTop),
+      right: Math.round((outer.left || 0) + outer.width - (inner.left || 0) - inner.width - borderRight - scrollLeft)
+    };
+  }
+
+  function positionFallbackEntries() {
+    // Every rectangle is read before the first style write, so the page lays out once, not once per video.
+    const placements = Array.from(fallbackEntries, ([video, { host, btn, qualityWrap }]) => ({
+      nodes: [btn, qualityWrap],
+      offsets: computeFallbackOffsets(video, host)
+    }));
+    for (const { nodes, offsets } of placements) {
+      for (const node of nodes) {
+        if (!node.style) {
+          continue;
+        }
+        if (offsets) {
+          node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY, `${offsets.top}px`);
+          node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY, `${offsets.right}px`);
+        } else {
+          node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY);
+          node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY);
+        }
+      }
+    }
+  }
+
+  function unmarkHost(host) {
+    host.removeAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
+    host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS, SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
+  }
+
+  /**
+   * Drops the buttons of fallback videos that left their host (removed or replaced by the page).
+   */
+  function pruneFallbackEntries() {
+    for (const [video, { host, btn, qualityWrap }] of fallbackEntries) {
+      if (video.isConnected !== false && video.parentElement === host) {
+        continue;
+      }
+      fallbackEntries.delete(video);
+      downloads.drop(btn);
+      btn.remove();
+      qualityWrap.remove();
+      resizeObserver?.unobserve(video);
+      if (!isFallbackHost(host)) {
+        resizeObserver?.unobserve(host);
+        unmarkHost(host);
+      }
+    }
   }
 
   function extractSiteTitle(host) {
@@ -378,9 +531,20 @@
     if (!isEnabled) {
       return;
     }
+    pruneFallbackEntries();
     for (const { el: mediaEl, isAnimatedImage } of collectOverlayMediaTargets()) {
-      const host = resolveOverlayHost(mediaEl, isAnimatedImage);
-      if (!host || host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR)) {
+      const { host, isFallback } = resolveOverlayHost(mediaEl, isAnimatedImage);
+      if (!host) {
+        continue;
+      }
+      const hostTaken = host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
+      if (isFallback) {
+        // Per video here: the host only blocks when a dedicated placement already owns it
+        if (fallbackEntries.has(mediaEl) || (hostTaken && !isFallbackHost(host))
+          || isStackedOnEquippedVideo(mediaEl, host)) {
+          continue;
+        }
+      } else if (hostTaken) {
         continue;
       }
       if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl)) {
@@ -394,6 +558,7 @@
 
       const btn = document.createElement('button');
       OVERLAY_COMMON.applyOverlayLang(btn);
+      OVERLAY_COMMON.markOverlayUi(btn);
       btn.type = 'button';
       btn.className = SITE_OVERLAY_CONFIG.BUTTON_CLASS;
       const idleLabel = isAnimatedImage ? msg('overlay_gif_btn_download') : msg('x_btn_download');
@@ -424,6 +589,9 @@
         }
 
         const requestId = `site_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const view = createDownloadView(btn, labelEl);
+        downloads.begin(btn, requestId, view);
+        clearResetTimer(btn);
         pendingRequestIds.set(btn, requestId);
         activeButtonsByRequestId.set(requestId, { btn, labelEl });
         btn.disabled = true;
@@ -460,19 +628,17 @@
           });
 
           if (!response || !response.ok) {
-            const errInfo = formatOverlayError(response && response.error ? response.error : '');
-            flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+            downloads.drop(btn);
+            view.failed(response && response.error ? response.error : '');
             return;
           }
-          const completionNote = OVERLAY_COMMON.formatCompletionNote(response, msg);
-          if (completionNote) {
-            flashButtonState(btn, labelEl, msg('x_btn_done_partial'), false, completionNote);
-          } else {
-            flashButtonState(btn, labelEl, msg('x_btn_done'), false);
+          // "ok" only means the browser accepted the download: the end state comes in a later message
+          if (!downloads.started(requestId, OVERLAY_COMMON.formatCompletionNote(response, msg))) {
+            view.idle();
           }
         } catch (err) {
-          const errInfo = formatOverlayError(err && err.message ? err.message : '');
-          flashButtonState(btn, labelEl, errInfo.label, errInfo.isError, errInfo.tooltip);
+          downloads.drop(btn);
+          view.failed(err && err.message ? err.message : '');
         } finally {
           activeButtonsByRequestId.delete(requestId);
           pendingRequestIds.delete(btn);
@@ -492,6 +658,7 @@
 
       const qualityWrap = document.createElement('div');
       qualityWrap.className = SITE_OVERLAY_CONFIG.QUALITY_WRAP_CLASS;
+      OVERLAY_COMMON.markOverlayUi(qualityWrap);
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
@@ -569,7 +736,13 @@
 
       qualityWrap.append(toggleBtn, menu);
       host.append(btn, qualityWrap);
+      if (isFallback) {
+        fallbackEntries.set(mediaEl, { host, btn, qualityWrap });
+        resizeObserver?.observe(mediaEl);
+        resizeObserver?.observe(host);
+      }
     }
+    positionFallbackEntries();
   }
 
   let debounceTimer = null;
@@ -607,6 +780,9 @@
     isEnabled = false;
     cancelPendingAttach();
     observer.disconnect();
+    resizeObserver?.disconnect();
+    fallbackEntries.clear();
+    downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();
     }
@@ -617,12 +793,14 @@
       wrap.remove();
     }
     for (const host of document.querySelectorAll(`[${SITE_OVERLAY_CONFIG.BUTTON_ATTR}]`)) {
-      host.removeAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
-      host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS, SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
+      unmarkHost(host);
     }
   }
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (downloads.receive(message)) {
+      return;
+    }
     if (!message || message.type !== SITE_OVERLAY_CONFIG.PROGRESS_MESSAGE_TYPE || !message.requestId) {
       return;
     }

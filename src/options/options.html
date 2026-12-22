@@ -31,169 +31,173 @@
       </div>
     </header>
 
-    <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite"></div>
-
     <form id="optionsForm" class="settings-form">
-      <div class="field">
-        <label for="defaultQuality" data-i18n="options_default_quality"></label>
-        <select id="defaultQuality" name="defaultQuality">
-          <option value="best" data-i18n="options_quality_best"></option>
-          <option value="lowest" data-i18n="options_quality_lowest"></option>
-        </select>
-      </div>
+      <section class="panel" aria-labelledby="downloadsSectionTitle">
+        <h2 id="downloadsSectionTitle" class="panel-title" data-i18n="options_section_downloads"></h2>
+        <div class="field-grid">
+          <div class="field">
+            <label for="defaultQuality" data-i18n="options_default_quality"></label>
+            <select id="defaultQuality" name="defaultQuality">
+              <option value="best" data-i18n="options_quality_best"></option>
+              <option value="lowest" data-i18n="options_quality_lowest"></option>
+            </select>
+          </div>
 
-      <div class="field">
-        <label for="filenameTemplate" data-i18n="options_filename_template"></label>
-        <select id="filenameTemplate" name="filenameTemplate">
-          <option value="default" data-i18n="options_template_default"></option>
-          <option value="host_stem" data-i18n="options_template_host_stem"></option>
-          <option value="date_stem" data-i18n="options_template_date_stem"></option>
-          <option value="host_folder" data-i18n="options_template_host_folder"></option>
-          <option value="date_folder" data-i18n="options_template_date_folder"></option>
-        </select>
-      </div>
-
-      <fieldset class="field-group">
-        <legend data-i18n="options_download_folders_title"></legend>
-        <p id="downloadFoldersHint" class="field-hint" data-i18n="options_download_folders_hint"></p>
-        <div class="field">
-          <label for="downloadFolderVideo" data-i18n="options_download_folder_video_label"></label>
-          <input id="downloadFolderVideo" name="downloadFolderVideo" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderVideoError" data-i18n-placeholder="options_download_folder_placeholder">
-          <p id="downloadFolderVideoError" class="field-error hidden"></p>
+          <div class="field">
+            <label for="filenameTemplate" data-i18n="options_filename_template"></label>
+            <select id="filenameTemplate" name="filenameTemplate">
+              <option value="default" data-i18n="options_template_default"></option>
+              <option value="host_stem" data-i18n="options_template_host_stem"></option>
+              <option value="date_stem" data-i18n="options_template_date_stem"></option>
+              <option value="host_folder" data-i18n="options_template_host_folder"></option>
+              <option value="date_folder" data-i18n="options_template_date_folder"></option>
+            </select>
+          </div>
         </div>
-        <div class="field">
-          <label for="downloadFolderImage" data-i18n="options_download_folder_image_label"></label>
-          <input id="downloadFolderImage" name="downloadFolderImage" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderImageError" data-i18n-placeholder="options_download_folder_placeholder">
-          <p id="downloadFolderImageError" class="field-error hidden"></p>
-        </div>
-        <div class="field">
-          <label for="downloadFolderAudio" data-i18n="options_download_folder_audio_label"></label>
-          <input id="downloadFolderAudio" name="downloadFolderAudio" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAudioError" data-i18n-placeholder="options_download_folder_placeholder">
-          <p id="downloadFolderAudioError" class="field-error hidden"></p>
-        </div>
-        <div class="field">
-          <label for="downloadFolderAnimated" data-i18n="options_download_folder_animated_label"></label>
-          <input id="downloadFolderAnimated" name="downloadFolderAnimated" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAnimatedError" data-i18n-placeholder="options_download_folder_placeholder">
-          <p id="downloadFolderAnimatedError" class="field-error hidden"></p>
-        </div>
-        <div class="field">
-          <label for="downloadFolderSubtitle" data-i18n="options_download_folder_subtitle_label"></label>
-          <input id="downloadFolderSubtitle" name="downloadFolderSubtitle" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderSubtitleError" data-i18n-placeholder="options_download_folder_placeholder">
-          <p id="downloadFolderSubtitleError" class="field-error hidden"></p>
-        </div>
-      </fieldset>
 
-      <div class="field">
-        <label for="minImageDimensionPx" data-i18n="options_min_image_px"></label>
-        <input id="minImageDimensionPx" name="minImageDimensionPx" type="number" min="0" max="2000" step="1" aria-describedby="minImageDimensionHint" required>
-        <p id="minImageDimensionHint" class="field-hint" data-i18n="options_min_image_px_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="hlsFetchConcurrency" data-i18n="options_hls_concurrency"></label>
-        <input id="hlsFetchConcurrency" name="hlsFetchConcurrency" type="number" min="1" max="8" step="1" aria-describedby="hlsFetchConcurrencyHint" required>
-        <p id="hlsFetchConcurrencyHint" class="field-hint" data-i18n="options_hls_concurrency_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="largeStreamWarningMb" data-i18n="options_large_stream_mb"></label>
-        <input id="largeStreamWarningMb" name="largeStreamWarningMb" type="number" min="0" max="512" step="1" aria-describedby="largeStreamWarningHint" required>
-        <p id="largeStreamWarningHint" class="field-hint" data-i18n="options_large_stream_mb_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="jpgQualityPercent" data-i18n="options_jpg_quality_label"></label>
-        <input id="jpgQualityPercent" name="jpgQualityPercent" type="number" min="50" max="100" step="1" aria-describedby="jpgQualityHint" required>
-        <p id="jpgQualityHint" class="field-hint" data-i18n="options_jpg_quality_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="maxImageResizePx" data-i18n="options_max_image_resize_label"></label>
-        <select id="maxImageResizePx" name="maxImageResizePx" aria-describedby="maxImageResizeHint">
-          <option value="0" data-i18n="options_max_image_resize_original"></option>
-          <option value="512"></option>
-          <option value="1024"></option>
-          <option value="1920"></option>
-          <option value="2560"></option>
-          <option value="3840"></option>
-        </select>
-        <p id="maxImageResizeHint" class="field-hint" data-i18n="options_max_image_resize_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="audioExportFormat" data-i18n="options_audio_format_label"></label>
-        <select id="audioExportFormat" name="audioExportFormat" aria-describedby="audioExportFormatHint">
-          <option value="m4a" data-i18n="options_audio_format_m4a"></option>
-          <option value="opus" data-i18n="options_audio_format_opus"></option>
-          <option value="wav" data-i18n="options_audio_format_wav"></option>
-        </select>
-        <p id="audioExportFormatHint" class="field-hint" data-i18n="options_audio_format_hint"></p>
-      </div>
-
-      <div class="field">
-        <label for="tabCaptureBitrateMbps" data-i18n="options_tab_capture_bitrate_label"></label>
-        <input id="tabCaptureBitrateMbps" name="tabCaptureBitrateMbps" type="number" min="1" max="16" step="1" aria-describedby="tabCaptureBitrateHint" required>
-        <p id="tabCaptureBitrateHint" class="field-hint" data-i18n="options_tab_capture_bitrate_hint"></p>
-      </div>
-
-      <label class="checkbox-field" for="enableXOverlay">
-        <input id="enableXOverlay" name="enableXOverlay" type="checkbox">
-        <span data-i18n="options_enable_x_overlay"></span>
-      </label>
-
-      <label class="checkbox-field" for="enableSocialOverlay">
-        <input id="enableSocialOverlay" name="enableSocialOverlay" type="checkbox">
-        <span data-i18n="options_enable_social_overlay"></span>
-      </label>
-
-      <label class="checkbox-field" for="enableGenericVideoOverlay">
-        <input id="enableGenericVideoOverlay" name="enableGenericVideoOverlay" type="checkbox">
-        <span data-i18n="options_enable_generic_overlay"></span>
-      </label>
-
-      <label class="checkbox-field" for="enableMseCapture">
-        <input id="enableMseCapture" name="enableMseCapture" type="checkbox">
-        <span data-i18n="options_enable_mse_capture"></span>
-      </label>
-
-      <div class="field">
-        <label class="checkbox-field" for="enableCompanionCookies">
-          <input id="enableCompanionCookies" name="enableCompanionCookies" type="checkbox" aria-describedby="companionCookiesHint">
-          <span data-i18n="options_enable_companion_cookies"></span>
+        <label class="checkbox-field" for="promptSaveAs">
+          <input id="promptSaveAs" name="promptSaveAs" type="checkbox">
+          <span data-i18n="options_prompt_save_as"></span>
         </label>
-        <p id="companionCookiesHint" class="field-hint" data-i18n="options_enable_companion_cookies_hint"></p>
-      </div>
 
-      <label class="checkbox-field" for="promptSaveAs">
-        <input id="promptSaveAs" name="promptSaveAs" type="checkbox">
-        <span data-i18n="options_prompt_save_as"></span>
-      </label>
+        <fieldset class="field-group">
+          <legend data-i18n="options_download_folders_title"></legend>
+          <p id="downloadFoldersHint" class="field-hint" data-i18n="options_download_folders_hint"></p>
+          <div class="field-grid">
+            <div class="field">
+              <label for="downloadFolderVideo" data-i18n="options_download_folder_video_label"></label>
+              <input id="downloadFolderVideo" name="downloadFolderVideo" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderVideoError" data-i18n-placeholder="options_download_folder_placeholder">
+              <p id="downloadFolderVideoError" class="field-error hidden"></p>
+            </div>
+            <div class="field">
+              <label for="downloadFolderImage" data-i18n="options_download_folder_image_label"></label>
+              <input id="downloadFolderImage" name="downloadFolderImage" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderImageError" data-i18n-placeholder="options_download_folder_placeholder">
+              <p id="downloadFolderImageError" class="field-error hidden"></p>
+            </div>
+            <div class="field">
+              <label for="downloadFolderAudio" data-i18n="options_download_folder_audio_label"></label>
+              <input id="downloadFolderAudio" name="downloadFolderAudio" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAudioError" data-i18n-placeholder="options_download_folder_placeholder">
+              <p id="downloadFolderAudioError" class="field-error hidden"></p>
+            </div>
+            <div class="field">
+              <label for="downloadFolderAnimated" data-i18n="options_download_folder_animated_label"></label>
+              <input id="downloadFolderAnimated" name="downloadFolderAnimated" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderAnimatedError" data-i18n-placeholder="options_download_folder_placeholder">
+              <p id="downloadFolderAnimatedError" class="field-error hidden"></p>
+            </div>
+            <div class="field">
+              <label for="downloadFolderSubtitle" data-i18n="options_download_folder_subtitle_label"></label>
+              <input id="downloadFolderSubtitle" name="downloadFolderSubtitle" type="text" autocomplete="off" spellcheck="false" aria-describedby="downloadFoldersHint downloadFolderSubtitleError" data-i18n-placeholder="options_download_folder_placeholder">
+              <p id="downloadFolderSubtitleError" class="field-error hidden"></p>
+            </div>
+          </div>
+        </fieldset>
+      </section>
 
-      <div class="field">
-        <label for="disabledOverlayHosts" data-i18n="options_disabled_overlay_hosts_label"></label>
-        <input id="disabledOverlayHosts" name="disabledOverlayHosts" type="text" aria-describedby="disabledOverlayHostsHint" data-i18n-placeholder="options_disabled_overlay_hosts_placeholder">
-        <p id="disabledOverlayHostsHint" class="field-hint" data-i18n="options_disabled_overlay_hosts_hint"></p>
-      </div>
+      <section class="panel" aria-labelledby="imagesAudioSectionTitle">
+        <h2 id="imagesAudioSectionTitle" class="panel-title" data-i18n="options_section_images_audio"></h2>
+        <div class="field-grid">
+          <div class="field">
+            <label for="minImageDimensionPx" data-i18n="options_min_image_px"></label>
+            <input id="minImageDimensionPx" name="minImageDimensionPx" type="number" min="0" max="2000" step="1" aria-describedby="minImageDimensionHint" required>
+            <p id="minImageDimensionHint" class="field-hint" data-i18n="options_min_image_px_hint"></p>
+          </div>
 
-      <div id="resetConfirmBar" class="reset-confirm hidden" role="group" aria-live="polite">
-        <span class="reset-confirm-text" data-i18n="options_confirm_reset"></span>
-        <div class="reset-confirm-actions">
-          <button id="resetCancelBtn" class="btn btn-secondary" type="button" data-i18n="options_action_cancel_reset"></button>
-          <button id="resetConfirmBtn" class="btn btn-danger" type="button" data-i18n="options_action_confirm_reset"></button>
+          <div class="field">
+            <label for="maxImageResizePx" data-i18n="options_max_image_resize_label"></label>
+            <select id="maxImageResizePx" name="maxImageResizePx" aria-describedby="maxImageResizeHint">
+              <option value="0" data-i18n="options_max_image_resize_original"></option>
+              <option value="512"></option>
+              <option value="1024"></option>
+              <option value="1920"></option>
+              <option value="2560"></option>
+              <option value="3840"></option>
+            </select>
+            <p id="maxImageResizeHint" class="field-hint" data-i18n="options_max_image_resize_hint"></p>
+          </div>
+
+          <div class="field">
+            <label for="jpgQualityPercent" data-i18n="options_jpg_quality_label"></label>
+            <input id="jpgQualityPercent" name="jpgQualityPercent" type="number" min="50" max="100" step="1" aria-describedby="jpgQualityHint" required>
+            <p id="jpgQualityHint" class="field-hint" data-i18n="options_jpg_quality_hint"></p>
+          </div>
+
+          <div class="field">
+            <label for="audioExportFormat" data-i18n="options_audio_format_label"></label>
+            <select id="audioExportFormat" name="audioExportFormat" aria-describedby="audioExportFormatHint">
+              <option value="m4a" data-i18n="options_audio_format_m4a"></option>
+              <option value="opus" data-i18n="options_audio_format_opus"></option>
+              <option value="wav" data-i18n="options_audio_format_wav"></option>
+            </select>
+            <p id="audioExportFormatHint" class="field-hint" data-i18n="options_audio_format_hint"></p>
+          </div>
         </div>
-      </div>
+      </section>
 
-      <div class="actions">
-        <span id="dirtyIndicator" class="dirty-badge hidden" data-i18n="options_unsaved_changes"></span>
-        <button id="resetBtn" class="btn btn-secondary" type="button" data-i18n="options_action_reset"></button>
-        <button id="saveBtn" class="btn btn-primary" type="submit" data-i18n="options_action_save"></button>
-      </div>
+      <section class="panel" aria-labelledby="streamsSectionTitle">
+        <h2 id="streamsSectionTitle" class="panel-title" data-i18n="options_section_streams"></h2>
+        <div class="field-grid">
+          <div class="field">
+            <label for="hlsFetchConcurrency" data-i18n="options_hls_concurrency"></label>
+            <input id="hlsFetchConcurrency" name="hlsFetchConcurrency" type="number" min="1" max="8" step="1" aria-describedby="hlsFetchConcurrencyHint" required>
+            <p id="hlsFetchConcurrencyHint" class="field-hint" data-i18n="options_hls_concurrency_hint"></p>
+          </div>
+
+          <div class="field">
+            <label for="largeStreamWarningMb" data-i18n="options_large_stream_mb"></label>
+            <input id="largeStreamWarningMb" name="largeStreamWarningMb" type="number" min="0" max="512" step="1" aria-describedby="largeStreamWarningHint" required>
+            <p id="largeStreamWarningHint" class="field-hint" data-i18n="options_large_stream_mb_hint"></p>
+          </div>
+
+          <div class="field">
+            <label for="tabCaptureBitrateMbps" data-i18n="options_tab_capture_bitrate_label"></label>
+            <input id="tabCaptureBitrateMbps" name="tabCaptureBitrateMbps" type="number" min="1" max="16" step="1" aria-describedby="tabCaptureBitrateHint" required>
+            <p id="tabCaptureBitrateHint" class="field-hint" data-i18n="options_tab_capture_bitrate_hint"></p>
+          </div>
+        </div>
+
+        <label class="checkbox-field" for="enableMseCapture">
+          <input id="enableMseCapture" name="enableMseCapture" type="checkbox">
+          <span data-i18n="options_enable_mse_capture"></span>
+        </label>
+
+        <div class="field">
+          <label class="checkbox-field" for="enableCompanionCookies">
+            <input id="enableCompanionCookies" name="enableCompanionCookies" type="checkbox" aria-describedby="companionCookiesHint">
+            <span data-i18n="options_enable_companion_cookies"></span>
+          </label>
+          <p id="companionCookiesHint" class="field-hint" data-i18n="options_enable_companion_cookies_hint"></p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="overlaysSectionTitle">
+        <h2 id="overlaysSectionTitle" class="panel-title" data-i18n="options_section_overlays"></h2>
+        <label class="checkbox-field" for="enableXOverlay">
+          <input id="enableXOverlay" name="enableXOverlay" type="checkbox">
+          <span data-i18n="options_enable_x_overlay"></span>
+        </label>
+
+        <label class="checkbox-field" for="enableSocialOverlay">
+          <input id="enableSocialOverlay" name="enableSocialOverlay" type="checkbox">
+          <span data-i18n="options_enable_social_overlay"></span>
+        </label>
+
+        <label class="checkbox-field" for="enableGenericVideoOverlay">
+          <input id="enableGenericVideoOverlay" name="enableGenericVideoOverlay" type="checkbox">
+          <span data-i18n="options_enable_generic_overlay"></span>
+        </label>
+
+        <div class="field">
+          <label for="disabledOverlayHosts" data-i18n="options_disabled_overlay_hosts_label"></label>
+          <input id="disabledOverlayHosts" name="disabledOverlayHosts" type="text" aria-describedby="disabledOverlayHostsHint" data-i18n-placeholder="options_disabled_overlay_hosts_placeholder">
+          <p id="disabledOverlayHostsHint" class="field-hint" data-i18n="options_disabled_overlay_hosts_hint"></p>
+        </div>
+      </section>
     </form>
 
-    <section class="companion-panel" aria-labelledby="companionSectionTitle">
-      <div class="companion-header">
+    <section class="panel" aria-labelledby="companionSectionTitle">
+      <div class="panel-header">
         <div>
-          <h2 id="companionSectionTitle" class="companion-title" data-i18n="options_companion_title"></h2>
+          <h2 id="companionSectionTitle" class="panel-title" data-i18n="options_companion_title"></h2>
           <p class="field-hint" data-i18n="options_companion_desc"></p>
         </div>
         <button id="checkCompanionBtn" class="btn btn-secondary" type="button" data-i18n="options_companion_check"></button>
@@ -213,15 +217,34 @@
       </div>
     </section>
 
-    <section class="companion-panel" aria-labelledby="shortcutsSectionTitle">
-      <div class="companion-header">
+    <section class="panel" aria-labelledby="shortcutsSectionTitle">
+      <div class="panel-header">
         <div>
-          <h2 id="shortcutsSectionTitle" class="companion-title" data-i18n="options_shortcuts_title"></h2>
+          <h2 id="shortcutsSectionTitle" class="panel-title" data-i18n="options_shortcuts_title"></h2>
           <p class="field-hint" data-i18n="options_shortcuts_desc"></p>
         </div>
         <button id="openShortcutsBtn" class="btn btn-secondary btn-compact" type="button" data-i18n="options_action_configure_shortcuts"></button>
       </div>
     </section>
+
+    <!-- Outside the form and last in <main>: a sticky bar only travels within its parent. -->
+    <div class="actions">
+      <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+      <div id="resetConfirmBar" class="reset-confirm hidden" role="group" aria-live="polite">
+        <span class="reset-confirm-text" data-i18n="options_confirm_reset"></span>
+        <div class="reset-confirm-actions">
+          <button id="resetCancelBtn" class="btn btn-secondary" type="button" data-i18n="options_action_cancel_reset"></button>
+          <button id="resetConfirmBtn" class="btn btn-danger" type="button" data-i18n="options_action_confirm_reset"></button>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <span id="dirtyIndicator" class="dirty-badge hidden" data-i18n="options_unsaved_changes"></span>
+        <button id="resetBtn" class="btn btn-secondary" type="button" data-i18n="options_action_reset"></button>
+        <button id="saveBtn" class="btn btn-primary" type="submit" form="optionsForm" data-i18n="options_action_save"></button>
+      </div>
+    </div>
   </main>
 
   <script type="module" src="options.js"></script>

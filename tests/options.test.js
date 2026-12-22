@@ -16,6 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DEFAULT_SETTINGS, DOWNLOAD_FOLDER_SETTING_KEYS, LIMITS } from '../src/config/constants.js';
 import { createOptionsController } from '../src/options/options.js';
 
@@ -495,4 +496,109 @@ test('options Reset after a failed load clears the load failure and unblocks Sav
   const savesBefore = state.saveCalls;
   await controller.handleSubmit({ preventDefault() {} });
   assert.equal(state.saveCalls, savesBefore + 1, 'Save works again after a successful Reset');
+});
+
+// Structural guard of options.html: every setting stays in the form, under a titled section, and the
+// save bar stays where a sticky bar can reach the whole page.
+const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);
+const FORM_ID = 'optionsForm';
+const SECTION_FIELDS = {
+  options_section_downloads: ['defaultQuality', 'filenameTemplate', 'promptSaveAs', ...FOLDER_KEYS],
+  options_section_images_audio: ['minImageDimensionPx', 'maxImageResizePx', 'jpgQualityPercent', 'audioExportFormat'],
+  options_section_streams: [
+    'hlsFetchConcurrency', 'largeStreamWarningMb', 'tabCaptureBitrateMbps', 'enableMseCapture', 'enableCompanionCookies'
+  ],
+  options_section_overlays: [
+    'enableXOverlay', 'enableSocialOverlay', 'enableGenericVideoOverlay', 'disabledOverlayHosts'
+  ]
+};
+
+// Elements of a well-formed HTML file in document order, each with a link to its parent.
+function parseHtml(html) {
+  const elements = [];
+  const stack = [];
+  const source = html.replace(/<!--[\s\S]*?-->/g, '');
+  for (const [, closing, name, rest] of source.matchAll(/<(\/?)([a-zA-Z][\w-]*)((?:"[^"]*"|[^">])*)>/g)) {
+    const tag = name.toLowerCase();
+    if (closing) {
+      assert.equal(stack.pop()?.tag, tag, `unbalanced </${tag}>`);
+      continue;
+    }
+    const attrs = Object.fromEntries(
+      [...rest.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map((m) => [m[1], m[2] ?? ''])
+    );
+    const element = { tag, attrs, parent: stack.at(-1) || null };
+    elements.push(element);
+    if (!VOID_TAGS.has(tag)) {
+      stack.push(element);
+    }
+  }
+  assert.deepEqual(stack, [], 'unclosed elements');
+  return elements;
+}
+
+function ancestors(element) {
+  const chain = [];
+  for (let node = element.parent; node; node = node.parent) {
+    chain.push(node);
+  }
+  return chain;
+}
+
+function readOptionsMarkup() {
+  const elements = parseHtml(readFileSync(new URL('../src/options/options.html', import.meta.url), 'utf8'));
+  const byId = (id) => {
+    const found = elements.find((element) => element.attrs.id === id);
+    assert.ok(found, `#${id} is missing`);
+    return found;
+  };
+  return { elements, byId };
+}
+
+test('options.html keeps every setting field inside the form, each under its titled section', () => {
+  const { elements, byId } = readOptionsMarkup();
+  const expected = Object.values(SECTION_FIELDS).flat();
+  const controls = elements.filter((element) => ['input', 'select', 'textarea'].includes(element.tag));
+  assert.deepEqual(controls.map((element) => element.attrs.id).sort(), [...expected].sort());
+
+  const titles = [];
+  for (const [titleKey, ids] of Object.entries(SECTION_FIELDS)) {
+    const title = elements.find((element) => element.attrs['data-i18n'] === titleKey);
+    assert.ok(title, `${titleKey} title is missing`);
+    assert.equal(title.tag, 'h2', titleKey);
+    const section = title.parent;
+    assert.equal(section.tag, 'section', titleKey);
+    assert.equal(section.attrs['aria-labelledby'], title.attrs.id, titleKey);
+    titles.push(titleKey);
+    for (const id of ids) {
+      const chain = ancestors(byId(id));
+      assert.ok(chain.includes(section), `#${id} belongs to ${titleKey}`);
+      assert.ok(chain.includes(byId(FORM_ID)), `#${id} is inside the form`);
+    }
+  }
+  const documentOrder = elements.map((element) => element.attrs['data-i18n']).filter((key) => titles.includes(key));
+  assert.deepEqual(documentOrder, titles, 'sections keep their order');
+});
+
+test('options.html ends with a save bar holding the status, the badge, Reset, its confirmation and Save', () => {
+  const { elements, byId } = readOptionsMarkup();
+  const bar = elements.find((element) => (element.attrs.class || '').split(' ').includes('actions'));
+  assert.ok(bar, 'save bar is missing');
+  for (const id of ['statusBanner', 'dirtyIndicator', 'resetConfirmBar', 'resetBtn', 'saveBtn']) {
+    assert.ok(ancestors(byId(id)).includes(bar), `#${id} is in the save bar`);
+  }
+  // A sticky bar only travels within its parent: it has to close <main> to stay visible over every card.
+  assert.equal(bar.parent.tag, 'main');
+  assert.equal(elements.filter((element) => element.parent === bar.parent).at(-1), bar);
+
+  assert.equal(byId('statusBanner').attrs.role, 'status');
+  assert.equal(byId('statusBanner').attrs['aria-live'], 'polite');
+  assert.equal(byId('saveBtn').attrs.type, 'submit');
+  assert.equal(byId('saveBtn').attrs.form, FORM_ID, 'Save sits outside the form and still submits it');
+
+  const css = readFileSync(new URL('../src/options/options.css', import.meta.url), 'utf8');
+  const barRule = css.match(/^\.actions \{([^}]*)\}/m)?.[1] || '';
+  assert.match(barRule, /position:\s*sticky;/);
+  assert.match(barRule, /bottom:\s*0;/);
+  assert.match(css, /scroll-padding-bottom:/, 'focused fields are not hidden behind the bar');
 });

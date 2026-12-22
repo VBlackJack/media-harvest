@@ -297,7 +297,11 @@ export function findCompanionAudioUrl(videoUrl, networkItems) {
  */
 export function mergeCapturedMediaEntry(existing, entry, maxCaptured) {
   const list = Array.isArray(existing) ? existing.filter((item) => item && item.url !== entry.url) : [];
-  list.unshift(entry);
+  // A later response for the same URL may not announce a size (304, chunked): keep the known one.
+  const previous = entry.sizeBytes || entry.isStream || !Array.isArray(existing)
+    ? null
+    : existing.find((item) => item && item.url === entry.url && item.sizeBytes > 0);
+  list.unshift(previous ? { ...entry, sizeBytes: previous.sizeBytes } : entry);
   if (list.length <= maxCaptured) {
     return list;
   }

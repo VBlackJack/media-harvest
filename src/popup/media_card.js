@@ -106,6 +106,31 @@ function createPlayOverlay(doc) {
   return badge;
 }
 
+/** Gives each More menu a unique id for aria-controls. */
+let moreSequence = 0;
+
+/**
+ * Builds the three dots icon of the More button.
+ * @param {Document} doc
+ * @returns {SVGElement}
+ */
+function createDotsIcon(doc) {
+  const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('fill', 'currentColor');
+  for (const cx of ['5', '12', '19']) {
+    const dot = doc.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    dot.setAttribute('cx', cx);
+    dot.setAttribute('cy', '12');
+    dot.setAttribute('r', '2');
+    svg.appendChild(dot);
+  }
+  return svg;
+}
+
 const MEDIA_TYPE_LABEL_KEYS = Object.freeze({
   [MEDIA_TYPES.IMAGE]: 'popup_media_type_image',
   [MEDIA_TYPES.VIDEO]: 'popup_media_type_video',
@@ -120,8 +145,9 @@ const MEDIA_TYPE_LABEL_KEYS = Object.freeze({
  * @param {object} item
  * @param {Document} doc
  * @param {(key: string, substitutions?: string[]) => string} translate
+ * @param {boolean} previewable
  */
-function renderThumbnailContent(thumbEl, item, doc, translate) {
+function renderThumbnailContent(thumbEl, item, doc, translate, previewable) {
   const isVideoLike = item.type === MEDIA_TYPES.VIDEO || item.type === MEDIA_TYPES.STREAM;
   const isSvgImage = item.type === MEDIA_TYPES.IMAGE && (
     (item.ext || '').toLowerCase() === DEFAULT_FILENAMES.SVG_EXT || isSvgDataUrl(item.url)
@@ -156,6 +182,24 @@ function renderThumbnailContent(thumbEl, item, doc, translate) {
 
   const typeKey = MEDIA_TYPE_LABEL_KEYS[item.type];
   thumbEl.textContent = item.ext || (typeKey ? translate(typeKey) : '');
+  if (previewable) {
+    // The preview button sits in the More menu: without a picture nothing else invites a click.
+    const marker = createPlayOverlay(doc);
+    marker.classList.add('thumb-play-corner');
+    thumbEl.appendChild(marker);
+  }
+}
+
+/**
+ * Builds the file name tooltip: full name, address and where the item was found.
+ * @param {object} item
+ * @param {(key: string) => string} translate
+ * @returns {string}
+ */
+function buildNameTitle(item, translate) {
+  const fullName = item.suggestedFilename || '';
+  const origin = translate(item.source === MEDIA_SOURCES.NETWORK ? 'popup_badge_network' : 'popup_badge_dom');
+  return [fullName && fullName !== item.url ? fullName : '', item.url, origin].filter(Boolean).join('\n');
 }
 
 /**
@@ -235,7 +279,8 @@ export function renderBadges(badgesEl, item, entry = null, context = {}) {
   if (durationText) {
     badgesEl.appendChild(createBadge(durationText, 'default', doc));
   }
-  const sizeText = formatBytes(item.sizeBytes);
+  // A stream's sizeBytes is the playlist file, not the video.
+  const sizeText = item.isStream ? '' : formatBytes(item.sizeBytes);
   if (sizeText) {
     badgesEl.appendChild(createBadge(sizeText, 'default', doc));
   }
@@ -267,13 +312,6 @@ export function renderBadges(badgesEl, item, entry = null, context = {}) {
       badgesEl.appendChild(createBadge(translate('popup_badge_video_only'), 'warning', doc));
     }
   }
-  badgesEl.appendChild(
-    createBadge(
-      item.source === MEDIA_SOURCES.NETWORK ? translate('popup_badge_network') : translate('popup_badge_dom'),
-      'default',
-      doc
-    )
-  );
 }
 
 /**
@@ -491,12 +529,92 @@ function resolveAudioExtractCapabilities(entry, meta, context = {}) {
 }
 
 /**
+ * Shows the progress bar of a card. An unknown total (NaN) gives an indeterminate bar.
+ * @param {object} entry
+ * @param {number} percent
+ */
+export function setProgressBar(entry, percent) {
+  const bar = entry && entry.progressBar;
+  if (!bar) {
+    return;
+  }
+  const known = Number.isFinite(percent);
+  const value = known ? String(Math.max(0, Math.min(100, Math.round(percent)))) : '';
+  for (const [name, attr] of [['aria-valuemin', '0'], ['aria-valuemax', '100'], ['aria-valuenow', value]]) {
+    if (known) {
+      bar.setAttribute(name, attr);
+    } else {
+      bar.removeAttribute(name);
+    }
+  }
+  bar.classList.toggle('is-indeterminate', !known);
+  const fill = bar.children[0];
+  if (fill && fill.style) {
+    fill.style.width = known ? `${value}%` : '';
+  }
+  bar.classList.remove('hidden');
+}
+
+/**
+ * Hides the progress bar of a card.
+ * @param {object} entry
+ */
+export function hideProgressBar(entry) {
+  if (entry && entry.progressBar) {
+    entry.progressBar.classList.add('hidden');
+  }
+}
+
+/**
+ * Shows the More button only while its menu holds an available action.
+ * @param {object} entry
+ */
+export function refreshMoreButton(entry) {
+  if (!entry || !entry.moreBtn) {
+    return;
+  }
+  const available = Array.from(entry.moreBox.children).some((child) => !child.classList.contains('hidden'));
+  entry.moreBtn.classList.toggle('hidden', !available);
+  if (!available) {
+    setMoreExpanded(entry, false);
+  }
+}
+
+/**
+ * Opens or closes the secondary actions of a card.
+ * @param {object} entry
+ * @param {boolean} expanded
+ */
+function setMoreExpanded(entry, expanded) {
+  // While a companion download runs, its Cancel button lives in the panel and must stay reachable.
+  const open = expanded || Boolean(entry.companionRunning);
+  entry.moreBox.classList.toggle('hidden', !open);
+  entry.moreBtn.setAttribute('aria-expanded', String(open));
+}
+
+/**
+ * Marks a card as having a companion download in progress, which holds its secondary actions open.
+ * @param {object | null} entry
+ * @param {boolean} running
+ */
+export function setCompanionRunning(entry, running) {
+  if (!entry) {
+    return;
+  }
+  entry.companionRunning = running;
+  if (running && entry.moreBtn) {
+    setMoreExpanded(entry, true);
+  }
+}
+
+/**
  * Updates visibility of the audio extraction button based on stream/MSE capabilities or companion availability.
  * @param {object} entry
  * @param {object} [context={}]
  */
 export function refreshAudioExtractButton(entry, context = {}) {
   if (!entry || !entry.audioExtractBtn) {
+    refreshMoreButton(entry);
     return;
   }
   const { item } = entry;
@@ -506,6 +624,7 @@ export function refreshAudioExtractButton(entry, context = {}) {
   const companionOk = !item.isMse && Boolean(context.isCompanionAvailable && context.isCompanionAvailable());
   const visible = !item.isBlocked && (hasSeparateAudio || canBrowserMuxedAudio || canMseAudio || canBrowserDirectWav || companionOk);
   entry.audioExtractBtn.classList.toggle('hidden', !visible);
+  refreshMoreButton(entry);
 }
 
 /**
@@ -594,7 +713,7 @@ export function applyStreamMetadata(entry, meta, context = {}) {
       const option = doc.createElement('option');
       option.value = variant.url;
       const bitrateKbps = variant.bandwidth
-        ? translate('popup_unit_kbps', [String(Math.round(variant.bandwidth / UNIT_CONVERSIONS.BITS_PER_KB))])
+        ? translate('popup_unit_kbps', [String(Math.round(variant.bandwidth / UNIT_CONVERSIONS.BITS_PER_KBPS))])
         : '';
       const estSize = variant.estimatedBytes ? `(~${formatBytes(variant.estimatedBytes)})` : '';
       option.textContent = [variant.resolution, bitrateKbps, estSize].filter(Boolean).join(' ')
@@ -835,7 +954,7 @@ export function createMediaCard(item, context = {}) {
   } else {
     thumbEl.className = 'thumb';
   }
-  renderThumbnailContent(thumbEl, item, doc, translate);
+  renderThumbnailContent(thumbEl, item, doc, translate, canPreview);
   row.appendChild(thumbEl);
 
   const meta = doc.createElement('div');
@@ -844,13 +963,16 @@ export function createMediaCard(item, context = {}) {
   const nameEl = doc.createElement('div');
   nameEl.className = 'filename';
   nameEl.textContent = getLeafFileName(item.suggestedFilename) || item.url;
-  const fullName = item.suggestedFilename || '';
-  nameEl.title = fullName && fullName !== item.url ? `${fullName}\n${item.url}` : item.url;
+  nameEl.title = buildNameTitle(item, translate);
   meta.appendChild(nameEl);
 
   const badgesEl = doc.createElement('div');
   badgesEl.className = 'badges';
   meta.appendChild(badgesEl);
+
+  const actionsEl = doc.createElement('div');
+  actionsEl.className = 'card-actions';
+  meta.appendChild(actionsEl);
 
   row.appendChild(meta);
   card.appendChild(row);
@@ -859,23 +981,29 @@ export function createMediaCard(item, context = {}) {
   previewBox.className = 'preview-box hidden';
   card.appendChild(previewBox);
 
-  const controls = doc.createElement('div');
-  controls.className = 'controls';
+  // Second row, only taking room when a selector, retry or large save applies.
+  const extraEl = doc.createElement('div');
+  extraEl.className = 'card-extra';
+
+  const moreBox = doc.createElement('div');
+  moreBox.className = 'card-more hidden';
+  moreSequence += 1;
+  moreBox.id = `card-more-${moreSequence}`;
 
   const qualitySelect = doc.createElement('select');
   qualitySelect.className = 'quality-select hidden';
   qualitySelect.setAttribute('aria-label', translate('popup_quality_select_label'));
-  controls.appendChild(qualitySelect);
+  extraEl.appendChild(qualitySelect);
 
   const audioSelect = doc.createElement('select');
   audioSelect.className = 'quality-select audio-select hidden';
   audioSelect.setAttribute('aria-label', translate('popup_audio_select_label'));
-  controls.appendChild(audioSelect);
+  extraEl.appendChild(audioSelect);
 
   const subtitleSelect = doc.createElement('select');
   subtitleSelect.className = 'quality-select subtitle-select hidden';
   subtitleSelect.setAttribute('aria-label', translate('popup_subtitle_select_label'));
-  controls.appendChild(subtitleSelect);
+  extraEl.appendChild(subtitleSelect);
 
   const entry = {
     item,
@@ -883,6 +1011,9 @@ export function createMediaCard(item, context = {}) {
     selectCheckbox,
     thumbEl,
     nameEl,
+    actionsEl,
+    moreBox,
+    moreBtn: null,
     badgesEl,
     previewBox,
     qualitySelect,
@@ -932,7 +1063,7 @@ export function createMediaCard(item, context = {}) {
       handlePreview();
     });
     thumbEl.addEventListener('click', handlePreview);
-    controls.appendChild(previewBtn);
+    moreBox.appendChild(previewBtn);
     entry.previewBtn = previewBtn;
   } else if (canLightbox) {
     thumbEl.addEventListener('click', () => {
@@ -952,7 +1083,7 @@ export function createMediaCard(item, context = {}) {
         context.onDownloadSubtitle(entry, subtitleSelect.value, 'vtt');
       }
     });
-    controls.appendChild(subtitleBtn);
+    moreBox.appendChild(subtitleBtn);
     entry.subtitleBtn = subtitleBtn;
 
     const subtitleSrtBtn = doc.createElement('button');
@@ -964,7 +1095,7 @@ export function createMediaCard(item, context = {}) {
         context.onDownloadSubtitle(entry, subtitleSelect.value, 'srt');
       }
     });
-    controls.appendChild(subtitleSrtBtn);
+    moreBox.appendChild(subtitleSrtBtn);
     entry.subtitleSrtBtn = subtitleSrtBtn;
 
     const retryInspectBtn = doc.createElement('button');
@@ -982,7 +1113,7 @@ export function createMediaCard(item, context = {}) {
         context.onHydrateRequest(entry);
       }
     });
-    controls.appendChild(retryInspectBtn);
+    extraEl.appendChild(retryInspectBtn);
     entry.retryInspectBtn = retryInspectBtn;
   }
 
@@ -990,7 +1121,7 @@ export function createMediaCard(item, context = {}) {
     ? null
     : createCopyButton(entry, context.onStatus || (() => {}), doc, translate, context);
   if (copyBtn) {
-    controls.appendChild(copyBtn);
+    moreBox.appendChild(copyBtn);
     entry.copyBtn = copyBtn;
   }
 
@@ -1005,23 +1136,22 @@ export function createMediaCard(item, context = {}) {
         context.onDownloadSubtitle(entry, item.url, 'srt');
       }
     });
-    controls.appendChild(directSrtBtn);
     entry.subtitleSrtBtn = directSrtBtn;
   }
   if (item.type === MEDIA_TYPES.IMAGE && !item.isMse) {
     if (itemExt === DEFAULT_FILENAMES.SVG_EXT || isSvgDataUrl(item.url)) {
       const copySvgBtn = createCopySvgButton(entry, context.onStatus || (() => {}), doc, translate, context);
-      controls.appendChild(copySvgBtn);
+      moreBox.appendChild(copySvgBtn);
       entry.copySvgBtn = copySvgBtn;
     }
     if (itemExt !== IMAGE_CONVERT_FORMATS.PNG) {
       const toPngBtn = createImageConvertButton(IMAGE_CONVERT_FORMATS.PNG, entry, doc, translate, context);
-      controls.appendChild(toPngBtn);
+      moreBox.appendChild(toPngBtn);
       entry.convertPngBtn = toPngBtn;
     }
     if (itemExt !== IMAGE_CONVERT_FORMATS.JPG && itemExt !== 'jpeg') {
       const toJpgBtn = createImageConvertButton(IMAGE_CONVERT_FORMATS.JPG, entry, doc, translate, context);
-      controls.appendChild(toJpgBtn);
+      moreBox.appendChild(toJpgBtn);
       entry.convertJpgBtn = toJpgBtn;
     }
   }
@@ -1048,7 +1178,6 @@ export function createMediaCard(item, context = {}) {
     gifBtn.addEventListener('click', () => {
       context.onExportAnimated(entry, ANIMATED_EXPORT_PRESETS.GIF);
     });
-    controls.appendChild(gifBtn);
     entry.gifExportBtn = gifBtn;
   }
   if (isAnimatedPackEligible && typeof context.onAddToPack === 'function') {
@@ -1061,7 +1190,6 @@ export function createMediaCard(item, context = {}) {
     packBtn.addEventListener('click', () => {
       context.onAddToPack(entry);
     });
-    controls.appendChild(packBtn);
     entry.packAddBtn = packBtn;
   }
 
@@ -1090,7 +1218,7 @@ export function createMediaCard(item, context = {}) {
         context.onExtractAudio(entry, chosenUrl, chosenAudioUrl, !canBrowserAudio);
       }
     });
-    controls.appendChild(audioExtractBtn);
+    moreBox.appendChild(audioExtractBtn);
     entry.audioExtractBtn = audioExtractBtn;
     refreshAudioExtractButton(entry, context);
   }
@@ -1108,17 +1236,15 @@ export function createMediaCard(item, context = {}) {
         context.onCompanionDownload(entry, chosenUrl);
       }
     });
-    controls.appendChild(companionBtn);
+    moreBox.appendChild(companionBtn);
     entry.companionBtn = companionBtn;
   }
 
   let stopRecordBtn = null;
   let saveLargeBtn = null;
-  const isOversizedProgressiveVideo = !item.isStream
-    && !item.isMse
-    && item.type === MEDIA_TYPES.VIDEO
-    && (item.sizeBytes || 0) > LIMITS.MAX_HLS_BUFFER_BYTES;
-  if (item.isStream || isOversizedProgressiveVideo) {
+  // A progressive video may only learn its size later, so it gets the button from the start.
+  const isProgressiveVideo = !item.isStream && !item.isMse && item.type === MEDIA_TYPES.VIDEO;
+  if (item.isStream || isProgressiveVideo) {
     saveLargeBtn = doc.createElement('button');
     saveLargeBtn.type = 'button';
     saveLargeBtn.className = 'action-chip save-large-btn hidden';
@@ -1131,7 +1257,7 @@ export function createMediaCard(item, context = {}) {
         context.onSaveLargeStream(entry, chosenUrl, chosenAudioUrl);
       }
     });
-    controls.appendChild(saveLargeBtn);
+    extraEl.appendChild(saveLargeBtn);
   }
   if (item.isStream) {
     stopRecordBtn = doc.createElement('button');
@@ -1148,7 +1274,6 @@ export function createMediaCard(item, context = {}) {
         context.onStopRecord(entry.activeRequestId);
       }
     });
-    controls.appendChild(stopRecordBtn);
   }
 
   const cancelBtn = doc.createElement('button');
@@ -1187,20 +1312,52 @@ export function createMediaCard(item, context = {}) {
       context.onCancel(entry.activeRequestId);
     }
   });
-  controls.appendChild(cancelBtn);
-
   const downloadBtn = doc.createElement('button');
   downloadBtn.type = 'button';
   downloadBtn.className = 'btn btn-primary';
   downloadBtn.textContent = translate('popup_action_download');
-  controls.appendChild(downloadBtn);
-  card.appendChild(controls);
+
+  const moreBtn = doc.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'icon-btn more-btn';
+  moreBtn.title = translate('popup_card_more');
+  moreBtn.setAttribute('aria-label', translate('popup_card_more_named', [displayName]));
+  moreBtn.setAttribute('aria-controls', moreBox.id);
+  moreBtn.appendChild(createDotsIcon(doc));
+  moreBtn.addEventListener('click', () => {
+    setMoreExpanded(entry, moreBox.classList.contains('hidden'));
+  });
+  entry.moreBtn = moreBtn;
+  setMoreExpanded(entry, false);
+
+  actionsEl.append(...[
+    downloadBtn,
+    stopRecordBtn,
+    cancelBtn,
+    entry.gifExportBtn,
+    item.type === MEDIA_TYPES.SUBTITLE ? entry.subtitleSrtBtn : null,
+    entry.packAddBtn,
+    moreBtn
+  ].filter(Boolean));
+  card.appendChild(extraEl);
+  card.appendChild(moreBox);
 
   const progressEl = doc.createElement('div');
   progressEl.className = 'progress-line hidden';
   // Not a live region: it is rewritten on every tick. The popup announces milestones
   // through its dedicated status announcer instead.
   card.appendChild(progressEl);
+
+  // A sibling of the text line, whose class and content are rewritten on every state change.
+  const progressBar = doc.createElement('div');
+  progressBar.className = 'progress-bar hidden';
+  progressBar.setAttribute('role', 'progressbar');
+  progressBar.setAttribute('aria-label', translate('popup_progress_label'));
+  const progressFill = doc.createElement('span');
+  progressFill.className = 'progress-bar-fill';
+  progressBar.appendChild(progressFill);
+  card.appendChild(progressBar);
+  entry.progressBar = progressBar;
 
   entry.downloadBtn = downloadBtn;
   entry.saveLargeBtn = saveLargeBtn;
@@ -1210,6 +1367,7 @@ export function createMediaCard(item, context = {}) {
   if (saveLargeBtn && !item.isStream) {
     updateStreamLimitWarning(entry, context);
   }
+  refreshMoreButton(entry);
 
   downloadBtn.addEventListener('click', () => {
     const chosenUrl = !qualitySelect.classList.contains('hidden') ? qualitySelect.value : entry.item.url;
@@ -1247,18 +1405,19 @@ export function updateCardEntry(entry, nextItem, context = {}) {
     entry.item.svgMarkup = entry._recoloredSvgMarkup;
     entry.item.svgSymbolId = '';
   }
-  entry.nameEl.textContent = getLeafFileName(nextItem.suggestedFilename) || nextItem.url;
-  const nextFullName = nextItem.suggestedFilename || '';
-  entry.nameEl.title = nextFullName && nextFullName !== nextItem.url
-    ? `${nextFullName}\n${nextItem.url}`
-    : nextItem.url;
+  const nextName = getLeafFileName(nextItem.suggestedFilename) || nextItem.url;
+  entry.nameEl.textContent = nextName;
+  entry.nameEl.title = buildNameTitle(nextItem, translate);
+  if (entry.moreBtn) {
+    entry.moreBtn.setAttribute('aria-label', translate('popup_card_more_named', [nextName]));
+  }
   if (entry.selectCheckbox) {
     entry.selectCheckbox.disabled = Boolean(entry.item.isBlocked);
     if (context.isSelected) {
       entry.selectCheckbox.checked = !entry.item.isBlocked && Boolean(context.isSelected(nextItem.url));
     }
   }
-  renderThumbnailContent(entry.thumbEl, nextItem, doc, translate);
+  renderThumbnailContent(entry.thumbEl, nextItem, doc, translate, Boolean(entry.previewBtn));
   if (hasRecolor) {
     const thumbImg = entry.thumbEl.tagName === 'IMG'
       ? entry.thumbEl

@@ -74,7 +74,9 @@ function createSiteHarness({
   videoSrc = 'https://cdn.example.com/video.mp4',
   imageCount = 0,
   sharedContainerTag = 'main',
-  hostPosition = null
+  hostPosition = null,
+  fallbackRects = null,
+  hostRect = null
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -91,6 +93,12 @@ function createSiteHarness({
       this.src = '';
       this.videoWidth = 1280;
       this.videoHeight = 720;
+      const properties = new Map();
+      this.style = {
+        setProperty: (name, value) => properties.set(name, value),
+        removeProperty: (name) => properties.delete(name),
+        getPropertyValue: (name) => properties.get(name) ?? ''
+      };
       this.classList = {
         add: (...names) => {
           const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -163,6 +171,9 @@ function createSiteHarness({
     }
 
     getBoundingClientRect() {
+      if (this.rect) {
+        return { ...this.rect };
+      }
       return { width: rectWidth, height: rectHeight };
     }
 
@@ -220,9 +231,20 @@ function createSiteHarness({
       images.push(img);
       imageHosts.push(imgHost);
     }
+  } else if (fallbackRects) {
+    // No dedicated container matches: the videos only have their bare parent
+    playerHost.rect = hostRect;
+    for (const rect of fallbackRects) {
+      const item = new FakeElement('video');
+      item.currentSrc = `https://cdn.example.com/v${playerHost.children.length}.mp4`;
+      item.strictClosest = true;
+      item.rect = rect;
+      playerHost.appendChild(item);
+    }
   } else {
     playerHost.appendChild(video);
   }
+  const resize = { observed: new Set(), callback: null };
 
   const storageListeners = [];
   const runtimeListeners = [];
@@ -239,6 +261,9 @@ function createSiteHarness({
     querySelectorAll: (sel) => {
       queryCalls += 1;
       if (sel === 'video') {
+        if (fallbackRects) {
+          return playerHost.children.filter((c) => c.tagName === 'VIDEO');
+        }
         return imageCount > 0 ? [] : [video];
       }
       if (imageCount > 0 && sel.startsWith('img[')) {
@@ -276,6 +301,20 @@ function createSiteHarness({
     },
     document: doc,
     MutationObserver: FakeMutationObserver,
+    ResizeObserver: class {
+      constructor(callback) {
+        resize.callback = callback;
+      }
+      observe(el) {
+        resize.observed.add(el);
+      }
+      unobserve(el) {
+        resize.observed.delete(el);
+      }
+      disconnect() {
+        resize.observed.clear();
+      }
+    },
     chrome: {
       i18n: {
         getMessage: (key) => key,
@@ -311,11 +350,14 @@ function createSiteHarness({
   vm.runInNewContext(SITE_OVERLAY_CODE, sandbox, { filename: pathToFileURL(path.join(ROOT, 'src/content/site_overlay.js')).href });
 
   return {
+    FakeElement,
+    resize,
     playerHost,
     imageHosts,
     sentMessages,
     storageListeners,
     runtimeListeners,
+    lastRequestId: () => sentMessages.at(-1).payload.requestId,
     queryCount: () => queryCalls,
     fireMutation: () => mutationCallback(),
     setResponder: (fn) => {
@@ -562,18 +604,21 @@ test('site_overlay shows the partial label with the note as tooltip on a truncat
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: true }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.equal(btn.title, 'overlay_note_stream_truncated');
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, excludedDurationSec: 42 }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done_partial');
   assert.ok(btn.title.startsWith('popup_status_periods_excluded'));
   assert.equal(btn.classList.contains('mh-is-error'), false);
 
   harness.setResponder(async () => ({ ok: true, downloadId: 1, segmentsTruncated: false, excludedDurationSec: 0 }));
   await btn.dispatchEvent(click);
+  completeLast(harness);
   assert.equal(btn.children[1].textContent, 'x_btn_done');
   assert.equal(btn.title, '');
 });
@@ -598,4 +643,228 @@ test('site_overlay adds the position class only to a static host and removes bot
   // getComputedStyle unavailable or throwing: behave as before (the host becomes the positioned ancestor).
   const unknown = createSiteHarness();
   assert.ok(unknown.playerHost.classList.contains('mh-site-overlay-host-positioned'));
+});
+
+test('site_overlay marks its injected roots, never the page host, so the scanner skips its icons', () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com' });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  assert.equal(btn.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(wrap.hasAttribute('data-media-harvest-ui'), true);
+  assert.equal(harness.playerHost.hasAttribute('data-media-harvest-ui'), false);
+});
+
+const PAGE_RECT = { left: 0, top: 0, width: 1200, height: 900 };
+const UPPER_RECT = { left: 100, top: 50, width: 640, height: 360 };
+const LOWER_RECT = { left: 100, top: 450, width: 480, height: 270 };
+
+function fallbackHarness(rects, extra = {}) {
+  return createSiteHarness({
+    hostname: 'example.com', fallbackRects: rects.map((r) => ({ ...r })), hostRect: { ...PAGE_RECT }, ...extra
+  });
+}
+
+const byClass = (harness, name) => harness.playerHost.children.filter((c) => c.classList.contains(name));
+const videosOf = (harness) => harness.playerHost.children.filter((c) => c.tagName === 'VIDEO');
+const offsetsOf = (el) => [el.style.getPropertyValue('--mh-overlay-top'), el.style.getPropertyValue('--mh-overlay-right')];
+const trustedClick = () => ({ type: 'click', isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} });
+
+test('site_overlay puts one button inside each video that shares a larger parent', async () => {
+  const harness = fallbackHarness([UPPER_RECT, LOWER_RECT]);
+  const buttons = byClass(harness, 'mh-site-download-btn');
+  const wraps = byClass(harness, 'mh-site-quality-wrap');
+  assert.equal(buttons.length, 2);
+  assert.equal(wraps.length, 2);
+  assert.deepEqual(offsetsOf(buttons[0]), ['50px', '460px']);
+  assert.deepEqual(offsetsOf(wraps[0]), ['50px', '460px']);
+  assert.deepEqual(offsetsOf(buttons[1]), ['450px', '620px']);
+  await buttons[1].dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/v1.mp4');
+
+  harness.fireMutation();
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 2);
+});
+
+test('site_overlay recomputes offsets on resize and keeps the corner when the video fills or is too small', () => {
+  const harness = fallbackHarness([UPPER_RECT]);
+  const [video] = videosOf(harness);
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  assert.ok(harness.resize.observed.has(video));
+  assert.ok(harness.resize.observed.has(harness.playerHost));
+
+  video.rect = { left: 200, top: 80, width: 640, height: 360 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['80px', '360px']);
+
+  video.rect = { ...PAGE_RECT, width: PAGE_RECT.width - 10, height: PAGE_RECT.height - 10 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+
+  video.rect = { left: 100, top: 50, width: 60, height: 30 };
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+});
+
+test('site_overlay reads every offset before it writes the first style', () => {
+  const harness = fallbackHarness([UPPER_RECT, LOWER_RECT]);
+  const log = [];
+  for (const video of videosOf(harness)) {
+    const read = video.getBoundingClientRect.bind(video);
+    video.getBoundingClientRect = () => {
+      log.push('read');
+      return read();
+    };
+  }
+  for (const btn of byClass(harness, 'mh-site-download-btn')) {
+    const write = btn.style.setProperty;
+    btn.style.setProperty = (name, value) => {
+      log.push('write');
+      write(name, value);
+    };
+  }
+
+  harness.resize.callback();
+
+  assert.equal(log.filter((entry) => entry === 'read').length, 2);
+  assert.ok(log.includes('write'));
+  assert.ok(log.lastIndexOf('read') < log.indexOf('write'), log.join(' '));
+});
+
+test('site_overlay removes the button of a replaced video and equips the new one', async () => {
+  const harness = fallbackHarness([UPPER_RECT]);
+  const [oldVideo] = videosOf(harness);
+  const [oldBtn] = byClass(harness, 'mh-site-download-btn');
+  oldVideo.remove();
+  const next = new harness.FakeElement('video');
+  next.currentSrc = 'https://cdn.example.com/next.mp4';
+  next.strictClosest = true;
+  next.rect = { ...LOWER_RECT };
+  harness.playerHost.appendChild(next);
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: {} } }, 'sync');
+  }
+  const buttons = byClass(harness, 'mh-site-download-btn');
+  assert.equal(buttons.length, 1);
+  assert.notEqual(buttons[0], oldBtn);
+  assert.equal(harness.resize.observed.has(oldVideo), false);
+  assert.ok(harness.resize.observed.has(next));
+  await buttons[0].dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/next.mp4');
+});
+
+test('site_overlay keeps a single button for stacked videos and clears everything when turned off', () => {
+  const harness = fallbackHarness([UPPER_RECT, UPPER_RECT]);
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: { enableGenericVideoOverlay: false } } }, 'sync');
+  }
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 0);
+  assert.equal(harness.resize.observed.size, 0);
+});
+
+test('site_overlay never offsets a button placed in a dedicated player container', () => {
+  const harness = createSiteHarness({ hostname: 'www.youtube.com' });
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  assert.deepEqual(offsetsOf(btn), ['', '']);
+  assert.equal(harness.resize.observed.size, 0);
+});
+
+/** Delivers the end state of the last download request, as the background does. */
+function completeLast(harness, state = 'complete', error = '', requestId = harness.lastRequestId()) {
+  for (const listener of harness.runtimeListeners) {
+    listener({ type: 'DOWNLOAD_STATE_CHANGED', downloadId: 1, requestId, state, error });
+  }
+}
+
+const STATE_WAIT_MS = 30000;
+const RESET_WAIT_MS = 2500;
+
+function stateHarness() {
+  const clock = createFakeClock();
+  const harness = createSiteHarness({ timers: clock });
+  const btn = harness.playerHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  const label = () => btn.children[1].textContent;
+  harness.setResponder(async () => ({ ok: true, downloadId: 1 }));
+  return { clock, harness, btn, label, click: () => btn.dispatchEvent(trustedClick()) };
+}
+
+test('site_overlay shows Started on ok and Downloaded only when the download completes', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  await click();
+  assert.equal(label(), 'x_btn_started');
+  assert.equal(btn.disabled, false);
+  completeLast(harness, 'in_progress');
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness, 'complete', '', 'someone_else');
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+});
+
+test('site_overlay shows why an interrupted download failed, and a cancelled one', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  const reasons = [
+    ['DOWNLOAD_FORBIDDEN', 'popup_error_download_forbidden'],
+    ['DOWNLOAD_NETWORK_ERROR', 'popup_error_download_network'],
+    ['DOWNLOAD_SERVER_ERROR', 'popup_error_download_server'],
+    ['DOWNLOAD_DISK_ERROR', 'popup_error_download_disk'],
+    ['DOWNLOAD_FAILED', 'x_btn_error']
+  ];
+  for (const [code, tooltip] of reasons) {
+    await click();
+    completeLast(harness, 'interrupted', code);
+    assert.equal(label(), 'x_btn_error', code);
+    assert.equal(btn.title, tooltip, code);
+    assert.equal(btn.classList.contains('mh-is-error'), true, code);
+  }
+  await click();
+  completeLast(harness, 'cancelled');
+  assert.equal(label(), 'x_btn_cancelled');
+  assert.equal(btn.classList.contains('mh-is-error'), false);
+
+  harness.setResponder(async () => ({ ok: false, error: 'DOWNLOAD_FORBIDDEN' }));
+  await click();
+  assert.equal(label(), 'x_btn_error');
+  assert.equal(btn.title, 'popup_error_download_forbidden');
+});
+
+test('site_overlay applies a state that arrived before the response', async () => {
+  const { harness, btn, label, click } = stateHarness();
+  harness.setResponder(async () => {
+    completeLast(harness, 'interrupted', 'DOWNLOAD_SERVER_ERROR');
+    completeLast(harness, 'in_progress');
+    return { ok: true, downloadId: 1 };
+  });
+  await click();
+  assert.equal(label(), 'x_btn_error');
+  assert.equal(btn.title, 'popup_error_download_server');
+});
+
+test('site_overlay falls back to the idle label when no state arrives, never to Downloaded', async () => {
+  const { clock, harness, label, click } = stateHarness();
+  await click();
+  clock.advance(STATE_WAIT_MS - 1);
+  assert.equal(label(), 'x_btn_started');
+  clock.advance(1);
+  assert.equal(label(), 'x_btn_download');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+});
+
+test('site_overlay drops the previous download on a new click, menu presets included', async () => {
+  const { clock, harness, label, click } = stateHarness();
+  await click();
+  const first = harness.lastRequestId();
+  const wrap = harness.playerHost.children.find((c) => c.classList.contains('mh-site-quality-wrap'));
+  await wrap.children[1].children[3].dispatchEvent(trustedClick());
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness, 'interrupted', 'DOWNLOAD_FAILED', first);
+  assert.equal(label(), 'x_btn_started');
+  completeLast(harness);
+  assert.equal(label(), 'x_btn_done');
+
+  // The flash of an earlier result must not wipe the next download's label
+  await click();
+  clock.advance(RESET_WAIT_MS);
+  assert.equal(label(), 'x_btn_started');
 });

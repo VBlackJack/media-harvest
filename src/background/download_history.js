@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
-import { LIMITS, STORAGE_KEYS } from '../config/constants.js';
+import { DOWNLOAD_STATES, LIMITS, STORAGE_KEYS } from '../config/constants.js';
 
 let historyWriteChain = Promise.resolve();
+
+const KNOWN_STATES = new Set(Object.values(DOWNLOAD_STATES));
 
 /**
  * Reads recorded recent download history from chrome.storage.local.
@@ -50,13 +52,13 @@ export function clearDownloadHistory() {
 }
 
 /**
- * Appends a completed or failed download record to recent history capped to LIMITS.MAX_DOWNLOAD_HISTORY.
+ * Appends a download record to recent history capped to LIMITS.MAX_DOWNLOAD_HISTORY.
  * @param {object} entry
- * @returns {Promise<void>}
+ * @returns {Promise<string>} Id of the new entry, or an empty string when nothing was written.
  */
 export function recordDownloadHistory(entry) {
   if (!chrome.storage || !chrome.storage.local || typeof chrome.storage.local.set !== 'function') {
-    return Promise.resolve();
+    return Promise.resolve('');
   }
   const item = {
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -71,17 +73,73 @@ export function recordDownloadHistory(entry) {
     qualityPreference: typeof entry.qualityPreference === 'string' ? entry.qualityPreference : '',
     mediaType: typeof entry.mediaType === 'string' ? entry.mediaType : '',
     downloadCategory: typeof entry.downloadCategory === 'string' ? entry.downloadCategory : '',
+    convertTo: typeof entry.convertTo === 'string' ? entry.convertTo : '',
+    rasterSizePx: Number.isFinite(entry.rasterSizePx) ? entry.rasterSizePx : 0,
+    svgSymbolId: typeof entry.svgSymbolId === 'string' ? entry.svgSymbolId : '',
+    downloadId: typeof entry.downloadId === 'number' ? entry.downloadId : null,
+    downloadIdSetAt: typeof entry.downloadId === 'number' ? Date.now() : 0,
+    state: KNOWN_STATES.has(entry.state)
+      ? entry.state
+      : (entry.ok ? DOWNLOAD_STATES.UNKNOWN : DOWNLOAD_STATES.INTERRUPTED),
     ok: Boolean(entry.ok),
     error: typeof entry.error === 'string' ? entry.error : '',
     timestamp: Date.now()
   };
-  historyWriteChain = historyWriteChain
+  const written = historyWriteChain
     .then(async () => {
       const prev = await getDownloadHistory();
       const deduped = prev.filter((p) => !(p.url === item.url && p.filename === item.filename && Boolean(p.audioOnly) === item.audioOnly));
       const next = [item, ...deduped].slice(0, LIMITS.MAX_DOWNLOAD_HISTORY);
       await chrome.storage.local.set({ [STORAGE_KEYS.DOWNLOAD_HISTORY]: next });
+      return item.id;
+    })
+    .catch(() => '');
+  historyWriteChain = written;
+  return written;
+}
+
+/**
+ * Rewrites the stored list on the history write chain. Failures are ignored, and nothing is written
+ * when the transform returns null.
+ * @param {(list: Array<object>) => Array<object> | null} transform
+ * @returns {Promise<void>}
+ */
+function rewriteHistory(transform) {
+  if (!chrome.storage || !chrome.storage.local || typeof chrome.storage.local.set !== 'function') {
+    return Promise.resolve();
+  }
+  historyWriteChain = historyWriteChain
+    .then(async () => {
+      const next = transform(await getDownloadHistory());
+      if (next) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.DOWNLOAD_HISTORY]: next });
+      }
     })
     .catch(() => {});
   return historyWriteChain;
+}
+
+/**
+ * Patches one history entry. A no-op when the entry is gone (cleared, deduplicated or over the cap).
+ * @param {string} id
+ * @param {{ state?: string, ok?: boolean, error?: string, downloadId?: number, downloadIdSetAt?: number }} patch
+ * @returns {Promise<void>}
+ */
+export function updateDownloadHistoryEntry(id, patch) {
+  return rewriteHistory((list) => (
+    list.some((entry) => entry.id === id)
+      ? list.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry))
+      : null
+  ));
+}
+
+/**
+ * Removes one history entry, when it is still there.
+ * @param {string} id
+ * @returns {Promise<void>}
+ */
+export function removeDownloadHistoryEntry(id) {
+  return rewriteHistory((list) => (
+    list.some((entry) => entry.id === id) ? list.filter((entry) => entry.id !== id) : null
+  ));
 }
