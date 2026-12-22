@@ -327,6 +327,8 @@ export const LIMITS = Object.freeze({
   MAX_TRACKED_DOWNLOADS: 1000,
   /** A browser item starting this long after a history entry was written is another download. */
   DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
+  /** Longest wait of a page button for captures still being stored: a loaded computer must not hang it. */
+  QUEUED_CAPTURE_READ_TIMEOUT_MS: 10000,
   /** Shortest delay between two progress messages of a single file fetch. */
   FILE_FETCH_PROGRESS_INTERVAL_MS: 500,
   /** Second attempts fetched at once; each one holds a whole file in memory and a host connection. */

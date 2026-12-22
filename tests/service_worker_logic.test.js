@@ -5628,3 +5628,292 @@ test('service_worker drops the private id of an erased download', async () => {
   assert.deepEqual(keptPrivateIds(), [12]);
   localStore.delete(STORAGE_KEYS.PRIVATE_DOWNLOAD_IDS);
 });
+
+const FLUSH_TURNS = 20;
+
+/** Lets every pending microtask and immediate run, without any timer. */
+async function flushTurns() {
+  for (let turn = 0; turn < FLUSH_TURNS; turn += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/**
+ * Holds back every session write of one tab until release() is called.
+ * @param {number} tabId
+ * @returns {{ release: () => void, restore: () => void }}
+ */
+function gateTabWrites(tabId) {
+  // A download reported complete at once would clear the tab's failures, which goes through the held queue.
+  downloadSearchState = 'in_progress';
+  const originalSet = globalThis.chrome.storage.session.set;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.chrome.storage.session.set = async (entries) => {
+    if (Object.keys(entries).some((key) => key.endsWith(`_${tabId}`))) {
+      await gate;
+    }
+    return originalSet(entries);
+  };
+  return {
+    release,
+    restore: () => {
+      release();
+      globalThis.chrome.storage.session.set = originalSet;
+    }
+  };
+}
+
+function captureResponse(tabId, url) {
+  headersReceivedHandlers.forEach((handler) => handler({ tabId, url, statusCode: 200, responseHeaders: [] }));
+}
+
+const tweetMaster = (mediaId) => `https://video.twimg.com/ext_tw_video/${mediaId}/pu/pl/master.m3u8`;
+
+/** Sends a page button click and tells whether it has been answered yet. */
+function clickButton(type, tabId, payload) {
+  const click = { response: null };
+  click.done = dispatchRuntimeMessage(
+    { type, payload },
+    { tab: { id: tabId, url: 'https://x.com/creator/status/1' } }
+  ).then((response) => {
+    click.response = response;
+    return response;
+  });
+  return click;
+}
+
+const clickTweet = (tabId, payload) => clickButton(MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO, tabId, payload);
+const clickSite = (tabId, payload) => clickButton(MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO, tabId, payload);
+const builtPlaylist = (requestId) => offscreenMessages.find((msg) => msg.requestId === requestId)?.playlistUrl;
+
+test('service_worker X click starts with a master playlist still waiting to be stored', async () => {
+  const gate = gateTabWrites(9001);
+  try {
+    for (let index = 0; index < 5; index += 1) {
+      captureResponse(9001, `https://pbs.twimg.com/media/photo${index}.jpg`);
+    }
+    captureResponse(9001, tweetMaster('5001'));
+    const click = clickTweet(9001, { requestId: 'x_pending', mediaId: '5001' });
+    await flushTurns();
+    assert.equal(click.response?.ok, true);
+    assert.equal(builtPlaylist('x_pending'), tweetMaster('5001'));
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});
+
+test('service_worker X click never takes the pending playlist of another video of the post', async () => {
+  const gate = gateTabWrites(9002);
+  try {
+    captureResponse(9002, tweetMaster('5002'));
+    captureResponse(9002, tweetMaster('5003'));
+    const own = clickTweet(9002, { requestId: 'x_own', mediaId: '5002', hasSeveralVideos: true });
+    await flushTurns();
+    assert.equal(builtPlaylist('x_own'), tweetMaster('5002'));
+
+    const absent = clickTweet(9002, { requestId: 'x_absent', mediaId: '5004', hasSeveralVideos: true });
+    gate.release();
+    assert.equal((await absent.done).error, 'PLAY_FIRST');
+    assert.equal((await own.done).ok, true);
+    assert.equal(builtPlaylist('x_absent'), undefined);
+  } finally {
+    gate.restore();
+  }
+});
+
+test('service_worker site click waits for the captures queued before it', async () => {
+  const gate = gateTabWrites(9003);
+  try {
+    captureResponse(9003, 'https://cdn.example.com/queued/master.m3u8');
+    const click = clickSite(9003, { requestId: 'site_queued' });
+    await flushTurns();
+    assert.equal(click.response, null);
+    gate.release();
+    assert.equal((await click.done).ok, true);
+    assert.equal(builtPlaylist('site_queued'), 'https://cdn.example.com/queued/master.m3u8');
+  } finally {
+    gate.restore();
+  }
+});
+
+test('service_worker site click takes the stream captured after a queued clear of the tab', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}9004`, [
+    { url: 'https://cdn.example.com/old/master.m3u8', type: 'stream', ext: 'm3u8', isStream: true }
+  ]);
+  const gate = gateTabWrites(9004);
+  try {
+    beforeRequestHandlers.forEach((handler) => handler({
+      tabId: 9004, type: 'main_frame', url: 'https://example.com/next'
+    }));
+    captureResponse(9004, 'https://cdn.example.com/new/master.m3u8');
+    const click = clickSite(9004, { requestId: 'site_cleared' });
+    await flushTurns();
+    gate.release();
+    assert.equal((await click.done).ok, true);
+    assert.equal(builtPlaylist('site_cleared'), 'https://cdn.example.com/new/master.m3u8');
+  } finally {
+    gate.restore();
+  }
+});
+
+test('service_worker click still works after a queued capture write rejected', async () => {
+  let rejected = false;
+  sessionSetFailure = (entries) => {
+    const fails = !rejected && Object.hasOwn(entries, `${STORAGE_KEYS.TAB_MEDIA_PREFIX}9005`);
+    rejected = rejected || fails;
+    return fails;
+  };
+  captureResponse(9005, 'https://cdn.example.com/lost/master.m3u8');
+  captureResponse(9005, 'https://cdn.example.com/kept/master.m3u8');
+  const resp = await clickSite(9005, { requestId: 'site_rejected' }).done;
+  assert.equal(rejected, true);
+  assert.equal(resp.ok, true);
+  assert.equal(builtPlaylist('site_rejected'), 'https://cdn.example.com/kept/master.m3u8');
+});
+
+test('service_worker click answers FETCH_TIMEOUT when a capture write never settles', async (t) => {
+  const gate = gateTabWrites(9006);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    captureResponse(9006, 'https://pbs.twimg.com/media/stuck.jpg');
+    const site = clickSite(9006, { requestId: 'site_stuck' });
+    const tweet = clickTweet(9006, { requestId: 'x_stuck', mediaId: '5006' });
+    await flushTurns();
+    assert.equal(site.response, null);
+    assert.equal(tweet.response, null);
+    t.mock.timers.tick(LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS);
+    await flushTurns();
+    assert.equal(site.response?.error, 'FETCH_TIMEOUT');
+    assert.equal(tweet.response?.error, 'FETCH_TIMEOUT');
+  } finally {
+    t.mock.timers.reset();
+    gate.restore();
+    await flushTurns();
+  }
+});
+
+/**
+ * Runs a site click against a write that never settles, past the bound of the queued read.
+ * @param {import('node:test').TestContext} t
+ * @param {number} tabId
+ * @param {{ before?: () => void, during?: () => void }} steps What happens before and after the click.
+ * @returns {Promise<object | null>} The answer to the click.
+ */
+async function clickSitePastBound(t, tabId, { before, during }) {
+  const gate = gateTabWrites(tabId);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    before?.();
+    const click = clickSite(tabId, { requestId: `site_late_${tabId}` });
+    await flushTurns();
+    during?.();
+    t.mock.timers.tick(LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS);
+    await flushTurns();
+    return click.response;
+  } finally {
+    t.mock.timers.reset();
+    gate.restore();
+    await flushTurns();
+  }
+}
+
+const navigateTab = (tabId) => beforeRequestHandlers.forEach((handler) => handler({
+  tabId, type: 'main_frame', url: 'https://example.com/page-b'
+}));
+
+test('service_worker click past the bound never takes a capture of the previous page', async (t) => {
+  const response = await clickSitePastBound(t, 9007, {
+    before: () => {
+      captureResponse(9007, 'https://cdn.example.com/page-a/master.m3u8');
+      navigateTab(9007);
+    }
+  });
+  assert.equal(response?.error, 'FETCH_TIMEOUT');
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker click past the bound never takes a capture of the next page', async (t) => {
+  const response = await clickSitePastBound(t, 9010, {
+    before: () => captureResponse(9010, 'https://pbs.twimg.com/media/page-a.jpg'),
+    during: () => {
+      navigateTab(9010);
+      captureResponse(9010, 'https://cdn.example.com/page-b/master.m3u8');
+    }
+  });
+  assert.equal(response?.error, 'FETCH_TIMEOUT');
+  assert.equal(downloads.length, 0);
+});
+
+test('service_worker click with nothing captured and nothing queued answers PLAY_FIRST at once', async () => {
+  const site = clickSite(9008, { requestId: 'site_empty' });
+  const tweet = clickTweet(9008, { requestId: 'x_empty', mediaId: '5008' });
+  await flushTurns();
+  assert.equal(site.response?.error, 'PLAY_FIRST');
+  assert.equal(tweet.response?.error, 'PLAY_FIRST');
+});
+
+test('service_worker click that its own source decides does not wait for queued captures', async () => {
+  const gate = gateTabWrites(9009);
+  try {
+    captureResponse(9009, 'https://pbs.twimg.com/media/queued.jpg');
+    const animated = clickSite(9009, {
+      requestId: 'site_animated',
+      isAnimatedImage: true,
+      directVideoUrl: 'https://cdn.example.com/loop.gif'
+    });
+    const direct = clickTweet(9009, {
+      requestId: 'x_direct',
+      mediaId: '5009',
+      directSrc: 'https://video.twimg.com/tweet_video/loop.mp4'
+    });
+    await flushTurns();
+    assert.equal(animated.response?.ok, true);
+    assert.equal(direct.response?.ok, true);
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});
+
+test('service_worker X click on a stored MSE capture does not wait for queued captures', async () => {
+  sessionStore.set(`${STORAGE_KEYS.TAB_MSE_PREFIX}9011`, [
+    { url: 'mse://own', isMse: true, mseId: 'own', frameId: 0, type: 'video', ext: 'mp4', blobUrl: 'blob:https://x.com/own' }
+  ]);
+  const gate = gateTabWrites(9011);
+  try {
+    captureResponse(9011, 'https://pbs.twimg.com/media/queued.jpg');
+    const click = clickTweet(9011, { requestId: 'x_mse', blobUrl: 'blob:https://x.com/own' });
+    await flushTurns();
+    assert.equal(click.response?.ok, true);
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});
+
+test('service_worker forgets a waiting capture once it is stored', async () => {
+  captureResponse(9012, tweetMaster('5012'));
+  await flushTurns();
+  assert.equal(sessionStore.has(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}9012`), true);
+  await dispatchRuntimeMessage({ type: MESSAGE_TYPES.CLEAR_MEDIA_FOR_TAB, tabId: 9012 });
+  const resp = await clickTweet(9012, { requestId: 'x_forgotten', mediaId: '5012' }).done;
+  assert.equal(resp.error, 'PLAY_FIRST');
+});
+
+test('service_worker site click on a plain video file does not wait for queued captures', async () => {
+  const gate = gateTabWrites(9013);
+  try {
+    captureResponse(9013, 'https://pbs.twimg.com/media/queued.jpg');
+    const click = clickSite(9013, { requestId: 'site_file', directVideoUrl: 'https://cdn.example.com/file/clip.mp4' });
+    await flushTurns();
+    assert.equal(click.response?.ok, true);
+    assert.equal(downloads.at(-1)?.url, 'https://cdn.example.com/file/clip.mp4');
+  } finally {
+    gate.restore();
+    await flushTurns();
+  }
+});

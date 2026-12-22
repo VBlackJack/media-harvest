@@ -74,6 +74,7 @@ Media Harvest is a Manifest V3 Chrome extension (with an experimental Firefox bu
   - `popup_ui_state` - Persisted popup filter, sort, and image-filter preferences.
 - Serialization queues in `service_worker.js`:
   - `tabWriteQueues` serializes per-tab session read-modify-write operations.
+  - `pendingNetworkEntries` holds, per tab, the captures queued there but not yet written. A click on an X post looks for the media id in them and in the stored list, without waiting. A click whose address or stored MSE capture is enough reads the stored lists at once. Any other one reads them from inside the queue, for `LIMITS.QUEUED_CAPTURE_READ_TIMEOUT_MS` at most: past it, a video still not found is reported as `FETCH_TIMEOUT`, not `PLAY_FIRST`. The waiting captures are never used without an exact media id: they may belong to the page before or after a navigation.
   - `offscreenLifecycleQueue` serializes `createDocument` / `closeDocument` against `activeOffscreenBuilds` and `OFFSCREEN_GET_ACTIVE_BUILDS` keep-alive checks, through the offscreen transport (no document to create or close on Firefox).
   - `activeBuilds` maps `requestId` -> `{ cancelled, downloadId }` so cancellations race-safely abort offscreen builds or already-started Chrome downloads.
   - Privileged runtime commands verify `isExtensionSender(sender)` so compromised web pages cannot trigger internal extension actions.
