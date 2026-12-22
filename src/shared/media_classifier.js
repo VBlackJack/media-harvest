@@ -471,7 +471,7 @@ function findQueryStem(params) {
     const value = params.get(name) || '';
     // A full address carries an encoded path and its own query; any other value is already plain text.
     const stem = toStem(isHttpUrl(value)
-      ? decodeSegment(new URL(value.trim()).pathname.replace(/\/+$/, ''))
+      ? decodeSegment(new URL(value.trim()).pathname.split('/').filter(Boolean).pop() || '')
       : value.split(/[?#]/)[0]);
     if (stem && !ENDPOINT_WORD_SET.has(stem.toLowerCase()) && !FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
       return stem;
@@ -553,7 +553,8 @@ export function deriveFilenameStem(rawUrl, pageTitle = '', pageUrl = '', { media
   if (FILENAME_RULES.HEX_HASH_PATTERN.test(stem)) {
     return pageTitle;
   }
-  if (stem.length < FILENAME_RULES.MIN_STEM_LENGTH) {
+  // The minimum is about ASCII: two characters of another script can be a whole name.
+  if (stem.length < FILENAME_RULES.MIN_STEM_LENGTH && /^[\x00-\x7f]*$/.test(stem)) {
     return FILENAME_RULES.SHORT_NUMBER_PATTERN.test(stem)
       ? joinTitleSuffix(pageTitle, stem.padStart(FILENAME_RULES.SHORT_NUMBER_PAD, '0'))
       : pageTitle;

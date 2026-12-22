@@ -507,3 +507,18 @@ test('the title is cut only to make room for a suffix, without a dangling end', 
   assert.equal(nameOf('720.mp4', MEDIA_TYPES.VIDEO, title), `${'a'.repeat(room - 2)}_720p`);
   assert.equal(nameOf('master.m3u8', MEDIA_TYPES.STREAM, title), title);
 });
+
+test('deriveFilenameStem keeps a short stem written outside ASCII', () => {
+  const stemOf = (name) => deriveFilenameStem(`https://cdn.example.com/${encodeURIComponent(name)}.jpg`, 'Page');
+  assert.equal(stemOf('\u732b'), '\u732b');
+  assert.equal(stemOf('\u6771\u4eac'), '\u6771\u4eac');
+  assert.equal(stemOf('ab'), 'Page');
+});
+
+test('deriveFilenameStem reads a query address full of slashes in linear time', () => {
+  const url = `https://cdn.example.com/image?url=https://a.b/${'/'.repeat(100000)}x`;
+  const started = Date.now();
+  assert.equal(deriveFilenameStem(url, 'Page'), 'Page');
+  // Linear work takes milliseconds and a quadratic scan well over ten seconds: the bound is very wide.
+  assert.ok(Date.now() - started < 4000);
+});
