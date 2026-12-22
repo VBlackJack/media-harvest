@@ -3508,11 +3508,24 @@ test('the header holds eight icon buttons, each with a tooltip and an accessible
 });
 
 test('the tab capture button is named after what it does in both states', async () => {
-  const controller = await createSimpleHarness({ items: [] });
+  let release = null;
+  const controller = await createSimpleHarness({
+    items: [],
+    onSend: (msg) => (msg.type === MESSAGE_TYPES.START_TAB_CAPTURE
+      ? new Promise((resolve) => {
+        release = resolve;
+      })
+      : undefined)
+  });
   const { els } = controller;
+  const names = () => [els.tabCaptureBtn.getAttribute('aria-label'), els.tabCaptureLabel.textContent];
 
-  await controller.toggleTabCapture();
-  assert.equal(els.tabCaptureBtn.getAttribute('aria-label'), els.tabCaptureLabel.textContent);
+  const capture = controller.toggleTabCapture();
+  assert.deepEqual(names(), ['popup_action_stop_capture', 'popup_action_stop_capture']);
+
+  release({ ok: true });
+  await capture;
+  assert.deepEqual(names(), ['popup_action_capture_tab', 'popup_action_capture_tab']);
 });
 
 const pillOf = (controller, filter) => controller.els.filterBtns.find((btn) => btn.dataset.filter === filter);
@@ -3535,6 +3548,7 @@ test('category pills with nothing to show are hidden, except All and the active 
 
 test('a focused pill that disappears hands the focus to All', async () => {
   const items = [
+    { url: 'https://cdn.example.com/a.jpg', type: 'image', ext: 'jpg', isStream: false, source: 'dom' },
     { url: 'https://cdn.example.com/a.mp3', type: 'audio', ext: 'mp3', isStream: false, source: 'dom' }
   ];
   const fakeDocument = createFakePopupDocument();
@@ -3546,10 +3560,11 @@ test('a focused pill that disappears hands the focus to All', async () => {
   };
   fakeDocument.activeElement = audio;
 
-  items.length = 0;
+  items.pop();
   await controller.loadActiveTabMedia({ showLoading: false });
 
   assert.equal(audio.classList.contains('hidden'), true);
+  assert.equal(pillOf(controller, 'images').classList.contains('hidden'), false, 'only one category is gone');
   assert.equal(fakeDocument.activeElement, all);
 });
 
