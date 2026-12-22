@@ -126,5 +126,5 @@ test('the queue caps the number of items', async () => {
   const items = Array.from({ length: LIMITS.MAX_BATCH_QUEUE_ITEMS + 5 }, (_, i) => ({ url: `https://cdn.example.com/${i}.jpg` }));
   const result = await queue.start(items);
   assert.equal(result.total, LIMITS.MAX_BATCH_QUEUE_ITEMS);
-  assert.equal(LIMITS.MAX_BATCH_QUEUE_ITEMS, LIMITS.MAX_CAPTURED_PER_TAB);
+  assert.ok(LIMITS.MAX_BATCH_QUEUE_ITEMS <= LIMITS.MAX_TRACKED_DOWNLOADS, 'a batch must not evict its own transfers');
 });

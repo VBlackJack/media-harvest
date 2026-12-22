@@ -185,6 +185,15 @@ const POPUP_MIN_HEIGHT_PX = 320;
 const BROWSER_CHROME_HEIGHT_PX = 120;
 
 /**
+ * How many of the chosen files one press will really queue, as shown to the user.
+ * @param {number} count
+ * @returns {string}
+ */
+function queueableCount(count) {
+  return String(Math.min(count, LIMITS.MAX_BATCH_QUEUE_ITEMS));
+}
+
+/**
  * Last segment of a path, whichever separator it uses.
  * @param {string} path
  * @returns {string}
@@ -550,7 +559,7 @@ export function createPopupController(deps = {}) {
   function openBatchConfirm(batchItems, opener) {
     state.pendingBatchItems = batchItems;
     batchConfirmOpener = opener || null;
-    els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [String(batchItems.length)]);
+    els.batchConfirmText.textContent = translateFn('popup_confirm_download_all', [queueableCount(batchItems.length)]);
     const visibleNow = getVisibleItems();
     updateBatchControls(visibleNow.filter((item) => !item.isStream), visibleNow);
     if (els.batchConfirmBtn && typeof els.batchConfirmBtn.focus === 'function') {
@@ -926,7 +935,7 @@ export function createPopupController(deps = {}) {
     );
     els.downloadSelectedBtn.textContent = translateFn(
       'popup_action_download_selected',
-      [String(selectedTargets.length)]
+      [queueableCount(selectedTargets.length)]
     );
     els.downloadSelectedBtn.disabled = selectedTargets.length === 0 || Boolean(state.activeZipRequestId);
     if (els.downloadZipBtn) {
@@ -985,7 +994,7 @@ export function createPopupController(deps = {}) {
     }
 
     if (directVisible.length > 1) {
-      els.downloadAllBtn.textContent = translateFn('popup_action_download_all', [String(directVisible.length)]);
+      els.downloadAllBtn.textContent = translateFn('popup_action_download_all', [queueableCount(directVisible.length)]);
       els.downloadAllBtn.title = visible.length > directVisible.length
         ? translateFn('popup_action_download_all_title')
         : '';

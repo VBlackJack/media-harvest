@@ -67,25 +67,21 @@ export function describeBatchOutcome(summary, translateFn) {
   if (summary.aborted) {
     return [translateFn(startedCount > 0 ? 'popup_status_batch_stopped' : 'popup_status_download_cancelled'), false];
   }
-  if (failedCount > 0 && startedCount > 0) {
-    return [
-      translateFn('popup_status_batch_partial', [
+  const capped = summary.capped
+    ? translateFn('popup_status_batch_capped', [String(LIMITS.MAX_BATCH_QUEUE_ITEMS)])
+    : '';
+  if (failedCount > 0) {
+    const failure = startedCount > 0
+      ? translateFn('popup_status_batch_partial', [
         String(startedCount),
         String(failedCount),
         localizeError(lastError, translateFn)
-      ]),
-      true
-    ];
+      ])
+      : localizeError(lastError, translateFn);
+    return [capped ? `${failure} ${capped}` : failure, true];
   }
-  if (failedCount > 0) {
-    return [localizeError(lastError, translateFn), true];
-  }
-  if (summary.capped) {
-    return [
-      translateFn('popup_status_batch_capped', [String(LIMITS.MAX_BATCH_QUEUE_ITEMS)]),
-      false,
-      { warning: true }
-    ];
+  if (capped) {
+    return [capped, false, { warning: true }];
   }
   return [translateFn('popup_status_download_started'), false];
 }
@@ -101,7 +97,12 @@ function releaseBatch({ state, renderList }) {
   state.batchBannerKey = '';
   if (state.selectedUrls && typeof state.selectedUrls.clear === 'function') {
     state.selectedUrls.clear();
+    // Files the queue had no room for stay selected, so the next press takes them.
+    for (const url of state.batchUnqueuedUrls || []) {
+      state.selectedUrls.add(url);
+    }
   }
+  state.batchUnqueuedUrls = [];
   if (typeof renderList === 'function') {
     renderList();
   }
@@ -211,6 +212,7 @@ export async function runBatchDownloads({
   state.batchProgressSeen = false;
   state.batchBannerKey = 'popup_status_batch_progress';
   state.batchCapped = batchItems.length > LIMITS.MAX_BATCH_QUEUE_ITEMS;
+  state.batchUnqueuedUrls = batchItems.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url);
   if (typeof hideBatchConfirm === 'function') {
     hideBatchConfirm();
   }
@@ -245,6 +247,7 @@ export async function runBatchDownloads({
     state.batchRunning = false;
     state.batchAbortRequested = false;
     state.batchCapped = false;
+    state.batchUnqueuedUrls = [];
     if (typeof setStatusBanner === 'function') {
       setStatusBanner(localizeError((response && response.error) || 'DOWNLOAD_FAILED', translateFn), true);
     }

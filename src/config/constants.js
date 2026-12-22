@@ -179,8 +179,8 @@ export const LIMITS = Object.freeze({
   DOWNLOAD_FOLDER_MAX_LENGTH: 64,
   DOWNLOAD_FOLDER_MAX_DEPTH: 3,
   MAX_CAPTURED_PER_TAB: 120,
-  /** One batch cannot queue more items than a tab can have captured. Keep equal to MAX_CAPTURED_PER_TAB. */
-  MAX_BATCH_QUEUE_ITEMS: 120,
+  /** Items one batch can queue; the popup announces the cut and keeps the rest selected. */
+  MAX_BATCH_QUEUE_ITEMS: 500,
   MIN_IMAGE_DIMENSION_PX: 64,
   MIN_IMAGE_DIMENSION_MIN_PX: 0,
   MIN_IMAGE_DIMENSION_MAX_PX: 2000,
@@ -290,7 +290,7 @@ export const LIMITS = Object.freeze({
    * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
    * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.
    */
-  MAX_TRACKED_DOWNLOADS: 240,
+  MAX_TRACKED_DOWNLOADS: 1000,
   /** A browser item starting this long after a history entry was written is another download. */
   DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
   /** Shortest delay between two progress messages of a single file fetch. */

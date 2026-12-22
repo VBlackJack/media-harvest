@@ -4280,3 +4280,31 @@ test('the side panel button is hidden inside the side panel only', async () => {
   assert.match(css, /\.is-side-panel \.icon-btn\.side-panel-btn \{\s*display: none;/);
   assert.match(css, /@media \(min-width: 440px\)[\s\S]*?\n {2}\.icon-btn\.side-panel-btn \{\s*display: none;/);
 });
+
+test('above the queue limit the buttons say what is queued, failures keep the notice and the rest stays selected', async () => {
+  const items = Array.from({ length: LIMITS.MAX_BATCH_QUEUE_ITEMS + 2 }, (_, i) => ({
+    url: `https://cdn.example.com/${i}.jpg`, type: 'image', source: 'dom'
+  }));
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: async (msg) => (msg.payload.url.endsWith('/0.jpg')
+      ? { ok: false, error: 'DOWNLOAD_FORBIDDEN' }
+      : { ok: true }),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
+  controller = await createSimpleHarness({ items, onSend: (msg) => queue.handle(msg) });
+  const limit = String(LIMITS.MAX_BATCH_QUEUE_ITEMS);
+  const { els } = controller;
+  assert.equal(els.downloadAllBtn.textContent, `popup_action_download_all:${limit}`);
+
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  assert.equal(els.batchConfirmText.textContent, `popup_confirm_download_all:${limit}`);
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
+
+  assert.equal(
+    els.statusBanner.textContent,
+    `popup_status_batch_partial:${LIMITS.MAX_BATCH_QUEUE_ITEMS - 1},1,popup_error_download_forbidden popup_status_batch_capped:${limit}`
+  );
+  assert.deepEqual([...controller.state.selectedUrls], items.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url));
+});
