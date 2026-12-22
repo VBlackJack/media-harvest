@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import {
   classifyMedia,
   classifyMseMime,
+  cleanMediaTitle,
+  resolveNamingTitle,
   deduplicateMedia,
   deriveFilenameStem,
   extractRasterDataUrlExtension,
@@ -434,4 +436,25 @@ test('sanitizeFilename caps the leaf at the UTF-8 byte limit without cutting a c
 
   const nested = sanitizeFilename(`example.com/${'\u65e5'.repeat(90)}`, 'mp4', { allowFolders: true });
   assert.equal(nested, `example.com/${'\u65e5'.repeat(78)}.mp4`);
+});
+
+test('cleanMediaTitle removes a leading notification counter and nothing else', () => {
+  assert.equal(cleanMediaTitle('(3) Alps in winter'), 'Alps in winter');
+  assert.equal(cleanMediaTitle(' (20+) Alps '), 'Alps');
+  for (const title of ['(500) Days of Summer', 'Alps (2)', '(3)Alps', '(new) Alps']) {
+    assert.equal(cleanMediaTitle(title), title, title);
+  }
+  assert.equal(cleanMediaTitle(undefined), '');
+});
+
+test('resolveNamingTitle prefers the page title over an action or quality link text', () => {
+  const labels = ['Download', 'TÉLÉCHARGER', 'te\u0301le\u0301charger', 'Play', ' Lire ', '1080p', 'HD', 'MP4', '1920x1080'];
+  for (const label of labels) {
+    assert.equal(resolveNamingTitle(label, '(2) Alps'), 'Alps', label);
+  }
+  for (const title of ['Download the map', 'Playground', 'HD footage', '(4) Sunset']) {
+    assert.equal(resolveNamingTitle(title, 'Alps'), cleanMediaTitle(title), title);
+  }
+  assert.equal(resolveNamingTitle('', '(2) Alps'), 'Alps');
+  assert.equal(resolveNamingTitle('Download', ''), '');
 });

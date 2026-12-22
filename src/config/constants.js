@@ -831,6 +831,8 @@ export const FILENAME_RULES = Object.freeze({
   SHORT_NUMBER_PATTERN: /^\d{1,2}$/,
   QUALITY_PATTERN: /^(?:\d{3,4}p?|\d{3,4}x\d{3,4})$/i,
   BARE_HEIGHT_PATTERN: /^\d{3,4}$/,
+  /** Unread counter some sites put before the page title; "(500) Days of Summer" is not one. */
+  NOTIFICATION_COUNTER_PATTERN: /^\(\d{1,2}\+?\)\s+/,
   /** Endpoint names whose real file name may sit in the query string. */
   ENDPOINT_WORDS: Object.freeze(['image', 'img', 'photo', 'file', 'download', 'media']),
   ENDPOINT_NAME_PARAMS: Object.freeze(['url', 'src', 'file', 'filename']),
@@ -839,7 +841,13 @@ export const FILENAME_RULES = Object.freeze({
     'master', 'index', 'playlist', 'manifest', 'chunklist', 'chunk', 'media', 'video', 'stream', 'source',
     'output', 'main', 'default', 'videoplayback', 'movie', 'play', 'file', 'prog_index'
   ]),
-  CHUNKLIST_VARIANT_PATTERN: /^chunklist_/i
+  CHUNKLIST_VARIANT_PATTERN: /^chunklist_/i,
+  /** Link texts that name an action or a format rather than the media (whole text, any case). */
+  ACTION_LABELS: Object.freeze([
+    'download', 'télécharger', 'play', 'lire', 'watch', 'regarder', 'view', 'voir', 'open', 'ouvrir',
+    'save', 'enregistrer', 'link', 'lien', 'here', 'ici', 'click here', 'cliquez ici',
+    'sd', 'hd', 'full hd', 'fhd', 'uhd', '4k', 'mp4', 'webm', 'mkv', 'mp3', 'm4a', 'jpg', 'png', 'gif'
+  ])
 });
 
 export const ZIP_COMPRESSIBLE_EXTENSIONS = Object.freeze([

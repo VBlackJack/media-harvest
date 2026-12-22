@@ -4647,3 +4647,47 @@ test('service_worker names technical video addresses after the page inside the f
   assert.equal(names.get('https://cdn.example.com/a/main.jpg'), 'example.com/main.jpg');
   assert.equal(names.get('https://cdn.example.com/a/users%2F12%2Fbeach.jpg'), 'example.com/beach.jpg');
 });
+
+test('service_worker cleans the titles it names files after', async () => {
+  const names = await listScannedNames({
+    pageTitle: '(3) Alpes',
+    items: [
+      { url: 'https://cdn.example.com/a/master.m3u8', type: 'stream', title: 'Télécharger' },
+      { url: 'https://cdn.example.com/a/index.m3u8', type: 'stream', title: '(12) Sommet' }
+    ]
+  });
+  assert.equal(names.get('https://cdn.example.com/a/master.m3u8'), 'Alpes.m3u8');
+  assert.equal(names.get('https://cdn.example.com/a/index.m3u8'), 'Sommet.m3u8');
+
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}142`, []);
+  const siteResp = await dispatchRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+      payload: {
+        requestId: 'site_counter_req',
+        siteId: 'generic',
+        title: '(7) My Clip',
+        pageUrl: 'https://www.example.com/watch',
+        directVideoUrl: 'https://cdn.example.com/media/clip.mp4'
+      }
+    },
+    { tab: { id: 142, url: 'https://www.example.com/watch' } }
+  );
+  assert.equal(siteResp.ok, true);
+  assert.equal(downloads[downloads.length - 1].filename, 'My_Clip.mp4');
+});
+
+test('service_worker cleans the title of a tab capture', async () => {
+  globalThis.chrome.tabCapture = { getMediaStreamId: async () => 'stream-id' };
+  offscreenResponder = async () => ({ ok: true, blobUrl: 'blob:chrome-extension://id/cap', outputExtension: 'webm' });
+  try {
+    const resp = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.START_TAB_CAPTURE,
+      payload: { tabId: 6, tabUrl: 'https://example.com/live', title: '(5) Live show' }
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(downloads[downloads.length - 1].filename, 'Live_show.webm');
+  } finally {
+    delete globalThis.chrome.tabCapture;
+  }
+});

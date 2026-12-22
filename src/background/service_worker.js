@@ -66,11 +66,13 @@ import {
   classifyMedia,
   classifyMseMime,
   deduplicateMedia,
+  cleanMediaTitle,
   deriveFilenameStem,
   isDownloadableMediaUrl,
   isHttpUrl,
   isMseUrl,
   resolveMediaSizeBytes,
+  resolveNamingTitle,
   sanitizeFilename
 } from '../shared/media_classifier.js';
 import { attachVideoPreviews, extractMediaId } from '../shared/preview_matcher.js';
@@ -1265,7 +1267,7 @@ async function collectMediaForTab(tabId, tabUrl) {
   ).map((item) => {
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
-      : deriveFilenameStem(item.url, item.title || domResult.pageTitle, tabUrl, { mediaType: item.type });
+      : deriveFilenameStem(item.url, resolveNamingTitle(item.title, domResult.pageTitle), tabUrl, { mediaType: item.type });
     const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
       stem: baseStem,
       pageUrl: tabUrl
@@ -2346,8 +2348,8 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
         ? findSiblingStreamAudioUrl(chosen, networkItems)
         : findCompanionAudioUrl(chosen.url, networkItems));
 
-  const baseStem = (payload.title && payload.title.trim())
-    || deriveFilenameStem(chosen.url, chosen.title || '', pageUrl, { mediaType: chosen.type });
+  const baseStem = cleanMediaTitle(payload.title)
+    || deriveFilenameStem(chosen.url, cleanMediaTitle(chosen.title), pageUrl, { mediaType: chosen.type });
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,
     pageUrl: pageUrl || chosen.url
@@ -2524,7 +2526,8 @@ async function handleStartTabCapture(payload) {
   const requestId = payload && typeof payload.requestId === 'string' && payload.requestId
     ? payload.requestId
     : generateRequestId(REQUEST_ID_PREFIXES.CAPTURE);
-  const rawTitle = (payload && typeof payload.title === 'string' && payload.title.trim()) || deriveFilenameStem(tabUrl, '');
+  const rawTitle = (payload && typeof payload.title === 'string' && cleanMediaTitle(payload.title))
+    || deriveFilenameStem(tabUrl, '');
   const settings = await loadSettings().catch(() => ({}));
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: rawTitle,

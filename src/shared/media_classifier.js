@@ -63,6 +63,7 @@ const STREAM_EXT_SET = new Set(STREAM_EXTENSIONS);
 
 const ENDPOINT_WORD_SET = new Set(FILENAME_RULES.ENDPOINT_WORDS);
 const GENERIC_VIDEO_WORD_SET = new Set(FILENAME_RULES.GENERIC_VIDEO_WORDS);
+const ACTION_LABEL_SET = new Set(FILENAME_RULES.ACTION_LABELS);
 const UTF8_ENCODER = new TextEncoder();
 
 const RASTER_DATA_URI_EXT_MAP = Object.freeze({
@@ -385,6 +386,29 @@ export function classifyMseMime(mimeHeader) {
     isStream: false,
     isMse: true
   };
+}
+
+/**
+ * Cleans a page or item title before it is used as a file name.
+ * @param {string | undefined} title
+ * @returns {string}
+ */
+export function cleanMediaTitle(title) {
+  return String(title || '').trim().replace(FILENAME_RULES.NOTIFICATION_COUNTER_PATTERN, '');
+}
+
+/**
+ * Picks the title that names a media: the item's own, unless it is only the text of an action or
+ * quality link, else the page's.
+ * @param {string | undefined} itemTitle
+ * @param {string | undefined} pageTitle
+ * @returns {string}
+ */
+export function resolveNamingTitle(itemTitle, pageTitle) {
+  const own = cleanMediaTitle(itemTitle);
+  const label = own.normalize('NFC').toLowerCase();
+  const isLinkText = ACTION_LABEL_SET.has(label) || FILENAME_RULES.QUALITY_PATTERN.test(label);
+  return own && !isLinkText ? own : cleanMediaTitle(pageTitle);
 }
 
 /**
