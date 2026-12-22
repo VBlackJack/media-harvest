@@ -286,8 +286,11 @@ export const LIMITS = Object.freeze({
   EVENT_PAGE_KEEPALIVE_INTERVAL_MS: 20000,
   MAX_DISABLED_OVERLAY_HOSTS: 100,
   MAX_DOWNLOAD_HISTORY: 15,
-  /** Session records of followed downloads kept at once; the oldest are dropped above it. */
-  MAX_TRACKED_DOWNLOADS: 100,
+  /**
+   * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
+   * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.
+   */
+  MAX_TRACKED_DOWNLOADS: 240,
   /** A browser item starting this long after a history entry was written is another download. */
   DOWNLOAD_ID_START_TOLERANCE_MS: 5000,
   /** Shortest delay between two progress messages of a single file fetch. */

@@ -290,13 +290,18 @@ export function createDownloadTracker(deps) {
       return;
     }
     const stored = await session.get(null);
-    const oldestFirst = tracked
-      .map((key) => ({
-        id: Number(key.slice(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX.length)),
-        createdAt: (stored[key] && stored[key].createdAt) || 0
-      }))
-      .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
-    for (const entry of oldestFirst.slice(0, tracked.length - maxTracked)) {
+    const evictionOrder = tracked
+      .map((key) => {
+        const record = stored[key] || {};
+        return {
+          id: Number(key.slice(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX.length)),
+          // A record awaiting its second attempt is still being transferred.
+          stopped: record.state === DOWNLOAD_STATES.INTERRUPTED && !record.retrying,
+          createdAt: record.createdAt || 0
+        };
+      })
+      .sort((a, b) => b.stopped - a.stopped || a.createdAt - b.createdAt || a.id - b.id);
+    for (const entry of evictionOrder.slice(0, tracked.length - maxTracked)) {
       await drop(entry.id);
     }
   }

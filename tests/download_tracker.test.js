@@ -394,3 +394,18 @@ test('cancelling a paused download removes the entry', async () => {
   await h.tracker.handleChanged({ id: 7, paused: { current: false } });
   assert.deepEqual(h.removed, ['h1']);
 });
+
+test('interrupted records are evicted before the ones still in progress', async () => {
+  const h = createHarness({ deps: { maxTracked: 2 } });
+  h.items.set(1, { state: 'in_progress' });
+  await h.tracker.follow(1, DETAILS);
+  h.items.set(2, { state: 'interrupted', error: 'NETWORK_FAILED' });
+  await h.tracker.follow(2, DETAILS);
+  h.items.set(3, { state: 'in_progress' });
+  await h.tracker.follow(3, DETAILS);
+  assert.deepEqual([...h.store.keys()], [trackKey(1), trackKey(3)]);
+});
+
+test('a full batch fits in the tracked downloads', () => {
+  assert.ok(LIMITS.MAX_TRACKED_DOWNLOADS > LIMITS.MAX_BATCH_QUEUE_ITEMS);
+});
