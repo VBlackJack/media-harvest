@@ -4255,3 +4255,28 @@ test('the popup height follows the screen, not its own viewport', async () => {
   assert.match(css, /max-height: var\(--popup-max-height\);/);
   assert.doesNotMatch(css, /\(max-height: 559px\)/);
 });
+
+test('the side panel button is hidden inside the side panel only', async () => {
+  const surfaceClasses = async (isPopup, tab) => {
+    const doc = createFakePopupDocument();
+    const classes = new Set();
+    doc.documentElement = { classList: { add: (name) => classes.add(name), contains: (name) => classes.has(name) } };
+    const win = { addEventListener: () => {} };
+    await createSimpleHarness({
+      items: [],
+      chromeExtra: {
+        extension: { getViews: () => (isPopup ? [win] : []) },
+        tabs: { query: async () => [{ id: 21, url: 'https://example.com/page' }], getCurrent: async () => tab }
+      },
+      deps: { documentRef: doc, windowRef: win }
+    });
+    return [...classes];
+  };
+  assert.deepEqual(await surfaceClasses(false, undefined), ['is-side-panel']);
+  assert.deepEqual(await surfaceClasses(true, undefined), []);
+  assert.deepEqual(await surfaceClasses(false, { id: 4 }), []);
+
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /\.is-side-panel \.icon-btn\.side-panel-btn \{\s*display: none;/);
+  assert.match(css, /@media \(min-width: 440px\)[\s\S]*?\n {2}\.icon-btn\.side-panel-btn \{\s*display: none;/);
+});

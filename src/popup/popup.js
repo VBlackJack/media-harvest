@@ -2458,6 +2458,30 @@ export function createPopupController(deps = {}) {
   }
 
   /**
+   * Marks the document when it is rendered in the side panel: an extension view that is neither the
+   * action popup nor a tab. The button that opens the panel would close it from there.
+   * @returns {Promise<void>}
+   */
+  async function markSidePanel() {
+    const root = doc.documentElement;
+    const views = chromeApi.extension && chromeApi.extension.getViews;
+    if (!root || !root.classList || typeof views !== 'function'
+      || !chromeApi.tabs || typeof chromeApi.tabs.getCurrent !== 'function') {
+      return;
+    }
+    try {
+      if (chromeApi.extension.getViews({ type: 'popup' }).includes(win)) {
+        return;
+      }
+      if (!(await chromeApi.tabs.getCurrent())) {
+        root.classList.add('is-side-panel');
+      }
+    } catch {
+      // Unknown surface: the media queries still apply
+    }
+  }
+
+  /**
    * Picks up a batch still running in the background after the popup was closed.
    * @returns {Promise<void>}
    */
@@ -3288,6 +3312,7 @@ export function createPopupController(deps = {}) {
       }
     }
 
+    await markSidePanel();
     headerGroup.sync();
 
     if (els.optionsBtn) {
