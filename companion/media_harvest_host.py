@@ -52,8 +52,10 @@ STAGING_CREATE_ATTEMPTS = 5
 STAGING_STEM = 'media'
 # Older than any running job (hard cap 12 hours), so a parallel host is never touched.
 STAGING_STALE_SECONDS = 24 * 60 * 60
-# Marks a folder holding a finished download that could not be moved; it is never purged.
+# Marks a folder holding a finished download that could not be moved: it is only removed once empty.
 STAGING_KEEP_MARKER = '.mh_keep'
+# Bounds the time the purge can take from the job that triggers it.
+STAGING_PURGE_MAX_FOLDERS = 5
 STAGING_REMOVE_ATTEMPTS = 5
 STAGING_REMOVE_RETRY_SECONDS = 0.2
 # Antivirus scanners may hold a fresh file for a few seconds.
@@ -284,23 +286,41 @@ def _newest_mtime(folder):
     return newest
 
 
+def _is_stale_staging_dir(entry, oldest_kept):
+    try:
+        return (
+            entry.name.startswith(STAGING_DIR_PREFIX)
+            and entry.is_dir(follow_symlinks=False)
+            and _newest_mtime(entry.path) < oldest_kept
+        )
+    except OSError:
+        return False
+
+
 def purge_stale_staging_dirs(out_dir):
-    """Best-effort removal of the working folders left behind by hosts that were killed."""
+    """Empties and removes the working folders left behind by hosts that were killed or could not move a file.
+
+    Best effort, one attempt per file: it must neither fail nor hold up the job that triggers it.
+    """
     # The job cap runs on the monotonic clock, which a suspended machine stops: judge by the last write.
     oldest_kept = time.time() - STAGING_STALE_SECONDS
     try:
         with os.scandir(out_dir) as entries:
-            stale = [
-                entry.path for entry in entries
-                if entry.name.startswith(STAGING_DIR_PREFIX)
-                and entry.is_dir(follow_symlinks=False)
-                and _newest_mtime(entry.path) < oldest_kept
-                and not os.path.exists(os.path.join(entry.path, STAGING_KEEP_MARKER))
-            ]
+            stale = [entry.path for entry in entries if _is_stale_staging_dir(entry, oldest_kept)]
     except OSError:
         return
-    for path in stale:
-        discard_staging_dir(path)
+    # A folder that fails is marked again, which makes it recent: it does not starve the others.
+    for path in stale[:STAGING_PURGE_MAX_FOLDERS]:
+        try:
+            # A marked folder was meant to be published whole: nothing in it may be filtered out.
+            marked = os.path.exists(os.path.join(path, STAGING_KEEP_MARKER))
+            keep = publish_staged_downloads(
+                path, out_dir, '', usable_only=not marked, lone_intermediates=True, move_attempts=1
+            )[1]
+            if not keep:
+                shutil.rmtree(path, ignore_errors=True)
+        except Exception:
+            continue
 
 
 def build_staged_payload(payload):
@@ -342,25 +362,45 @@ def _release_reservations(reserved):
             pass
 
 
-def _move_with_retry(source, target):
-    for attempt in range(MOVE_ATTEMPTS):
+def _move_with_retry(source, target, attempts):
+    for attempt in range(attempts):
         try:
             os.replace(source, target)
             return
         except OSError:
-            if attempt == MOVE_ATTEMPTS - 1:
+            if attempt == attempts - 1:
                 raise
             time.sleep(MOVE_RETRY_SECONDS)
 
 
-def _is_finished_file(path, usable_only):
-    """usable_only also rejects what an interrupted job leaves that cannot be played."""
+def _is_finished_file(path):
     name = path.name
     if not path.is_file() or name == STAGING_KEEP_MARKER:
         return False
-    if name.endswith(PARTIAL_FILE_SUFFIXES) or PARTIAL_FRAGMENT_MARKER in name:
-        return False
-    return not (usable_only and (INTERMEDIATE_FILE_RE.search(name) or TEMPORARY_FILE_RE.search(name)))
+    return not (name.endswith(PARTIAL_FILE_SUFFIXES) or PARTIAL_FRAGMENT_MARKER in name)
+
+
+def _usable_files(files, lone_intermediates):
+    """Keeps what can be played out of the files of a job that did not succeed.
+
+    lone_intermediates adds, for a video with nothing else, its largest single-format file.
+    """
+    usable = [
+        p for p in files
+        if not (INTERMEDIATE_FILE_RE.search(p.name) or TEMPORARY_FILE_RE.search(p.name))
+    ]
+    if not lone_intermediates:
+        return usable
+    complete = {os.path.splitext(p.name)[0] for p in usable if p.suffix.lower() not in SIDECAR_EXTENSIONS}
+    largest = {}
+    for path in files:
+        match = INTERMEDIATE_FILE_RE.search(path.name)
+        if not match:
+            continue
+        stem = path.name[:match.start()]
+        if stem not in complete and (stem not in largest or path.stat().st_size > largest[stem].stat().st_size):
+            largest[stem] = path
+    return usable + list(largest.values())
 
 
 def _group_by_own_stem(files):
@@ -380,7 +420,9 @@ def _group_by_own_stem(files):
     return groups
 
 
-def publish_staged_downloads(staging_dir, out_dir, raw_filename, usable_only=False):
+def publish_staged_downloads(
+    staging_dir, out_dir, raw_filename, usable_only=False, lone_intermediates=False, move_attempts=None
+):
     """Moves every finished file of a job into out_dir without overwriting anything.
 
     Returns (response, keep_staging): keep_staging is True when a finished file is still inside.
@@ -389,11 +431,10 @@ def publish_staged_downloads(staging_dir, out_dir, raw_filename, usable_only=Fal
     failure = {'ok': False, 'error': 'COMPANION_FAILED'}
     targets = {}
     try:
-        finished = sorted(
-            (p for p in Path(staging_dir).iterdir() if _is_finished_file(p, usable_only)),
-            key=lambda p: p.stat().st_size,
-            reverse=True,
-        )
+        finished = [p for p in Path(staging_dir).iterdir() if _is_finished_file(p)]
+        if usable_only:
+            finished = _usable_files(finished, lone_intermediates)
+        finished.sort(key=lambda p: p.stat().st_size, reverse=True)
         if not finished:
             return failure, False
 
@@ -412,7 +453,7 @@ def publish_staged_downloads(staging_dir, out_dir, raw_filename, usable_only=Fal
             reserved = _reserve_targets(out_dir, stem, [suffix for _, suffix in members])
             try:
                 for (source, _), target in zip(members, reserved):
-                    _move_with_retry(source, target)
+                    _move_with_retry(source, target, move_attempts or MOVE_ATTEMPTS)
                     targets[source] = target
             except OSError:
                 _release_reservations([t for t in reserved if t not in targets.values()])
@@ -434,7 +475,9 @@ def salvage_staged_downloads(staging_dir, out_dir, raw_filename, cancelled):
     """
     if cancelled and sanitize_output_stem(raw_filename):
         return False
-    return publish_staged_downloads(staging_dir, out_dir, raw_filename, usable_only=True)[1]
+    return publish_staged_downloads(
+        staging_dir, out_dir, raw_filename, usable_only=True, lone_intermediates=not cancelled
+    )[1]
 
 
 def build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, output_dir):

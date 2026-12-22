@@ -594,10 +594,25 @@ for path in staged:
     for entry in path.iterdir():
         os.utime(entry, (old, old))
     os.utime(path, (old, old))
-os.replace = real_replace
+def still_held(source, target):
+    if Path(source).parent in staged:
+        raise PermissionError('held')
+    real_replace(source, target)
+
+os.replace = still_held
 stub_files([['mp4', 1]])
 assert one_shot('next.mp4')['ok'] is True
 assert all((p / 'media.mp4').exists() for p in staged), listing()
+
+# Once the file is released, the next stale pass brings it back under the fixed stem.
+for path in staged:
+    for entry in path.iterdir():
+        os.utime(entry, (old, old))
+    os.utime(path, (old, old))
+os.replace = real_replace
+assert one_shot('last.mp4')['ok'] is True
+assert listing() == ['last.mp4', 'media.mp4', 'media_1.mp4', 'name.mp4', 'next.mp4'], listing()
+assert sizes()['media.mp4'] == sizes()['media_1.mp4'] == 7, sizes()
 `, 'PY_HELD_FILE_OK');
 });
 
@@ -847,4 +862,70 @@ os.utime(folder, (old, old))
 mod.purge_stale_staging_dirs(work_dir)
 assert listing() == [], listing()
 `, 'PY_PURGE_ACTIVE_OK');
+});
+
+const STALE_STUBS = `
+def stale_folder(name, files, marked=False):
+    folder = work_dir / ('.mh_stage_' + name)
+    folder.mkdir()
+    for file_name, size in files + ([('.mh_keep', 0)] if marked else []):
+        (folder / file_name).write_bytes(b'x' * size)
+    old = time.time() - 25 * 60 * 60
+    for entry in list(folder.iterdir()) + [folder]:
+        os.utime(entry, (old, old))
+    return folder
+`;
+
+test('companion host publishes what a killed host had finished before removing its stale folder', (t) => {
+  runStagingScenario(t, `${STALE_STUBS}
+stale_folder('named', [('media.mp4', 8), ('media.f137.mp4', 9), ('media.mp4.part', 1)])
+stale_folder('page', [('One.mp4', 3), ('Two.f137.mp4', 5), ('Two.f140.m4a', 2), ('Two.temp.mp4', 1)])
+stale_folder('held', [('A.f137.mp4', 4), ('A.f140.m4a', 2)], marked=True)
+stub_files([['mp4', 1]])
+assert one_shot()['ok'] is True
+assert listing() == ['A.f137.mp4', 'A.f140.m4a', 'One.mp4', 'Two.f137.mp4', 'media.mp4', 'name.mp4'], listing()
+`, 'PY_PURGE_PUBLISHES_OK');
+});
+
+test('companion host is neither failed nor held up by the purge of stale folders', (t) => {
+  runStagingScenario(t, `${STALE_STUBS}
+for index in range(8):
+    stale_folder(str(index), [('Old%d.mp4' % index, 2)])
+real_publish = mod.publish_staged_downloads
+tried = []
+
+def failing_purge(staging_dir, out_dir, raw_filename, **kwargs):
+    if kwargs.get('move_attempts') == 1:
+        tried.append(staging_dir)
+        raise RuntimeError('broken')
+    return real_publish(staging_dir, out_dir, raw_filename, **kwargs)
+
+mod.publish_staged_downloads = failing_purge
+for run in (one_shot, streamed):
+    del tried[:]
+    stub_files([['mp4', 1]])
+    assert run()['ok'] is True
+    assert len(tried) == mod.STAGING_PURGE_MAX_FOLDERS == 5, tried
+assert len(list(work_dir.glob('.mh_stage_*/Old*.mp4'))) == 8, listing()
+`, 'PY_PURGE_ERROR_OK');
+});
+
+test('companion host keeps the lone format file of a failed video, not of a cancelled one', (t) => {
+  runInterruptedScenario(t, `
+job = [['Title.f137.mp4', 6], ['Title.f251-1.webm', 2], ['Title.en.vtt', 1], ['Title.temp.mp4', 9],
+       ['Title.mp4.part', 1]]
+page_files(job, FAIL)
+assert one_shot(filename='')['error'] == 'COMPANION_FAILED'
+assert listing() == ['Title.en.vtt', 'Title.f137.mp4'], listing()
+
+clear()
+page_files([['media.f137.mp4', 6]], FAIL)
+assert streamed()['error'] == 'COMPANION_FAILED'
+assert listing() == ['name.f137.mp4'], listing()
+
+clear()
+page_files(job, HANG)
+assert b'CANCELLED' in cancelled('msg')
+assert listing() == ['Title.en.vtt'], listing()
+`, 'PY_LONE_FORMAT_OK');
 });
