@@ -269,12 +269,10 @@ export function createPopupController(deps = {}) {
     activeBuildsByUrl: new Map(),
     recentFailures: new Map(),
     knownFailureIds: new Set(),
-    // Private failures have no id: these count the acknowledgements sent and answered for them.
-    anonymousAcksSent: 0,
-    anonymousAcksSettled: 0,
+    // The failure banner on screen, so that a later notice does not take its place.
+    failureBanner: null,
     // Until the queue has answered, a running batch may be about to take the banner.
     batchStateKnown: false,
-    activeTabPrivate: false,
     // Failures received and not shown yet, by tab: the background hands each of them out only once.
     heldFailuresByTab: new Map(),
     shownLoadGeneration: 0,
@@ -1291,8 +1289,11 @@ export function createPopupController(deps = {}) {
     }
     const entry = findCardEntryForBuild(requestId, buildUrl);
     const url = entry ? entry.item.url : buildUrl;
-    // Nothing on screen ever mentioned this request: there is nothing to report.
+    // Nothing on screen ever mentioned this request: what the background kept of it is read again.
     if (!url) {
+      if (message.state === DOWNLOAD_STATES.INTERRUPTED) {
+        scheduleMediaRefresh();
+      }
       return;
     }
     const item = entry ? entry.item : state.items.find((candidate) => candidate.url === url);
@@ -1332,40 +1333,56 @@ export function createPopupController(deps = {}) {
    */
   function showFailureBanner(record) {
     const reason = localizeError(record.error, translateFn);
-    setStatusBanner(record.name
+    setFailureBanner(record.name
       ? translateFn('popup_status_download_failed_named', [leafName(record.name), reason])
-      : reason, true);
+      : reason);
+  }
+
+  /**
+   * Writes a failure in the banner and remembers it, for the notices that may follow.
+   * @param {string} failureText
+   * @param {string} [before] What the banner keeps saying ahead of it.
+   */
+  function setFailureBanner(failureText, before = '') {
+    const banner = before ? `${before} ${failureText}` : failureText;
+    state.failureBanner = { text: failureText, banner };
+    setStatusBanner(banner, true);
+  }
+
+  /**
+   * Writes a notice that follows a list load: a failure the load just showed stays next to it.
+   * @param {string} text
+   */
+  function setNoticeBanner(text) {
+    const shown = state.failureBanner;
+    if (shown && els.statusBanner.textContent === shown.banner) {
+      setFailureBanner(shown.text, text);
+    } else {
+      setStatusBanner(text);
+    }
   }
 
   /**
    * Tells the background which failures the user has been shown, so that only those are forgotten.
-   * @param {string[]} requestIds An empty id stands for one private failure.
+   * @param {string[]} requestIds
    */
   function markFailuresSeen(requestIds) {
     // A popup page left in a background tab shows nothing to anyone.
     if (typeof state.activeTabId !== 'number' || doc.visibilityState === 'hidden') {
       return;
     }
-    const fresh = requestIds.filter((requestId) => !requestId || !state.knownFailureIds.has(requestId));
+    const fresh = requestIds.filter((requestId) => requestId && !state.knownFailureIds.has(requestId));
     if (fresh.length === 0) {
       return;
     }
     for (const requestId of fresh) {
-      if (requestId) {
-        state.knownFailureIds.add(requestId);
-      }
+      state.knownFailureIds.add(requestId);
     }
-    // The background keeps a private failure without its id: an empty one stands for it.
-    const sent = fresh.slice(-LIMITS.MAX_TAB_FAILURES).map((id) => (state.activeTabPrivate ? '' : id));
-    const anonymous = sent.filter((id) => !id).length;
-    state.anonymousAcksSent += anonymous;
     Promise.resolve(chromeApi.runtime.sendMessage({
       type: MESSAGE_TYPES.FAILURES_SEEN,
       tabId: state.activeTabId,
-      requestIds: sent
-    })).catch(() => {}).finally(() => {
-      state.anonymousAcksSettled += anonymous;
-    });
+      requestIds: fresh.slice(-LIMITS.MAX_TAB_FAILURES)
+    })).catch(() => {});
   }
 
   /**
@@ -1468,30 +1485,16 @@ export function createPopupController(deps = {}) {
    * asked for them. The background still has them: an answer repeats what was not acknowledged.
    * @param {number} tabId
    * @param {Array<object> | undefined} failures Newest first.
-   * @param {number} settledBefore Private acknowledgements already answered when the list was asked.
    */
-  function holdRecentFailures(tabId, failures, settledBefore) {
+  function holdRecentFailures(tabId, failures) {
     if (!Array.isArray(failures) || failures.length === 0) {
       return;
     }
-    const held = state.heldFailuresByTab.get(tabId) || [];
-    const answered = failures.filter((failure) => failure && !state.knownFailureIds.has(failure.requestId));
-    // Private failures cannot be told apart: those acknowledged while the list was on its way are
-    // left out. One too many left out is still kept by the background, so nothing is lost.
-    const inFlight = state.anonymousAcksSent - settledBefore;
-    const unnamed = answered.filter((failure) => !failure.requestId).slice(inFlight);
-    const heldUnnamed = held.filter((failure) => !failure.requestId);
-    const named = new Map();
-    for (const failure of [...answered, ...held]) {
-      if (failure.requestId && !named.has(failure.requestId)) {
-        named.set(failure.requestId, failure);
-      }
-    }
+    const byId = new Map([...failures, ...(state.heldFailuresByTab.get(tabId) || [])]
+      .filter((failure) => failure && !state.knownFailureIds.has(failure.requestId))
+      .map((failure) => [failure.requestId, failure]));
     state.heldFailuresByTab.delete(tabId);
-    state.heldFailuresByTab.set(tabId, [
-      ...named.values(),
-      ...(unnamed.length >= heldUnnamed.length ? unnamed : heldUnnamed)
-    ].slice(0, LIMITS.MAX_TAB_FAILURES));
+    state.heldFailuresByTab.set(tabId, [...byId.values()].slice(0, LIMITS.MAX_TAB_FAILURES));
     if (state.heldFailuresByTab.size > LIMITS.MAX_TAB_FAILURES) {
       state.heldFailuresByTab.delete(state.heldFailuresByTab.keys().next().value);
     }
@@ -1555,8 +1558,7 @@ export function createPopupController(deps = {}) {
     const text = name
       ? translateFn(`popup_status_recent_failures_named_${plural}`, [...args, leafName(name)])
       : translateFn(`popup_status_recent_failures_${plural}`, args);
-    const before = append ? els.statusBanner.textContent : '';
-    setStatusBanner(before ? `${before} ${text}` : text, true);
+    setFailureBanner(text, append ? els.statusBanner.textContent : '');
   }
 
   /**
@@ -2484,16 +2486,14 @@ export function createPopupController(deps = {}) {
       state.activeTabId = tab.id;
       state.activeTabUrl = tab.url || '';
       state.activeTabTitle = tab.title || '';
-      state.activeTabPrivate = Boolean(tab.incognito);
 
-      const settledBefore = state.anonymousAcksSettled;
       const response = await chromeApi.runtime.sendMessage({
         type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB,
         tabId: tab.id,
         tabUrl: state.activeTabUrl
       });
       // Before any way out: a later answer for another tab would not carry these.
-      holdRecentFailures(tab.id, response && response.recentFailures, settledBefore);
+      holdRecentFailures(tab.id, response && response.recentFailures);
       if (generation !== state.loadGeneration) {
         presentRecentFailures();
         return;
@@ -2605,7 +2605,7 @@ export function createPopupController(deps = {}) {
       try {
         await loadActiveTabMedia({ showLoading: false });
         if (!state.lastLoadError) {
-          setStatusBanner(translateFn('popup_status_host_access_granted'));
+          setNoticeBanner(translateFn('popup_status_host_access_granted'));
         }
       } catch {
         // The reload is best-effort; the permission state is already applied
@@ -3353,6 +3353,9 @@ export function createPopupController(deps = {}) {
       const item = entry ? entry.item : state.items.find((candidate) => candidate.url === finishedUrl);
       // Every popup hears this: only one that knows the file, or its archive, has something to say.
       const own = archive ? Boolean(entry) : Boolean(entry || item || tracked);
+      if (failed && !own) {
+        scheduleMediaRefresh();
+      }
       // A running batch speaks for its files: a failure without a card waits for its summary.
       if (failed && own && (isCardShown(entry) || !(fromBatch && state.batchRunning))) {
         reportFailure({
@@ -3435,11 +3438,19 @@ export function createPopupController(deps = {}) {
     }
 
     if (message.type === MESSAGE_TYPES.MEDIA_UPDATED && message.tabId === state.activeTabId) {
-      clearTimeout(state.refreshDebounceTimer);
-      state.refreshDebounceTimer = setTimeout(() => {
-        loadActiveTabMedia({ showLoading: false });
-      }, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
+      scheduleMediaRefresh();
     }
+  }
+
+  /**
+   * Reads the tab again shortly, once for a burst of reasons. Cards already there are kept, and the
+   * failures the background still holds come with the list.
+   */
+  function scheduleMediaRefresh() {
+    clearTimeout(state.refreshDebounceTimer);
+    state.refreshDebounceTimer = setTimeout(() => {
+      loadActiveTabMedia({ showLoading: false });
+    }, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS);
   }
 
   /**
@@ -3575,7 +3586,13 @@ export function createPopupController(deps = {}) {
    */
   async function init() {
     if (typeof doc.addEventListener === 'function') {
-      doc.addEventListener('visibilitychange', () => presentRecentFailures());
+      doc.addEventListener('visibilitychange', () => {
+        presentRecentFailures();
+        // What failed while the page was hidden was never acknowledged.
+        if (doc.visibilityState !== 'hidden') {
+          scheduleMediaRefresh();
+        }
+      });
     }
     doc.documentElement.lang = getLangFn();
     applyI18nFn(doc);
@@ -3733,7 +3750,7 @@ export function createPopupController(deps = {}) {
           throw new Error((response && response.error) || 'CLEAR_FAILED');
         }
         await loadActiveTabMedia();
-        setStatusBanner(translateFn('popup_status_cleared'));
+        setNoticeBanner(translateFn('popup_status_cleared'));
       } catch (err) {
         setStatusBanner(localizeError(err.message, translateFn), true);
       }

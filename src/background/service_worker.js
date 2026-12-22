@@ -520,7 +520,8 @@ function recordTabFailure(tabId, { requestId, url, name, error }, privateOrigin 
       tab = await chrome.tabs.get(tabId);
     }
     const failure = privateOrigin || (tab && tab.incognito === true)
-      ? { requestId: '', url: '', name: '', error }
+      // The id is a random one and says nothing about the page: it lets exactly this one be forgotten.
+      ? { requestId, url: '', name: '', error }
       : { requestId, url: boundCapturedSecondaryUrl(url), name: boundCapturedText(name), error };
     await writeTabFailures(tabId, withFailure(await readTabFailures(tabId), failure));
     await refreshTabBadge(tabId);

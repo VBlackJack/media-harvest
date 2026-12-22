@@ -4778,7 +4778,19 @@ test('service_worker keeps nothing identifying of a private failure', async () =
     { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true }, url: extensionPage().url }
   ));
 
-  assert.deepEqual(storedFailures(), [{ requestId: '', url: '', name: '', error: 'NETWORK_DOWN' }]);
+  const [{ requestId, ...rest }] = storedFailures();
+  assert.match(requestId, /^dl_/);
+  assert.deepEqual(rest, { url: '', name: '', error: 'NETWORK_DOWN' });
+
+  // Its id is what lets exactly this one be forgotten.
+  await withRefusingDownloads('NETWORK_DOWN', () => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: { url: 'https://cdn.example.com/other.mp4', tabId: FAILURE_TAB, requestId: 'dl-second' } },
+    { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true }, url: extensionPage().url }
+  ));
+  await dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB, requestIds: [requestId] }, extensionPage()
+  );
+  assert.deepEqual(storedFailures().map((f) => f.requestId), ['dl-second']);
 });
 
 test('service_worker records no failure for a cancellation or a page button', async () => {

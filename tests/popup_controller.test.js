@@ -4817,17 +4817,17 @@ test('a failure received before a later step throws is shown by the next load', 
   assert.equal(errorShown(), true);
 });
 
-test('failures of a private window have no id and are each counted', async () => {
-  const unnamed = { requestId: '', url: '', name: '', error: 'X' };
+test('failures of a private window have no name and are each counted', async () => {
+  const unnamed = (requestId) => ({ requestId, url: '', name: '', error: 'X' });
   const { controller, banner, start } = await createLoadHarness();
   const first = await start();
-  first.answer([{ ...unnamed }, { ...unnamed }, { ...unnamed }]);
+  first.answer([unnamed('p1'), unnamed('p2'), unnamed('p3')]);
   await first.done;
   assert.equal(banner(), 'popup_status_recent_failures_other:3');
 
   controller.els.statusBanner.textContent = '';
   const later = await start();
-  later.answer([{ ...unnamed }]);
+  later.answer([unnamed('p4')]);
   await later.done;
   assert.equal(banner(), 'popup_status_recent_failures_one');
 });
@@ -5050,7 +5050,7 @@ test('a popup page nobody is looking at does not report a failure as seen', asyn
 });
 
 const LOST_ARCHIVE = { requestId: 'z1', url: '', name: 'a.zip', error: 'X' };
-const LOST_UNNAMED = { requestId: '', url: '', name: '', error: 'X' };
+const LOST_UNNAMED = { requestId: 'p1', url: '', name: '', error: 'X' };
 
 test('a kept failure held back by a running batch is shown when the batch ends, then acknowledged', async () => {
   const harness = await createStateHarness({
@@ -5104,7 +5104,7 @@ test('a failure without a name or a card is told by its reason and acknowledged'
     requestId: 'req-private', state: 'interrupted', error: 'HTTP 403'
   });
   assert.equal(harness.banner(), 'popup_error_http_status:403');
-  assert.deepEqual(seenIds(harness), ['']);
+  assert.deepEqual(seenIds(harness), ['req-private']);
 });
 
 test('a refresh neither repeats nor recounts a failure whose acknowledgement is on its way', async () => {
@@ -5122,7 +5122,7 @@ test('a refresh neither repeats nor recounts a failure whose acknowledgement is 
   await new Promise((resolve) => setImmediate(resolve));
 
   // Another private failure is shown, and the list asked again while that is still being told.
-  failures = [LOST_UNNAMED];
+  failures = [{ ...LOST_UNNAMED, requestId: 'p2' }];
   await harness.controller.loadActiveTabMedia({ showLoading: false });
   assert.equal(harness.banner(), 'popup_status_recent_failures_one');
   failures = [LOST_ARCHIVE];
@@ -5134,7 +5134,7 @@ test('a refresh neither repeats nor recounts a failure whose acknowledgement is 
 });
 
 test('a list asked before an acknowledgement does not show its failure a second time', async () => {
-  const unnamed = { requestId: '', url: '', name: '', error: 'X' };
+  const unnamed = { requestId: 'p1', url: '', name: '', error: 'X' };
   const { banner, start, seen } = await createLoadHarness();
   const slow = await start();
   const fast = await start();
@@ -5144,4 +5144,52 @@ test('a list asked before an acknowledgement does not show its failure a second 
   await fast.done;
   assert.equal(banner(), 'popup_status_recent_failures_one');
   assert.equal(seen().length, 1);
+});
+
+const pastRefreshDebounce = () => new Promise((resolve) => setTimeout(resolve, LIMITS.MEDIA_UPDATE_DEBOUNCE_MS + 100));
+
+test('the notice that follows a cleared list keeps the failure the reload just showed', async () => {
+  let failures = [];
+  const harness = await createStateHarness({
+    media: (msg, answer) => ({ ...answer, recentFailures: failures })
+  });
+  failures = [LOST_ARCHIVE];
+  await harness.controller.els.clearBtn.dispatchEvent({ type: 'click' });
+  await harness.controller.els.clearBtn.dispatchEvent({ type: 'click' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.banner(), 'popup_status_cleared popup_status_recent_failures_named_one:a.zip');
+  assert.deepEqual(seenIds(harness), ['z1']);
+});
+
+test('a live failure the popup knows nothing about is read again and shown', async () => {
+  for (const tell of [
+    (harness) => harness.receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+      requestId: 'z1', url: 'https://cdn.example.com/elsewhere.jpg', ok: false, error: 'X'
+    }),
+    (harness) => harness.receive(MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED, {
+      requestId: 'z1', state: 'interrupted', error: 'X'
+    })
+  ]) {
+    let failures = [];
+    const harness = await createStateHarness({
+      media: (msg, answer) => ({ ...answer, recentFailures: failures })
+    });
+    failures = [LOST_ARCHIVE];
+    tell(harness);
+    await pastRefreshDebounce();
+    assert.equal(harness.banner(), 'popup_status_recent_failures_named_one:a.zip');
+    assert.deepEqual(seenIds(harness), ['z1']);
+  }
+});
+
+test('a page looked at again reads the failures it never acknowledged', async () => {
+  let failures = [];
+  const harness = await createStateHarness({
+    visibility: 'hidden', media: (msg, answer) => ({ ...answer, recentFailures: failures })
+  });
+  failures = [LOST_ARCHIVE];
+  harness.lookAt();
+  await pastRefreshDebounce();
+  assert.equal(harness.banner(), 'popup_status_recent_failures_named_one:a.zip');
+  assert.deepEqual(seenIds(harness), ['z1']);
 });

@@ -53,20 +53,13 @@ export async function writeTabFailures(tabId, failures) {
 }
 
 /**
- * Removes one failure per id. An empty id stands for one private failure, which has no other name.
+ * Removes the failures with these ids.
  * @param {Array<{ requestId: string }>} failures
  * @param {string[]} requestIds
  * @returns {Array<object>}
  */
 export function withoutFailures(failures, requestIds) {
-  const remaining = [...failures];
-  for (const requestId of requestIds) {
-    const index = remaining.findIndex((entry) => entry.requestId === requestId);
-    if (index >= 0) {
-      remaining.splice(index, 1);
-    }
-  }
-  return remaining;
+  return failures.filter((entry) => !requestIds.includes(entry.requestId));
 }
 
 /**
