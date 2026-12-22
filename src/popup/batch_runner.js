@@ -87,7 +87,8 @@ export function describeBatchOutcome(summary, translateFn) {
 }
 
 /**
- * Releases the batch controls and clears the selection, as at the end of any batch.
+ * Releases the batch controls. Only the files this popup queued leave the selection: whatever else
+ * the user ticked meanwhile, or in a popup reopened during the batch, stays.
  * @param {{ state: object, renderList?: Function }} deps
  */
 function releaseBatch({ state, renderList }) {
@@ -95,13 +96,16 @@ function releaseBatch({ state, renderList }) {
   state.batchAbortRequested = false;
   state.batchCapped = false;
   state.batchBannerKey = '';
-  if (state.selectedUrls && typeof state.selectedUrls.clear === 'function') {
-    state.selectedUrls.clear();
+  if (state.selectedUrls) {
+    for (const url of state.batchQueuedUrls || []) {
+      state.selectedUrls.delete(url);
+    }
     // Files the queue had no room for stay selected, so the next press takes them.
     for (const url of state.batchUnqueuedUrls || []) {
       state.selectedUrls.add(url);
     }
   }
+  state.batchQueuedUrls = [];
   state.batchUnqueuedUrls = [];
   if (typeof renderList === 'function') {
     renderList();
@@ -131,6 +135,8 @@ export function applyBatchSnapshot({ snapshot, state, translateFn, setStatusBann
       state.batchRunning = true;
       state.batchAbortRequested = false;
       state.batchBannerKey = 'popup_status_batch_background';
+      state.batchQueuedUrls = [];
+      state.batchUnqueuedUrls = [];
     }
     if (snapshot.aborted) {
       state.batchAbortRequested = true;
@@ -212,6 +218,7 @@ export async function runBatchDownloads({
   state.batchProgressSeen = false;
   state.batchBannerKey = 'popup_status_batch_progress';
   state.batchCapped = batchItems.length > LIMITS.MAX_BATCH_QUEUE_ITEMS;
+  state.batchQueuedUrls = batchItems.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url);
   state.batchUnqueuedUrls = batchItems.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url);
   if (typeof hideBatchConfirm === 'function') {
     hideBatchConfirm();
@@ -247,6 +254,7 @@ export async function runBatchDownloads({
     state.batchRunning = false;
     state.batchAbortRequested = false;
     state.batchCapped = false;
+    state.batchQueuedUrls = [];
     state.batchUnqueuedUrls = [];
     if (typeof setStatusBanner === 'function') {
       setStatusBanner(localizeError((response && response.error) || 'DOWNLOAD_FAILED', translateFn), true);

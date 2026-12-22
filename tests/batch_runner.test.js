@@ -351,3 +351,31 @@ test('a refused batch keeps the selection and says why; a truncated one says so 
   });
   assert.equal(cappedBanners.at(-1), 'popup_status_batch_capped');
 });
+
+test('the end of a batch only unticks the files it queued', async () => {
+  const translateFn = (k) => k;
+  const makeState = () => ({
+    batchRunning: false,
+    batchAbortRequested: false,
+    settings: { filenameTemplate: 'default' },
+    cardsByUrl: new Map(),
+    selectedUrls: new Set(['https://example.com/queued.jpg', 'https://example.com/other.jpg'])
+  });
+  const batchItems = [{ url: 'https://example.com/queued.jpg' }];
+
+  const own = makeState();
+  await runQueuedBatch({ batchItems, state: own, chromeApi: { runtime: { sendMessage: async () => ({ ok: true }) } }, translateFn });
+  assert.deepEqual([...own.selectedUrls], ['https://example.com/other.jpg']);
+
+  const adopted = makeState();
+  handleBatchProgress({ snapshot: { running: true, total: 3, completed: 1 }, state: adopted, translateFn });
+  handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: adopted, translateFn });
+  assert.equal(adopted.selectedUrls.size, 2);
+
+  const refused = makeState();
+  const chromeApi = { runtime: { sendMessage: async () => ({ ok: false, error: 'BATCH_ALREADY_RUNNING' }) } };
+  await runBatchDownloads({ batchItems, state: refused, chromeApi, translateFn });
+  handleBatchProgress({ snapshot: { running: true, total: 3, completed: 1 }, state: refused, translateFn });
+  handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: refused, translateFn });
+  assert.equal(refused.selectedUrls.size, 2);
+});
