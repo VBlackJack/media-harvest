@@ -562,6 +562,20 @@ test('options Reset after a failed load clears the load failure and unblocks Sav
   assert.equal(state.saveCalls, savesBefore + 1, 'Save works again after a successful Reset');
 });
 
+function readMessage(lang, key) {
+  const url = new URL(`../_locales/${lang}/messages.json`, import.meta.url);
+  return JSON.parse(readFileSync(url, 'utf8'))[key]?.message || '';
+}
+
+test('options companion cookies hint states that the whole browser cookie store is read, off by default', () => {
+  assert.equal(DEFAULT_SETTINGS.enableCompanionCookies, false);
+  assert.match(readMessage('en', 'options_enable_companion_cookies_hint'), /^Off by default\b.*\bwhole cookie store\b/);
+  assert.match(readMessage('fr', 'options_enable_companion_cookies_hint'), /^Désactivé par défaut\b.*tous les cookies/);
+  for (const lang of ['en', 'fr']) {
+    assert.doesNotMatch(readMessage(lang, 'options_enable_companion_cookies_hint'), /active tab|onglet actif uniquement|uniquement les cookies/);
+  }
+});
+
 // Structural guard of options.html: every setting stays in the form, under a titled section, and the
 // save bar stays where a sticky bar can reach the whole page.
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);

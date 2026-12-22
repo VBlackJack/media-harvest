@@ -892,7 +892,7 @@
     "description": "Option pour activer ou désactiver le bouton vidéo intégré hors des réseaux sociaux."
   },
   "options_enable_companion_cookies": {
-    "message": "Transmettre les cookies du navigateur au compagnon local yt-dlp (pages avec session)",
+    "message": "Autoriser le compagnon local yt-dlp à lire les cookies du navigateur (pages avec connexion)",
     "description": "Option activable par l'utilisateur pour autoriser yt-dlp à lire les cookies du navigateur."
   },
   "popup_status_companion_progress": {
@@ -910,8 +910,8 @@
     "description": "Bouton pour copier la commande d'installation PowerShell du compagnon dans le presse-papiers."
   },
   "options_enable_companion_cookies_hint": {
-    "message": "Transmet uniquement les cookies de session de l'onglet actif lors d'un téléchargement via le compagnon. Recommandé uniquement pour les vidéos nécessitant une connexion.",
-    "description": "Aide expliquant la portée du transfert de cookies vers le compagnon."
+    "message": "Désactivé par défaut. Une fois activé, yt-dlp lit tous les cookies du navigateur (Chrome, Edge ou Firefox, tous les sites) à chaque téléchargement par le compagnon. Les cookies restent sur cet ordinateur, entre le navigateur, yt-dlp et le site depuis lequel vous téléchargez.",
+    "description": "Aide indiquant quels cookies le compagnon lit."
   },
   "popup_action_copied": {
     "message": "Copié !",

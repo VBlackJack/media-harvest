@@ -37,6 +37,7 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 
 - **Zéro télémétrie :** Media Harvest ne collecte, ne stocke et ne transmet aucune statistique, historique de navigation ou donnée utilisateur vers un serveur tiers ou développeur.
 - **Stockage strictement local :** Les URL capturées résident en mémoire transitoire (`chrome.storage.session`), les préférences d'interface, l'historique récent et les éléments du pack de stickers dans `chrome.storage.local` et les paramètres dans le profil Chrome Sync de l'utilisateur (`chrome.storage.sync`).
+- **Cookies (option désactivée par défaut) :** l'extension ne lit elle-même aucun cookie. Quand l'utilisateur active l'option, elle envoie au compagnon local le seul nom du navigateur, puis `yt-dlp` lit tous les cookies de ce navigateur (`--cookies-from-browser`) pour les téléchargements par le compagnon. Les cookies restent sur l'ordinateur de l'utilisateur, entre le navigateur, `yt-dlp` et le site depuis lequel il télécharge.
 
 ## Justification des permissions
 

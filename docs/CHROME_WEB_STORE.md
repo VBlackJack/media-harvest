@@ -37,6 +37,7 @@ Media Harvest is a Manifest V3 browser utility for inspecting and saving media a
 
 - **Zero Telemetry / Zero External Servers:** Media Harvest collects, stores, and transmits no analytics, browsing history, crash telemetry, or usage data to any developer-controlled server.
 - **Local Storage Only:** Transient media URLs remain in `chrome.storage.session`; popup filter/view preferences, recent download history, and cross-tab sticker pack items use `chrome.storage.local`; extension settings sync exclusively through the user's Chrome Sync profile (`chrome.storage.sync`).
+- **Cookies (opt-in, off by default):** the extension reads no cookies itself. When the user turns the option on, it sends the local companion only the browser's name, and `yt-dlp` then reads that browser's whole cookie store (`--cookies-from-browser`) for companion downloads. The cookies stay on the user's computer, between the browser, `yt-dlp` and the site being downloaded from.
 
 ## Permission Justifications
 

@@ -892,7 +892,7 @@
     "description": "Toggle in options to enable or disable the inline video download button on non-social sites."
   },
   "options_enable_companion_cookies": {
-    "message": "Pass browser cookies to the local yt-dlp companion (for logged-in pages)",
+    "message": "Let the local yt-dlp companion read your browser cookies (for logged-in pages)",
     "description": "Opt-in toggle in options to allow yt-dlp to read the browser cookies."
   },
   "popup_status_companion_progress": {
@@ -910,8 +910,8 @@
     "description": "Button to copy the PowerShell companion installation command to the clipboard."
   },
   "options_enable_companion_cookies_hint": {
-    "message": "Forwards active tab session cookies only when downloading via the companion. Recommended only for videos behind your login.",
-    "description": "Help hint explaining the scope of companion cookie forwarding."
+    "message": "Off by default. When on, yt-dlp reads your browser's whole cookie store (Chrome, Edge or Firefox, all sites) for each companion download. The cookies stay on this computer, between the browser, yt-dlp and the site you download from.",
+    "description": "Help hint stating which cookies the companion reads."
   },
   "popup_action_copied": {
     "message": "Copied!",
