@@ -39,6 +39,8 @@
     ICON_SIZE_PX: 14,
     // Size difference under which a video is considered to fill its parent: keep the plain corner placement
     FALLBACK_SIZE_TOLERANCE_PX: 16,
+    // A page that keeps removing our nodes wins after this many re-insertions
+    MAX_BUTTON_RESTORES: 3,
     // A video smaller than this cannot hold the button: keep the plain corner placement
     MIN_BUTTON_VIDEO_WIDTH_PX: 160,
     MIN_BUTTON_VIDEO_HEIGHT_PX: 48,
@@ -500,29 +502,83 @@
     return true;
   }
 
+  /**
+   * @param {Document | Element} root
+   * @returns {Element[]} the adapter's animated images under root, without duplicates
+   */
+  function findAnimatedImages(root) {
+    const found = new Set();
+    for (const selector of activeAdapter.imageSelectors || []) {
+      try {
+        for (const img of root.querySelectorAll(selector)) {
+          found.add(img);
+        }
+      } catch {
+        // Ignore unsupported selector syntax
+      }
+    }
+    return Array.from(found);
+  }
+
   function collectOverlayMediaTargets() {
     const targets = [];
     for (const video of document.querySelectorAll('video')) {
       targets.push({ el: video, isAnimatedImage: false });
     }
-    if (activeAdapter && activeAdapter.supportsAnimatedImages && Array.isArray(activeAdapter.imageSelectors)) {
-      const seen = new Set();
-      for (const selector of activeAdapter.imageSelectors) {
-        let nodes = [];
-        try {
-          nodes = document.querySelectorAll(selector);
-        } catch {
-          nodes = [];
-        }
-        for (const img of nodes) {
-          if (!seen.has(img)) {
-            seen.add(img);
-            targets.push({ el: img, isAnimatedImage: true });
-          }
-        }
+    if (activeAdapter.supportsAnimatedImages) {
+      for (const img of findAnimatedImages(document)) {
+        targets.push({ el: img, isAnimatedImage: true });
       }
     }
     return targets;
+  }
+
+  /**
+   * Finds, at click time, the media a container button stands for: players swap their elements and
+   * stack an ad over the content video, so the element seen at creation may be the wrong one.
+   * @param {Element} host
+   * @param {Element} original
+   * @param {boolean} isAnimatedImage
+   * @returns {Element}
+   */
+  function resolveClickedMedia(host, original, isAnimatedImage) {
+    const held = isAnimatedImage
+      ? findAnimatedImages(host).filter(isEligibleAnimatedImage)
+      : Array.from(host.querySelectorAll('video')).filter(isEligibleVideo);
+    return OVERLAY_COMMON.pickActiveElement(held) || original;
+  }
+
+  // Dedicated containers we equipped. Held here because a page can copy our attribute, not this map.
+  let ownedHosts = new WeakMap();
+
+  /**
+   * Puts back the nodes of a placement that the page removed from its host.
+   * @param {Element} host
+   * @param {{ btn: Element, qualityWrap: Element, restores?: number }} placement
+   */
+  function restoreButtons(host, placement) {
+    const missing = [placement.btn, placement.qualityWrap].filter((node) => node.parentNode !== host);
+    const restores = placement.restores || 0;
+    if (missing.length === 0 || restores >= SITE_OVERLAY_CONFIG.MAX_BUTTON_RESTORES) {
+      return;
+    }
+    placement.restores = restores + 1;
+    host.append(...missing);
+  }
+
+  /**
+   * Cleans a host that carries our marker without being ours (a cloned page restored from a cache):
+   * its buttons have no listeners.
+   * @param {Element} host
+   */
+  function removeDeadButtons(host) {
+    for (const node of Array.from(host.children)) {
+      if (node.classList.contains(SITE_OVERLAY_CONFIG.BUTTON_CLASS)
+        || node.classList.contains(SITE_OVERLAY_CONFIG.QUALITY_WRAP_CLASS)) {
+        node.remove();
+      }
+    }
+    unmarkHost(host);
   }
 
   let isEnabled = true;
@@ -537,14 +593,25 @@
       if (!host) {
         continue;
       }
-      const hostTaken = host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
+      let hostTaken = host.hasAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
+      if (hostTaken && !ownedHosts.has(host) && !isFallbackHost(host)) {
+        removeDeadButtons(host);
+        hostTaken = false;
+      }
       if (isFallback) {
+        const equipped = fallbackEntries.get(mediaEl);
+        if (equipped) {
+          restoreButtons(equipped.host, equipped);
+        }
         // Per video here: the host only blocks when a dedicated placement already owns it
-        if (fallbackEntries.has(mediaEl) || (hostTaken && !isFallbackHost(host))
-          || isStackedOnEquippedVideo(mediaEl, host)) {
+        if (equipped || (hostTaken && !isFallbackHost(host)) || isStackedOnEquippedVideo(mediaEl, host)) {
           continue;
         }
       } else if (hostTaken) {
+        const owned = ownedHosts.get(host);
+        if (owned) {
+          restoreButtons(host, owned);
+        }
         continue;
       }
       if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl)) {
@@ -600,9 +667,13 @@
         labelEl.textContent = msg('x_btn_downloading');
 
         try {
+          // A per video button keeps its own video for as long as that video is on the page
+          const media = isFallback && mediaEl.isConnected !== false
+            ? mediaEl
+            : resolveClickedMedia(host, mediaEl, isAnimatedImage);
           const rawSrc = isAnimatedImage
-            ? resolveAnimatedImageUrl(mediaEl)
-            : (mediaEl.currentSrc || mediaEl.src || '');
+            ? resolveAnimatedImageUrl(media)
+            : (media.currentSrc || media.src || '');
           const payload = {
             requestId,
             siteId: activeAdapter.id,
@@ -611,7 +682,7 @@
             directVideoUrl: rawSrc.startsWith('http') ? rawSrc : '',
             blobUrl: rawSrc.startsWith('blob:') ? rawSrc : '',
             isAnimatedImage,
-            poster: (!isAnimatedImage && typeof mediaEl.getAttribute === 'function' ? mediaEl.getAttribute('poster') : '') || ''
+            poster: (!isAnimatedImage && typeof media.getAttribute === 'function' ? media.getAttribute('poster') : '') || ''
           };
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;
@@ -740,6 +811,8 @@
         fallbackEntries.set(mediaEl, { host, btn, qualityWrap });
         resizeObserver?.observe(mediaEl);
         resizeObserver?.observe(host);
+      } else {
+        ownedHosts.set(host, { btn, qualityWrap });
       }
     }
     positionFallbackEntries();
@@ -782,6 +855,7 @@
     observer.disconnect();
     resizeObserver?.disconnect();
     fallbackEntries.clear();
+    ownedHosts = new WeakMap();
     downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
       OVERLAY_COMMON.closeAllMenus();

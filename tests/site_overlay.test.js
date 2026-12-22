@@ -76,7 +76,8 @@ function createSiteHarness({
   sharedContainerTag = 'main',
   hostPosition = null,
   fallbackRects = null,
-  hostRect = null
+  hostRect = null,
+  viewport = null
 } = {}) {
   class FakeElement {
     constructor(tagName) {
@@ -194,7 +195,11 @@ function createSiteHarness({
       const found = [];
       const walk = (node) => {
         for (const child of node.children) {
-          if (child.tagName.toLowerCase() === sel) {
+          const srcPart = /^img\[src\*="(.+)"\]$/.exec(sel);
+          const matches = srcPart
+            ? child.tagName === 'IMG' && (child.getAttribute('src') || '').includes(srcPart[1])
+            : child.tagName.toLowerCase() === sel;
+          if (matches) {
             found.push(child);
           }
           walk(child);
@@ -293,6 +298,7 @@ function createSiteHarness({
 
   const sandbox = {
     window: {
+      ...(viewport === null ? {} : { innerWidth: viewport.width, innerHeight: viewport.height }),
       location: {
         hostname,
         href: `https://${hostname}/watch?v=abc`
@@ -868,3 +874,101 @@ test('site_overlay drops the previous download on a new click, menu presets incl
   clock.advance(RESET_WAIT_MS);
   assert.equal(label(), 'x_btn_started');
 });
+
+const addVideo = (harness, src, extra = {}) => {
+  const video = new harness.FakeElement('video');
+  video.currentSrc = src;
+  Object.assign(video, extra);
+  harness.playerHost.appendChild(video);
+  return video;
+};
+
+test('site_overlay resolves the video of a container button at click: replaced, then playing', async () => {
+  const harness = createSiteHarness();
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  const sent = () => harness.sentMessages.at(-1).payload.directVideoUrl;
+
+  videosOf(harness)[0].remove();
+  addVideo(harness, 'https://cdn.example.com/content.mp4', { paused: true });
+  await btn.dispatchEvent(trustedClick());
+  assert.equal(sent(), 'https://cdn.example.com/content.mp4');
+
+  addVideo(harness, 'https://cdn.example.com/ad.mp4', { paused: false, ended: false });
+  await btn.dispatchEvent(trustedClick());
+  assert.equal(sent(), 'https://cdn.example.com/ad.mp4');
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
+});
+
+test('site_overlay picks the most visible video of a container when none is playing', async () => {
+  const harness = createSiteHarness({ viewport: { width: 1200, height: 900 } });
+  const [first] = videosOf(harness);
+  first.rect = { left: 0, top: -340, width: 640, height: 360 };
+  addVideo(harness, 'https://cdn.example.com/visible.mp4', { rect: { left: 0, top: 100, width: 640, height: 360 } });
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  await btn.dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://cdn.example.com/visible.mp4');
+});
+
+test('site_overlay resolves the image of a GIF button at click', async () => {
+  const harness = createSiteHarness({ hostname: 'giphy.com', imageCount: 1 });
+  const imgHost = harness.imageHosts[0];
+  const btn = imgHost.children.find((c) => c.classList.contains('mh-site-download-btn'));
+  imgHost.children.find((c) => c.tagName === 'IMG').remove();
+  const next = new harness.FakeElement('img');
+  next.setAttribute('src', 'https://media.giphy.com/media/next/giphy.gif');
+  imgHost.appendChild(next);
+  await btn.dispatchEvent(trustedClick());
+  assert.equal(harness.sentMessages.at(-1).payload.directVideoUrl, 'https://media.giphy.com/media/next/giphy.gif');
+});
+
+const reEnable = (harness) => {
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: {} } }, 'sync');
+  }
+};
+
+for (const [name, make] of [
+  ['a container button', () => createSiteHarness()],
+  ['a per video button', () => fallbackHarness([UPPER_RECT])]
+]) {
+  test(`site_overlay puts back ${name} that the page removed, three times at most`, () => {
+    const harness = make();
+    const [btn] = byClass(harness, 'mh-site-download-btn');
+    const [wrap] = byClass(harness, 'mh-site-quality-wrap');
+    for (let round = 1; round <= 4; round += 1) {
+      btn.remove();
+      wrap.remove();
+      reEnable(harness);
+      const expected = round <= 3 ? [btn] : [];
+      assert.deepEqual(byClass(harness, 'mh-site-download-btn'), expected, `round ${round}`);
+      assert.equal(byClass(harness, 'mh-site-quality-wrap').length, expected.length, `round ${round}`);
+    }
+  });
+}
+
+for (const [name, make] of [
+  ['a container', () => createSiteHarness()],
+  ['a shared parent', () => fallbackHarness([UPPER_RECT])]
+]) {
+  test(`site_overlay replaces the dead buttons of ${name} that carries its marker without being its own`, async () => {
+    const harness = make();
+    // Turned off then on, the marker alone is what a cloned page brings back: no memory of the host
+    for (const fn of harness.storageListeners) {
+      fn({ user_settings: { newValue: { enableSocialOverlay: false, enableGenericVideoOverlay: false } } }, 'sync');
+    }
+    harness.playerHost.setAttribute('data-mh-site-attached', 'true');
+    const dead = ['mh-site-download-btn', 'mh-site-quality-wrap'].map((className) => {
+      const node = new harness.FakeElement('button');
+      node.className = className;
+      harness.playerHost.appendChild(node);
+      return node;
+    });
+    reEnable(harness);
+    const buttons = byClass(harness, 'mh-site-download-btn');
+    assert.equal(buttons.length, 1);
+    assert.equal(byClass(harness, 'mh-site-quality-wrap').length, 1);
+    assert.equal(dead.some((node) => harness.playerHost.children.includes(node)), false);
+    await buttons[0].dispatchEvent(trustedClick());
+    assert.equal(harness.sentMessages.length, 1);
+  });
+}

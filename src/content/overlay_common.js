@@ -240,6 +240,56 @@
   }
 
   /**
+   * Returns the viewport size, or zeros where there is no window.
+   * @returns {{ width: number, height: number }}
+   */
+  function readViewport() {
+    const view = typeof window !== 'undefined' ? window : null;
+    return { width: (view && view.innerWidth) || 0, height: (view && view.innerHeight) || 0 };
+  }
+
+  /**
+   * @param {Element} element
+   * @param {{ width: number, height: number }} viewport
+   * @returns {number} area of the element's rectangle that lies inside the viewport
+   */
+  function visibleArea(element, viewport) {
+    if (typeof element.getBoundingClientRect !== 'function') {
+      return 0;
+    }
+    const rect = element.getBoundingClientRect();
+    const left = rect.left || 0;
+    const top = rect.top || 0;
+    const width = Math.min(left + (rect.width || 0), viewport.width) - Math.max(left, 0);
+    const height = Math.min(top + (rect.height || 0), viewport.height) - Math.max(top, 0);
+    return width > 0 && height > 0 ? width * height : 0;
+  }
+
+  /**
+   * Chooses the media a shared button stands for: the one playing, else the most visible, else the first.
+   * @param {Element[]} elements
+   * @param {{ width: number, height: number }} [viewport]
+   * @returns {Element | null}
+   */
+  function pickActiveElement(elements, viewport = readViewport()) {
+    // Strictly false: an image has no playback state and must not count as playing
+    const playing = elements.find((element) => element.paused === false && !element.ended);
+    if (playing) {
+      return playing;
+    }
+    let best = elements[0] || null;
+    let bestArea = 0;
+    for (const element of elements) {
+      const area = visibleArea(element, viewport);
+      if (area > bestArea) {
+        best = element;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  /**
    * Tags an overlay element with the browser UI language so assistive tech reads its text correctly.
    * @param {Element} element
    * @returns {Element}
@@ -467,6 +517,7 @@
     createDownloadTracker,
     createDownloadIcon,
     createChevronIcon,
+    pickActiveElement,
     applyOverlayLang,
     markOverlayUi,
     bindQualityMenu,
