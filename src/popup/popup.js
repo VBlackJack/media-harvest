@@ -1248,7 +1248,11 @@ export function createPopupController(deps = {}) {
     }
     // A failure must be seen: without a card on screen to carry it, the banner does.
     const unseen = !followed || state.lightboxEntry || entry.card.classList.contains('hidden');
-    if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch && unseen) {
+    // A batch speaks for its files only while its progress or its summary is what the banner shows.
+    const { batch } = record;
+    const alone = !batch || batch !== currentBatch
+      || Boolean(batch.summary && els.statusBanner.textContent !== batch.bannerText);
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED && alone && unseen) {
       setStatusBanner(localizeError(record.error, translateFn), true);
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
       if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
@@ -2448,15 +2452,29 @@ export function createPopupController(deps = {}) {
    */
   function publishBatchSummary(summary) {
     const late = currentBatch ? Array.from(currentBatch.failures.values()) : [];
-    const adjusted = late.length === 0 ? summary : {
-      ...summary,
-      aborted: false,
-      startedCount: Math.max(0, summary.startedCount - late.length),
-      // A stopped queue counts the file it cancelled as failed: that one is not a failure.
-      failedCount: (summary.aborted ? 0 : summary.failedCount) + late.length,
-      lastError: late.at(-1)
-    };
-    setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
+    if (late.length === 0) {
+      setStatusBanner(...describeBatchOutcome(summary, translateFn));
+    } else {
+      // After Stop the queue also counts the file it cancelled, which did not fail.
+      const cancelled = summary.aborted && isCancelledErrorCode(summary.lastError) ? 1 : 0;
+      const adjusted = {
+        ...summary,
+        aborted: false,
+        startedCount: Math.max(0, summary.startedCount - late.length),
+        failedCount: summary.failedCount - cancelled + late.length,
+        lastError: late.at(-1)
+      };
+      if (summary.aborted) {
+        const partial = translateFn('popup_status_batch_partial', [
+          String(adjusted.startedCount),
+          String(adjusted.failedCount),
+          localizeError(adjusted.lastError, translateFn)
+        ]);
+        setStatusBanner(`${translateFn('popup_status_batch_stopped')} ${partial}`, true);
+      } else {
+        setStatusBanner(...describeBatchOutcome(adjusted, translateFn));
+      }
+    }
     if (currentBatch) {
       currentBatch.summary = summary;
       currentBatch.bannerText = els.statusBanner.textContent;

@@ -4273,6 +4273,58 @@ test('an adopted batch does not inherit the late failures of the previous one', 
   assert.equal(banner.textContent, 'popup_status_download_started');
 });
 
+test('after Stop the banner keeps its text and counts every file that really failed', async () => {
+  const items = ['a', 'b', 'c'].map((n) => ({ url: `https://cdn.example.com/${n}.jpg`, type: 'image', source: 'dom' }));
+  let ids = [];
+  const controller = await createSimpleHarness({
+    items,
+    onSend: (msg) => {
+      if (msg.type !== MESSAGE_TYPES.START_BATCH_QUEUE) {
+        return undefined;
+      }
+      ids = msg.items.map((item) => item.requestId);
+      return { ok: true, running: true, total: 3, completed: 0 };
+    }
+  });
+  await controller.executeBatchDownloads(items);
+  const progress = (snapshot) => controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: true, total: 3, completed: 0, ...snapshot
+  });
+  progress({ activeRequestId: ids[0], startedCount: 0, failedCount: 0 });
+  progress({ activeRequestId: ids[1], startedCount: 1, failedCount: 0 });
+  progress({ activeRequestId: ids[2], startedCount: 1, failedCount: 1, lastError: 'DOWNLOAD_FORBIDDEN' });
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED,
+    downloadId: 1,
+    requestId: ids[0],
+    state: 'interrupted',
+    error: 'DOWNLOAD_FORBIDDEN'
+  });
+  progress({ running: false, aborted: true, startedCount: 1, failedCount: 2, lastError: 'DOWNLOAD_CANCELLED' });
+  assert.equal(
+    controller.els.statusBanner.textContent,
+    'popup_status_batch_stopped popup_status_batch_partial:0,2,popup_error_download_forbidden'
+  );
+});
+
+test('a late refusal the batch summary no longer covers goes to the banner', async () => {
+  const replaced = await createBatchOutcomeHarness();
+  await replaced.run();
+  replaced.card(0).card.classList.add('hidden');
+  replaced.controller.els.statusBanner.textContent = 'something newer';
+  replaced.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(replaced.banner.textContent, 'popup_error_download_forbidden');
+
+  const newer = await createBatchOutcomeHarness();
+  await newer.run();
+  newer.controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: true, total: 3, completed: 0, startedCount: 0, failedCount: 0
+  });
+  newer.card(0).card.classList.add('hidden');
+  newer.change(0, 'interrupted', 'DOWNLOAD_FORBIDDEN');
+  assert.equal(newer.banner.textContent, 'popup_error_download_forbidden');
+});
+
 test('the popup height follows the screen, not its own viewport', async () => {
   const capFor = async (availHeight) => {
     const doc = createFakePopupDocument();
