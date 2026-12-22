@@ -395,6 +395,48 @@ test('cancelling a paused download removes the entry', async () => {
   assert.deepEqual(h.removed, ['h1']);
 });
 
+/** The deltas and items Chromium reports: a pause changes no state, and the flag survives a cancel. */
+const CHROMIUM_PAUSE = Object.freeze({
+  delta: { id: 7, paused: { previous: false, current: true }, canResume: { previous: false, current: true } },
+  item: { state: 'in_progress', paused: true, canResume: true }
+});
+
+test('cancelling a download paused in Chromium removes the entry and announces it once', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, CHROMIUM_PAUSE.item);
+  await h.tracker.handleChanged(CHROMIUM_PAUSE.delta);
+  assert.deepEqual([h.removed, h.messages], [[], []]);
+
+  h.items.set(7, { state: 'interrupted', paused: true, error: 'USER_CANCELED', canResume: false });
+  await h.tracker.handleChanged({
+    id: 7,
+    state: { previous: 'in_progress', current: 'interrupted' },
+    error: { current: 'USER_CANCELED' },
+    canResume: { previous: true, current: false }
+  });
+  await h.tracker.reconcile(7);
+  assert.deepEqual(h.removed, ['h1']);
+  assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.CANCELLED]);
+  assert.equal(h.store.has(trackKey(7)), false);
+});
+
+test('a download paused and resumed in Chromium completes', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, CHROMIUM_PAUSE.item);
+  await h.tracker.handleChanged(CHROMIUM_PAUSE.delta);
+  h.items.set(7, { state: 'in_progress', paused: false, canResume: false });
+  await h.tracker.handleChanged({ id: 7, paused: { previous: true, current: false }, canResume: { previous: true, current: false } });
+  h.items.set(7, { state: 'complete', paused: false, canResume: false });
+  await h.tracker.handleChanged(changed(7, 'complete'));
+  assert.deepEqual(h.removed, []);
+  assert.deepEqual(h.patches.map((p) => p.state), [DOWNLOAD_STATES.COMPLETE]);
+  assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.COMPLETE]);
+});
+
 test('interrupted records are evicted before the ones still in progress', async () => {
   const h = createHarness({ deps: { maxTracked: 2 } });
   h.items.set(1, { state: 'in_progress' });

@@ -4517,6 +4517,56 @@ test('service_worker revokes once when a paused download is cancelled', async ()
   });
 });
 
+test('service_worker releases everything once when a download paused in Chromium is cancelled', async () => {
+  const originalSearch = globalThis.chrome.downloads.search;
+  let item = { state: 'in_progress' };
+  globalThis.chrome.downloads.search = async ({ id }) => [{ id, ...item }];
+  const pause = async (id) => {
+    item = { state: 'in_progress', paused: true, canResume: true };
+    await fireDownloadChanged({ id, paused: { previous: false, current: true }, canResume: { previous: false, current: true } });
+  };
+  const cancel = async (id) => {
+    item = { state: 'interrupted', paused: true, error: 'USER_CANCELED', canResume: false };
+    await fireDownloadChanged({
+      id,
+      state: { previous: 'in_progress', current: 'interrupted' },
+      error: { current: 'USER_CANCELED' },
+      canResume: { previous: true, current: false }
+    });
+  };
+  const announced = () => runtimeBroadcasts
+    .filter((m) => m.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED)
+    .map((m) => m.state);
+  try {
+    const stream = await dispatchRuntimeMessage({
+      type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+      payload: { url: 'https://cdn.example.com/hls/cancel.m3u8', isStream: true, filename: 'cancel.mp4' }
+    });
+    await pause(stream.downloadId);
+    await cancel(stream.downloadId);
+    assert.equal(offscreenMessages.filter((m) => m.type === MESSAGE_TYPES.OFFSCREEN_REVOKE_BLOB).length, 1);
+    assert.deepEqual(readHistory(), []);
+    assert.deepEqual(announced(), [DOWNLOAD_STATES.CANCELLED]);
+
+    item = { state: 'in_progress' };
+    runtimeBroadcasts.length = 0;
+    const direct = await downloadClip({ referer: 'https://example.com/watch' });
+    const key = `${STORAGE_KEYS.DNR_DOWNLOAD_PREFIX}${direct.downloadId}`;
+    const ruleId = sessionStore.get(key);
+    assert.ok(dnrLiveRules.has(ruleId));
+    dnrUpdates.length = 0;
+    await pause(direct.downloadId);
+    assert.ok(dnrLiveRules.has(ruleId));
+    await cancel(direct.downloadId);
+    assert.equal(sessionStore.has(key), false);
+    assert.equal(dnrUpdates.filter((u) => (u.removeRuleIds || []).includes(ruleId)).length, 1);
+    assert.deepEqual(readHistory(), []);
+    assert.deepEqual(announced(), [DOWNLOAD_STATES.CANCELLED]);
+  } finally {
+    globalThis.chrome.downloads.search = originalSearch;
+  }
+});
+
 test('service_worker revokes once on a completion and on an error', async () => {
   for (const state of ['complete', 'interrupted']) {
     offscreenMessages.length = 0;

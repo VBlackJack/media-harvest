@@ -55,11 +55,12 @@ export function mapDownloadError(reason) {
 
 /**
  * Firefox reports a paused download as interrupted, with USER_CANCELED as its error. It is not over.
- * @param {{ state?: string, paused?: boolean }} item
+ * Chromium keeps the paused flag on a download cancelled while paused: only one that can resume is paused.
+ * @param {{ state?: string, paused?: boolean, canResume?: boolean }} item
  * @returns {boolean}
  */
 export function isPaused(item) {
-  return item.state === DOWNLOAD_STATES.INTERRUPTED && item.paused === true;
+  return item.state === DOWNLOAD_STATES.INTERRUPTED && item.paused === true && item.canResume !== false;
 }
 
 /**
@@ -383,7 +384,7 @@ export function createDownloadTracker(deps) {
         // Without the flag or the reason in the delta, only the item tells a pause from a cancel.
         if (paused === undefined || !reason) {
           const item = await searchItem(delta.id);
-          if (item && item.paused === true) {
+          if (item && isPaused(item)) {
             return;
           }
           reason = reason || (item && item.error);
