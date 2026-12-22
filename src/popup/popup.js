@@ -70,7 +70,7 @@ import {
   closeCardPreview,
   revokeCardPreviewBlob
 } from './preview_player.js';
-import { runBatchDownloads } from './batch_runner.js';
+import { handleBatchProgress, applyBatchSnapshot, isBatchRequestId, runBatchDownloads } from './batch_runner.js';
 import { createLightboxController } from './lightbox_controller.js';
 import { createHistoryController } from './history_controller.js';
 import { createPackController } from './pack_controller.js';
@@ -180,9 +180,6 @@ export function createPopupController(deps = {}) {
   const translateFn = deps.translateFn || t;
   const getLangFn = deps.getUiLanguageFn || getUiLanguage;
   const applyI18nFn = deps.applyTranslationsFn || applyTranslations;
-  const batchDelayMs = typeof deps.batchDelayMs === 'number'
-    ? deps.batchDelayMs
-    : LIMITS.BATCH_DOWNLOAD_DELAY_MS;
   const searchDebounceMs = typeof deps.searchDebounceMs === 'number' ? deps.searchDebounceMs : 0;
   const renderPageSize = typeof deps.renderPageSize === 'number' && deps.renderPageSize > 0
     ? deps.renderPageSize
@@ -234,7 +231,6 @@ export function createPopupController(deps = {}) {
     hydrationQueue: [],
     hydrationScheduled: false,
     selectedUrls: new Set(),
-    activeBatchRequestId: '',
     batchRunning: false,
     batchAbortRequested: false,
     pendingBatchItems: null,
@@ -2134,7 +2130,7 @@ export function createPopupController(deps = {}) {
   }
 
   /**
-   * Executes a sequential batch of direct and stream downloads with stop support.
+   * Queues a batch of direct and stream downloads in the background.
    * @param {Array<object>} batchItems
    */
   async function executeBatchDownloads(batchItems) {
@@ -2146,9 +2142,32 @@ export function createPopupController(deps = {}) {
       setStatusBanner,
       hideBatchConfirm,
       renderList,
-      isFolderFilenameTemplate,
-      batchDelayMs
+      isFolderFilenameTemplate
     });
+  }
+
+  /**
+   * Dependencies shared by the two ways the queue state reaches the popup.
+   * @param {object} snapshot
+   * @returns {object}
+   */
+  function batchSnapshotDeps(snapshot) {
+    return { snapshot, state, translateFn, setStatusBanner, renderList };
+  }
+
+  /**
+   * Picks up a batch still running in the background after the popup was closed.
+   * @returns {Promise<void>}
+   */
+  async function restoreBatchState() {
+    try {
+      const response = await chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.GET_BATCH_QUEUE_STATE });
+      if (response && response.ok && response.running) {
+        applyBatchSnapshot(batchSnapshotDeps(response));
+      }
+    } catch {
+      // Without an answer there is no batch to follow
+    }
   }
 
   /**
@@ -2429,6 +2448,11 @@ export function createPopupController(deps = {}) {
       return;
     }
 
+    if (message.type === MESSAGE_TYPES.BATCH_QUEUE_PROGRESS) {
+      handleBatchProgress(batchSnapshotDeps(message));
+      return;
+    }
+
     if (message.type === MESSAGE_TYPES.STICKER_PACK_UPDATED) {
       packCtrl.renderPackItems(message.items || []);
       return;
@@ -2476,15 +2500,20 @@ export function createPopupController(deps = {}) {
         entry.cancelBtn.classList.add('hidden');
         setAriaDisabled(entry.cancelBtn, false);
       }
+      const fromBatch = isBatchRequestId(message.requestId);
       if (message.ok) {
         entry.progressEl.classList.add('hidden');
-        showDownloadSuccessStatus(message);
+        if (!fromBatch) {
+          showDownloadSuccessStatus(message);
+        }
         updateStreamLimitWarning(entry, cardContext);
       } else if (message.error === 'DOWNLOAD_CANCELLED') {
         entry.progressEl.className = 'progress-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
         entry.progressEl.classList.remove('hidden');
-        setStatusBanner(translateFn('popup_status_download_cancelled'));
+        if (!fromBatch) {
+          setStatusBanner(translateFn('popup_status_download_cancelled'));
+        }
       } else {
         entry.progressEl.className = 'error-line';
         entry.progressEl.textContent = localizeError(message.error, translateFn);
@@ -2906,12 +2935,7 @@ export function createPopupController(deps = {}) {
       state.batchAbortRequested = true;
       // aria-disabled (not disabled): the focused Stop button keeps keyboard focus until the batch ends.
       setAriaDisabled(els.stopBatchBtn, true);
-      if (state.activeBatchRequestId) {
-        chromeApi.runtime.sendMessage({
-          type: MESSAGE_TYPES.CANCEL_DOWNLOAD,
-          requestId: state.activeBatchRequestId
-        }).catch(() => {});
-      }
+      chromeApi.runtime.sendMessage({ type: MESSAGE_TYPES.CANCEL_BATCH_QUEUE }).catch(() => {});
     });
 
     // Tab capture needs both the tabCapture API and the offscreen document API (absent on Firefox).
@@ -3034,6 +3058,7 @@ export function createPopupController(deps = {}) {
     // Fire and forget: refreshHostAccess never rejects and must not delay the media load.
     refreshHostAccess();
     await loadActiveTabMedia();
+    await restoreBatchState();
   }
 
   return {

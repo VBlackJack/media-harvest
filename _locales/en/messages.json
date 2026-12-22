@@ -1967,6 +1967,14 @@
       }
     }
   },
+  "popup_status_batch_capped": {
+    "message": "Only the first $MAX$ files were queued. Download the rest in another batch.",
+    "placeholders": {
+      "max": {
+        "content": "$1"
+      }
+    }
+  },
   "popup_progress_label": {
     "message": "Download progress",
     "description": "Accessible name of a download progress bar."

@@ -32,6 +32,7 @@ import { createLightboxController } from '../src/popup/lightbox_controller.js';
 import { formatBytes } from '../src/popup/popup_helpers.js';
 import { createHistoryController } from '../src/popup/history_controller.js';
 import { createPopupController } from '../src/popup/popup.js';
+import { createFakeBatchQueue } from './fake_batch_queue.js';
 
 function createFakeNode(tagName, id = '', initialClasses = []) {
   const classes = new Set(initialClasses);
@@ -431,6 +432,10 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
   }));
 
   let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     tabs: {
       query: async () => [{ id: 11, url: 'https://example.com/gallery' }],
@@ -451,7 +456,7 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
           }
           return { ok: true, downloadId: downloadedUrls.length };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
@@ -477,6 +482,7 @@ test('popup controller requires in-DOM confirmation at BATCH_CONFIRM_THRESHOLD a
   assert.equal(downloadedUrls.length, 0);
 
   await controller.els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
   assert.equal(downloadedUrls.length, 2);
   assert.equal(controller.els.statusBanner.textContent, 'popup_status_batch_stopped');
 });
@@ -507,6 +513,11 @@ test('popup controller reattaches active builds, handles filtered empty state re
     }
   ];
 
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     tabs: {
       query: async () => [{ id: 15, url: 'https://example.com/feed' }],
@@ -534,12 +545,12 @@ test('popup controller reattaches active builds, handles filtered empty state re
           }
           return { ok: true, downloadId: 9 };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
 
-  const controller = createPopupController({
+  controller = createPopupController({
     documentRef: doc,
     windowRef: { addEventListener: () => {} },
     chromeApi,
@@ -580,6 +591,7 @@ test('popup controller reattaches active builds, handles filtered empty state re
 
   // Batch download reports partial failure count
   await controller.executeBatchDownloads(items.slice(1));
+  await queue.settled();
   assert.equal(
     controller.els.statusBanner.textContent,
     'popup_status_batch_partial:1,1,popup_error_http_status:403'
@@ -625,6 +637,11 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
   const downloadPayloads = [];
   const doc = createFakePopupDocument();
 
+  let controller;
+  const queue = createFakeBatchQueue({
+    download: (msg) => chromeApi.runtime.sendMessage(msg),
+    onProgress: (msg) => controller.handleRuntimeMessage(msg)
+  });
   const chromeApi = {
     storage: {
       local: {
@@ -665,12 +682,12 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
           downloadPayloads.push(msg.payload);
           return { ok: true, downloadId: downloadPayloads.length };
         }
-        return { ok: true };
+        return queue.handle(msg) || { ok: true };
       }
     }
   };
 
-  const controller = createPopupController({
+  controller = createPopupController({
     documentRef: doc,
     windowRef: {
       addEventListener: () => {},
@@ -723,6 +740,7 @@ test('popup controller supports multi-select mixed batches, subtitles filter, si
   await coverEntry.selectCheckbox.dispatchEvent({ type: 'change' });
 
   await controller.els.downloadSelectedBtn.dispatchEvent({ type: 'click' });
+  await queue.settled();
   assert.equal(downloadPayloads.length, 2);
   assert.equal(downloadPayloads[0].isStream, true);
   assert.equal(downloadPayloads[0].playlistUrl, 'https://cdn.example.com/hls/720.m3u8');
@@ -2708,7 +2726,19 @@ async function createBatchFocusHarness() {
     url, type: 'image', isStream: false, source: 'dom', suggestedFilename: `f_${idx}.jpg`
   }));
   let releaseDownload = null;
-  const controller = createPopupController({
+  let controller;
+  const sent = [];
+  const queue = createFakeBatchQueue({
+    download: async () => {
+      await new Promise((resolve) => {
+        releaseDownload = resolve;
+      });
+      return { ok: true, downloadId: 1 };
+    },
+    onProgress: (msg) => controller.handleRuntimeMessage(msg),
+    stopRequested: () => controller.state.batchAbortRequested
+  });
+  controller = createPopupController({
     documentRef: doc,
     windowRef: { addEventListener: () => {} },
     chromeApi: {
@@ -2723,13 +2753,8 @@ async function createBatchFocusHarness() {
           if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
             return { ok: true, items, hasBlobVideo: false };
           }
-          if (msg.type === MESSAGE_TYPES.DOWNLOAD_MEDIA) {
-            await new Promise((resolve) => {
-              releaseDownload = resolve;
-            });
-            return { ok: true, downloadId: 1 };
-          }
-          return { ok: true };
+          sent.push(msg);
+          return queue.handle(msg) || { ok: true };
         }
       }
     },
@@ -2748,7 +2773,7 @@ async function createBatchFocusHarness() {
       doc.activeElement = el;
     };
   }
-  return { doc, controller, release: () => releaseDownload && releaseDownload() };
+  return { doc, controller, queue, sent, release: () => releaseDownload && releaseDownload() };
 }
 
 test('batch confirmation: opening focuses Confirm, Cancel and Escape return focus to the opener', async () => {
@@ -2798,7 +2823,7 @@ test('batch confirmation: Download selection opens the prompt on Confirm and Can
 });
 
 test('batch confirmation: after Confirm the Stop button receives focus', async () => {
-  const { doc, controller, release } = await createBatchFocusHarness();
+  const { doc, controller, queue, release } = await createBatchFocusHarness();
   const { els } = controller;
 
   els.downloadAllBtn.focus();
@@ -2811,6 +2836,7 @@ test('batch confirmation: after Confirm the Stop button receives focus', async (
   controller.state.batchAbortRequested = true;
   release();
   await running;
+  await queue.settled();
 });
 
 test('batch confirmation container is a labelled group and Confirm is described by the prompt text', async () => {
@@ -3675,4 +3701,72 @@ test('Reset filters hands the focus to All instead of dropping it with the butto
   await reset.dispatchEvent({ type: 'click' });
   // A boolean check: diffing two fake nodes on failure takes minutes.
   assert.ok(fakeDocument.activeElement === all);
+});
+
+test('Stop cancels the background queue', async () => {
+  const { controller, queue, sent, release } = await createBatchFocusHarness();
+  const { els } = controller;
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  await els.stopBatchBtn.dispatchEvent({ type: 'click' });
+  assert.ok(sent.some((msg) => msg.type === MESSAGE_TYPES.CANCEL_BATCH_QUEUE));
+  release();
+  await queue.settled();
+  assert.equal(els.statusBanner.textContent, 'popup_status_batch_stopped');
+  assert.equal(els.stopBatchBtn.classList.contains('hidden'), true);
+});
+
+test('a popup reopened during a batch shows it again with its Stop button', async () => {
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/gallery' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          if (msg.type === MESSAGE_TYPES.GET_BATCH_QUEUE_STATE) {
+            return { ok: true, running: true, total: 15, completed: 3, startedCount: 3, failedCount: 0 };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: [], hasBlobVideo: false };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  assert.equal(controller.els.stopBatchBtn.classList.contains('hidden'), false);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_batch_background:4,15');
+
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.BATCH_QUEUE_PROGRESS, running: false, total: 15, completed: 15, startedCount: 15, failedCount: 0
+  });
+  assert.equal(controller.els.stopBatchBtn.classList.contains('hidden'), true);
+  assert.equal(controller.els.statusBanner.textContent, 'popup_status_download_started');
+});
+
+test('a batch item finishing does not replace the batch progress banner', async () => {
+  const { controller, queue, sent, release } = await createBatchFocusHarness();
+  const { els } = controller;
+  await els.downloadAllBtn.dispatchEvent({ type: 'click' });
+  await els.batchConfirmBtn.dispatchEvent({ type: 'click' });
+  const [first] = sent.find((msg) => msg.type === MESSAGE_TYPES.START_BATCH_QUEUE).items;
+  controller.handleRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_FINISHED, requestId: first.requestId, url: first.url, ok: true
+  });
+  assert.equal(els.statusBanner.textContent, `popup_status_batch_progress:1,${LIMITS.BATCH_CONFIRM_THRESHOLD}`);
+  controller.state.batchAbortRequested = true;
+  release();
+  await queue.settled();
 });

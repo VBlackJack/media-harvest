@@ -1967,6 +1967,14 @@
       }
     }
   },
+  "popup_status_batch_capped": {
+    "message": "Seuls les $MAX$ premiers fichiers ont été mis en file. Relancez un lot pour les autres.",
+    "placeholders": {
+      "max": {
+        "content": "$1"
+      }
+    }
+  },
   "popup_progress_label": {
     "message": "Progression du téléchargement",
     "description": "Nom accessible d'une barre de progression de téléchargement."
