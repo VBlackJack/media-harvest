@@ -1094,7 +1094,8 @@ export function createPopupController(deps = {}) {
     entry.activeRequestId = build.requestId;
     entry.showingCapWarning = false;
     entry.downloadBtn.disabled = true;
-    if (entry.item.isStream && entry.cancelBtn) {
+    // Every running build can be cancelled, including the second attempt of an image or a file.
+    if (entry.cancelBtn) {
       setAriaDisabled(entry.cancelBtn, false);
       entry.cancelBtn.classList.remove('hidden');
     }

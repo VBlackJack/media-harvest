@@ -4462,3 +4462,68 @@ test('long file names wrap in the banner and in the lightbox status', async () =
   const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
   assert.match(css, /\.banner,\s*\.lightbox-status \{[^}]*overflow-wrap: anywhere;/);
 });
+
+const STATE_PHOTO = { url: 'https://cdn.example.com/photo.jpg', type: 'image', source: 'dom', suggestedFilename: 'site/photo.jpg' };
+const STATE_CLIP = { url: 'https://cdn.example.com/clip.mp4', type: 'video', source: 'dom', suggestedFilename: 'clip.mp4' };
+
+/** A popup opened on a tab whose background holds the given items, builds, failures and queue. */
+async function createStateHarness({
+  items = [STATE_PHOTO, STATE_CLIP], builds = [], recentFailures, queue, respond, renderPageSize
+} = {}) {
+  const sent = [];
+  const doc = createFakePopupDocument();
+  const controller = createPopupController({
+    documentRef: doc,
+    windowRef: { addEventListener: () => {} },
+    renderPageSize,
+    chromeApi: {
+      tabs: {
+        query: async () => [{ id: 12, url: 'https://example.com/page' }],
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} }
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          if (msg.type === MESSAGE_TYPES.GET_MEDIA_FOR_TAB) {
+            return { ok: true, items: items.map((item) => ({ ...item })), recentFailures };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_ACTIVE_BUILDS) {
+            return { ok: true, builds };
+          }
+          if (msg.type === MESSAGE_TYPES.GET_BATCH_QUEUE_STATE) {
+            return queue ? { ok: true, ...queue } : { ok: true, running: false };
+          }
+          return (respond && respond(msg)) || { ok: true, downloadId: 5 };
+        }
+      }
+    },
+    loadSettingsFn: async () => DEFAULT_SETTINGS,
+    translateFn: (k, args = []) => (args.length ? `${k}:${args.join(',')}` : k),
+    getUiLanguageFn: () => 'en',
+    applyTranslationsFn: () => {}
+  });
+  await controller.init();
+  const card = (url) => controller.state.cardsByUrl.get(url);
+  const banner = () => controller.els.statusBanner.textContent;
+  const receive = (type, extra) => controller.handleRuntimeMessage({ type, ...extra });
+  const seen = () => sent.filter((msg) => msg.type === MESSAGE_TYPES.FAILURES_SEEN);
+  return { controller, sent, card, banner, receive, seen };
+}
+
+const photoBuild = { requestId: 'req-again', url: STATE_PHOTO.url, done: 0, total: 0 };
+
+test('an image in its second attempt can be cancelled, and the button goes at the end', async () => {
+  const { card, receive, sent } = await createStateHarness({ builds: [photoBuild] });
+  const entry = card(STATE_PHOTO.url);
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), false);
+  await entry.cancelBtn.dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent.at(-1), { type: MESSAGE_TYPES.CANCEL_DOWNLOAD, requestId: 'req-again' });
+
+  receive(MESSAGE_TYPES.DOWNLOAD_FINISHED, {
+    requestId: 'req-again', url: STATE_PHOTO.url, ok: false, error: 'DOWNLOAD_CANCELLED'
+  });
+  assert.equal(entry.cancelBtn.classList.contains('hidden'), true);
+  assert.equal(entry.downloadBtn.disabled, false);
+});
