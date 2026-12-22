@@ -312,6 +312,12 @@ input:focus-visible {
   font-size: 11px;
 }
 
+.banner,
+.lightbox-status {
+  /* File names have no break opportunity of their own. */
+  overflow-wrap: anywhere;
+}
+
 .banner {
   margin: 8px 12px 0;
   padding: 8px 10px;

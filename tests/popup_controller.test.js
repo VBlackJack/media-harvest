@@ -4372,3 +4372,8 @@ test('a batch progress text is written once per file', async () => {
   const progress = banners.filter((text) => text.startsWith('popup_status_batch_progress'));
   assert.deepEqual(progress, ['1,3', '2,3', '3,3'].map((step) => `popup_status_batch_progress:${step}`));
 });
+
+test('long file names wrap in the banner and in the lightbox status', async () => {
+  const css = await readFile(new URL('../src/popup/popup.css', import.meta.url), 'utf8');
+  assert.match(css, /\.banner,\s*\.lightbox-status \{[^}]*overflow-wrap: anywhere;/);
+});
