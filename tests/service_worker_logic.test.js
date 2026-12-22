@@ -2348,9 +2348,9 @@ const nativeActions = () => nativeMessages.map((entry) => entry.msg.action);
 
 test('service_worker CHECK_COMPANION reports host version, thresholds, outdated and updateRecommended', async () => {
   const cases = [
-    ['1.3.0', { outdated: false, updateRecommended: false }],
+    ['1.4.0', { outdated: false, updateRecommended: false }],
     ['1.10.0', { outdated: false, updateRecommended: false }],
-    ['1.3.1-dev', { outdated: false, updateRecommended: false }],
+    ['1.4.1-dev', { outdated: false, updateRecommended: false }],
     ['1.2.0', { outdated: false, updateRecommended: true }],
     ['1.1.0', { outdated: true, updateRecommended: false }],
     ['', { outdated: true, updateRecommended: false }],

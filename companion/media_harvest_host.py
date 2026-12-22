@@ -19,10 +19,12 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import queue
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -31,7 +33,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
-HOST_VERSION = '1.3.2'
+HOST_VERSION = '1.4.0'
 HOST_NAME = 'com.mediaharvest.companion'
 MAX_MESSAGE_BYTES = 1024 * 1024
 # Streaming downloads: the idle timer resets whenever the child prints a line.
@@ -43,6 +45,45 @@ ANIMATED_CONVERT_TIMEOUT_SECONDS = 600
 MIN_TIMEOUT_SECONDS = 0.1
 PARTIAL_FILE_SUFFIXES = ('.part', '.ytdl')
 PARTIAL_FRAGMENT_MARKER = '.part-Frag'
+# yt-dlp works in a private folder of the output folder: a file of the same name already there
+# would otherwise be reported as downloaded, or resumed with the bytes of another video.
+STAGING_DIR_PREFIX = '.mh_stage_'
+STAGING_RANDOM_BYTES = 8
+STAGING_CREATE_ATTEMPTS = 5
+STAGING_STEM = 'media'
+# Older than any running job (hard cap 12 hours), so a parallel host is never touched.
+STAGING_STALE_SECONDS = 24 * 60 * 60
+# Marks a folder holding a finished download that could not be moved: it is only removed once empty.
+STAGING_KEEP_MARKER = '.mh_keep'
+# Marks the folder of a cancelled job that could not be removed: nothing in it may be published.
+STAGING_DISCARD_MARKER = '.mh_discard'
+# Bounds the time the purge can take from the job that triggers it.
+STAGING_PURGE_MAX_FOLDERS = 5
+STAGING_REMOVE_ATTEMPTS = 5
+STAGING_REMOVE_RETRY_SECONDS = 0.2
+# Antivirus scanners may hold a fresh file for a few seconds.
+MOVE_ATTEMPTS = 10
+MOVE_RETRY_SECONDS = 0.5
+MAX_NAME_ATTEMPTS = 10000
+# One format of a video before the merge, e.g. '.f137.mp4', '.f251-1.webm' or '.fhls-720.mp4'. Narrow on
+# purpose: a title such as 'my.final.mp4' or a subtitle '.fr.vtt' must never be taken for one.
+INTERMEDIATE_FILE_RE = re.compile(r'\.f(?:\d[\w-]*|(?:hls|dash|https?)-[\w-]+)\.[^.]+$')
+# Output of a yt-dlp post-processor still being written, e.g. '.temp.mp4'.
+TEMPORARY_FILE_RE = re.compile(r'\.temp\.[^.]+$')
+# Files that accompany a video and share its name, followed by a language or a kind.
+SIDECAR_EXTENSIONS = frozenset({
+    '.vtt', '.srt', '.ass', '.ssa', '.lrc', '.ttml', '.srv1', '.srv2', '.srv3', '.json3',
+    '.json', '.description', '.jpg', '.jpeg', '.png', '.webp',
+})
+# File name limit of the common Linux file systems.
+NAME_MAX_BYTES = 255
+# Leaves room for an extension when the stem is written before the final name is known.
+MAX_OUTPUT_STEM_BYTES = 200
+SURROGATE_RE = re.compile('[\ud800-\udfff]')
+# Browsers started from the Dock or a desktop launcher get a minimal PATH (not on Windows).
+EXTRA_PATH_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
+EXTRA_HOME_PATH_DIR = '.local/bin'
+POSIX_PATH_SEPARATOR = ':'
 RESTRICTED_STEM_UNSAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
 VERSION_QUERY_TIMEOUT_SECONDS = 10
 PROCESS_KILL_WAIT_SECONDS = 5
@@ -110,14 +151,24 @@ def sanitize_output_stem(raw_name):
     """Sanitizes a user-supplied filename stem against invalid chars, traversal, and yt-dlp templates."""
     if not isinstance(raw_name, str) or not raw_name.strip():
         return ''
-    leaf = raw_name.replace('\\', '/').split('/')[-1]
+    # A lone surrogate cannot be encoded into a file name.
+    leaf = SURROGATE_RE.sub('', raw_name).replace('\\', '/').split('/')[-1]
     stem = re.sub(r'\.[^.]+$', '', leaf)
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f%]', '_', stem).strip(' ._')
     if not cleaned:
         return ''
     if cleaned.upper() in WINDOWS_RESERVED_STEMS:
         cleaned = f'_{cleaned}'
-    return cleaned[:MAX_OUTPUT_STEM_LENGTH]
+    return truncate_to_bytes(cleaned[:MAX_OUTPUT_STEM_LENGTH], MAX_OUTPUT_STEM_BYTES)
+
+
+def truncate_to_bytes(text, max_bytes):
+    """Drops trailing characters until text fits max_bytes once encoded as a file name."""
+    if len(os.fsencode(text)) <= max_bytes:
+        return text
+    while text and len(os.fsencode(text)) > max_bytes:
+        text = text[:-1]
+    return text.rstrip(' .') or '_'
 
 
 def _windows_downloads_dir():
@@ -189,6 +240,297 @@ def resolve_output_dir(base_dir=None):
     root = Path(base_dir) if base_dir else (resolve_downloads_root() / DOWNLOAD_SUBFOLDER)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def extend_search_path(env, home, platform=sys.platform, is_dir=os.path.isdir):
+    """Appends the usual tool folders that exist and are missing from env['PATH'] (not on Windows)."""
+    if platform == PLATFORM_WINDOWS:
+        return
+    current = env.get('PATH', os.defpath)
+    entries = [entry for entry in current.split(POSIX_PATH_SEPARATOR) if entry]
+    candidates = (*EXTRA_PATH_DIRS, posixpath.join(str(home), EXTRA_HOME_PATH_DIR))
+    missing = [path for path in candidates if path not in entries and is_dir(path)]
+    if missing:
+        env['PATH'] = POSIX_PATH_SEPARATOR.join(entries + missing)
+
+
+def create_staging_dir(out_dir):
+    """Creates a private working folder inside out_dir.
+
+    Not tempfile.mkdtemp: recent Python restricts its ACL on Windows and the moved file keeps it.
+    """
+    attempts = 0
+    while True:
+        path = Path(out_dir) / f'{STAGING_DIR_PREFIX}{os.urandom(STAGING_RANDOM_BYTES).hex()}'
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            attempts += 1
+            if attempts >= STAGING_CREATE_ATTEMPTS:
+                raise
+
+
+def _mark_staging_dir(staging_dir, marker):
+    try:
+        (Path(staging_dir) / marker).touch()
+    except OSError:
+        pass
+
+
+def discard_staging_dir(staging_dir, cancelled=False, attempts=STAGING_REMOVE_ATTEMPTS):
+    """Removes a working folder, retrying while Windows still holds one of its files.
+
+    A cancelled folder that stays behind is marked, so the purge never publishes it.
+    """
+    if cancelled:
+        _mark_staging_dir(staging_dir, STAGING_DISCARD_MARKER)
+    for attempt in range(attempts):
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if not os.path.lexists(staging_dir):
+            return
+        if cancelled:
+            # The partial removal may have taken the mark with it.
+            _mark_staging_dir(staging_dir, STAGING_DISCARD_MARKER)
+        if attempt < attempts - 1:
+            time.sleep(STAGING_REMOVE_RETRY_SECONDS)
+
+
+def _newest_mtime(folder):
+    """Returns the latest modification time of a folder and of the files directly in it."""
+    newest = os.stat(folder).st_mtime
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    return newest
+
+
+def _is_link(entry):
+    """True for a symbolic link or a Windows junction, whose content is not ours to move or remove."""
+    if entry.is_symlink():
+        return True
+    info = entry.stat(follow_symlinks=False)
+    tag = getattr(info, 'st_reparse_tag', None)
+    if tag is None:
+        # Python below 3.8 reports no tag; other systems report no attributes either.
+        return bool(getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+    # Cloud placeholders are reparse points too and must stay purgeable.
+    return tag != 0 and tag in (
+        getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None), getattr(stat, 'IO_REPARSE_TAG_SYMLINK', None)
+    )
+
+
+def _is_stale_staging_dir(entry, oldest_kept):
+    try:
+        return (
+            entry.name.startswith(STAGING_DIR_PREFIX)
+            and not _is_link(entry)
+            and entry.is_dir(follow_symlinks=False)
+            and _newest_mtime(entry.path) < oldest_kept
+        )
+    except OSError:
+        return False
+
+
+def purge_stale_staging_dirs(out_dir):
+    """Empties and removes the working folders left behind by hosts that were killed or could not move a file.
+
+    Best effort, one attempt per file: it must neither fail nor hold up the job that triggers it.
+    """
+    # The job cap runs on the monotonic clock, which a suspended machine stops: judge by the last write.
+    oldest_kept = time.time() - STAGING_STALE_SECONDS
+    try:
+        with os.scandir(out_dir) as entries:
+            stale = [entry.path for entry in entries if _is_stale_staging_dir(entry, oldest_kept)]
+    except OSError:
+        return
+    # A folder that fails is marked again, which makes it recent: it does not starve the others.
+    for path in stale[:STAGING_PURGE_MAX_FOLDERS]:
+        try:
+            if os.path.exists(os.path.join(path, STAGING_DISCARD_MARKER)):
+                discard_staging_dir(path, cancelled=True, attempts=1)
+                continue
+            # A marked folder was meant to be published whole: nothing in it may be filtered out.
+            marked = os.path.exists(os.path.join(path, STAGING_KEEP_MARKER))
+            keep = publish_staged_downloads(
+                path, out_dir, '', usable_only=not marked, keep_tracks=True, move_attempts=1
+            )[1]
+            if not keep:
+                shutil.rmtree(path, ignore_errors=True)
+        except Exception:
+            continue
+
+
+def build_staged_payload(payload):
+    """Returns the payload for a run inside a working folder: a given stem becomes a fixed one."""
+    if sanitize_output_stem(payload.get('filename', '')):
+        return dict(payload, filename=STAGING_STEM)
+    return payload
+
+
+def _reserve_targets(out_dir, stem, suffixes):
+    """Creates empty files under one stem that is free for every suffix, so parallel hosts cannot collide."""
+    longest_suffix = max(len(os.fsencode(suffix)) for suffix in suffixes)
+    stem = truncate_to_bytes(stem, NAME_MAX_BYTES - longest_suffix - len(f'_{MAX_NAME_ATTEMPTS}'))
+    for counter in range(MAX_NAME_ATTEMPTS):
+        base = f'{stem}_{counter}' if counter else stem
+        reserved = []
+        for suffix in suffixes:
+            target = Path(out_dir) / f'{base}{suffix}'
+            try:
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            except OSError as exc:
+                _release_reservations(reserved)
+                # Windows reports a folder of that name as a permission error. A name reported as
+                # taken is skipped even when the other host has released it since.
+                if not isinstance(exc, FileExistsError) and not os.path.lexists(target):
+                    raise
+                break
+            reserved.append(target)
+        else:
+            return reserved
+    raise FileExistsError(stem)
+
+
+def _release_reservations(reserved):
+    for target in reserved:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
+def _move_with_retry(source, target, attempts):
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(MOVE_RETRY_SECONDS)
+
+
+def _is_finished_file(path):
+    name = path.name
+    if not path.is_file() or name in (STAGING_KEEP_MARKER, STAGING_DISCARD_MARKER):
+        return False
+    return not (name.endswith(PARTIAL_FILE_SUFFIXES) or PARTIAL_FRAGMENT_MARKER in name)
+
+
+def _usable_files(files, keep_tracks):
+    """Keeps what can be played out of the files of a job that did not succeed.
+
+    keep_tracks adds, for a video with nothing else, its single-format files: a track still being
+    written has a partial name and was never among them.
+    """
+    usable = [
+        p for p in files
+        if not (INTERMEDIATE_FILE_RE.search(p.name) or TEMPORARY_FILE_RE.search(p.name))
+    ]
+    if not keep_tracks:
+        return usable
+    complete = {os.path.splitext(p.name)[0] for p in usable if p.suffix.lower() not in SIDECAR_EXTENSIONS}
+    tracks = []
+    for path in files:
+        match = INTERMEDIATE_FILE_RE.search(path.name)
+        if match and path.name[:match.start()] not in complete:
+            tracks.append(path)
+    return usable + tracks
+
+
+def _group_by_own_stem(files):
+    """Groups the files of a page job by video, returning {stem: [(file, rest of its name)]}."""
+    stems = {}
+    for path in files:
+        match = INTERMEDIATE_FILE_RE.search(path.name)
+        stems[path] = path.name[:match.start()] if match else os.path.splitext(path.name)[0]
+    videos = {stem for path, stem in stems.items() if path.suffix.lower() not in SIDECAR_EXTENSIONS}
+    groups = {}
+    for path in files:
+        stem = stems[path]
+        if path.suffix.lower() in SIDECAR_EXTENSIONS:
+            owners = [video for video in videos if stem == video or stem.startswith(f'{video}.')]
+            stem = max(owners, key=len, default=stem)
+        groups.setdefault(stem, []).append((path, path.name[len(stem):]))
+    return groups
+
+
+def publish_staged_downloads(
+    staging_dir, out_dir, raw_filename, usable_only=False, keep_tracks=False, move_attempts=None
+):
+    """Moves every finished file of a job into out_dir without overwriting anything.
+
+    Returns (response, keep_staging): keep_staging is True when a finished file is still inside.
+    Never raises: the job must always end with an answer.
+    """
+    failure = {'ok': False, 'error': 'COMPANION_FAILED'}
+    targets = {}
+    try:
+        finished = [p for p in Path(staging_dir).iterdir() if _is_finished_file(p)]
+        if usable_only:
+            finished = _usable_files(finished, keep_tracks)
+        finished.sort(key=lambda p: p.stat().st_size, reverse=True)
+        if not finished:
+            return failure, False
+
+        given_stem = sanitize_output_stem(raw_filename)
+        if given_stem:
+            # Middle parts such as '.f137.mp4' or '.en.vtt' are what tells the files of one job apart.
+            prefix = f'{STAGING_STEM}.'
+            groups = {given_stem: [
+                (p, p.name[len(STAGING_STEM):] if p.name.startswith(prefix) else f'.{p.name}')
+                for p in finished
+            ]}
+        else:
+            groups = _group_by_own_stem(finished)
+
+        for stem, members in groups.items():
+            reserved = _reserve_targets(out_dir, stem, [suffix for _, suffix in members])
+            try:
+                for (source, _), target in zip(members, reserved):
+                    _move_with_retry(source, target, move_attempts or MOVE_ATTEMPTS)
+                    targets[source] = target
+            except OSError:
+                _release_reservations([t for t in reserved if t not in targets.values()])
+                raise
+    except Exception:
+        try:
+            (Path(staging_dir) / STAGING_KEEP_MARKER).touch()
+        except OSError:
+            pass
+        return failure, True
+    # The main file is the biggest one that is not a thumbnail, a subtitle or a description.
+    main_file = next((p for p in finished if p.suffix.lower() not in SIDECAR_EXTENSIONS), finished[0])
+    return {'ok': True, 'outputDir': str(out_dir), 'outputFile': str(targets[main_file])}, False
+
+
+def salvage_staged_downloads(staging_dir, out_dir, raw_filename, cancelled):
+    """Publishes what a job that did not succeed has finished; returns True to keep the folder.
+
+    cancelled means the user asked for it, not that the browser went away. A cancelled job with a
+    given name is one video the user no longer wants: it leaves nothing.
+    """
+    if cancelled and sanitize_output_stem(raw_filename):
+        return False
+    keep = publish_staged_downloads(
+        staging_dir, out_dir, raw_filename, usable_only=True, keep_tracks=not cancelled
+    )[1]
+    if keep and cancelled:
+        # A kept folder is published whole later: drop what the cancel rules out.
+        _remove_unusable_files(staging_dir)
+    return keep
+
+
+def _remove_unusable_files(staging_dir):
+    try:
+        files = [p for p in Path(staging_dir).iterdir() if p.is_file() and p.name != STAGING_KEEP_MARKER]
+        usable = set(_usable_files([p for p in files if _is_finished_file(p)], False))
+        for path in files:
+            if path not in usable:
+                path.unlink()
+    except OSError:
+        pass
 
 
 def build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, output_dir):
@@ -343,6 +685,7 @@ def build_ffmpeg_animated_command(
 def _run_cancellable_ffmpeg(cmd, cancel_event=None, deadline=None):
     """Runs ffmpeg via Popen while honoring cancel_event and a shared wall-clock deadline."""
     popen_kwargs = {
+        'stdin': subprocess.DEVNULL,
         'stdout': subprocess.DEVNULL,
         'stderr': subprocess.DEVNULL,
         'shell': False,
@@ -458,6 +801,7 @@ def query_ytdlp_version(ytdlp_bin):
     try:
         proc = subprocess.run(
             [ytdlp_bin, '--version'],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             shell=False,
@@ -502,6 +846,7 @@ def run_process_tree_bounded(cmd, idle_seconds, max_total_seconds):
     """
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -592,13 +937,19 @@ def handle_message(payload):
         if animated_preset and not ffmpeg_bin:
             return {'ok': False, 'error': 'FFMPEG_NOT_FOUND'}
         staging_dir = None
+        out_dir = None
+        salvage = False
         try:
             out_dir = resolve_output_dir()
-            target_dir = out_dir
+            purge_stale_staging_dirs(out_dir)
             if animated_preset:
-                staging_dir = tempfile.mkdtemp(prefix='mh_stage_')
-                target_dir = Path(staging_dir)
-            cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, target_dir)
+                staging_dir = tempfile.mkdtemp(prefix='mh_anim_src_')
+                job_payload = payload
+            else:
+                staging_dir = create_staging_dir(out_dir)
+                job_payload = build_staged_payload(payload)
+                salvage = True
+            cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, job_payload, Path(staging_dir))
             returncode = run_process_tree_bounded(
                 cmd, DOWNLOAD_IDLE_TIMEOUT_SECONDS, DOWNLOAD_MAX_TOTAL_SECONDS
             )
@@ -628,18 +979,25 @@ def handle_message(payload):
                     'outputFile': str(final_path),
                     'underLimit': under_limit,
                 }
-            return {'ok': True, 'outputDir': str(out_dir)}
+            salvage = False
+            response, keep_staging = publish_staged_downloads(staging_dir, out_dir, payload.get('filename', ''))
+            if keep_staging:
+                staging_dir = None
+            return response
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
         except TimeoutError:
-            if not animated_preset and target_dir is not None:
-                remove_partial_downloads(target_dir, payload.get('filename', ''))
+            if not animated_preset and out_dir is not None:
+                remove_partial_downloads(out_dir, payload.get('filename', ''))
             return {'ok': False, 'error': 'COMPANION_TIMEOUT'}
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return {'ok': False, 'error': 'COMPANION_FAILED'}
         finally:
+            # The process tree is dead here: run_process_tree_bounded never returns before that.
+            if salvage and salvage_staged_downloads(staging_dir, out_dir, payload.get('filename', ''), False):
+                staging_dir = None
             if staging_dir:
-                shutil.rmtree(staging_dir, ignore_errors=True)
+                discard_staging_dir(staging_dir)
 
     return {'ok': False, 'error': 'UNKNOWN_ACTION'}
 
@@ -690,6 +1048,7 @@ def terminate_process_tree(proc):
         if os.name == 'nt':
             subprocess.run(
                 ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 shell=False,
@@ -700,6 +1059,10 @@ def terminate_process_tree(proc):
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             try:
                 proc.wait(timeout=PROCESS_KILL_WAIT_SECONDS)
+                # A grandchild may outlive the leader of the group and still be writing.
+                os.killpg(proc.pid, signal.SIGKILL)
+                return
+            except ProcessLookupError:
                 return
             except subprocess.TimeoutExpired:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -739,7 +1102,9 @@ def stream_download(
         safe_write_native_message({'event': 'done', 'ok': False, 'error': 'FFMPEG_NOT_FOUND'}, stream)
         return
 
+    # Never inherit the Native Messaging pipe: on Windows the child hangs while the host reads it.
     popen_kwargs = {
+        'stdin': subprocess.DEVNULL,
         'stdout': subprocess.PIPE,
         'stderr': subprocess.STDOUT,
         'text': True,
@@ -750,26 +1115,49 @@ def stream_download(
     }
 
     staging_dir = None
+    proc = None
+    # True while the working folder may hold finished files that have not been published.
+    salvage = False
+    # cancel_event stops the job; user_cancelled says the user no longer wants the file.
+    cancel_event = threading.Event()
+    user_cancelled = threading.Event()
+
+    def discard_staging():
+        nonlocal staging_dir, salvage
+        if staging_dir and salvage:
+            salvage = False
+            # Nothing may still be writing when files are moved.
+            terminate_process_tree(proc)
+            if salvage_staged_downloads(staging_dir, out_dir, payload.get('filename', ''), user_cancelled.is_set()):
+                staging_dir = None
+        if staging_dir:
+            discard_staging_dir(staging_dir, cancelled=user_cancelled.is_set())
+            staging_dir = None
+
+    def finish(message):
+        # The client disconnects on 'done': the working folder must be gone before it is written.
+        discard_staging()
+        safe_write_native_message({'event': 'done', **message}, stream)
+
     try:
         out_dir = resolve_output_dir()
-        target_dir = out_dir
+        purge_stale_staging_dirs(out_dir)
         if animated_preset:
-            staging_dir = tempfile.mkdtemp(prefix='mh_stage_')
-            target_dir = Path(staging_dir)
-        cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, payload, target_dir)
+            staging_dir = tempfile.mkdtemp(prefix='mh_anim_src_')
+            job_payload = payload
+        else:
+            staging_dir = create_staging_dir(out_dir)
+            job_payload = build_staged_payload(payload)
+            salvage = True
+        cmd = build_ytdlp_command(ytdlp_bin, ffmpeg_bin, job_payload, Path(staging_dir))
         proc = subprocess.Popen(cmd, **popen_kwargs)
     except ValueError as exc:
-        if staging_dir:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        safe_write_native_message({'event': 'done', 'ok': False, 'error': str(exc)}, stream)
+        finish({'ok': False, 'error': str(exc)})
         return
     except OSError:
-        if staging_dir:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
+        finish({'ok': False, 'error': 'COMPANION_FAILED'})
         return
 
-    cancel_event = threading.Event()
     disconnect_event = threading.Event()
     done_event = threading.Event()
     line_queue = start_line_reader(proc)
@@ -788,6 +1176,7 @@ def stream_download(
                     cancel_event.set()
                     return
                 if isinstance(msg, dict) and msg.get('action') == 'cancel':
+                    user_cancelled.set()
                     cancel_event.set()
                     return
 
@@ -809,6 +1198,7 @@ def stream_download(
                         cancel_event.set()
                         return
                     if isinstance(msg, dict) and msg.get('action') == 'cancel':
+                        user_cancelled.set()
                         cancel_event.set()
                         return
 
@@ -825,14 +1215,14 @@ def stream_download(
         terminate_process_tree(proc)
         if not animated_preset:
             remove_partial_downloads(out_dir, cleanup_stem)
-        safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
+        finish({'ok': False, 'error': 'COMPANION_TIMEOUT'})
 
     try:
         while not eof_reached:
             if cancel_event.is_set():
                 terminate_process_tree(proc)
                 if not disconnect_event.is_set():
-                    safe_write_native_message({'event': 'done', 'ok': False, 'error': 'CANCELLED'}, stream)
+                    finish({'ok': False, 'error': 'CANCELLED'})
                 return
 
             # The poll below always wakes within STREAM_POLL_INTERVAL_SECONDS even when the child is
@@ -859,6 +1249,11 @@ def stream_download(
                 if pct != last_percent:
                     last_percent = pct
                     if not safe_write_native_message({'event': 'progress', 'percent': pct}, stream):
+                        # A closed pipe is a disconnection. A cancel sent just before it is still read.
+                        if control_thread is not None:
+                            control_thread.join(timeout=STREAM_POLL_INTERVAL_SECONDS * 2)
+                        disconnect_event.set()
+                        cancel_event.set()
                         terminate_process_tree(proc)
                         return
 
@@ -871,11 +1266,11 @@ def stream_download(
 
         if cancel_event.is_set():
             if not disconnect_event.is_set():
-                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'CANCELLED'}, stream)
+                finish({'ok': False, 'error': 'CANCELLED'})
             return
 
         if code != 0:
-            safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
+            finish({'ok': False, 'error': 'COMPANION_FAILED'})
             return
         if animated_preset and staging_dir:
             downloaded = sorted(
@@ -884,7 +1279,7 @@ def stream_download(
                 reverse=True,
             )
             if not downloaded:
-                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_FAILED'}, stream)
+                finish({'ok': False, 'error': 'COMPANION_FAILED'})
                 return
             try:
                 final_path, under_limit = convert_file_to_animated_preset(
@@ -900,28 +1295,28 @@ def stream_download(
                     deadline=min(hard_deadline, time.monotonic() + ANIMATED_CONVERT_TIMEOUT_SECONDS),
                 )
             except TimeoutError:
-                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'COMPANION_TIMEOUT'}, stream)
+                finish({'ok': False, 'error': 'COMPANION_TIMEOUT'})
                 return
             except RuntimeError as exc:
                 err_code = str(exc) if str(exc) == 'CANCELLED' else 'ANIMATED_CONVERT_FAILED'
                 if not (err_code == 'CANCELLED' and disconnect_event.is_set()):
-                    safe_write_native_message({'event': 'done', 'ok': False, 'error': err_code}, stream)
+                    finish({'ok': False, 'error': err_code})
                 return
             except (OSError, subprocess.SubprocessError):
-                safe_write_native_message({'event': 'done', 'ok': False, 'error': 'ANIMATED_CONVERT_FAILED'}, stream)
+                finish({'ok': False, 'error': 'ANIMATED_CONVERT_FAILED'})
                 return
-            safe_write_native_message(
-                {
-                    'event': 'done',
-                    'ok': True,
-                    'outputDir': str(out_dir),
-                    'outputFile': str(final_path),
-                    'underLimit': under_limit,
-                },
-                stream,
-            )
+            finish({
+                'ok': True,
+                'outputDir': str(out_dir),
+                'outputFile': str(final_path),
+                'underLimit': under_limit,
+            })
             return
-        safe_write_native_message({'event': 'done', 'ok': True, 'outputDir': str(out_dir)}, stream)
+        salvage = False
+        response, keep_staging = publish_staged_downloads(staging_dir, out_dir, payload.get('filename', ''))
+        if keep_staging:
+            staging_dir = None
+        finish(response)
     finally:
         done_event.set()
         if control_thread is not None:
@@ -933,11 +1328,11 @@ def stream_download(
                 proc.stdout.close()
             except OSError:
                 pass
-        if staging_dir:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        discard_staging()
 
 
 def main():
+    extend_search_path(os.environ, os.path.expanduser('~'))
     stdin_queue = queue.Queue()
 
     def stdin_reader():

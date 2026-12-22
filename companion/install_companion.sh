@@ -18,11 +18,11 @@ set -euo pipefail
 EXTENSION_ID="${1:-}"
 HOST_NAME="com.mediaharvest.companion"
 
-# Usage: ./companion/install_companion.sh [<32-char-extension-id>]
+# Usage: bash ./companion/install_companion.sh [<32-char-extension-id>]
 # Without an id only the Firefox host manifest is installed; with an id the
 # Chromium manifests (Chrome, Chromium, Edge) are installed as well.
 if [[ -n "${EXTENSION_ID}" && ! "${EXTENSION_ID}" =~ ^[a-p]{32}$ ]]; then
-  echo "Usage: ./companion/install_companion.sh [<32-char-extension-id>]" >&2
+  echo "Usage: bash ./companion/install_companion.sh [<32-char-extension-id>]" >&2
   exit 1
 fi
 
