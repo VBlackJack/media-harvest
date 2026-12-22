@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Extension Chrome Manifest V3 (`v1.11.2`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
+Extension Chrome Manifest V3 (`v1.12.0`, avec une [version Firefox expérimentale](#version-firefox-expérimentale)) pour détecter, prévisualiser et télécharger les vidéos, flux HLS (`.m3u8`) et DASH (`.mpd`) sans DRM, sous-titres (WebVTT et SubRip `.srt`), images et fichiers audio de l'onglet actif, en popup ou dans le panneau latéral Chrome.
 
 ## Fonctionnalités
 
@@ -82,7 +82,7 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 
 ## Permissions
 
-- `downloads` - Déclenche et suit les téléchargements (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`) et montre un fichier téléchargé dans son dossier (`.show`).
+- `downloads` - Déclenche et suit les téléchargements (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`), montre un fichier téléchargé dans son dossier (`.show`), retire l'entrée refusée après une seconde tentative réussie (`.erase`) et donne leur nom à nos propres fichiers quand le navigateur le demande (`.onDeterminingFilename`, Chromium). Le badge "Déjà téléchargé" compare la page aux derniers téléchargements terminés du navigateur, sur cet ordinateur uniquement.
 - `webRequest` + `<all_urls>` - Lit les en-têtes média (`Content-Type`, `Content-Length`, `Content-Range`) et les navigations principales par onglet.
 - `activeTab` + `scripting` - Analyse le DOM média à la demande lors de l'ouverture de la popup.
 - `storage` - Stocke l'état transitoire d'onglet dans `chrome.storage.session`, le dernier filtre/tri dans `chrome.storage.local` et les préférences utilisateur dans `chrome.storage.sync`.
@@ -100,11 +100,11 @@ Le bouton **Tester la connexion** dans les Options vérifie que l'hôte répond.
 - Vue des répertoires :
   - `src/config/constants.js` - Constantes partagées, extensions/MIME, seuils, clés de stockage, réglages par défaut et types de messages.
   - `src/shared/` - Modules ES purs (`media_classifier.js`, `fetch_utils.js`, `hls_parser.js`, `hls_crypto.js`, `dash_parser.js`, `stream_planner.js`, `stream_selector.js`, `fmp4_muxer.js`, `webm_muxer.js`, `mixed_mse_muxer.js`, `mse_animated_source.js`, `adts_transmuxer.js`, `ts_transmuxer.js`, `wav_encoder.js`, `mp4_duration.js`, `ogg_opus_muxer.js`, `animated_encoders.js`, `subtitle_utils.js`, `svg_utils.js`, `zip_builder.js`, `preview_matcher.js`, `settings.js`, `i18n.js`).
-  - `src/background/` - Capture réseau, état de session, badge, règles DNR persistées (`dnr_manager.js`), client compagnon (`companion_client.js`), historique (`download_history.js`), suivi des téléchargements jusqu'à leur issue réelle (`download_tracker.js`), panier pack stickers multi-onglets (`sticker_pack_store.js`), file de lots résiliente (`batch_queue.js`), cycle de vie offscreen, annulation, transfert au module d'écriture directe et téléchargements.
+  - `src/background/` - Capture réseau, état de session, badge, règles DNR persistées (`dnr_manager.js`), client compagnon (`companion_client.js`), historique (`download_history.js`), suivi des téléchargements jusqu'à leur issue réelle (`download_tracker.js`), noms de fichiers gardés à côté d'autres extensions (`download_names.js`), échecs pas encore montrés (`tab_failures.js`), panier pack stickers multi-onglets (`sticker_pack_store.js`), file de lots résiliente (`batch_queue.js`), cycle de vie offscreen, annulation, transfert au module d'écriture directe et téléchargements.
   - `src/offscreen/` - Document offscreen (`offscreen.js`), spool disque OPFS (`opfs_spool.js`), capture d'onglet (`tab_capture.js`), transcodeur Web Audio/Opus (`audio_transcoder.js`), convertisseur image/SVG (`image_processor.js`) et convertisseur animé GIF/WebP/APNG (`animated_processor.js`).
   - `src/saver/` - Page dédiée d'écriture continue sur disque via File System Access (`stream_saver.html`, `stream_saver.js`) pour les flux progressifs et playlists de plus de `512` Mo.
   - `src/content/` - Scanner DOM à la demande (`dom_scanner.js`), pont MSE privé par `MessageChannel` (`mse_hook.js`, `mse_bridge.js`), base commune d'overlays (`overlay_common.js`, `overlay_common.css`) et boutons intégrés (`x_overlay.js`, `site_overlay.js`).
-  - `src/popup/` - Interface popup modulaire (`popup.js`, `media_card.js`, `lightbox_controller.js`, `history_controller.js`, `pack_controller.js`, `preview_player.js`, `batch_runner.js`, `download_outcome.js`, `popup_helpers.js`) avec aperçu vidéo, Lightbox Pro, tiroir Pack Stickers & GIF multi-onglets, recherche debouncée et pagination par 40 cartes, file d'inspection bornée avec réessai, sélection qualité/audio/sous-titres (VTT/SRT), action disque >512 Mo, export ZIP, annulation et suivi de progression.
+  - `src/popup/` - Interface popup modulaire (`popup.js`, `media_card.js`, `lightbox_controller.js`, `history_controller.js`, `pack_controller.js`, `preview_player.js`, `batch_runner.js`, `download_outcome.js`, `downloaded_index.js`, `popup_helpers.js`) avec aperçu vidéo, Lightbox Pro, tiroir Pack Stickers & GIF multi-onglets, recherche debouncée et pagination par 40 cartes, file d'inspection bornée avec réessai, sélection qualité/audio/sous-titres (VTT/SRT), action disque >512 Mo, export ZIP, annulation et suivi de progression.
   - `src/options/` - Page de paramètres synchronisés (`options.html`, `options.css`, `options.js`).
 
 ## Installation dans Chrome
