@@ -266,27 +266,39 @@
   }
 
   /**
-   * Chooses the media a shared button stands for: the one playing, else the most visible, else the first.
+   * @param {{ element: Element, area: number }[]} candidates
+   * @returns {{ element: Element, area: number } | undefined} the largest one, the first among equals
+   */
+  function largestCandidate(candidates) {
+    return candidates.reduce((best, item) => (item.area > best.area ? item : best), candidates[0]);
+  }
+
+  /**
+   * Chooses the media a shared button stands for, among those on screen when any is: the largest one
+   * playing with sound, else the largest of all, a muted playing one winning a tie, else the first.
+   * A muted preview that plays by itself never outranks a larger video.
    * @param {Element[]} elements
    * @param {{ width: number, height: number }} [viewport]
    * @returns {Element | null}
    */
   function pickActiveElement(elements, viewport = readViewport()) {
-    // Strictly false: an image has no playback state and must not count as playing
-    const playing = elements.find((element) => element.paused === false && !element.ended);
-    if (playing) {
-      return playing;
+    const measured = elements.map((element) => ({
+      element,
+      area: visibleArea(element, viewport),
+      // Strictly false: an image has no playback state and must not count as playing
+      playing: element.paused === false && !element.ended
+    }));
+    const onScreen = measured.filter((item) => item.area > 0);
+    const candidates = onScreen.length > 0 ? onScreen : measured;
+    const playing = candidates.filter((item) => item.playing);
+    const audible = largestCandidate(playing.filter((item) => item.element.muted !== true));
+    if (audible) {
+      return audible.element;
     }
-    let best = elements[0] || null;
-    let bestArea = 0;
-    for (const element of elements) {
-      const area = visibleArea(element, viewport);
-      if (area > bestArea) {
-        best = element;
-        bestArea = area;
-      }
-    }
-    return best;
+    const muted = largestCandidate(playing);
+    const idle = largestCandidate(candidates.filter((item) => !item.playing));
+    const chosen = muted && !(idle && idle.area > muted.area) ? muted : idle;
+    return chosen ? chosen.element : null;
   }
 
   /**

@@ -40,7 +40,7 @@ test('pickActiveElement takes the playing media, then the most visible, then the
   const offscreen = media(2000, { paused: true });
   const partly = media(-200, { paused: true });
   const shown = media(100, { paused: true });
-  const playing = media(3000, { paused: false, ended: false });
+  const playing = media(100, { paused: false, ended: false });
   const finished = media(3000, { paused: false, ended: true });
 
   assert.equal(pickActiveElement([shown, playing], VIEWPORT), playing);
@@ -51,4 +51,28 @@ test('pickActiveElement takes the playing media, then the most visible, then the
   const image = media(100);
   assert.equal(pickActiveElement([media(-200), image], VIEWPORT), image);
   assert.equal(pickActiveElement([], VIEWPORT), null);
+});
+
+const box = (top, width, height, extra = {}) => ({
+  getBoundingClientRect: () => ({ left: 0, top, width, height }),
+  ...extra
+});
+
+test('pickActiveElement never prefers a small muted preview or an off screen video to the one watched', () => {
+  const { pickActiveElement } = loadOverlayCommon();
+  const playing = (extra) => ({ paused: false, ended: false, ...extra });
+
+  const main = box(0, 640, 360, { paused: true });
+  const preview = box(400, 224, 144, playing({ muted: true }));
+  assert.equal(pickActiveElement([main, preview], VIEWPORT), main);
+
+  const hidden = box(2000, 640, 360, playing({ muted: true }));
+  const heard = box(0, 640, 360, playing({ muted: false }));
+  assert.equal(pickActiveElement([hidden, heard], VIEWPORT), heard);
+
+  const large = box(0, 640, 360, playing({ muted: true }));
+  const small = box(400, 224, 144, playing({ muted: false }));
+  assert.equal(pickActiveElement([large, small], VIEWPORT), small);
+  const tied = box(0, 640, 360, playing({ muted: true }));
+  assert.equal(pickActiveElement([main, tied], VIEWPORT), tied);
 });
