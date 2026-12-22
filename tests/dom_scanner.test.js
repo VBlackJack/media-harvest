@@ -592,3 +592,116 @@ test('dom_scanner bounds the alternates and keeps those of every <img> naming on
   const capped = scanImages([make(['c1', 'c2', 'c3', 'c4'])], { maxAlternateUrls: 2 });
   assert.deepEqual(capped.items[0].alternateUrls, [`${CDN}/c3.jpg`, `${CDN}/c2.jpg`]);
 });
+
+const PLACEHOLDER = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+const sizesOf = (result) => result.items.map((item) => [item.url, item.width, item.height]);
+
+/** An <img> whose script loader has not run yet: it shows a 1x1 placeholder. */
+function lazyImage(attrs, extra = {}) {
+  return withAttrs(
+    { src: PLACEHOLDER, ...attrs },
+    { currentSrc: PLACEHOLDER, naturalWidth: 1, naturalHeight: 1, ...extra }
+  );
+}
+
+test('dom_scanner lists script lazy-loaded images that only show a placeholder', () => {
+  const result = scanImages([
+    lazyImage({ 'data-src': `${CDN}/l1.jpg`, width: '800', height: '600' }),
+    lazyImage({ 'data-srcset': `${CDN}/l2-400.jpg 400w, ${CDN}/l2-1600.jpg 1600w`, width: '400', height: '300' }),
+    lazyImage({ 'data-original': `${CDN}/l3.jpg` }),
+    lazyImage({ 'data-lazy-src': `${CDN}/l4.jpg`, 'data-lazy-srcset': `${CDN}/l4-900.jpg 900w` }),
+    lazyImage({}, { closest: pictureOf([{ 'data-srcset': `${CDN}/l5.avif 700w` }]) })
+  ]);
+  assert.deepEqual(sizesOf(result), [
+    [`${CDN}/l1.jpg`, 800, 600],
+    [`${CDN}/l2-1600.jpg`, 1600, 1200],
+    [`${CDN}/l3.jpg`, 0, 0],
+    [`${CDN}/l4-900.jpg`, 900, 0],
+    [`${CDN}/l4.jpg`, 0, 0],
+    [`${CDN}/l5.avif`, 700, 0]
+  ]);
+  assert.deepEqual(result.items[1].alternateUrls, [`${CDN}/l2-400.jpg`]);
+});
+
+test('dom_scanner lists only the lazy address behind a tiny http placeholder', () => {
+  const result = scanImages([
+    withAttrs(
+      { src: `${CDN}/spacer.gif`, 'data-src': `${CDN}/real.jpg` },
+      { naturalWidth: 1, naturalHeight: 1 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/real.jpg`]);
+});
+
+test('dom_scanner puts a differing lazy address before a real displayed image', () => {
+  const result = scanImages([
+    withAttrs(
+      { src: `${CDN}/shown.jpg`, 'data-original': `${CDN}/full.jpg` },
+      { naturalWidth: 640, naturalHeight: 480 }
+    ),
+    withAttrs(
+      { srcset: `${CDN}/m-640.jpg 640w`, 'data-srcset': `${CDN}/m-640.jpg 640w, ${CDN}/m-2000.jpg 2000w` },
+      { currentSrc: `${CDN}/m-640.jpg`, naturalWidth: 640, naturalHeight: 480 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/full.jpg`, `${CDN}/shown.jpg`, `${CDN}/m-2000.jpg`]);
+  assert.deepEqual(result.items[2].alternateUrls, [`${CDN}/m-640.jpg`]);
+});
+
+test('dom_scanner keeps a lazy address apart when declared candidates outrank it', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/n-640.jpg 640w, ${CDN}/n-1600.jpg 1600w`, 'data-src': `${CDN}/n-other.jpg` },
+      { currentSrc: `${CDN}/n-640.jpg`, naturalWidth: 640, naturalHeight: 480 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/n-1600.jpg`, `${CDN}/n-other.jpg`]);
+});
+
+test('dom_scanner lists once an image that already displays its lazy address', () => {
+  const result = scanImages([
+    withAttrs(
+      { src: `${CDN}/done.jpg`, 'data-src': `${CDN}/done.jpg` },
+      { naturalWidth: 640, naturalHeight: 480 }
+    )
+  ]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/done.jpg`, 640, 480]]);
+});
+
+test('dom_scanner ignores lazy values that are not one usable http address', () => {
+  const values = [
+    'https://cdn.example.com/{width}/a.jpg',
+    'https://cdn.example.com/%7Bwidth%7D/a.jpg',
+    'https://cdn.example.com/a[1].jpg',
+    'first.jpg second.jpg',
+    'data:image/png;base64,AAAA',
+    'blob:https://example.com/x',
+    'javascript:alert(1)',
+    'ftp://cdn.example.com/a.jpg',
+    'true'
+  ];
+  const result = scanImages([
+    ...values.map((value) => lazyImage({ 'data-original': value })),
+    lazyImage({ 'data-srcset': 'https://cdn.example.com/{width}.jpg 400w' }),
+    lazyImage({ 'data-srcset': 'true, javascript:alert(1) 2x' })
+  ]);
+  assert.deepEqual(urlsOf(result), []);
+});
+
+test('dom_scanner resolves lazy addresses against the document base', () => {
+  globalThis.document.baseURI = 'https://static.example.com/assets/';
+  try {
+    const result = scanImages([lazyImage({ 'data-src': 'photo.jpg' })]);
+    assert.deepEqual(urlsOf(result), ['https://static.example.com/assets/photo.jpg']);
+  } finally {
+    delete globalThis.document.baseURI;
+  }
+});
+
+test('dom_scanner applies the minimum size to lazy images only when their size is declared', () => {
+  const result = scanImages([
+    lazyImage({ 'data-src': `${CDN}/badge.png`, width: '24', height: '24' }),
+    lazyImage({ 'data-src': `${CDN}/fluid.jpg`, width: '100%', height: '24' })
+  ]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/fluid.jpg`, 0, 0]]);
+});

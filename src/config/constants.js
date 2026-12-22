@@ -48,6 +48,15 @@ export const IMAGE_EXTENSION_ALIASES = Object.freeze({ jpeg: 'jpg' });
 /** Extension of an image that names none anywhere. */
 export const FALLBACK_IMAGE_EXTENSION = 'jpg';
 
+/** Attributes of an <img> in which script lazy loaders keep the real address. */
+export const LAZY_IMAGE_SRC_ATTRIBUTES = Object.freeze(['data-src', 'data-original', 'data-lazy-src']);
+
+/** Same for the candidate list of an <img>. */
+export const LAZY_IMAGE_SRCSET_ATTRIBUTES = Object.freeze(['data-srcset', 'data-lazy-srcset']);
+
+/** Same for the candidate list of a <source> inside a <picture>. */
+export const LAZY_SOURCE_SRCSET_ATTRIBUTES = Object.freeze(['data-srcset']);
+
 export const STREAM_EXTENSIONS = Object.freeze([
   'm3u8',
   'mpd'
