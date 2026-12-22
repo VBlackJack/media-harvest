@@ -400,9 +400,13 @@
   }
 
   function positionFallbackEntries() {
-    for (const [video, { host, btn, qualityWrap }] of fallbackEntries) {
-      const offsets = computeFallbackOffsets(video, host);
-      for (const node of [btn, qualityWrap]) {
+    // Every rectangle is read before the first style write, so the page lays out once, not once per video.
+    const placements = Array.from(fallbackEntries, ([video, { host, btn, qualityWrap }]) => ({
+      nodes: [btn, qualityWrap],
+      offsets: computeFallbackOffsets(video, host)
+    }));
+    for (const { nodes, offsets } of placements) {
+      for (const node of nodes) {
         if (!node.style) {
           continue;
         }

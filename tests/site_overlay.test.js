@@ -705,6 +705,31 @@ test('site_overlay recomputes offsets on resize and keeps the corner when the vi
   assert.deepEqual(offsetsOf(btn), ['', '']);
 });
 
+test('site_overlay reads every offset before it writes the first style', () => {
+  const harness = fallbackHarness([UPPER_RECT, LOWER_RECT]);
+  const log = [];
+  for (const video of videosOf(harness)) {
+    const read = video.getBoundingClientRect.bind(video);
+    video.getBoundingClientRect = () => {
+      log.push('read');
+      return read();
+    };
+  }
+  for (const btn of byClass(harness, 'mh-site-download-btn')) {
+    const write = btn.style.setProperty;
+    btn.style.setProperty = (name, value) => {
+      log.push('write');
+      write(name, value);
+    };
+  }
+
+  harness.resize.callback();
+
+  assert.equal(log.filter((entry) => entry === 'read').length, 2);
+  assert.ok(log.includes('write'));
+  assert.ok(log.lastIndexOf('read') < log.indexOf('write'), log.join(' '));
+});
+
 test('site_overlay removes the button of a replaced video and equips the new one', async () => {
   const harness = fallbackHarness([UPPER_RECT]);
   const [oldVideo] = videosOf(harness);
