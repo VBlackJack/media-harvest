@@ -1159,13 +1159,6 @@ export function createPopupController(deps = {}) {
     } else if (record.state === DOWNLOAD_STATES.INTERRUPTED) {
       progressEl.className = 'error-line';
       progressEl.textContent = localizeError(record.error, translateFn);
-      if (silent) {
-        return;
-      }
-      if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
-        setStatusBanner('');
-      }
-      announceStatus(progressEl.textContent);
     } else {
       progressEl.classList.add('hidden');
       progressEl.textContent = '';
@@ -1225,8 +1218,19 @@ export function createPopupController(deps = {}) {
    */
   function showTrackedOutcome(requestId, record) {
     const entry = state.cardsByUrl.get(record.url);
-    if (entry && entry.trackedRequestId === requestId) {
+    const followed = Boolean(entry) && entry.trackedRequestId === requestId;
+    if (followed) {
       renderDownloadOutcome(entry, record);
+    }
+    // A failure must be seen: without a card on screen to carry it, the banner does.
+    const unseen = !followed || state.lightboxEntry || entry.card.classList.contains('hidden');
+    if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch && unseen) {
+      setStatusBanner(localizeError(record.error, translateFn), true);
+    } else if (record.state === DOWNLOAD_STATES.INTERRUPTED && !record.batch) {
+      if (els.statusBanner && els.statusBanner.textContent === translateFn('popup_status_download_started')) {
+        setStatusBanner('');
+      }
+      announceStatus(entry.progressEl.textContent);
     }
   }
 

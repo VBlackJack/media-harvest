@@ -4308,3 +4308,28 @@ test('above the queue limit the buttons say what is queued, failures keep the no
   );
   assert.deepEqual([...controller.state.selectedUrls], items.slice(LIMITS.MAX_BATCH_QUEUE_ITEMS).map((item) => item.url));
 });
+
+test('a failure no card can show goes to the banner and the lightbox, announced once', async () => {
+  const hide = {
+    'a filtered out card': (controller, entry) => entry.card.classList.add('hidden'),
+    'a replaced card': (controller) => controller.state.cardsByUrl.delete(OUTCOME_FILE_URL),
+    'the lightbox': (controller, entry) => {
+      controller.state.lightboxEntry = entry;
+    }
+  };
+  for (const [name, apply] of Object.entries(hide)) {
+    const { controller, entry, stateChanged } = await createOutcomeHarness();
+    await controller.triggerDownload(entry, entry.item.url);
+    apply(controller, entry);
+    let announced = 0;
+    const announcer = controller.els.statusAnnouncer;
+    Object.defineProperty(announcer, 'textContent', { get: () => '', set: () => { announced += 1; } });
+    stateChanged('interrupted', { error: 'DOWNLOAD_FORBIDDEN' });
+    assert.equal(controller.els.statusBanner.textContent, 'popup_error_download_forbidden', name);
+    assert.equal(controller.els.statusBanner.classList.contains('banner-error'), true, name);
+    assert.equal(announced, 1, name);
+    if (name === 'the lightbox') {
+      assert.equal(controller.els.lightboxStatus.textContent, 'popup_error_download_forbidden');
+    }
+  }
+});
