@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDownloadTracker, mapDownloadError } from '../src/background/download_tracker.js';
+import { createDownloadTracker, findHistoryDownload, mapDownloadError } from '../src/background/download_tracker.js';
 import {
   clearDownloadHistory,
   getDownloadHistory,
@@ -96,7 +96,10 @@ test('a download that ended before its record was stored is still settled', asyn
 
   await h.tracker.follow(7, DETAILS);
 
-  assert.deepEqual(h.patches, [{ id: 'h1', state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' }]);
+  const [{ downloadIdSetAt, ...patch }] = h.patches;
+  assert.equal(h.patches.length, 1);
+  assert.deepEqual(patch, { id: 'h1', state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' });
+  assert.ok(downloadIdSetAt > 0);
   assert.equal(h.store.has(trackKey(7)), false);
   assert.deepEqual(h.messages.map((m) => m.state), [DOWNLOAD_STATES.COMPLETE]);
 });
@@ -474,4 +477,16 @@ test('closing the browser interrupts a download and keeps its entry', async () =
   await h.tracker.handleChanged(changed(7, 'interrupted', 'USER_SHUTDOWN'));
   assert.deepEqual(h.removed, []);
   assert.deepEqual(h.patches.map((p) => [p.state, p.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.GENERIC]]);
+});
+
+test('a resumed download whose start time was rewritten is still found once complete', async () => {
+  const h = createHarness();
+  const idSetAt = Date.now() - 60 * 60 * 1000;
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, DETAILS);
+  h.items.set(7, { state: 'complete', startTime: new Date().toISOString() });
+  await h.tracker.handleChanged(changed(7, 'complete'));
+
+  const entry = { downloadId: 7, downloadIdSetAt: idSetAt, timestamp: idSetAt, ...h.patches.at(-1) };
+  assert.ok(await findHistoryDownload(h.deps.downloads, entry));
 });

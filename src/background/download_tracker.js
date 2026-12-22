@@ -251,7 +251,9 @@ export function createDownloadTracker(deps) {
     }
     if (browserState === DOWNLOAD_STATES.COMPLETE) {
       await drop(downloadId);
-      await patchHistory(record, { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '' });
+      // Firefox rewrites the start time of a resumed download: without a fresh mark, findHistoryDownload
+      // would later take the file for another download.
+      await patchHistory(record, { state: DOWNLOAD_STATES.COMPLETE, ok: true, error: '', downloadIdSetAt: Date.now() });
       announce(downloadId, record, DOWNLOAD_STATES.COMPLETE);
       return;
     }
