@@ -242,6 +242,13 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
 
   article.append(statusLink, video, actionBar);
   body.appendChild(article);
+  const addVideo = (parent, { src, ...state }) => {
+    const extra = new FakeElement('video');
+    extra.setAttribute('src', src);
+    Object.assign(extra, state);
+    parent.appendChild(extra);
+    return extra;
+  };
 
   const storageListeners = [];
   const runtimeMessageListeners = [];
@@ -311,6 +318,11 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
   vm.runInNewContext(OVERLAY_CODE, context, { filename: pathToFileURL(path.join(ROOT, 'src/content/x_overlay.js')).href });
   return {
     body,
+    article,
+    video,
+    addVideo,
+    FakeElement,
+    context,
     actionBar,
     sentMessages,
     lastRequestId: () => lastRequestId,
@@ -635,4 +647,33 @@ test('x_overlay buffers an early state and returns to idle when none arrives', a
   assert.equal(label(), 'x_btn_started');
   clock.advance(30000);
   assert.equal(label(), 'x_btn_download');
+});
+
+test('x_overlay sends the video of the post the user is on, with its position', async () => {
+  const harness = createDomHarness();
+  await new Promise((resolve) => setImmediate(resolve));
+  const [btn] = harness.body.querySelectorAll('.mh-x-download-btn');
+  const second = harness.addVideo(harness.article, { src: 'https://video.twimg.com/second.mp4' });
+  // A quoted post's video never counts, even when it is the one playing
+  const quoted = new harness.FakeElement('article');
+  quoted.setAttribute('data-testid', 'tweet');
+  harness.article.appendChild(quoted);
+  harness.addVideo(quoted, { src: 'https://video.twimg.com/quoted.mp4', paused: false });
+  const sent = () => {
+    const { directSrc, videoIndex, videoCount } = harness.sentMessages.at(-1).payload;
+    return [directSrc, videoIndex, videoCount];
+  };
+
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/clip.mp4', 1, 2]);
+
+  harness.context.window = { innerWidth: 1000, innerHeight: 800 };
+  harness.video.getBoundingClientRect = () => ({ left: 0, top: -500, width: 600, height: 400 });
+  second.getBoundingClientRect = () => ({ left: 0, top: 100, width: 600, height: 400 });
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/second.mp4', 2, 2]);
+
+  harness.video.paused = false;
+  await btn.trigger('click');
+  assert.deepEqual(sent(), ['https://video.twimg.com/clip.mp4', 1, 2]);
 });

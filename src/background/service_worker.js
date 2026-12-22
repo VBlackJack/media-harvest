@@ -1598,8 +1598,15 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     ? findSiblingStreamAudioUrl(chosen, allCandidatesForMatch)
     : findCompanionAudioUrl(chosen.url, networkItems);
 
+  // Every video of a post shares handle_id: the later ones need their position to stay distinct
+  const MAX_VIDEOS_PER_POST = 16;
+  const isVideoPosition = (value) => Number.isInteger(value) && value >= 1 && value <= MAX_VIDEOS_PER_POST;
+  const { videoIndex, videoCount } = payload;
+  const indexSuffix = isVideoPosition(videoIndex) && isVideoPosition(videoCount) && videoIndex > 1 && videoIndex <= videoCount
+    ? `_${videoIndex}`
+    : '';
   const baseStem = payload.authorHandle && payload.tweetId
-    ? `${payload.authorHandle}_${payload.tweetId}`
+    ? `${payload.authorHandle}_${payload.tweetId}${indexSuffix}`
     : deriveFilenameStem(chosen.url, '', pageUrl);
   const templatedStem = applyFilenameTemplate(settings.filenameTemplate, {
     stem: baseStem,

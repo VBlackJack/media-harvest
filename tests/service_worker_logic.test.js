@@ -4607,3 +4607,32 @@ test('service_worker keeps the Blob URL of a download already paused when it is 
     globalThis.chrome.downloads.search = originalSearch;
   }
 });
+
+test('service_worker DOWNLOAD_TWEET_VIDEO numbers the later videos of one post, and only valid positions', async () => {
+  syncStore.set(STORAGE_KEYS.USER_SETTINGS, {});
+  sessionStore.set(`${STORAGE_KEYS.TAB_MEDIA_PREFIX}188`, []);
+  const cases = [
+    [{ videoIndex: 2, videoCount: 3 }, 'creator_888_2.mp4'],
+    [{ videoIndex: 1, videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 2, videoCount: 1 }, 'creator_888.mp4'],
+    [{ videoIndex: '2', videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 2.5, videoCount: 3 }, 'creator_888.mp4'],
+    [{ videoIndex: 17, videoCount: 17 }, 'creator_888.mp4']
+  ];
+  for (const [position, expected] of cases) {
+    const resp = await dispatchRuntimeMessage(
+      {
+        type: MESSAGE_TYPES.DOWNLOAD_TWEET_VIDEO,
+        payload: {
+          directSrc: 'https://video.twimg.com/clip.mp4',
+          authorHandle: 'creator',
+          tweetId: '888',
+          ...position
+        }
+      },
+      { tab: { id: 188, url: 'https://x.com/creator/status/888' } }
+    );
+    assert.equal(resp.ok, true);
+    assert.equal(downloads.at(-1).filename, expected, JSON.stringify(position));
+  }
+});

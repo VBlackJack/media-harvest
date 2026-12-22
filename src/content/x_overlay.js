@@ -72,19 +72,24 @@
   }
 
   /**
-   * Finds the first element matching selector whose nearest tweet article is the given article,
+   * Finds the elements matching selector whose nearest tweet article is the given article,
    * avoiding elements nested inside quoted tweets.
    * @param {Element} article
    * @param {string} selector
-   * @returns {Element | null}
+   * @returns {Element[]}
+   */
+  function findDirectTweetElements(article, selector) {
+    return Array.from(article.querySelectorAll(selector))
+      .filter((candidate) => candidate.closest(OVERLAY_CONFIG.TWEET_SELECTOR) === article);
+  }
+
+  /**
+   * @param {Element} article
+   * @param {string} selector
+   * @returns {Element | null} the first direct match
    */
   function findDirectTweetElement(article, selector) {
-    for (const candidate of article.querySelectorAll(selector)) {
-      if (candidate.closest(OVERLAY_CONFIG.TWEET_SELECTOR) === article) {
-        return candidate;
-      }
-    }
-    return null;
+    return findDirectTweetElements(article, selector)[0] || null;
   }
 
   /**
@@ -270,9 +275,15 @@
         labelEl.textContent = msg('x_btn_downloading');
 
         try {
-          const currentVideo = findDirectTweetElement(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+          // One button serves every video of the post: the one the user is on is chosen now
+          const videos = findDirectTweetElements(article, OVERLAY_CONFIG.VIDEO_SELECTOR);
+          const currentVideo = OVERLAY_COMMON.pickActiveElement(videos);
           const payload = extractTweetMetadata(article, currentVideo);
           payload.requestId = requestId;
+          if (currentVideo) {
+            payload.videoIndex = videos.indexOf(currentVideo) + 1;
+            payload.videoCount = videos.length;
+          }
           if (typeof options.qualityPreference === 'string' && options.qualityPreference) {
             payload.qualityPreference = options.qualityPreference;
           }
