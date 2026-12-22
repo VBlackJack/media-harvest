@@ -36,6 +36,7 @@ import {
   MESSAGE_TYPES,
   MSE_CONSTANTS,
   NATIVE_HOST,
+  PAGE_BUTTON_REQUEST_ID_PREFIXES,
   FIREFOX_BACKGROUND_PAGE_PATH,
   OFFSCREEN_DOCUMENT_PATH,
   OFFSCREEN_MESSAGE_TARGET,
@@ -109,6 +110,7 @@ import {
   updateDownloadHistoryEntry
 } from './download_history.js';
 import { createDownloadTracker, findHistoryDownload, isPaused } from './download_tracker.js';
+import { readTabFailures, tabFailuresKey, withFailure, writeTabFailures } from './tab_failures.js';
 import {
   addToStickerPack,
   clearStickerPack,
@@ -214,6 +216,10 @@ const downloadTracker = createDownloadTracker({
   removeHistory: removeDownloadHistoryEntry,
   notify: notifyDownloadState,
   retryForbidden: (record) => downloadThroughExtensionFetch(record),
+  onFailed: ({ tabId, requestId, url, name, incognito }, error) => (
+    recordTabFailure(tabId, { requestId, url, name, error }, incognito)
+  ),
+  onCompleted: ({ tabId, url }) => clearTabFailuresOfUrl(tabId, url),
   cancelBuild: async (requestId) => {
     if (await offscreenTransport.isAlive()) {
       await offscreenTransport.sendIfAlive({
@@ -421,7 +427,8 @@ function hasActiveLiveRecordersForTab(tabId) {
 }
 
 /**
- * Updates the toolbar badge with the live REC indicator or video/stream count for a tab.
+ * Updates the toolbar badge for a tab: the live REC indicator, else the mark of an unseen failed
+ * download, else the video/stream count.
  * @param {number} tabId
  * @param {Array<object>} items
  */
@@ -435,6 +442,17 @@ async function updateTabBadge(tabId, items) {
       });
       await chrome.action.setBadgeText({
         text: BADGE_CONFIG.REC_TEXT,
+        tabId
+      });
+      return;
+    }
+    if ((await readTabFailures(tabId)).length > 0) {
+      await chrome.action.setBadgeBackgroundColor({
+        color: BADGE_CONFIG.FAILURE_COLOR,
+        tabId
+      });
+      await chrome.action.setBadgeText({
+        text: BADGE_CONFIG.FAILURE_TEXT,
         tabId
       });
       return;
@@ -469,6 +487,73 @@ async function refreshTabBadge(tabId) {
     getTabMseMedia(tabId)
   ]);
   await updateTabBadge(tabId, [...networkItems, ...mseItems]);
+}
+
+/**
+ * Records a failed download for its tab, so a popup opened later can show it. Cancellations and the
+ * requests of page buttons are left out; a closed tab gets nothing, and a private one nothing that
+ * identifies the download. Never rejects.
+ * @param {number} tabId
+ * @param {{ requestId: string, url?: string, name?: string, error: string }} failure
+ * @param {boolean} [privateOrigin=false]
+ * @returns {Promise<void>}
+ */
+function recordTabFailure(tabId, { requestId, url, name, error }, privateOrigin = false) {
+  if (
+    typeof tabId !== 'number' || tabId < 0 || error === 'DOWNLOAD_CANCELLED'
+    || PAGE_BUTTON_REQUEST_ID_PREFIXES.some((prefix) => requestId.startsWith(prefix))
+  ) {
+    return Promise.resolve();
+  }
+  return enqueueTabWrite(tabId, async () => {
+    let tab;
+    if (chrome.tabs && typeof chrome.tabs.get === 'function') {
+      tab = await chrome.tabs.get(tabId);
+    }
+    const failure = privateOrigin || (tab && tab.incognito === true)
+      ? { requestId: '', url: '', name: '', error }
+      : { requestId, url: boundCapturedSecondaryUrl(url), name: boundCapturedText(name), error };
+    await writeTabFailures(tabId, withFailure(await readTabFailures(tabId), failure));
+    await refreshTabBadge(tabId);
+  }).catch(() => {
+    // The tab is closed, or the session storage refused the write
+  });
+}
+
+/**
+ * Forgets the failures of one address, once a later attempt of it completed.
+ * @param {number} tabId
+ * @param {string} url
+ * @returns {Promise<void>}
+ */
+function clearTabFailuresOfUrl(tabId, url) {
+  if (typeof tabId !== 'number' || tabId < 0 || !url) {
+    return Promise.resolve();
+  }
+  return enqueueTabWrite(tabId, async () => {
+    const failures = await readTabFailures(tabId);
+    const remaining = failures.filter((entry) => entry.url !== url);
+    if (remaining.length !== failures.length) {
+      await writeTabFailures(tabId, remaining);
+      await refreshTabBadge(tabId);
+    }
+  }).catch(() => {});
+}
+
+/**
+ * Removes and returns the failures of a tab: they are being shown. The caller refreshes the badge.
+ * @param {number} tabId
+ * @returns {Promise<Array<object>>}
+ */
+async function takeTabFailures(tabId) {
+  let failures = [];
+  await enqueueTabWrite(tabId, async () => {
+    failures = await readTabFailures(tabId);
+    if (failures.length > 0) {
+      await writeTabFailures(tabId, []);
+    }
+  }).catch(() => {});
+  return failures;
 }
 
 /**
@@ -918,6 +1003,7 @@ chrome.webRequest.onBeforeRequest.addListener(
       const route = toRouteKey(details.url);
       enqueueTabWrite(details.tabId, async () => {
         await chrome.storage.session.set({ [tabRouteStorageKey(details.tabId)]: route });
+        await writeTabFailures(details.tabId, []);
         await clearTabMediaUnlocked(details.tabId);
       }).catch(() => {});
     }
@@ -947,7 +1033,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     await chrome.storage.session.remove([
       tabStorageKey(tabId),
       tabRouteStorageKey(tabId),
-      tabMseStorageKey(tabId)
+      tabMseStorageKey(tabId),
+      tabFailuresKey(tabId)
     ]);
   }).catch(() => {});
 });
@@ -1288,11 +1375,13 @@ async function collectMediaForTab(tabId, tabUrl) {
     };
   });
 
+  const recentFailures = await takeTabFailures(tabId);
   await updateTabBadge(tabId, merged);
 
   return {
     pageTitle: domResult.pageTitle,
     hasBlobVideo: domResult.hasBlobVideo,
+    recentFailures,
     items: merged
   };
 }
@@ -2037,7 +2126,13 @@ async function executeOffscreenBlobDownload({
     const completionExtras = sanitizeCompletionExtras(result);
     notifyStreamFinished(requestId, targetUrl, true, '', liveEndReason, completionExtras);
     if (!callerFollowedRequests.has(requestId)) {
-      await downloadTracker.follow(downloadId, { requestId, tabId });
+      await downloadTracker.follow(downloadId, {
+        requestId,
+        tabId,
+        incognito: await isIncognitoOrigin({ tabId }),
+        url: targetUrl,
+        name: finalFilename
+      });
     }
     return {
       downloadId,
@@ -2057,12 +2152,12 @@ async function executeOffscreenBlobDownload({
       await revokeOffscreenBlob(blobUrl);
     }
     if (announceFailure) {
-      notifyStreamFinished(
-        requestId,
-        targetUrl,
-        false,
-        err && err.message ? err.message : 'HLS_ERROR'
-      );
+      const error = err && err.message ? err.message : 'HLS_ERROR';
+      notifyStreamFinished(requestId, targetUrl, false, error);
+      // A caller that follows the download records its failure itself.
+      if (!callerFollowedRequests.has(requestId)) {
+        await recordTabFailure(tabId, { requestId, url: targetUrl, name: `${rawStem}.${fallbackExt}`, error });
+      }
     }
     throw err;
   } finally {
@@ -3249,20 +3344,27 @@ async function handleDownloadMedia(rawPayload, senderTab) {
   };
 
   const incognito = await isIncognitoOrigin(payload, senderTab);
+  const originTabId = typeof payload.tabId === 'number' ? payload.tabId : (senderTab?.id ?? -1);
 
   let result;
   callerFollowedRequests.add(requestId);
   try {
     result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, incognito);
   } catch (err) {
-    if (!incognito && (!err || err.message !== 'DOWNLOAD_CANCELLED')) {
+    const error = err && err.message ? err.message : 'DOWNLOAD_FAILED';
+    if (!incognito && error !== 'DOWNLOAD_CANCELLED') {
       await recordDownloadHistory({
         ...historyBase,
         ok: false,
         state: DOWNLOAD_STATES.INTERRUPTED,
-        error: err && err.message ? err.message : 'DOWNLOAD_FAILED'
+        error
       });
     }
+    await recordTabFailure(
+      originTabId,
+      { requestId, url: payload.url, name: historyBase.filename, error },
+      incognito
+    );
     throw err;
   } finally {
     callerFollowedRequests.delete(requestId);
@@ -3277,13 +3379,14 @@ async function handleDownloadMedia(rawPayload, senderTab) {
     downloadId
   });
   if (downloadId !== null) {
-    const originTabId = typeof payload.tabId === 'number' ? payload.tabId : (senderTab?.id ?? -1);
     await downloadTracker.follow(downloadId, {
       requestId: response.requestId,
       tabId: originTabId,
       historyId,
       incognito,
-      retry
+      retry,
+      url: payload.url,
+      name: historyBase.filename
     });
   }
   return response;
@@ -3425,6 +3528,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     clearTabMedia(message.tabId)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  // Extension pages only: the sender gate above refuses content scripts.
+  if (message.type === MESSAGE_TYPES.FAILURES_SEEN) {
+    if (typeof message.tabId !== 'number' || message.tabId < 0) {
+      sendResponse({ ok: false, error: 'NO_ACTIVE_TAB' });
+      return false;
+    }
+    takeTabFailures(message.tabId)
+      .then(() => refreshTabBadge(message.tabId))
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

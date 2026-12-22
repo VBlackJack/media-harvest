@@ -27,6 +27,8 @@ const syncStore = new Map();
 const localStore = new Map();
 const messageHandlers = [];
 const headersReceivedHandlers = [];
+const beforeRequestHandlers = [];
+const tabRemovedHandlers = [];
 // When set, a session.set call whose entries make this predicate true rejects like a full quota.
 let sessionSetFailure = null;
 const downloadChangedHandlers = [];
@@ -94,8 +96,10 @@ globalThis.chrome = {
           sessionStore.set(k, v);
         }
       },
-      remove: async (key) => {
-        sessionStore.delete(key);
+      remove: async (keys) => {
+        for (const key of [keys].flat()) {
+          sessionStore.delete(key);
+        }
       }
     },
     sync: {
@@ -120,11 +124,11 @@ globalThis.chrome = {
   },
   webRequest: {
     onHeadersReceived: { addListener: (fn) => headersReceivedHandlers.push(fn) },
-    onBeforeRequest: { addListener: () => {} }
+    onBeforeRequest: { addListener: (fn) => beforeRequestHandlers.push(fn) }
   },
   tabs: {
     onUpdated: { addListener: () => {} },
-    onRemoved: { addListener: () => {} },
+    onRemoved: { addListener: (fn) => tabRemovedHandlers.push(fn) },
     sendMessage: async (tabId, msg, opts) => {
       if (msg.type === MESSAGE_TYPES.DOWNLOAD_STATE_CHANGED) {
         tabStateMessages.push({ tabId, msg });
@@ -4720,4 +4724,132 @@ test('service_worker keeps batch items and page buttons of a private window priv
   }
 
   assert.deepEqual(downloads.map((d) => d.incognito), [true, true]);
+});
+
+const FAILURE_TAB = 57;
+const failureKey = `${STORAGE_KEYS.TAB_FAILURES_PREFIX}${FAILURE_TAB}`;
+const storedFailures = () => sessionStore.get(failureKey) || [];
+const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+/** Runs a scenario with chrome.downloads.download refusing every request. */
+async function withRefusingDownloads(message, run) {
+  const originalDownload = globalThis.chrome.downloads.download;
+  globalThis.chrome.downloads.download = async () => {
+    throw new Error(message);
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+}
+
+function download(requestId, extra = {}) {
+  return dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+    payload: { url: `https://cdn.example.com/${requestId}.mp4`, tabId: FAILURE_TAB, requestId, ext: 'mp4', ...extra }
+  }, extensionPage());
+}
+
+test('service_worker keeps the failures of a tab, marks the badge and hands them to the popup once', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-a'));
+
+  assert.deepEqual(storedFailures(), [{
+    requestId: 'dl-a', url: 'https://cdn.example.com/dl-a.mp4', name: 'dl-a.mp4', error: 'NETWORK_DOWN'
+  }]);
+  assert.deepEqual(badgeHistory.at(-1), { color: BADGE_CONFIG.FAILURE_COLOR, text: BADGE_CONFIG.FAILURE_TEXT });
+
+  const listing = { type: MESSAGE_TYPES.GET_MEDIA_FOR_TAB, tabId: FAILURE_TAB, tabUrl: 'https://example.com/watch' };
+  const first = await dispatchRuntimeMessage(listing);
+  assert.deepEqual(first.recentFailures.map((f) => f.requestId), ['dl-a']);
+  assert.equal(badgeText, '1');
+  assert.deepEqual((await dispatchRuntimeMessage(listing)).recentFailures, []);
+});
+
+test('service_worker keeps nothing identifying of a private failure', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => dispatchRuntimeMessage(
+    { type: MESSAGE_TYPES.DOWNLOAD_MEDIA, payload: { url: 'https://cdn.example.com/secret.mp4', tabId: FAILURE_TAB } },
+    { ...extensionPage(), tab: { id: FAILURE_TAB, incognito: true }, url: extensionPage().url }
+  ));
+
+  assert.deepEqual(storedFailures(), [{ requestId: '', url: '', name: '', error: 'NETWORK_DOWN' }]);
+});
+
+test('service_worker records no failure for a cancellation or a page button', async () => {
+  await withRefusingDownloads('Download canceled by the user', () => download('dl-cancel'));
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    await download('x_1');
+    await download('site_1');
+  });
+
+  assert.deepEqual(storedFailures(), []);
+});
+
+test('service_worker keeps only the most recent failures of a tab', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', async () => {
+    for (let i = 0; i <= LIMITS.MAX_TAB_FAILURES; i += 1) {
+      await download(`dl-${i}`);
+    }
+  });
+
+  assert.equal(storedFailures().length, LIMITS.MAX_TAB_FAILURES);
+  assert.equal(storedFailures()[0].requestId, `dl-${LIMITS.MAX_TAB_FAILURES}`);
+});
+
+test('service_worker records a download that ends interrupted, until the same address completes', async () => {
+  downloadSearchState = 'in_progress';
+  await download('dl-late');
+  assert.deepEqual(storedFailures(), []);
+
+  downloadChangedHandlers.forEach((fn) => fn({
+    id: 1, state: { current: DOWNLOAD_STATES.INTERRUPTED }, error: { current: 'NETWORK_FAILED' }, paused: { current: false }
+  }));
+  await pause();
+  assert.deepEqual(storedFailures().map((f) => [f.requestId, f.name, f.error]), [
+    ['dl-late', 'dl-late.mp4', DOWNLOAD_ERROR_CODES.NETWORK]
+  ]);
+  assert.equal(badgeText, BADGE_CONFIG.FAILURE_TEXT);
+
+  downloadSearchState = 'complete';
+  await download('dl-again', { url: 'https://cdn.example.com/dl-late.mp4' });
+  await pause();
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});
+
+test('service_worker records a failed build once, with or without a download to follow', async () => {
+  offscreenResponder = async () => ({ ok: false, error: 'HLS_ERROR' });
+  await download('dl-stream', { url: 'https://cdn.example.com/live.m3u8', isStream: true });
+  await dispatchRuntimeMessage({
+    type: MESSAGE_TYPES.DOWNLOAD_HLS_SUBTITLE,
+    payload: { subtitleUrl: 'https://cdn.example.com/subs.vtt', tabId: FAILURE_TAB, requestId: 'sub-a' }
+  }, extensionPage());
+
+  assert.deepEqual(storedFailures().map((f) => [f.requestId, f.error]), [['sub-a', 'HLS_ERROR'], ['dl-stream', 'HLS_ERROR']]);
+});
+
+test('service_worker FAILURES_SEEN clears the failures for extension pages only', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-seen'));
+  const seen = { type: MESSAGE_TYPES.FAILURES_SEEN, tabId: FAILURE_TAB };
+
+  const refused = await dispatchRuntimeMessage(seen, { id: 'test-ext-id', tab: { id: 1 }, url: 'https://example.com/' });
+  assert.equal(refused.ok, false);
+  assert.equal(storedFailures().length, 1);
+
+  assert.deepEqual(await dispatchRuntimeMessage(seen, extensionPage()), { ok: true });
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+});
+
+test('service_worker drops the failures on navigation and when the tab closes', async () => {
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-nav'));
+  beforeRequestHandlers.forEach((fn) => fn({ tabId: FAILURE_TAB, type: 'main_frame', url: 'https://example.com/next' }));
+  await pause();
+  assert.deepEqual(storedFailures(), []);
+  assert.equal(badgeText, '');
+
+  await withRefusingDownloads('NETWORK_DOWN', () => download('dl-closed'));
+  tabRemovedHandlers.forEach((fn) => fn(FAILURE_TAB));
+  await pause();
+  assert.equal(sessionStore.has(failureKey), false);
 });

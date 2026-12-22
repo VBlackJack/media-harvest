@@ -289,6 +289,8 @@ export const LIMITS = Object.freeze({
   MAX_DOWNLOAD_HISTORY: 15,
   /** Entries of running downloads kept beside them. */
   MAX_RUNNING_DOWNLOAD_HISTORY: 30,
+  /** Recent failed downloads kept per tab until a popup shows them. */
+  MAX_TAB_FAILURES: 10,
   /**
    * Session records of followed downloads kept at once; interrupted ones are dropped first, then the
    * oldest. Kept well above MAX_BATCH_QUEUE_ITEMS so that a batch never evicts its own transfers.
@@ -456,6 +458,8 @@ export const STORAGE_KEYS = Object.freeze({
   DOWNLOAD_HISTORY: 'download_history',
   /** Session storage, one key per tracked download. */
   DOWNLOAD_TRACK_PREFIX: 'download_track_',
+  /** Session storage, one key per tab: failed downloads no popup has shown yet. */
+  TAB_FAILURES_PREFIX: 'tab_failures_',
   STICKER_PACK: 'sticker_pack_items'
 });
 
@@ -576,6 +580,7 @@ export const MESSAGE_TYPES = Object.freeze({
   CLEAR_STICKER_PACK: 'CLEAR_STICKER_PACK',
   STICKER_PACK_UPDATED: 'STICKER_PACK_UPDATED',
   DOWNLOAD_STATE_CHANGED: 'DOWNLOAD_STATE_CHANGED',
+  FAILURES_SEEN: 'FAILURES_SEEN',
   SHOW_DOWNLOAD: 'SHOW_DOWNLOAD',
   OFFSCREEN_BUILD_FILE_BLOB: 'OFFSCREEN_BUILD_FILE_BLOB'
 });
@@ -785,8 +790,13 @@ export const NATIVE_HOST = Object.freeze({
 export const BADGE_CONFIG = Object.freeze({
   BACKGROUND_COLOR: '#0369a1',
   REC_COLOR: '#dc2626',
-  REC_TEXT: 'REC'
+  REC_TEXT: 'REC',
+  FAILURE_COLOR: '#dc2626',
+  FAILURE_TEXT: '!'
 });
+
+/** Request id prefixes of the buttons injected in pages: the button itself shows a failure. */
+export const PAGE_BUTTON_REQUEST_ID_PREFIXES = Object.freeze(['x_', 'site_']);
 
 export const X_INTEGRATION = Object.freeze({
   HOSTNAMES: ['x.com', 'twitter.com', 'www.x.com', 'www.twitter.com'],

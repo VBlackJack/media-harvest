@@ -568,3 +568,30 @@ test('settling an orphaned retry cancels its build, and never with an empty id',
   assert.deepEqual(cancelled, ['req-lost']);
   assert.equal(h.messages.length, 2);
 });
+
+test('a refused download is reported as failed only once its second attempt has ended', async () => {
+  const failed = [];
+  const attempts = [];
+  const h = createHarness({
+    deps: {
+      retryForbidden: () => new Promise((resolve, reject) => attempts.push(reject)),
+      onFailed: async (record, error) => failed.push([record.requestId, record.url, error])
+    }
+  });
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, url: RETRY.url, retry: RETRY });
+  h.items.set(7, { state: 'interrupted', error: 'SERVER_FORBIDDEN' });
+  await h.tracker.handleChanged(changed(7, 'interrupted', 'SERVER_FORBIDDEN'));
+  assert.deepEqual(failed, []);
+
+  attempts[0](new Error('HLS_ERROR'));
+  await settle();
+  assert.deepEqual(failed, [['req-1', RETRY.url, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+});
+
+test('the record of a private download carries neither address nor name', async () => {
+  const h = createHarness();
+  h.items.set(7, { state: 'in_progress' });
+  await h.tracker.follow(7, { ...DETAILS, incognito: true, url: RETRY.url, name: 'a.mp4' });
+  assert.deepEqual([h.store.get(trackKey(7)).url, h.store.get(trackKey(7)).name], ['', '']);
+});
