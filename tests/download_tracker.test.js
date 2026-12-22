@@ -409,3 +409,18 @@ test('interrupted records are evicted before the ones still in progress', async 
 test('a full batch fits in the tracked downloads', () => {
   assert.ok(LIMITS.MAX_TRACKED_DOWNLOADS > LIMITS.MAX_BATCH_QUEUE_ITEMS);
 });
+
+test('a starting worker settles the retries a stopped one left, not its own', async () => {
+  const first = createRetryHarness();
+  await refuse(first);
+  await first.tracker.settleOrphanedRetries();
+  assert.equal(first.messages.length, 0);
+
+  const second = createRetryHarness({ store: first.store });
+  await second.tracker.settleOrphanedRetries();
+  await second.tracker.settleOrphanedRetries();
+  assert.deepEqual(second.messages.map((m) => [m.state, m.error]), [[DOWNLOAD_STATES.INTERRUPTED, DOWNLOAD_ERROR_CODES.FORBIDDEN]]);
+  assert.deepEqual(second.patches.map((p) => [p.id, p.state]), [['h1', DOWNLOAD_STATES.INTERRUPTED]]);
+  assert.equal(second.store.get(trackKey(7)).retrying, false);
+  assert.equal(second.attempts.length, 0);
+});

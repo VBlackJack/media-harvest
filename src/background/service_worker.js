@@ -219,6 +219,8 @@ const downloadTracker = createDownloadTracker({
 const callerFollowedRequests = new Set();
 
 pruneOrphanedSessionDnrRules().catch(() => {});
+// Not awaited: the start of the worker must not depend on it.
+downloadTracker.settleOrphanedRetries().catch(() => {});
 
 /**
  * Returns true when a runtime message sender belongs to an extension page or the SW itself.

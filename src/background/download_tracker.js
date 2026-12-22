@@ -431,5 +431,23 @@ export function createDownloadTracker(deps) {
     }
   }
 
-  return { follow, handleChanged, handleErased, reconcile, reconcileEntry };
+  /**
+   * Settles the second attempts a stopped worker left behind, reporting their first refusal. Attempts
+   * started by this instance are left alone. To be called once, when the worker starts.
+   * @returns {Promise<void>}
+   */
+  async function settleOrphanedRetries() {
+    const stored = await session.get(null);
+    const orphans = Object.keys(stored)
+      .filter((key) => key.startsWith(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX) && stored[key].retrying)
+      .map((key) => Number(key.slice(STORAGE_KEYS.DOWNLOAD_TRACK_PREFIX.length)));
+    await Promise.all(orphans.map((downloadId) => enqueue(downloadId, async () => {
+      const record = await read(downloadId);
+      if (record && record.retrying && !retrying.has(downloadId)) {
+        await settleInterrupted(downloadId, record, record.error);
+      }
+    })));
+  }
+
+  return { follow, handleChanged, handleErased, reconcile, reconcileEntry, settleOrphanedRetries };
 }
