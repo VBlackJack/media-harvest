@@ -98,6 +98,7 @@ import {
   cancelCompanionDownload,
   checkCompanionStatus,
   downloadWithCompanion,
+  isFirefoxBrowser,
   stripKnownMediaExtension
 } from './companion_client.js';
 import {
@@ -1531,9 +1532,10 @@ function buildMseAnimatedPayload(item, filename, presetId, settings, requestId, 
  * @param {number} tabId
  * @param {{ mediaId?: string, directSrc?: string, authorHandle?: string, tweetId?: string }} payload
  * @param {string} [pageUrl='']
+ * @param {chrome.tabs.Tab} [senderTab]
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
-async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
+async function handleTweetVideoDownload(tabId, payload, pageUrl = '', senderTab = undefined) {
   const settings = await loadSettings();
   const networkItems = await getTabNetworkMedia(tabId);
   const videoCandidates = networkItems.filter(
@@ -1640,7 +1642,7 @@ async function handleTweetVideoDownload(tabId, payload, pageUrl = '') {
     saveAs: Boolean(settings.promptSaveAs),
     requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
     tabId
-  });
+  }, senderTab);
 }
 
 /**
@@ -1762,10 +1764,11 @@ async function requestDownload(options, plainFilename, folder) {
  * @param {object} payload
  * @param {string} rawStem
  * @param {string} requestId
+ * @param {boolean} privateOrigin The download comes from a private window.
  * @returns {Promise<{ downloadId: number, requestId: string, retry: object | null }>} retry describes
  *   the second attempt open to a refused download, or null.
  */
-async function startDirectDownload(payload, rawStem, requestId) {
+async function startDirectDownload(payload, rawStem, requestId, privateOrigin) {
   const settings = await loadSettings();
   const classified = classifyMedia(payload.url);
   const fallbackExt = classified ? classified.ext : DEFAULT_FILENAMES.FALLBACK_EXT;
@@ -1785,8 +1788,11 @@ async function startDirectDownload(payload, rawStem, requestId) {
       mediaType: typeof payload.mediaType === 'string' ? payload.mediaType : '',
       ext: providedExt || fallbackExt
     });
+    // Firefox makes a normal download, with the normal cookies, unless told otherwise; Chrome rejects
+    // the option. A refusal is reported: falling back would move the download out of the private window.
+    const keepPrivate = privateOrigin && isFirefoxBrowser() && isHttpUrl(payload.url);
     const downloadId = await downloadWithFolderFallback(
-      { url: payload.url, saveAs: Boolean(payload.saveAs) },
+      { url: payload.url, saveAs: Boolean(payload.saveAs), ...(keepPrivate ? { incognito: true } : {}) },
       directFilename,
       getDownloadFolder(settings, downloadCategory)
     );
@@ -2275,9 +2281,10 @@ async function handleDownloadHlsSubtitle(payload) {
  * @param {number} tabId
  * @param {{ requestId?: string, siteId?: string, pageUrl?: string, title?: string, directVideoUrl?: string, blobUrl?: string, isAnimatedImage?: boolean }} payload
  * @param {string} [fallbackPageUrl='']
+ * @param {chrome.tabs.Tab} [senderTab]
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
-async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
+async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '', senderTab = undefined) {
   const settings = await loadSettings();
   const [networkItems, mseItems] = await Promise.all([
     getTabNetworkMedia(tabId),
@@ -2399,7 +2406,7 @@ async function handleSiteVideoDownload(tabId, payload, fallbackPageUrl = '') {
     saveAs: Boolean(settings.promptSaveAs),
     requestId: typeof payload.requestId === 'string' ? payload.requestId : '',
     tabId
-  });
+  }, senderTab);
 }
 
 /**
@@ -3100,9 +3107,10 @@ async function handleOpenStreamSaver(payload) {
  * @param {string} rawStem
  * @param {string} requestId
  * @param {boolean} mseTarget
+ * @param {boolean} privateOrigin
  * @returns {Promise<{ downloadId: number, requestId: string }>}
  */
-async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget) {
+async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, privateOrigin) {
   if (mseTarget) {
     return startMseDownload(payload, rawStem, requestId);
   }
@@ -3120,7 +3128,7 @@ async function dispatchDownloadMedia(payload, rawStem, requestId, mseTarget) {
     if (payload.svgSymbolId) {
       return startSvgSymbolDownload(payload, rawStem, requestId);
     }
-    return startDirectDownload(payload, rawStem, requestId);
+    return startDirectDownload(payload, rawStem, requestId, privateOrigin);
   }
   return startStreamDownload(payload, rawStem, requestId);
 }
@@ -3236,7 +3244,7 @@ async function handleDownloadMedia(rawPayload, senderTab) {
   let result;
   callerFollowedRequests.add(requestId);
   try {
-    result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget);
+    result = await dispatchDownloadMedia(payload, rawStem, requestId, mseTarget, incognito);
   } catch (err) {
     if (!incognito && (!err || err.message !== 'DOWNLOAD_CANCELLED')) {
       await recordDownloadHistory({
@@ -3627,7 +3635,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     const pageUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
-    handleTweetVideoDownload(tabId, message.payload || {}, pageUrl)
+    handleTweetVideoDownload(tabId, message.payload || {}, pageUrl, sender.tab)
       .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -3640,7 +3648,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     const pageUrl = sender && sender.tab && sender.tab.url ? sender.tab.url : '';
-    handleSiteVideoDownload(tabId, message.payload || {}, pageUrl)
+    handleSiteVideoDownload(tabId, message.payload || {}, pageUrl, sender.tab)
       .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

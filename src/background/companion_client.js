@@ -259,12 +259,22 @@ export function cancelCompanionDownload(targetKeyOrUrl) {
 }
 
 /**
+ * Tells whether the extension runs in Firefox.
+ * @returns {boolean}
+ */
+export function isFirefoxBrowser() {
+  const userAgent = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  return typeof globalThis.browser?.runtime?.getBrowserInfo === 'function'
+    || FIREFOX_USER_AGENT_PATTERN.test(userAgent);
+}
+
+/**
  * Detects which browser's cookie store the companion should read.
  * @returns {string} One of COOKIE_BROWSERS
  */
 function detectCookieBrowser() {
   const userAgent = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
-  if (typeof globalThis.browser?.runtime?.getBrowserInfo === 'function' || FIREFOX_USER_AGENT_PATTERN.test(userAgent)) {
+  if (isFirefoxBrowser()) {
     return COOKIE_BROWSERS.FIREFOX;
   }
   return EDGE_USER_AGENT_PATTERN.test(userAgent) ? COOKIE_BROWSERS.EDGE : COOKIE_BROWSERS.CHROME;

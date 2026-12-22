@@ -4648,3 +4648,76 @@ test('service_worker keeps a manifest with a separate audio track as a stream', 
 
   assert.equal(lastBuildMessage().progressiveMux, false);
 });
+
+/** Runs a scenario with the browser told apart as Firefox. */
+async function asFirefox(run) {
+  const previousBrowser = globalThis.browser;
+  globalThis.browser = { runtime: { getBrowserInfo: async () => ({ name: 'Firefox' }) } };
+  try {
+    await run();
+  } finally {
+    globalThis.browser = previousBrowser;
+  }
+}
+
+const PRIVATE_DOWNLOAD = Object.freeze({
+  type: MESSAGE_TYPES.DOWNLOAD_MEDIA,
+  payload: Object.freeze({ url: 'https://cdn.example.com/private.mp4' })
+});
+const privateSender = () => ({ ...extensionPage(), tab: { id: 31, incognito: true }, url: extensionPage().url });
+
+test('service_worker keeps a direct download of a private window private on Firefox', async () => {
+  await asFirefox(async () => {
+    await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+    await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, extensionPage());
+  });
+  await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+
+  assert.deepEqual(downloads.map((d) => d.incognito), [true, undefined, undefined]);
+  assert.equal('incognito' in downloads[2], false);
+});
+
+test('service_worker never repeats a refused private download as a normal one', async () => {
+  const originalDownload = globalThis.chrome.downloads.download;
+  const attempts = [];
+  globalThis.chrome.downloads.download = async (opts) => {
+    attempts.push(opts);
+    throw new Error('Permission to download in private browsing denied');
+  };
+  try {
+    await asFirefox(async () => {
+      const resp = await dispatchRuntimeMessage(PRIVATE_DOWNLOAD, privateSender());
+      assert.equal(resp.ok, false);
+    });
+  } finally {
+    globalThis.chrome.downloads.download = originalDownload;
+  }
+
+  assert.deepEqual(attempts.map((a) => a.incognito), [true]);
+});
+
+test('service_worker keeps batch items and page buttons of a private window private on Firefox', async () => {
+  const originalGet = globalThis.chrome.tabs.get;
+  globalThis.chrome.tabs.get = async (tabId) => ({ id: tabId, incognito: tabId === 31 });
+  try {
+    await asFirefox(async () => {
+      await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.START_BATCH_QUEUE,
+        items: [{ url: 'https://cdn.example.com/batch.mp4', tabId: 31 }]
+      }, extensionPage());
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // The sender tab alone says it is private: the tab may be gone when the download starts.
+      globalThis.chrome.tabs.get = async () => {
+        throw new Error('No tab with id');
+      };
+      await dispatchRuntimeMessage({
+        type: MESSAGE_TYPES.DOWNLOAD_SITE_VIDEO,
+        payload: { requestId: 'site_1', directVideoUrl: 'https://cdn.example.com/button.mp4' }
+      }, { id: 'test-ext-id', tab: { id: 31, incognito: true, url: 'https://example.com/watch' } });
+    });
+  } finally {
+    globalThis.chrome.tabs.get = originalGet;
+  }
+
+  assert.deepEqual(downloads.map((d) => d.incognito), [true, true]);
+});
