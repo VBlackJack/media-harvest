@@ -591,6 +591,8 @@ assert len(staged) == 2 and all((p / 'media.mp4').stat().st_size == 7 for p in s
 # A folder holding a finished download survives the purge of old working folders.
 old = time.time() - 30 * 60 * 60
 for path in staged:
+    for entry in path.iterdir():
+        os.utime(entry, (old, old))
     os.utime(path, (old, old))
 os.replace = real_replace
 stub_files([['mp4', 1]])
@@ -606,6 +608,7 @@ recent = time.time() - 23 * 60 * 60
 for name, stamp in (('.mh_stage_old', old), ('.mh_stage_recent', recent), ('user_folder', old)):
     (work_dir / name).mkdir()
     (work_dir / name / 'media.mp4.part').write_bytes(b'x')
+    os.utime(work_dir / name / 'media.mp4.part', (stamp, stamp))
     os.utime(work_dir / name, (stamp, stamp))
 (work_dir / '.mh_stage_file').write_bytes(b'x')
 os.utime(work_dir / '.mh_stage_file', (old, old))
@@ -663,4 +666,38 @@ run_stream({'url': 'https://example.com/v'}, timeout_seconds=0.6)
 # version, two downloads, ffmpeg, the hanging download (plus taskkill on Windows)
 assert len(seen) >= 5 and all(stdin == subprocess.DEVNULL for _, stdin in seen), seen
 `, 'PY_STDIN_OK');
+});
+
+test('companion host takes the next name when another host releases it at the same moment', (t) => {
+  runStagingScenario(t, `
+real_open = os.open
+raced = []
+
+def racing_open(path, flags, *args):
+    # The other host held the name when we tried it, and has released it right after.
+    if flags & os.O_EXCL and not raced:
+        raced.append(path)
+        raise FileExistsError(path)
+    return real_open(path, flags, *args)
+
+os.open = racing_open
+reserved = mod._reserve_targets(work_dir, 'name', ['.mp4'])
+assert [p.name for p in reserved] == ['name_1.mp4'], reserved
+`, 'PY_RACE_OK');
+});
+
+test('companion host does not purge a working folder that was written to recently', (t) => {
+  runStagingScenario(t, `
+old = time.time() - 30 * 60 * 60
+folder = work_dir / '.mh_stage_suspended'
+folder.mkdir()
+(folder / 'media.mp4.part').write_bytes(b'x')
+os.utime(folder, (old, old))
+mod.purge_stale_staging_dirs(work_dir)
+assert (folder / 'media.mp4.part').exists(), listing()
+os.utime(folder / 'media.mp4.part', (old, old))
+os.utime(folder, (old, old))
+mod.purge_stale_staging_dirs(work_dir)
+assert listing() == [], listing()
+`, 'PY_PURGE_ACTIVE_OK');
 });

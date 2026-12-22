@@ -252,8 +252,18 @@ def discard_staging_dir(staging_dir):
         time.sleep(STAGING_REMOVE_RETRY_SECONDS)
 
 
+def _newest_mtime(folder):
+    """Returns the latest modification time of a folder and of the files directly in it."""
+    newest = os.stat(folder).st_mtime
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    return newest
+
+
 def purge_stale_staging_dirs(out_dir):
     """Best-effort removal of the working folders left behind by hosts that were killed."""
+    # The job cap runs on the monotonic clock, which a suspended machine stops: judge by the last write.
     oldest_kept = time.time() - STAGING_STALE_SECONDS
     try:
         with os.scandir(out_dir) as entries:
@@ -261,7 +271,7 @@ def purge_stale_staging_dirs(out_dir):
                 entry.path for entry in entries
                 if entry.name.startswith(STAGING_DIR_PREFIX)
                 and entry.is_dir(follow_symlinks=False)
-                and entry.stat(follow_symlinks=False).st_mtime < oldest_kept
+                and _newest_mtime(entry.path) < oldest_kept
                 and not os.path.exists(os.path.join(entry.path, STAGING_KEEP_MARKER))
             ]
     except OSError:
@@ -286,10 +296,11 @@ def _reserve_targets(out_dir, stem, suffixes):
             target = Path(out_dir) / f'{base}{suffix}'
             try:
                 os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
-            except OSError:
+            except OSError as exc:
                 _release_reservations(reserved)
-                # Windows reports a folder of that name as a permission error.
-                if not os.path.lexists(target):
+                # Windows reports a folder of that name as a permission error. A name reported as
+                # taken is skipped even when the other host has released it since.
+                if not isinstance(exc, FileExistsError) and not os.path.lexists(target):
                     raise
                 break
             reserved.append(target)
