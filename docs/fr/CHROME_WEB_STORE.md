@@ -1,6 +1,6 @@
 [English version](../CHROME_WEB_STORE.md)
 
-# Guide de publication Chrome Web Store (`v1.11.2`)
+# Guide de publication Chrome Web Store (`v1.12.0`)
 
 ## Construction du paquet
 
@@ -12,7 +12,7 @@
    npm run package
    ```
    L'archive est construite à partir des fichiers commités dans `HEAD` (lus par git : fichiers non suivis, modifications non commitées et fins de ligne locales ne changent rien) ; commiter avant d'empaqueter.
-2. Importer `dist/media-harvest-v1.11.2.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
+2. Importer `dist/media-harvest-v1.12.0.zip` dans le tableau de bord développeur Chrome Web Store (**Package** -> **Upload new package**).
 
 ## Fiche du magasin
 
@@ -37,13 +37,14 @@ Media Harvest est une extension Manifest V3 conçue pour inspecter et enregistre
 
 - **Zéro télémétrie :** Media Harvest ne collecte, ne stocke et ne transmet aucune statistique, historique de navigation ou donnée utilisateur vers un serveur tiers ou développeur.
 - **Stockage strictement local :** Les URL capturées résident en mémoire transitoire (`chrome.storage.session`), les préférences d'interface, l'historique récent et les éléments du pack de stickers dans `chrome.storage.local` et les paramètres dans le profil Chrome Sync de l'utilisateur (`chrome.storage.sync`).
+- **Liste des téléchargements du navigateur :** pour afficher le badge "Téléchargé", le popup compare les médias de la page aux `1000` derniers téléchargements terminés du navigateur. La comparaison reste sur l'ordinateur, et la liste n'est ni copiée ni envoyée. Les téléchargements des fenêtres privées ne sont jamais signalés : seuls les numéros des derniers sont gardés, sans adresse ni nom.
 - **Cookies (option désactivée par défaut) :** l'extension ne lit elle-même aucun cookie. Quand l'utilisateur active l'option, elle envoie au compagnon local le seul nom du navigateur, puis `yt-dlp` lit tous les cookies de ce navigateur (`--cookies-from-browser`) pour les téléchargements par le compagnon. `yt-dlp` s'exécute sur l'ordinateur de l'utilisateur et n'envoie à un site que ses propres cookies.
 
 ## Justification des permissions
 
 | Permission | Justification pour la revue Chrome Web Store |
 |---|---|
-| `downloads` | Déclenche les téléchargements demandés par l'utilisateur (`chrome.downloads.download`), permet l'annulation et nettoie les URL Blob temporaires à la fin du transfert. |
+| `downloads` | Déclenche les téléchargements demandés par l'utilisateur (`chrome.downloads.download`), permet l'annulation, suit chaque téléchargement jusqu'à son issue réelle pour signaler les échecs et nettoyer les URL Blob temporaires, montre un fichier enregistré dans son dossier à la demande, lit les derniers téléchargements terminés pour marquer les fichiers déjà enregistrés, et répond à `onDeterminingFilename` pour les seuls téléchargements de l'extension, afin qu'ils gardent leur nom. |
 | `webRequest` + `<all_urls>` | Observe passivement les en-têtes média HTTP (`Content-Type`, `Content-Length`) afin de répertorier les flux vidéo, audio, HLS, DASH et sous-titres chargés par l'onglet actif. |
 | `activeTab` + `scripting` | Injecte `dom_scanner.js` à la demande sur les cadres de l'onglet actif uniquement lorsque l'utilisateur ouvre l'interface (les scripts déclaratifs `mse_hook.js` / `mse_bridge.js` observent passivement `MediaSource` lorsque la capture MSE est activée). |
 | `storage` | Enregistre l'état transitoire par onglet (`session`), les filtres de la popup, l'historique récent et le pack de stickers (`local`) ainsi que les préférences utilisateur (`sync`). |

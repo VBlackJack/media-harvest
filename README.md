@@ -2,7 +2,7 @@
 
 # Media Harvest
 
-Chrome Manifest V3 extension (`v1.11.2`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
+Chrome Manifest V3 extension (`v1.12.0`, with an [experimental Firefox build](#firefox-build-experimental)) to detect, preview, and download videos, non-DRM HLS (`.m3u8`) and DASH (`.mpd`) streams, subtitles (WebVTT and SubRip `.srt`), images, and audio from the active tab, in popup or Chrome Side Panel mode.
 
 ## Features
 
@@ -82,7 +82,7 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 
 ## Permissions
 
-- `downloads` - Triggers and tracks file downloads (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`) and shows a downloaded file in its folder (`.show`).
+- `downloads` - Triggers and tracks file downloads (`chrome.downloads.download` / `.cancel` / `.onChanged` / `.search`) shows a downloaded file in its folder (`.show`), and gives our own files their name when the browser asks for it (`.onDeterminingFilename`, Chromium). The "Downloaded" badge compares the page with the last completed downloads of the browser, on this computer only.
 - `webRequest` + `<all_urls>` - Observes media response headers (`Content-Type`, `Content-Length`, `Content-Range`) and main-frame navigations per tab.
 - `activeTab` + `scripting` - Scans DOM media on demand when the popup opens.
 - `storage` - Stores transient per-tab state in `chrome.storage.session`, filter/sort view state in `chrome.storage.local`, and user preferences in `chrome.storage.sync`.
@@ -100,11 +100,11 @@ Use **Check status** in Extension Options to verify the connection. Downloads tr
 - Directory overview:
   - `src/config/constants.js` - Media tables, limits, storage keys, settings defaults, and message types.
   - `src/shared/` - Pure ES modules (`media_classifier.js`, `fetch_utils.js`, `hls_parser.js`, `hls_crypto.js`, `dash_parser.js`, `stream_planner.js`, `stream_selector.js`, `fmp4_muxer.js`, `webm_muxer.js`, `mixed_mse_muxer.js`, `mse_animated_source.js`, `adts_transmuxer.js`, `ts_transmuxer.js`, `wav_encoder.js`, `mp4_duration.js`, `ogg_opus_muxer.js`, `animated_encoders.js`, `subtitle_utils.js`, `svg_utils.js`, `zip_builder.js`, `preview_matcher.js`, `settings.js`, `i18n.js`).
-  - `src/background/` - Network capture, session state, badge updates, session-persisted DNR rules (`dnr_manager.js`), Native Messaging client (`companion_client.js`), download history (`download_history.js`), download tracking to the real end (`download_tracker.js`), cross-tab sticker pack store (`sticker_pack_store.js`), resilient background batch queue (`batch_queue.js`), offscreen lifecycle, cancellation, stream saver handoff, and downloads.
+  - `src/background/` - Network capture, session state, badge updates, session-persisted DNR rules (`dnr_manager.js`), Native Messaging client (`companion_client.js`), download history (`download_history.js`), download tracking to the real end (`download_tracker.js`), file names kept beside other extensions (`download_names.js`), failures not shown yet (`tab_failures.js`), cross-tab sticker pack store (`sticker_pack_store.js`), resilient background batch queue (`batch_queue.js`), offscreen lifecycle, cancellation, stream saver handoff, and downloads.
   - `src/offscreen/` - Offscreen document (`offscreen.js`), OPFS disk spooler (`opfs_spool.js`), Tab Capture recorder (`tab_capture.js`), Web Audio/Opus transcoder (`audio_transcoder.js`), raster/SVG converter (`image_processor.js`), and animated GIF/WebP/APNG sticker converter (`animated_processor.js`).
   - `src/saver/` - Dedicated File System Access disk streamer (`stream_saver.html`, `stream_saver.js`) saving `>512` MB progressive/HLS/DASH streams straight to disk.
   - `src/content/` - On-demand DOM media scanner (`dom_scanner.js`), private `MessageChannel` MSE hook/bridge (`mse_hook.js`, `mse_bridge.js`), shared overlay helpers (`overlay_common.js`, `overlay_common.css`), and modular X/social/generic video overlays (`x_overlay.js`, `site_overlay.js`).
-  - `src/popup/` - Modular extension popup UI (`popup.js`, `media_card.js`, `lightbox_controller.js`, `history_controller.js`, `pack_controller.js`, `preview_player.js`, `batch_runner.js`, `download_outcome.js`, `popup_helpers.js`) with live preview, Lightbox Pro, cross-tab Sticker & GIF Pack drawer, debounced search and 40-card pagination, bounded inspection queue with retry, quality/audio/subtitle (VTT/SRT) selection, over-cap disk-save action, batch ZIP controls, cancellation, and progress reporting.
+  - `src/popup/` - Modular extension popup UI (`popup.js`, `media_card.js`, `lightbox_controller.js`, `history_controller.js`, `pack_controller.js`, `preview_player.js`, `batch_runner.js`, `download_outcome.js`, `downloaded_index.js`, `popup_helpers.js`) with live preview, Lightbox Pro, cross-tab Sticker & GIF Pack drawer, debounced search and 40-card pagination, bounded inspection queue with retry, quality/audio/subtitle (VTT/SRT) selection, over-cap disk-save action, batch ZIP controls, cancellation, and progress reporting.
   - `src/options/` - Synced extension settings page (`options.html`, `options.css`, `options.js`).
 
 ## Installation in Chrome

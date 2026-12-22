@@ -1,6 +1,6 @@
 [Version française](fr/CHROME_WEB_STORE.md)
 
-# Chrome Web Store Submission Guide (`v1.11.2`)
+# Chrome Web Store Submission Guide (`v1.12.0`)
 
 ## Build & Package
 
@@ -12,7 +12,7 @@
    npm run package
    ```
    The archive is built from the files committed in `HEAD` (read through git, so untracked files, uncommitted edits and local line endings do not change it); commit first, then package.
-2. Upload `dist/media-harvest-v1.11.2.zip` in the Chrome Web Store Developer Dashboard (**Package** -> **Upload new package**).
+2. Upload `dist/media-harvest-v1.12.0.zip` in the Chrome Web Store Developer Dashboard (**Package** -> **Upload new package**).
 
 ## Store Listing Copy
 
@@ -37,13 +37,14 @@ Media Harvest is a Manifest V3 browser utility for inspecting and saving media a
 
 - **Zero Telemetry / Zero External Servers:** Media Harvest collects, stores, and transmits no analytics, browsing history, crash telemetry, or usage data to any developer-controlled server.
 - **Local Storage Only:** Transient media URLs remain in `chrome.storage.session`; popup filter/view preferences, recent download history, and cross-tab sticker pack items use `chrome.storage.local`; extension settings sync exclusively through the user's Chrome Sync profile (`chrome.storage.sync`).
+- **Browser download list:** to show the "Downloaded" badge, the popup compares the media of the page with the last `1000` completed downloads of the browser. The comparison stays on the computer, and the list is neither copied nor sent. Downloads of private windows are never reported: only the numeric ids of the last ones are kept, without any address or name.
 - **Cookies (opt-in, off by default):** the extension reads no cookies itself. When the user turns the option on, it sends the local companion only the browser's name, and `yt-dlp` then reads that browser's whole cookie store (`--cookies-from-browser`) for companion downloads. `yt-dlp` runs on the user's computer and sends a site only that site's own cookies.
 
 ## Permission Justifications
 
 | Permission | Reviewer Justification |
 |---|---|
-| `downloads` | Triggers user-initiated media, subtitle, converted image, animated sticker, and ZIP downloads (`chrome.downloads.download`), cancels in-progress downloads on request, and monitors completion to revoke temporary offscreen Blob URLs. |
+| `downloads` | Triggers user-initiated media, subtitle, converted image, animated sticker, and ZIP downloads (`chrome.downloads.download`), cancels in-progress downloads on request, follows each download to its real end to report failures and revoke temporary offscreen Blob URLs, shows a saved file in its folder on request, reads the last completed downloads to mark files already saved, and answers `onDeterminingFilename` for the extension's own downloads only, so that they keep their file name. |
 | `webRequest` + `<all_urls>` | Passively observes HTTP media response headers (`Content-Type`, `Content-Length`) across tabs so video, audio, HLS, DASH, and subtitle URLs discovered during playback are listed cleanly in the popup for the active tab. |
 | `activeTab` + `scripting` | Injects the read-only `dom_scanner.js` script on demand across frames of the active tab only when the user opens the extension UI (while declarative `mse_hook.js` / `mse_bridge.js` content scripts passively observe `MediaSource` buffers when MSE capture is enabled). |
 | `storage` | Persists per-tab detected media transiently (`session`), popup filter/sort UI state, recent download history, and sticker pack items (`local`), and user settings (`sync`). |

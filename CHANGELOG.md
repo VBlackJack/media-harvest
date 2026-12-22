@@ -4,6 +4,8 @@ All notable engineering changes to Media Harvest are documented in this file.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-22
+
 ### Fixed
 - **Companion downloads silently lost (host `1.4.0`):** two different videos saved under the same name (many sites call every stream `master`) gave a single file: `yt-dlp` found the first one, skipped the second and reported success at 100%. Measured with two files of 10875 and 17083 bytes: only the first was on disk. Each download now runs in its own working folder inside `MediaHarvest`, and the finished files move to the first free name (`master.mp4`, `master_1.mp4`), never over an existing file and never resumed from the bytes of another video. A run that ends well without producing a file is reported as failed, and a cancelled single video leaves nothing behind. What is already complete is kept, as before, when a download fails, times out or loses its browser, and when a page with several videos is cancelled; the files of a host that was killed are published by a later run. Older hosts keep working; Options shows an update notice below `1.4.0`.
 - **Companion install command on Windows:** the command shown in Options and in the README was refused by the default PowerShell policy. It now starts `powershell -ExecutionPolicy Bypass` for that one process.
