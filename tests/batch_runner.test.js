@@ -379,3 +379,36 @@ test('the end of a batch only unticks the files it queued', async () => {
   handleBatchProgress({ snapshot: { running: false, startedCount: 3 }, state: refused, translateFn });
   assert.equal(refused.selectedUrls.size, 2);
 });
+
+test('a batch saves a recoloured SVG in its new colours and still registers it by its own address', async () => {
+  const url = 'https://cdn.example.com/icons.svg';
+  const recolored = 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E';
+  const state = {
+    batchRunning: false,
+    settings: {},
+    cardsByUrl: new Map([[url, { recoloredSvgUrl: recolored }]])
+  };
+  let payloads = null;
+  let registered = null;
+  await runBatchDownloads({
+    batchItems: [{ url, type: 'image', ext: 'svg', svgSymbolId: 'star', suggestedFilename: 'star.svg' }],
+    state,
+    translateFn: (k) => k,
+    chromeApi: {
+      runtime: {
+        sendMessage: async (msg) => {
+          payloads = msg.items || payloads;
+          return { ok: true, running: true, total: 1, completed: 0 };
+        }
+      }
+    },
+    registerItems: (items) => {
+      registered = items;
+    }
+  });
+  assert.equal(payloads[0].url, recolored);
+  assert.equal(payloads[0].playlistUrl, recolored);
+  assert.equal(payloads[0].svgSymbolId, '');
+  assert.equal(registered[0].url, url);
+  assert.equal(registered[0].requestId, payloads[0].requestId);
+});

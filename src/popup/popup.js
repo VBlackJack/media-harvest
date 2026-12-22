@@ -2613,14 +2613,16 @@ export function createPopupController(deps = {}) {
       )
         ? requestedConvert
         : '';
+      const cardEntry = state.cardsByUrl.get(item.url);
+      const recolored = (cardEntry && cardEntry.recoloredSvgUrl) || '';
       return {
-        url: item.url,
+        url: recolored || item.url,
         filename: item.suggestedFilename || '',
         ext: item.ext || '',
         type: item.type || '',
         width: item.width || 0,
         height: item.height || 0,
-        symbolId: item.svgSymbolId || '',
+        symbolId: recolored ? '' : (item.svgSymbolId || ''),
         convertTo,
         rasterSizePx: convertTo ? rasterSizePx : 0
       };
@@ -2822,17 +2824,20 @@ export function createPopupController(deps = {}) {
         isLiveRecord: Boolean(message.isLiveRecord),
         bytes: Number.isFinite(message.bytes) ? message.bytes : 0
       };
-      if (message.url && message.requestId) {
-        state.activeBuildsByUrl.set(message.url, {
+      // A recoloured SVG is downloaded from another address than the one its card is known by.
+      const tracked = outcomes.get(message.requestId);
+      const buildUrl = tracked ? tracked.url : message.url;
+      if (buildUrl && message.requestId) {
+        state.activeBuildsByUrl.set(buildUrl, {
           requestId: message.requestId,
-          url: message.url,
+          url: buildUrl,
           done: message.done || 0,
           total: message.total || 0,
           isLiveRecord: progressOpts.isLiveRecord,
           bytes: progressOpts.bytes
         });
       }
-      const entry = findCardEntryForBuild(message.requestId, message.url);
+      const entry = findCardEntryForBuild(message.requestId, buildUrl);
       if (!entry) {
         return;
       }

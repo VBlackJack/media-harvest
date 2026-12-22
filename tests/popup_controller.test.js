@@ -4527,3 +4527,13 @@ test('an image in its second attempt can be cancelled, and the button goes at th
   assert.equal(entry.cancelBtn.classList.contains('hidden'), true);
   assert.equal(entry.downloadBtn.disabled, false);
 });
+
+test('a ZIP holds a recoloured SVG in its new colours', async () => {
+  const icon = { url: 'https://cdn.example.com/icons.svg', type: 'image', ext: 'svg', svgSymbolId: 'star' };
+  const { controller, card, sent } = await createStateHarness({ items: [icon] });
+  card(icon.url).recoloredSvgUrl = 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E';
+  await controller.executeBatchZip(controller.state.items);
+  const [zipped] = sent.find((msg) => msg.type === MESSAGE_TYPES.EXPORT_BATCH_ZIP).payload.items;
+  assert.equal(zipped.url, card(icon.url).recoloredSvgUrl);
+  assert.equal(zipped.symbolId, '');
+});

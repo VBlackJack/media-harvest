@@ -237,7 +237,9 @@ export async function runBatchDownloads({
   }));
 
   if (typeof registerItems === 'function') {
-    registerItems(payloads.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS));
+    // Cards are known by the item address, which a recoloured payload no longer carries.
+    registerItems(payloads.slice(0, LIMITS.MAX_BATCH_QUEUE_ITEMS)
+      .map((payload, index) => ({ ...payload, url: batchItems[index].url })));
   }
 
   let response;
@@ -292,6 +294,8 @@ function buildBatchPayload(item, state, { allowFolders, requestId }) {
   const selectedPlaylistUrl = cardEntry && cardEntry.qualitySelect && !cardEntry.qualitySelect.classList.contains('hidden')
     ? cardEntry.qualitySelect.value
     : item.url;
+  // A recoloured SVG is saved in its new colours, as by the single download.
+  const recolored = (cardEntry && cardEntry.recoloredSvgUrl) || '';
   const selectedAudioUrl = cardEntry && cardEntry.audioSelect && !cardEntry.audioSelect.classList.contains('hidden')
     ? cardEntry.audioSelect.value
     : '';
@@ -303,12 +307,12 @@ function buildBatchPayload(item, state, { allowFolders, requestId }) {
     ? `${(item.suggestedFilename || DEFAULT_FILENAMES.BASE).replace(/\.[^./\\]+$/, '')}.${convertTo}`
     : item.suggestedFilename;
   return {
-    url: item.url,
-    playlistUrl: selectedPlaylistUrl,
+    url: recolored || item.url,
+    playlistUrl: recolored || selectedPlaylistUrl,
     audioUrl: selectedAudioUrl,
     convertTo,
     rasterSizePx,
-    svgSymbolId: item.svgSymbolId || '',
+    svgSymbolId: recolored ? '' : (item.svgSymbolId || ''),
     width: item.width || 0,
     height: item.height || 0,
     isStream: Boolean(item.isStream),
