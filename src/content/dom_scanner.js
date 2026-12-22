@@ -567,8 +567,9 @@
       const ownSet = parseSrcset(img.getAttribute('srcset'));
       const declared = [...ownSet];
       const lazySet = parseLazySrcsets(img, lazyImageSrcsetAttributes);
-      let singles = lazySingleCandidates(img);
       const artSources = [];
+      const fromSources = [];
+      const typed = new Set();
       for (const sourceEl of collectImageSources(img)) {
         const fromSrcset = parseSrcset(sourceEl.getAttribute('srcset'));
         const fromLazy = parseLazySrcsets(sourceEl, lazySourceSrcsetAttributes);
@@ -580,7 +581,33 @@
         } else {
           declared.push(...fromSrcset);
           lazySet.push(...fromLazy);
+          fromSources.push(...fromSrcset, ...fromLazy);
+          if ((sourceEl.getAttribute('type') || '').trim()) {
+            fromSrcset.forEach((candidate) => typed.add(candidate));
+          }
         }
+      }
+
+      // Before anything has loaded, the browser may support none of the typed formats: the src is the safe one.
+      if (!img.currentSrc && ownSet.length === 0 && isSafeHttpUrl(displayedUrl) && declared.length > 0
+        && declared.every((candidate) => candidate.bare && typed.has(candidate))) {
+        declared.push({ url: displayedUrl, score: 1, width: 0, density: 1, bare: true, list: declared });
+      }
+
+      // A lazy address the page already uses is no longer pending.
+      const srcAddress = toImageUrl(img.getAttribute('src'));
+      const inUse = new Set([displayedUrl, srcAddress, ...declared.map((candidate) => candidate.url),
+        ...artSources.flatMap((source) => source.fromSrcset.map((candidate) => candidate.url))]);
+      const lazyAddresses = lazySingleCandidates(img);
+      let singles = lazyAddresses.filter((single) => !inUse.has(single.url));
+      // The one lazy address of the <img> is the fallback format of a 1x source, unless a real src is already
+      // there beside a source the loader leaves alone: it may then be a larger original.
+      const isFallbackAddress = singles.length === 1 && lazyAddresses.length === 1 && ownSet.length === 0
+        && parseLazySrcsets(img, lazyImageSrcsetAttributes).length === 0
+        && fromSources.some((candidate) => !candidate.width && candidate.density === 1)
+        && (!srcAddress || srcAddress.startsWith('data:') || fromSources.some((candidate) => candidate.lazy));
+      if (isFallbackAddress) {
+        singles = [];
       }
 
       const everyCandidate = [
@@ -607,9 +634,8 @@
         && (isSvgDataUri(displayedUrl) || !img.naturalWidth || shownBelow);
 
       // A tiny or inline image standing in for a lazy address is not media of the page.
-      const declaredUrls = new Set(declared.map((candidate) => candidate.url));
       const hasPendingAddress = [...lazySet, ...singles, ...artSources.flatMap((source) => source.fromLazy)]
-        .some((candidate) => candidate.url !== displayedUrl && !declaredUrls.has(candidate.url));
+        .some((candidate) => !inUse.has(candidate.url));
       const isPlaceholder = hasPendingAddress && (!displayedUrl || isInlineStandIn || shownBelow);
       if (shownBelow) {
         rejectDisplayed(img, displayedUrl);
@@ -619,8 +645,7 @@
       }
 
       const ranked = rankCandidates([...declared, ...lazySet], displayedUrl);
-      singles = singles.filter((single) => single.url !== displayedUrl
-        && !ranked.some((candidate) => candidate.url === single.url));
+      singles = singles.filter((single) => !ranked.some((candidate) => candidate.url === single.url));
       // Without any size to compare, the lazy address is the picture itself.
       if (ranked.length === 0 && singles.length > 0) {
         ranked.push(singles.shift());

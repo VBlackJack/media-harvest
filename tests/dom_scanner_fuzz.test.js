@@ -289,3 +289,87 @@ test('dom_scanner gives one card to a picture offered in several formats', () =>
     formats && onScreen && cards.filter((card) => files.get(card.url)?.crop === 'main')[1]?.url
   )), []);
 });
+
+const GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==';
+const PRODUCT = {
+  formats: [1, 2, 3],
+  source: ['srcset', 'data-srcset', 'both'],
+  key: ['src', 'data-src', 'data-srcset', 'data-lazy-src', 'data-original'],
+  holder: [true, false],
+  state: ['unloaded', 'kept', 'removed'],
+  side: [24, 640],
+  sized: [true, false]
+};
+const combinations = () => Object.entries(PRODUCT).reduce(
+  (rows, [name, values]) => rows.flatMap((row) => values.map((value) => ({ ...row, [name]: value }))),
+  [{}]
+);
+
+/** A picture behind a lazy loader: before it runs, after it, and after it removed its data-* attributes. */
+function lazyCase({ formats, source, key, holder, state, side, sized }) {
+  const url = (ext) => `${CDN}/p.${ext}`;
+  const loaded = state !== 'unloaded';
+  const sources = ['avif', 'webp'].slice(2 - (formats - 1)).map((ext) => {
+    const attrs = { type: `image/${ext}` };
+    if (loaded || source !== 'data-srcset') {
+      attrs.srcset = !loaded && source === 'both' ? GIF : url(ext);
+    }
+    if (source !== 'srcset' && state !== 'removed') {
+      attrs['data-srcset'] = url(ext);
+    }
+    return attrs;
+  });
+  const attrs = {};
+  if (key === 'src' || loaded) {
+    attrs.src = url('jpg');
+  } else if (holder) {
+    attrs.src = GIF;
+  }
+  if (loaded && key === 'data-srcset') {
+    attrs.srcset = url('jpg');
+  }
+  if (key !== 'src' && state !== 'removed') {
+    attrs[key] = url('jpg');
+  }
+  if (sized) {
+    attrs.width = String(side);
+    attrs.height = String(side);
+  }
+  const live = sources.find((entry) => entry.srcset && entry.srcset !== GIF);
+  const holderShown = !loaded && attrs.src === GIF && !sources.some((entry) => entry.srcset);
+  let currentSrc = holderShown ? GIF : '';
+  let natural = holderShown ? 1 : 0;
+  if (loaded) {
+    currentSrc = live ? live.srcset : url('jpg');
+    natural = side;
+  }
+  const elements = sources.map((entry) => element(entry));
+  const box = sized ? side : natural;
+  return element(attrs, {
+    currentSrc,
+    naturalWidth: natural,
+    naturalHeight: natural,
+    width: box,
+    height: box,
+    complete: loaded || holderShown,
+    closest: (selector) => (selector === 'picture' && elements.length > 0 ? { querySelectorAll: () => elements } : null)
+  });
+}
+
+test('dom_scanner lists a lazy loaded picture once, whatever the loader has done so far', () => {
+  const wrong = combinations().filter((shape) => {
+    current = lazyCase(shape);
+    const count = globalThis.window.__mediaHarvestScan({
+      minImageDimensionPx: 64, mediaTypes: { IMAGE: 'image' }, sourceTag: 'dom', directExtensions: ['jpg']
+    }).items.filter((item) => !item.url.startsWith('data:')).length;
+    const { formats, source, key, state, side, sized } = shape;
+    if (side < 64) {
+      // An icon that has not loaded and states no size cannot be told from a photo.
+      return (sized || state !== 'unloaded') && count > 0;
+    }
+    // A lazy source beside a real src not yet loaded may be a low quality stand-in: both stay.
+    const standIn = formats > 1 && source !== 'srcset' && key === 'src' && state === 'unloaded';
+    return count !== (standIn ? 2 : 1);
+  });
+  assert.deepEqual(wrong.slice(0, 3), []);
+});

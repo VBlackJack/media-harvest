@@ -1008,7 +1008,7 @@ function unloadedFormats(name, box) {
 
 test('dom_scanner lists one card for a three format picture that has not loaded', () => {
   const result = scanImages([unloadedFormats('lazy', 640)], { minImageDimensionPx: 64 });
-  assert.deepEqual(urlsOf(result), [`${CDN}/lazy.avif`]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/lazy.jpg`]);
 });
 
 test('dom_scanner hides a small three format icon that has not loaded, as its box says', () => {
@@ -1023,4 +1023,69 @@ test('dom_scanner hides the dark variant of a small picture declared with widths
     })
   ], { minImageDimensionPx: 64 });
   assert.deepEqual(urlsOf(result), []);
+});
+
+const GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==';
+/** The lazysizes markup: a lazy WebP source and a JPEG <img>, with whatever the script has filled so far. */
+function lazyPicture(name, { sourceAttrs, imgAttrs, currentSrc, side }) {
+  return withAttrs(imgAttrs, {
+    currentSrc,
+    naturalWidth: side,
+    naturalHeight: side,
+    closest: pictureOf([{ type: 'image/webp', ...sourceAttrs }])
+  });
+}
+const loadedByScript = (name, side) => lazyPicture(name, {
+  sourceAttrs: { srcset: `${CDN}/${name}.webp`, 'data-srcset': `${CDN}/${name}.webp` },
+  imgAttrs: { src: `${CDN}/${name}.jpg`, 'data-src': `${CDN}/${name}.jpg` },
+  currentSrc: `${CDN}/${name}.webp`,
+  side
+});
+
+test('dom_scanner lists one card per photo once a lazy loader has filled a picture', () => {
+  const result = scanImages(numbered(40).map((name) => loadedByScript(name, 640)), { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), numbered(40).map((name) => `${CDN}/${name}.webp`));
+});
+
+test('dom_scanner lists none of the small icons a lazy loader has filled', () => {
+  const result = scanImages(numbered(30).map((name) => loadedByScript(name, 24)), { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), []);
+});
+
+test('dom_scanner lists one card for a lazy picture the script has not loaded yet', () => {
+  const result = scanImages([
+    lazyPicture('p', {
+      sourceAttrs: { 'data-srcset': `${CDN}/p.webp` },
+      imgAttrs: { src: GIF, 'data-src': `${CDN}/p.jpg` },
+      currentSrc: GIF,
+      side: 1
+    })
+  ], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), [`${CDN}/p.webp`]);
+});
+
+test('dom_scanner keeps a larger data-src original beside the thumbnail of a picture', () => {
+  const result = scanImages([
+    lazyPicture('p', {
+      sourceAttrs: { srcset: `${CDN}/thumb.webp` },
+      imgAttrs: { src: `${CDN}/thumb.jpg`, 'data-src': `${CDN}/big.jpg` },
+      currentSrc: `${CDN}/thumb.webp`,
+      side: 200
+    })
+  ], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), [`${CDN}/thumb.webp`, `${CDN}/big.jpg`]);
+});
+
+test('dom_scanner lists the <img> fallback of a typed source before anything has loaded', () => {
+  const result = scanImages([
+    withAttrs({ src: `${CDN}/p.jpg` }, {
+      currentSrc: '',
+      naturalWidth: 0,
+      naturalHeight: 0,
+      complete: false,
+      closest: pictureOf([{ type: 'image/jxl', srcset: `${CDN}/p.jxl` }])
+    })
+  ], { minImageDimensionPx: 64 });
+  assert.deepEqual(urlsOf(result), [`${CDN}/p.jpg`]);
+  assert.deepEqual(result.items[0].alternateUrls, [`${CDN}/p.jxl`]);
 });
