@@ -53,6 +53,7 @@ after(() => {
   globalThis.document = prevDocument;
 });
 
+const { deduplicateMedia, pruneDomCoveredImages } = await import('../src/shared/media_classifier.js');
 await import('../src/content/dom_scanner.js');
 
 const DEFAULT_CFG = {
@@ -725,4 +726,109 @@ test('dom_scanner reports the addresses it rejected for their displayed size, wi
     { maxRejectedImageUrls: 2 }
   );
   assert.deepEqual(capped.rejectedImageUrls, [`${CDN}/i1.png`, `${CDN}/i2.png`]);
+});
+
+/** The merge the service worker applies to a scan and the images it saw on the network. */
+function mergeWithNetwork(result, urls) {
+  const network = urls.map((url) => ({
+    url,
+    type: 'image',
+    source: 'network',
+    ext: url.endsWith('.svg') ? 'svg' : 'jpg'
+  }));
+  const listed = pruneDomCoveredImages(
+    deduplicateMedia([...network, ...result.items]),
+    result.items,
+    result.rejectedImageUrls
+  );
+  return listed.map((item) => item.url).sort();
+}
+
+test('dom_scanner never rejects a srcset candidate for its density-corrected natural size', () => {
+  // srcset="big.jpg 1600w" sizes="50px": the browser reports the 1600 px file as 50 px wide.
+  for (const minImageDimensionPx of [64, 500]) {
+    const result = scanImages([
+      withAttrs(
+        { srcset: `${CDN}/big.jpg 1600w`, sizes: '50px', src: `${CDN}/big.jpg` },
+        { currentSrc: `${CDN}/big.jpg`, naturalWidth: 50, naturalHeight: 40 }
+      )
+    ], { minImageDimensionPx });
+    assert.deepEqual(sizesOf(result), [[`${CDN}/big.jpg`, 1600, 1280]]);
+    assert.deepEqual(mergeWithNetwork(result, [`${CDN}/big.jpg`]), [`${CDN}/big.jpg`]);
+  }
+});
+
+test('dom_scanner keeps a picture whose src is small when a declared width reaches the minimum', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/w-1600.jpg 1600w`, src: `${CDN}/w-small.jpg` },
+      { currentSrc: `${CDN}/w-small.jpg`, naturalWidth: 32, naturalHeight: 32 }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/w-1600.jpg`, `${CDN}/w-small.jpg`]);
+  assert.deepEqual(result.rejectedImageUrls, []);
+});
+
+test('dom_scanner never rejects an SVG for its size, and the merge never prunes one', () => {
+  const result = scanImages([
+    withAttrs({ src: `${CDN}/logo.svg` }, { naturalWidth: 16, naturalHeight: 16 })
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/logo.svg`]);
+  assert.deepEqual(result.rejectedImageUrls, []);
+  const fromNetwork = { items: [], rejectedImageUrls: [`${CDN}/mark.svg`] };
+  assert.deepEqual(mergeWithNetwork(fromNetwork, [`${CDN}/mark.svg`]), [`${CDN}/mark.svg`]);
+});
+
+test('dom_scanner lists the largest source of a <picture> whose media only choose a size', () => {
+  const result = scanImages([
+    withAttrs(
+      { src: `${CDN}/hero-500.jpg` },
+      {
+        currentSrc: `${CDN}/hero-1000.jpg`,
+        naturalWidth: 1000,
+        naturalHeight: 500,
+        closest: pictureOf([
+          { media: '(min-width: 1200px)', srcset: `${CDN}/hero-2000.jpg` },
+          { media: '(min-width: 600px)', srcset: `${CDN}/hero-1000.jpg` }
+        ])
+      }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/hero-2000.jpg`, `${CDN}/hero-1000.jpg`]);
+});
+
+test('dom_scanner keeps the displayed picture apart when only one of two candidates has a width', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/p-640.jpg 640w` },
+      {
+        currentSrc: `${CDN}/full.webp`,
+        naturalWidth: 2000,
+        naturalHeight: 1000,
+        closest: pictureOf([{ srcset: `${CDN}/full.webp` }])
+      }
+    )
+  ]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/p-640.jpg`, 640, 320], [`${CDN}/full.webp`, 2000, 1000]]);
+  assert.equal(result.items[0].alternateUrls, undefined);
+});
+
+test('dom_scanner accepts an h descriptor beside the width', () => {
+  const result = scanImages([
+    withAttrs(
+      { srcset: `${CDN}/s.jpg 300w 200h, ${CDN}/l.jpg 1200w 800h` },
+      { currentSrc: `${CDN}/s.jpg`, naturalWidth: 300, naturalHeight: 200 }
+    )
+  ]);
+  assert.deepEqual(sizesOf(result), [[`${CDN}/l.jpg`, 1200, 800]]);
+});
+
+test('dom_scanner reads the declared widths of a picture that has not loaded yet', () => {
+  const result = scanImages([
+    withAttrs(
+      { loading: 'lazy', srcset: `${CDN}/a-2000.jpg 2000w`, 'data-src': `${CDN}/a.jpg` },
+      { currentSrc: '', naturalWidth: 0, naturalHeight: 0, complete: false }
+    )
+  ]);
+  assert.deepEqual(urlsOf(result), [`${CDN}/a-2000.jpg`, `${CDN}/a.jpg`]);
 });

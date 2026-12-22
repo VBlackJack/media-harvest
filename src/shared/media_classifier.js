@@ -20,7 +20,6 @@ import {
   CONTENT_RANGE_TOTAL_PATTERN,
   DEFAULT_FILENAMES,
   FILENAME_RULES,
-  FALLBACK_IMAGE_EXTENSION,
   HTTP_STATUS_PARTIAL_CONTENT,
   IMAGE_EXTENSION_ALIASES,
   IMAGE_EXTENSIONS,
@@ -648,10 +647,15 @@ export function pruneDomCoveredImages(items, domItems, rejectedUrls = []) {
     }
     const survivor = byUrl.get(coveredBy.get(item.url));
     if (survivor) {
-      survivor.ext = survivor.ext || item.ext;
-      survivor.mimeType = survivor.mimeType || item.mimeType;
+      // The format the address itself names wins, and the type of another format does not follow.
+      const named = readImageFormatExtension(survivor.url);
+      survivor.ext = survivor.ext || named || item.ext;
+      if (!named || named === item.ext) {
+        survivor.mimeType = survivor.mimeType || item.mimeType;
+      }
     }
-    if (survivor || rejected.has(item.url)) {
+    // A vector image is never pruned for its size, whatever its address looks like.
+    if (survivor || (rejected.has(item.url) && item.ext !== DEFAULT_FILENAMES.SVG_EXT)) {
       byUrl.delete(item.url);
     }
   }
@@ -659,11 +663,11 @@ export function pruneDomCoveredImages(items, domItems, rejectedUrls = []) {
 }
 
 /**
- * Extension of an image whose address and headers name none: the format its query asks for, else jpg.
+ * Image extension named by the format parameter of an address.
  * @param {string} rawUrl
- * @returns {string}
+ * @returns {string} Empty when the query names no known image format.
  */
-export function resolveImageExtension(rawUrl) {
+export function readImageFormatExtension(rawUrl) {
   try {
     const query = new URL(rawUrl).searchParams;
     for (const name of IMAGE_FORMAT_QUERY_PARAMS) {
@@ -674,7 +678,7 @@ export function resolveImageExtension(rawUrl) {
       }
     }
   } catch {
-    // Not a parsable address: the fallback applies
+    // Not a parsable address: no format to read
   }
-  return FALLBACK_IMAGE_EXTENSION;
+  return '';
 }

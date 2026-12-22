@@ -28,6 +28,7 @@ import {
   DOWNLOAD_STATES,
   GENERATED_REQUEST_ID,
   IMAGE_CONVERT_FORMATS,
+  FALLBACK_IMAGE_EXTENSION,
   IMAGE_EXTENSIONS,
   LAZY_IMAGE_SRC_ATTRIBUTES,
   LAZY_IMAGE_SRCSET_ATTRIBUTES,
@@ -75,7 +76,7 @@ import {
   isHttpUrl,
   isMseUrl,
   pruneDomCoveredImages,
-  resolveImageExtension,
+  readImageFormatExtension,
   resolveMediaSizeBytes,
   resolveNamingTitle,
   sanitizeFilename
@@ -1283,7 +1284,7 @@ async function collectMediaForTab(tabId, tabUrl) {
   );
   const merged = attachVideoPreviews(listed, domResult.videoElements || []).map(({ alternateUrls, ...entry }) => {
     const item = entry.type === MEDIA_TYPES.IMAGE && !entry.ext
-      ? { ...entry, ext: resolveImageExtension(entry.url) }
+      ? { ...entry, ext: readImageFormatExtension(entry.url) }
       : entry;
     const baseStem = item.svgSymbolId
       ? item.svgSymbolId
@@ -1292,9 +1293,11 @@ async function collectMediaForTab(tabId, tabUrl) {
       stem: baseStem,
       pageUrl: tabUrl
     });
+    // A guessed extension only names the file: stored on the item, it would skip a requested conversion.
+    const nameExt = item.ext || (item.type === MEDIA_TYPES.IMAGE ? FALLBACK_IMAGE_EXTENSION : '');
     return {
       ...item,
-      suggestedFilename: sanitizeFilename(templatedStem, item.ext, {
+      suggestedFilename: sanitizeFilename(templatedStem, nameExt, {
         allowFolders: isFolderFilenameTemplate(settings.filenameTemplate)
       })
     };

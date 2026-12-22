@@ -173,7 +173,8 @@
         let score = 1;
         let width = 0;
         let density = 1;
-        const wMatch = /^(\d+(?:\.\d+)?)w$/i.exec(descriptor);
+        // An h descriptor only states the height that goes with the width.
+        const wMatch = /^(\d+(?:\.\d+)?)w(?:\s+\d+h)?$/i.exec(descriptor.replace(/^(\d+h)\s+(\S+)$/i, '$2 $1'));
         const xMatch = /^(\d+(?:\.\d+)?)x$/i.exec(descriptor);
         if (wMatch) {
           width = Number.parseFloat(wMatch[1]);
@@ -353,11 +354,9 @@
       }
     }
 
-    // Dimensions of a declared candidate, given the one the image currently displays.
-    const candidateDimensions = (img, candidate, current) => {
-      if (candidate === current) {
-        return { width: img.naturalWidth || img.width || 0, height: img.naturalHeight || img.height || 0 };
-      }
+    // The natural size of a chosen candidate is divided by its density, so it is never reported as is.
+    // shown is the declared candidate on screen, when the displayed address is one.
+    const candidateDimensions = (img, candidate, shown) => {
       const naturalWidth = img.naturalWidth || 0;
       const naturalHeight = img.naturalHeight || 0;
       if (!naturalWidth || !naturalHeight) {
@@ -366,9 +365,18 @@
       if (candidate.width) {
         return { width: candidate.width, height: Math.round((candidate.width * naturalHeight) / naturalWidth) };
       }
-      const ratio = candidate.density / (current && !current.width ? current.density : 1);
-      return { width: Math.round(naturalWidth * ratio), height: Math.round(naturalHeight * ratio) };
+      // Beside a w candidate the natural size is a layout size: the real one is unknown.
+      if (shown && shown.width) {
+        return { width: 0, height: 0 };
+      }
+      return {
+        width: Math.round(naturalWidth * candidate.density),
+        height: Math.round(naturalHeight * candidate.density)
+      };
     };
+
+    // A vector image has no size that could make it too small.
+    const isSvgAddress = (url) => isSvgDataUri(url) || /\.svg(?:$|[?#])/i.test(url);
 
     const collectImageSources = (img) => {
       const picture = typeof img.closest === 'function' ? img.closest('picture') : null;
@@ -416,17 +424,24 @@
     const isBelowMinimum = (width, height) => width > 0 && height > 0
       && (width < minImageDimensionPx || height < minImageDimensionPx);
 
-    const addImageCandidate = (img, group, candidate, title, current) => {
-      const lazy = candidate.lazy && candidate !== current;
-      const dimensions = lazy ? lazyDimensions(img, candidate) : candidateDimensions(img, candidate, current);
-      if (lazy && isBelowMinimum(dimensions.width, dimensions.height)) {
+    const addImageCandidate = (img, group, candidate, title, displayedUrl, shown) => {
+      const onScreen = group.find((other) => other.url === displayedUrl);
+      const lazy = candidate.lazy && candidate.url !== displayedUrl;
+      const dimensions = lazy ? lazyDimensions(img, candidate) : candidateDimensions(img, candidate, shown);
+      if (lazy && !onScreen && candidate.width < minImageDimensionPx
+        && isBelowMinimum(dimensions.width, dimensions.height)) {
         return;
       }
+      // A width and no width cannot be compared: the picture on screen may be the larger one.
+      const apart = onScreen && Boolean(onScreen.width) !== Boolean(candidate.width) ? onScreen : null;
       addItem(candidate.url, mediaTypes.IMAGE, {
         ...dimensions,
         title,
-        alternateUrls: group.filter((other) => other !== candidate).map((other) => other.url)
+        alternateUrls: group.filter((other) => other !== candidate && other !== apart).map((other) => other.url)
       });
+      if (apart) {
+        addItem(apart.url, mediaTypes.IMAGE, { ...candidateDimensions(img, apart, shown), title });
+      }
     };
 
     // Only a loaded image proves what its address holds: the network capture can then drop it too.
@@ -459,43 +474,57 @@
         }
       }
 
+      const everyCandidate = [
+        ...declared,
+        ...lazySet,
+        ...artSources.flatMap((source) => [...source.fromSrcset, ...source.fromLazy])
+      ];
+      const onScreen = everyCandidate.filter((candidate) => candidate.url === displayedUrl);
+      const shown = onScreen.find((candidate) => candidate.width) || onScreen[0];
+      // Only the plain src has a natural size that says something about the file.
+      const looksTiny = !shown && isBelowMinimum(width, height);
+      const tooSmall = looksTiny && !isSvgAddress(displayedUrl)
+        && !everyCandidate.some((candidate) => candidate.width && candidate.width >= minImageDimensionPx);
+      // Declared sizes are only set aside when the picture on screen was really measured as tiny.
+      const measuredTiny = looksTiny && img.complete !== false
+        && isBelowMinimum(img.naturalWidth || 0, img.naturalHeight || 0);
+
       // A tiny or inline image standing in for a lazy address is not media of the page.
       const declaredUrls = new Set(declared.map((candidate) => candidate.url));
       const hasPendingAddress = [...lazySet, ...singles, ...artSources.flatMap((source) => source.fromLazy)]
         .some((candidate) => candidate.url !== displayedUrl && !declaredUrls.has(candidate.url));
       const isPlaceholder = hasPendingAddress
-        && (!displayedUrl || displayedUrl.startsWith('data:') || isBelowMinimum(width, height));
-      if (isBelowMinimum(width, height)) {
+        && (!displayedUrl || displayedUrl.startsWith('data:') || looksTiny);
+      if (tooSmall) {
         rejectDisplayed(img, displayedUrl);
         if (!isPlaceholder) {
           continue;
         }
       }
 
-      const ranked = rankCandidates(isPlaceholder ? lazySet : [...declared, ...lazySet]);
+      const ranked = rankCandidates(measuredTiny && isPlaceholder ? lazySet : [...declared, ...lazySet]);
       singles = singles.filter((single) => single.url !== displayedUrl
         && !ranked.some((candidate) => candidate.url === single.url));
       // Without any size to compare, the lazy address is the picture itself.
       if (ranked.length === 0 && singles.length > 0) {
         ranked.push(singles.shift());
       }
-      const current = isPlaceholder ? undefined : ranked.find((candidate) => candidate.url === displayedUrl);
+      const current = ranked.find((candidate) => candidate.url === displayedUrl);
       if (ranked.length > 0) {
-        addImageCandidate(img, ranked, ranked[0], title, current);
+        addImageCandidate(img, ranked, ranked[0], title, displayedUrl, shown);
       }
 
-      // One extra card at most: the source on screen, else the largest one.
+      // Media queries may only choose a size: the largest source is listed, and the one on screen.
       const artGroups = artSources
         .map(({ fromSrcset, fromLazy }) => rankCandidates(
-          isPlaceholder && fromLazy.length > 0 ? fromLazy : [...fromSrcset, ...fromLazy]
+          measuredTiny && isPlaceholder && fromLazy.length > 0 ? fromLazy : [...fromSrcset, ...fromLazy]
         ))
         .filter((group) => group.length > 0);
       const shownArt = artGroups.find((group) => group.some((candidate) => candidate.url === displayedUrl));
-      const art = shownArt || artGroups.sort((a, b) => b[0].score - a[0].score)[0];
-      if (art) {
-        const shown = art.find((candidate) => candidate.url === displayedUrl);
-        if (shown || art[0].lazy) {
-          addImageCandidate(img, art, art[0], title, shown);
+      const largestArt = [...artGroups].sort((a, b) => b[0].score - a[0].score)[0];
+      for (const art of new Set([largestArt, shownArt].filter(Boolean))) {
+        if (art === shownArt || art[0].lazy) {
+          addImageCandidate(img, art, art[0], title, displayedUrl, shown);
         } else {
           // Another crop than the one on screen: its aspect ratio is unknown.
           addItem(art[0].url, mediaTypes.IMAGE, { title, alternateUrls: art.slice(1).map((other) => other.url) });
@@ -504,7 +533,7 @@
 
       // A lazy address no declared candidate covers may be another original: it keeps its own card.
       for (const single of singles) {
-        addImageCandidate(img, [single], single, title);
+        addImageCandidate(img, [single], single, title, displayedUrl, shown);
       }
 
       // So does an address that was not declared, such as a larger original in src.

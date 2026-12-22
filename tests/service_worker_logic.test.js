@@ -4778,7 +4778,7 @@ test('service_worker names an image of unknown extension from its format paramet
       domImage(`${IMAGE_CDN}/photo-4?fmt=exe`)
     ]
   }]);
-  assert.deepEqual(resp.items.map((item) => item.ext), ['jpg', 'png', 'jpg', 'jpg']);
+  assert.deepEqual(resp.items.map((item) => item.ext), ['', 'png', 'jpg', '']);
   assert.equal(resp.items[0].suggestedFilename, 'photo-1.jpg');
 });
 
@@ -4807,4 +4807,23 @@ test('service_worker keeps a rejected image that another frame lists or names as
   );
   assert.deepEqual(resp.items.map((item) => item.url).sort(), [large, shown].sort());
   assert.equal(resp.items.find((item) => item.url === large).mimeType, 'image/webp');
+});
+
+test('service_worker gives an image the format its own address names, not the inherited one', async () => {
+  const jpg = `${IMAGE_CDN}/p?fm=jpg`;
+  const avif = `${IMAGE_CDN}/p?fm=avif`;
+  const resp = await mediaFromFrames(
+    306,
+    [{ items: [domImage(jpg, { alternateUrls: [avif] })] }],
+    [networkImage(avif, { ext: 'avif', mimeType: 'image/avif' })]
+  );
+  assert.deepEqual(resp.items.map((item) => item.url), [jpg]);
+  assert.equal(resp.items[0].ext, 'jpg');
+  assert.equal(resp.items[0].mimeType || '', '');
+});
+
+test('service_worker uses a guessed jpg in the file name only, so a JPG conversion still runs', async () => {
+  const resp = await mediaFromFrames(307, [{ items: [domImage(`${IMAGE_CDN}/photo-9?w=1600`)] }]);
+  assert.equal(resp.items[0].ext, '');
+  assert.equal(resp.items[0].suggestedFilename, 'photo-9.jpg');
 });
