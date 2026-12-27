@@ -1089,3 +1089,32 @@ test('dom_scanner lists the <img> fallback of a typed source before anything has
   assert.deepEqual(urlsOf(result), [`${CDN}/p.jpg`]);
   assert.deepEqual(result.items[0].alternateUrls, [`${CDN}/p.jxl`]);
 });
+
+test('dom_scanner does not flag hasBlobVideo for EME DRM blob videos unless a clear blob video is also present', () => {
+  mockElementsBySelector.video = [
+    withAttrs({}, {
+      currentSrc: 'blob:https://www.primevideo.com/drm-stream',
+      mediaKeys: {},
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 2700
+    })
+  ];
+  const drmOnly = globalThis.window.__mediaHarvestScan(DEFAULT_CFG);
+  assert.equal(drmOnly.hasBlobVideo, false);
+
+  const restrictedXrayVideo = withAttrs({}, {
+    currentSrc: 'blob:https://example.com/clear-stream',
+    videoWidth: 1280,
+    videoHeight: 720,
+    duration: 60
+  });
+  Object.defineProperty(restrictedXrayVideo, 'mediaKeys', {
+    get() {
+      throw new Error('Permission denied to access property mediaKeys');
+    }
+  });
+  mockElementsBySelector.video.push(restrictedXrayVideo);
+  const withClear = globalThis.window.__mediaHarvestScan(DEFAULT_CFG);
+  assert.equal(withClear.hasBlobVideo, true);
+});

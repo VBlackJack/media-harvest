@@ -75,11 +75,14 @@ function createSiteHarness({
   imageCount = 0,
   sharedContainerTag = 'main',
   hostPosition = null,
+  getComputedStyleFn = null,
+  videoInit = null,
   fallbackRects = null,
   hostRect = null,
   viewport = null,
   mapClass = Map
 } = {}) {
+  let focusedElement = null;
   class FakeElement {
     constructor(tagName) {
       this.tagName = tagName.toUpperCase();
@@ -168,15 +171,33 @@ function createSiteHarness({
     }
 
     addEventListener(ev, fn) {
-      this.listeners.set(ev, fn);
+      const list = this.listeners.get(ev) || [];
+      list.push(fn);
+      this.listeners.set(ev, list);
     }
 
     dispatchEvent(ev) {
-      const fn = this.listeners.get(ev.type);
-      if (fn) {
-        return fn(ev);
+      const list = this.listeners.get(ev.type);
+      let last;
+      if (list) {
+        for (const fn of [...list]) {
+          last = fn(ev);
+        }
       }
-      return undefined;
+      return last;
+    }
+
+    focus() {
+      focusedElement = this;
+    }
+
+    contains(other) {
+      for (let node = other; node; node = node.parentNode) {
+        if (node === this) {
+          return true;
+        }
+      }
+      return false;
     }
 
     getBoundingClientRect() {
@@ -259,9 +280,14 @@ function createSiteHarness({
       playerHost.appendChild(item);
     }
   } else {
+    if (typeof videoInit === 'function') {
+      videoInit(video, playerHost);
+    }
     playerHost.appendChild(video);
   }
   const resize = { observed: new Set(), callback: null };
+  const docListeners = new Map();
+  const windowListeners = new Map();
 
   const storageListeners = [];
   const runtimeListeners = [];
@@ -274,6 +300,22 @@ function createSiteHarness({
     title: 'YouTube Watch Page',
     documentElement: new FakeElement('html'),
     body: new FakeElement('body'),
+    get activeElement() {
+      return focusedElement;
+    },
+    set activeElement(el) {
+      focusedElement = el;
+    },
+    addEventListener: (ev, fn) => {
+      const list = docListeners.get(ev) || [];
+      list.push(fn);
+      docListeners.set(ev, list);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of docListeners.get(ev.type) || []) {
+        fn(ev);
+      }
+    },
     createElement: (tag) => new FakeElement(tag),
     createElementNS: (_ns, tag) => new FakeElement(tag),
     querySelectorAll: (sel) => {
@@ -312,6 +354,9 @@ function createSiteHarness({
     disconnect() {}
   }
 
+  const computedStyle = getComputedStyleFn
+    || (hostPosition === null ? null : () => ({ position: hostPosition, overflowX: 'visible', overflowY: 'visible' }));
+
   const sandbox = {
     window: {
       ...(viewport === null ? {} : { innerWidth: viewport.width, innerHeight: viewport.height }),
@@ -319,7 +364,18 @@ function createSiteHarness({
         hostname,
         href: `https://${hostname}/watch?v=abc`
       },
-      ...(hostPosition === null ? {} : { getComputedStyle: () => ({ position: hostPosition }) })
+      addEventListener: (ev, fn) => {
+        const list = windowListeners.get(ev) || [];
+        list.push(fn);
+        windowListeners.set(ev, list);
+      },
+      removeEventListener: (ev, fn) => {
+        const list = windowListeners.get(ev);
+        if (list) {
+          windowListeners.set(ev, list.filter((item) => item !== fn));
+        }
+      },
+      ...(computedStyle === null ? {} : { getComputedStyle: computedStyle })
     },
     document: doc,
     MutationObserver: FakeMutationObserver,
@@ -376,7 +432,9 @@ function createSiteHarness({
     doc,
     observed,
     resize,
+    windowListeners,
     playerHost,
+    video,
     imageHosts,
     sentMessages,
     storageListeners,
@@ -647,26 +705,17 @@ test('site_overlay shows the partial label with the note as tooltip on a truncat
   assert.equal(btn.title, '');
 });
 
-test('site_overlay adds the position class only to a static host and removes both classes on detach', () => {
-  const positioned = ['absolute', 'fixed', 'sticky', 'relative'];
-  for (const position of positioned) {
+test('site_overlay never alters host position and removes its host marker class on detach', () => {
+  for (const position of ['static', 'absolute', 'fixed', 'sticky', 'relative']) {
     const harness = createSiteHarness({ hostPosition: position });
     assert.ok(harness.playerHost.classList.contains('mh-site-overlay-host'), position);
     assert.equal(harness.playerHost.classList.contains('mh-site-overlay-host-positioned'), false, position);
+    for (const fn of harness.storageListeners) {
+      fn({ user_settings: { newValue: { enableSocialOverlay: false } } }, 'sync');
+    }
+    assert.equal(harness.playerHost.classList.contains('mh-site-overlay-host'), false, position);
+    assert.equal(harness.playerHost.hasAttribute('data-mh-site-attached'), false, position);
   }
-
-  const staticHarness = createSiteHarness({ hostPosition: 'static' });
-  assert.ok(staticHarness.playerHost.classList.contains('mh-site-overlay-host'));
-  assert.ok(staticHarness.playerHost.classList.contains('mh-site-overlay-host-positioned'));
-  for (const fn of staticHarness.storageListeners) {
-    fn({ user_settings: { newValue: { enableSocialOverlay: false } } }, 'sync');
-  }
-  assert.equal(staticHarness.playerHost.classList.contains('mh-site-overlay-host'), false);
-  assert.equal(staticHarness.playerHost.classList.contains('mh-site-overlay-host-positioned'), false);
-
-  // getComputedStyle unavailable or throwing: behave as before (the host becomes the positioned ancestor).
-  const unknown = createSiteHarness();
-  assert.ok(unknown.playerHost.classList.contains('mh-site-overlay-host-positioned'));
 });
 
 test('site_overlay marks its injected roots, never the page host, so the scanner skips its icons', () => {
@@ -1144,4 +1193,213 @@ test('site_overlay leaves the menu in place when only the button was removed', a
   assert.deepEqual(harness.playerHost.children.filter((c) => c === btn || c === wrap), [btn, wrap]);
   assert.equal(detached, 0);
   assert.equal(wrap.classList.contains('mh-is-open'), true);
+});
+
+test('site_overlay positions a static tight wrapper against its real containing block and clips inside an overflow scroller', () => {
+  const clock = createFakeClock();
+  const scroller = { rect: { left: 200, top: 60, width: 800, height: 400 } };
+  let hidden = false;
+  const harness = createSiteHarness({
+    timers: clock,
+    hostname: 'www.primevideo.com',
+    getComputedStyleFn: (el) => {
+      if (el.isScroller) {
+        return { position: 'static', overflowX: 'hidden', overflowY: 'auto' };
+      }
+      if (el.isHorizontalOnlyClip) {
+        return { position: 'static', overflowX: 'hidden', overflowY: 'visible' };
+      }
+      return { position: el.cssPosition || 'static', overflowX: 'visible', overflowY: 'visible' };
+    },
+    videoInit: (v, host) => {
+      v.strictClosest = true;
+      v.rect = { left: 280, top: 80, width: 640, height: 360 };
+      host.rect = { left: 280, top: 80, width: 640, height: 360 };
+      host.cssPosition = 'static';
+    }
+  });
+  const containerRoot = new harness.FakeElement('div');
+  containerRoot.cssPosition = 'relative';
+  containerRoot.rect = { left: 0, top: 0, width: 1200, height: 900 };
+  const scrollBox = new harness.FakeElement('div');
+  scrollBox.isScroller = true;
+  scrollBox.getBoundingClientRect = () => ({ ...scroller.rect });
+  harness.playerHost.remove();
+  scrollBox.appendChild(harness.playerHost);
+  containerRoot.appendChild(scrollBox);
+  harness.doc.body.appendChild(containerRoot);
+
+  const [btn] = byClass(harness, 'mh-site-download-btn');
+  const [wrap] = byClass(harness, 'mh-site-quality-wrap');
+  wrap.offsetParent = containerRoot;
+  wrap.getBoundingClientRect = () => {
+    if (hidden) {
+      return { left: 0, top: 0, width: 0, height: 0 };
+    }
+    const curTop = Number.parseInt(wrap.style.getPropertyValue('--mh-overlay-top'), 10) || 0;
+    const curRight = Number.parseInt(wrap.style.getPropertyValue('--mh-overlay-right'), 10) || 0;
+    return {
+      top: 10 + curTop,
+      left: 1200 - 10 - curRight - 26,
+      width: 26,
+      height: 26
+    };
+  };
+
+  harness.resize.callback();
+  // Even though host.rect equals video.rect (640x360), host is static inside the 1200x900 containing block.
+  assert.deepEqual(offsetsOf(btn), ['80px', '280px']);
+  assert.equal(btn.classList.contains('mh-is-clipped'), false);
+  assert.equal((harness.windowListeners.get('scroll') || []).length, 1);
+
+  // Under temporary display: none (0x0), existing offsets are preserved rather than corrupted.
+  hidden = true;
+  harness.resize.callback();
+  assert.deepEqual(offsetsOf(btn), ['80px', '280px']);
+  hidden = false;
+
+  // Scrolling the video above the internal scroller's top edge clips and hides the controls.
+  harness.video.rect = { left: 280, top: 20, width: 640, height: 360 };
+  for (const fn of harness.windowListeners.get('scroll') || []) {
+    fn();
+  }
+  clock.advance(20);
+  assert.deepEqual(offsetsOf(btn), ['20px', '280px']);
+  assert.equal(btn.classList.contains('mh-is-clipped'), true);
+  assert.equal(wrap.classList.contains('mh-is-clipped'), true);
+
+  // An overflow-x-only clip with overflow-y: visible must not clip vertical overflow.
+  scrollBox.isScroller = false;
+  scrollBox.isHorizontalOnlyClip = true;
+  harness.resize.callback();
+  assert.equal(btn.classList.contains('mh-is-clipped'), false);
+
+  // Detaching and re-inserting a static adapter container re-equips and re-observes it cleanly.
+  const staticAdapter = createSiteHarness({
+    hostname: 'www.youtube.com',
+    hostPosition: 'static'
+  });
+  assert.ok(staticAdapter.resize.observed.has(staticAdapter.playerHost));
+  staticAdapter.playerHost.isConnected = false;
+  reEnable(staticAdapter);
+  assert.equal(staticAdapter.resize.observed.has(staticAdapter.playerHost), false);
+  assert.equal(staticAdapter.playerHost.hasAttribute('data-mh-site-attached'), false);
+  staticAdapter.playerHost.isConnected = true;
+  reEnable(staticAdapter);
+  assert.ok(staticAdapter.resize.observed.has(staticAdapter.playerHost));
+  assert.equal(byClass(staticAdapter, 'mh-site-download-btn').length, 1);
+
+  for (const fn of harness.storageListeners) {
+    fn({ user_settings: { newValue: { enableGenericVideoOverlay: false } } }, 'sync');
+  }
+  assert.equal((harness.windowListeners.get('scroll') || []).length, 0);
+});
+
+test('site_overlay defers a 0x0 video on the single ResizeObserver until its box becomes non-empty', () => {
+  const harness = createSiteHarness({
+    hostname: 'www.primevideo.com',
+    videoInit: (v) => {
+      v.strictClosest = true;
+      v.rect = { left: 0, top: 0, width: 0, height: 0 };
+    }
+  });
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 0);
+  assert.ok(harness.resize.observed.has(harness.video));
+
+  // Initial ResizeObserver notification while still 0x0 must not attach a button.
+  harness.resize.callback();
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 0);
+
+  // Once shown at playable size without any DOM childList mutation, ResizeObserver equips it.
+  harness.video.rect = { left: 0, top: 0, width: 640, height: 360 };
+  harness.resize.callback();
+  assert.equal(byClass(harness, 'mh-site-download-btn').length, 1);
+});
+
+test('site_overlay skips and detaches EME DRM videos, ignores clear ads over DRM, and re-equips on SPA clear reuse', () => {
+  const clock = createFakeClock();
+  // 1. Video with mediaKeys already attached, plus a clear ad stacked on top of it: neither gets a button.
+  const drmWithAd = createSiteHarness({
+    hostname: 'www.primevideo.com',
+    videoInit: (v) => {
+      v.mediaKeys = {};
+      v.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    }
+  });
+  const adVideo = addVideo(drmWithAd, 'https://cdn.example.com/preroll.mp4', {
+    rect: { left: 0, top: 0, width: 1280, height: 720 }
+  });
+  adVideo.setAttribute('title', 'Advertisement');
+  reEnable(drmWithAd);
+  assert.equal(byClass(drmWithAd, 'mh-site-download-btn').length, 0);
+
+  // 2. Video starts clear, then activates DRM via late setMediaKeys() on 'play' (no 'encrypted' event): detached.
+  const lateKeys = createSiteHarness({ timers: clock, hostname: 'www.primevideo.com' });
+  assert.equal(byClass(lateKeys, 'mh-site-download-btn').length, 1);
+  lateKeys.video.mediaKeys = {};
+  lateKeys.video.dispatchEvent({ type: 'play' });
+  assert.equal(byClass(lateKeys, 'mh-site-download-btn').length, 0);
+
+  // 3. SPA reuses the same <video> element for clear content even when 'encrypted' fired without src
+  // and 'emptied' fired BEFORE async setMediaKeys(null) resolved (Shaka unload sequence).
+  const spa = createSiteHarness({ timers: clock, hostname: 'www.youtube.com', videoSrc: '' });
+  assert.equal(byClass(spa, 'mh-site-download-btn').length, 1);
+  spa.video.mediaKeys = {};
+  spa.video.dispatchEvent({ type: 'encrypted' });
+  assert.equal(byClass(spa, 'mh-site-download-btn').length, 0);
+
+  // 'emptied' fires while mediaKeys is still attached; then mediaKeys clears and clear metadata loads.
+  spa.video.dispatchEvent({ type: 'emptied' });
+  assert.equal(byClass(spa, 'mh-site-download-btn').length, 0);
+  spa.video.mediaKeys = null;
+  spa.video.currentSrc = 'https://cdn.example.com/free-video.mp4';
+  spa.video.dispatchEvent({ type: 'loadedmetadata' });
+  clock.advance(400);
+  assert.equal(byClass(spa, 'mh-site-download-btn').length, 1);
+
+  // 4. Dedicated container holding a 0x0 hidden DRM content video and a visible clear ad video must never attach or loop.
+  const hiddenDrmWithAd = createSiteHarness({
+    hostname: 'www.youtube.com',
+    videoInit: (v) => {
+      v.mediaKeys = {};
+      v.rect = { left: 0, top: 0, width: 0, height: 0 };
+    }
+  });
+  const ytAd = addVideo(hiddenDrmWithAd, 'https://cdn.example.com/yt-ad.mp4', {
+    rect: { left: 0, top: 0, width: 1280, height: 720 }
+  });
+  ytAd.setAttribute('title', 'Advertisement');
+  reEnable(hiddenDrmWithAd);
+  assert.equal(byClass(hiddenDrmWithAd, 'mh-site-download-btn').length, 0);
+  reEnable(hiddenDrmWithAd);
+  assert.equal(byClass(hiddenDrmWithAd, 'mh-site-download-btn').length, 0);
+});
+
+test('site_overlay releases Escape dismissal when a menu option is clicked or its video leaves', async () => {
+  const harness = createSiteHarness();
+  const [wrap] = byClass(harness, 'mh-site-quality-wrap');
+  const [toggle, menu] = wrap.children;
+  const pageControl = new harness.FakeElement('button');
+
+  await toggle.dispatchEvent(trustedClick());
+  assert.equal(wrap.classList.contains('mh-is-open'), true);
+  await menu.children[0].dispatchEvent(trustedClick());
+  assert.equal(wrap.classList.contains('mh-is-open'), false);
+
+  pageControl.focus();
+  assert.equal(harness.doc.activeElement, pageControl);
+  harness.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(harness.doc.activeElement, pageControl, 'Escape must not steal focus after option click');
+
+  // Same guarantee when a fallback video is pruned while its menu was open.
+  const fb = fallbackHarness([UPPER_RECT]);
+  const [fbWrap] = byClass(fb, 'mh-site-quality-wrap');
+  const [fbToggle] = fbWrap.children;
+  await fbToggle.dispatchEvent(trustedClick());
+  videosOf(fb)[0].remove();
+  reEnable(fb);
+  const fbControl = new fb.FakeElement('button');
+  fbControl.focus();
+  fb.doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(fb.doc.activeElement, fbControl, 'Escape must not steal focus after video removal');
 });

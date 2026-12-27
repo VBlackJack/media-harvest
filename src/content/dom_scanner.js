@@ -219,12 +219,20 @@
     };
 
 
+    const hasVideoMediaKeys = (video) => {
+      try {
+        return Boolean(video && video.mediaKeys);
+      } catch {
+        return false;
+      }
+    };
+
     const addItem = (url, type, meta = {}) => {
       if (!url) {
         return;
       }
       if (url.startsWith('blob:')) {
-        if (type === mediaTypes.VIDEO) {
+        if (type === mediaTypes.VIDEO && !meta.drmProtected) {
           hasBlobVideo = true;
         }
         return;
@@ -319,6 +327,7 @@
       const frameDataUrl = posterUrl ? '' : captureVideoFrame(video);
       const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
       const directSrc = toAbsoluteUrl(video.currentSrc || video.getAttribute('src'));
+      const drmProtected = hasVideoMediaKeys(video);
 
       videoElements.push({
         src: directSrc,
@@ -340,7 +349,8 @@
         width: video.videoWidth || 0,
         height: video.videoHeight || 0,
         poster: posterUrl || frameDataUrl,
-        duration
+        duration,
+        drmProtected
       });
 
       for (const sourceEl of video.querySelectorAll('source')) {
@@ -348,7 +358,8 @@
           width: video.videoWidth || 0,
           height: video.videoHeight || 0,
           poster: posterUrl || frameDataUrl,
-          duration
+          duration,
+          drmProtected
         });
       }
     }

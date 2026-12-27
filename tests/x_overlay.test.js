@@ -73,6 +73,8 @@ function createFakeClock() {
 
 function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, timers = null } = {}) {
   const videoCfg = { ...DEFAULT_VIDEO_CONFIG, ...videoConfig };
+  let focusedElement = null;
+  const docListeners = new Map();
   class FakeElement {
     constructor(tagName) {
       this.tagName = tagName.toUpperCase();
@@ -85,6 +87,9 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
       this.disabled = false;
       this.href = '';
       this.src = '';
+      this.focus = () => {
+        focusedElement = this;
+      };
       this.classList = {
         add: (...names) => {
           const set = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -280,6 +285,19 @@ function createDomHarness({ initialEnableXOverlay = true, videoConfig = {}, time
   const context = {
     document: {
       body,
+      get activeElement() {
+        return focusedElement;
+      },
+      addEventListener: (ev, fn) => {
+        const list = docListeners.get(ev) || [];
+        list.push(fn);
+        docListeners.set(ev, list);
+      },
+      dispatchEvent: (ev) => {
+        for (const fn of docListeners.get(ev.type) || []) {
+          fn(ev);
+        }
+      },
       createElement: (tag) => new FakeElement(tag),
       createElementNS: (_ns, tag) => new FakeElement(tag),
       querySelectorAll: (sel) => {
@@ -758,4 +776,21 @@ test('x_overlay names by media once a slot of the post has gone', async () => {
   assert.deepEqual(await click(), {
     mediaId: ID_TWO, hasSeveralVideos: true, videoIndex: undefined, videoCount: undefined, isPositionUnknown: true
   });
+});
+
+test('x_overlay releases Escape dismissal when a quality menu option is clicked', async () => {
+  const harness = createDomHarness({ initialEnableXOverlay: true, timers: createFakeClock() });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const toggle = harness.body.querySelectorAll('.mh-x-quality-toggle')[0];
+  const options = harness.body.querySelectorAll('.mh-x-quality-option');
+  const pageInput = new harness.FakeElement('input');
+
+  await toggle.trigger('click');
+  await options[1].trigger('click');
+
+  pageInput.focus();
+  assert.equal(harness.context.document.activeElement, pageInput);
+  harness.context.document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(harness.context.document.activeElement, pageInput);
 });

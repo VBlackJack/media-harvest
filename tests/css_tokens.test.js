@@ -236,21 +236,58 @@ test('colour detector flags literals outside :root and ignores :root and ID sele
   assert.deepEqual(run('/* #fff */ a { color: inherit; }'), []);
 });
 
-test('site_overlay.css: only a static host is positioned, and the quality toggle keeps its shadow under focus', () => {
+test('site_overlay.css and x_overlay.css: host position is never altered, quality wrap never catches pointer events, and focus shadow stays', () => {
   const rules = leafRules(sanitize(readFileSync('src/content/site_overlay.css', 'utf8')));
-  const bodyOf = (selector) => rules.filter((r) => r.selector.split(',').map((s) => s.trim()).includes(selector));
+  const selectorsOf = (rule) => rule.selector.split(',').map((s) => s.trim());
+  const bodyOf = (selector) => rules.filter((r) => selectorsOf(r).includes(selector));
   const decl = (rule, prop) => declarations(rule.body).find((d) => d.prop === prop);
 
-  const host = bodyOf('.mh-site-overlay-host');
-  assert.equal(host.some((r) => decl(r, 'position')), false, 'the host class must not force a position');
+  assert.equal(
+    rules.some((r) => r.selector.includes('.mh-site-overlay-host') && !r.selector.includes(' ') && decl(r, 'position')),
+    false,
+    'overlay stylesheet must never set position on any page host class'
+  );
+  assert.equal(bodyOf('.mh-site-overlay-host-positioned').length, 0);
 
-  const positioned = bodyOf('.mh-site-overlay-host-positioned');
-  assert.equal(positioned.length, 1);
-  assert.equal(decl(positioned[0], 'position').value, 'relative');
+  const wrapBase = bodyOf('.mh-site-quality-wrap');
+  assert.equal(wrapBase.length, 1);
+  assert.equal(decl(wrapBase[0], 'pointer-events')?.value, 'none !important');
+  assert.equal(decl(wrapBase[0], 'width')?.value, '26px !important');
+  assert.equal(decl(wrapBase[0], 'height')?.value, '26px !important');
+  assert.equal(decl(wrapBase[0], 'left')?.value, 'auto !important');
+  assert.equal(decl(wrapBase[0], 'bottom')?.value, 'auto !important');
+
+  // No rule targeting .mh-site-quality-wrap itself (as the subject of the selector) may ever enable pointer-events.
+  const wrapTargetedRules = rules.filter((r) =>
+    selectorsOf(r).some((sel) => {
+      const subject = sel.trim().split(/\s+/).at(-1) || '';
+      return subject.includes('.mh-site-quality-wrap');
+    })
+  );
+  assert.equal(
+    wrapTargetedRules.some((r) => {
+      const pe = decl(r, 'pointer-events');
+      return pe && pe.value.includes('auto');
+    }),
+    false,
+    'quality wrap container must never receive pointer-events: auto'
+  );
+
+  const btnBase = bodyOf('.mh-site-download-btn');
+  assert.equal(btnBase.length, 1);
+  assert.equal(decl(btnBase[0], 'left')?.value, 'auto !important');
+  assert.equal(decl(btnBase[0], 'bottom')?.value, 'auto !important');
+  assert.equal(decl(btnBase[0], 'transform')?.value, 'none !important');
 
   const toggleFocus = bodyOf('.mh-site-quality-toggle:focus-visible');
   assert.equal(toggleFocus.length, 1);
   const shadow = decl(toggleFocus[0], 'box-shadow');
   assert.ok(shadow && shadow.value.includes('var(--mh-focus-ring-inner)'), 'focus ring kept');
   assert.ok(/,\s*0\s+2px\s+8px/.test(shadow.value), 'drop shadow kept');
+
+  const xRules = leafRules(sanitize(readFileSync('src/content/x_overlay.css', 'utf8')));
+  const xBodyOf = (selector) => xRules.filter((r) => selectorsOf(r).includes(selector));
+  assert.equal(decl(xBodyOf('.mh-x-download-btn')[0], 'flex')?.value, '0 0 auto');
+  assert.equal(decl(xBodyOf('.mh-x-quality-wrap')[0], 'flex')?.value, '0 0 auto');
+  assert.equal(xBodyOf(':fullscreen .mh-x-quality-wrap').length, 1);
 });

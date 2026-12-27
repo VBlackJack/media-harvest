@@ -23,10 +23,10 @@
     CANCEL_MESSAGE_TYPE: 'CANCEL_DOWNLOAD',
     PROGRESS_MESSAGE_TYPE: 'DOWNLOAD_PROGRESS',
     HOST_CLASS: 'mh-site-overlay-host',
-    HOST_POSITIONED_CLASS: 'mh-site-overlay-host-positioned',
     BUTTON_CLASS: 'mh-site-download-btn',
     QUALITY_WRAP_CLASS: 'mh-site-quality-wrap',
     QUALITY_MENU_CLASS: 'mh-site-quality-menu',
+    CLIPPED_CLASS: 'mh-is-clipped',
     BUTTON_ATTR: 'data-mh-site-attached',
     MIN_VIDEO_WIDTH_PX: 160,
     MIN_VIDEO_HEIGHT_PX: 90,
@@ -36,16 +36,23 @@
     // Upper bound on how long continuous DOM mutations may postpone attachButtons.
     DEBOUNCE_MAX_WAIT_MS: 2000,
     RESET_DELAY_MS: 2500,
+    SCROLL_FALLBACK_FRAME_MS: 16,
     ICON_SIZE_PX: 14,
-    // Size difference under which a video is considered to fill its parent: keep the plain corner placement
+    BASE_OFFSET_TOP_PX: 10,
+    BASE_WRAP_RIGHT_PX: 10,
+    // Vertical and horizontal footprint of the corner controls inside their target box for scroll clipping checks.
+    CORNER_CLIP_BOTTOM_PX: 36,
+    CORNER_CLIP_LEFT_INSET_PX: 36,
+    // Size difference under which a video is considered to fill its positioned parent: keep the plain corner placement
     FALLBACK_SIZE_TOLERANCE_PX: 16,
     // A page that keeps removing our nodes wins after this many re-insertions
     MAX_BUTTON_RESTORES: 3,
-    // A video smaller than this cannot hold the button: keep the plain corner placement
+    // A video smaller than this cannot hold the button: keep the plain corner placement on a positioned parent
     MIN_BUTTON_VIDEO_WIDTH_PX: 160,
     MIN_BUTTON_VIDEO_HEIGHT_PX: 48,
     OFFSET_TOP_PROPERTY: '--mh-overlay-top',
     OFFSET_RIGHT_PROPERTY: '--mh-overlay-right',
+    ENCRYPTED_EMPTY_SRC: '__encrypted__',
     BEST_QUALITY: 'best',
     // Ad videos of the common ad SDKs (Google IMA, its JW Player plugin, YouTube's ad layer). Taken
     // from the known structure of these SDKs, not from a check on live pages.
@@ -193,6 +200,10 @@
   const pendingRequestIds = new WeakMap();
   const idleLabels = new WeakMap();
   const activeButtonsByRequestId = new Map();
+  // Source key recorded when an EME 'encrypted' event fires; cleared if the page reuses the <video> for clear media.
+  const encryptedVideoSrcs = new WeakMap();
+  const seenDrmVideos = new WeakSet();
+  const drmListenersBound = new WeakSet();
 
   function createDownloadIcon() {
     return OVERLAY_COMMON.createDownloadIcon(SITE_OVERLAY_CONFIG.ICON_SIZE_PX);
@@ -269,22 +280,88 @@
   }
 
   /**
-   * Tells whether the overlay host needs the extension to position it. A host that the page positions itself
-   * (relative, absolute, fixed, sticky) keeps its own position. If the style cannot be read, the host is positioned.
+   * Tells whether a host has `position: static`. We never mutate the host's position (which would
+   * promote it in CSS painting order over sibling UI overlays or hijack absolute descendants); instead,
+   * buttons inside a static host are positioned through CSS custom properties against their real
+   * containing block.
    * @param {Element} host
    * @returns {boolean}
    */
-  function needsHostPositioning(host) {
+  function isStaticHost(host) {
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+      return false;
+    }
     try {
       return window.getComputedStyle(host).position === 'static';
     } catch {
-      return true;
+      return false;
     }
   }
 
-  function isEligibleVideo(video) {
+  /**
+   * Realm-safe read of `HTMLMediaElement.mediaKeys` (guarded against restricted Xray wrappers).
+   * @param {Element} video
+   * @returns {boolean}
+   */
+  function hasMediaKeys(video) {
+    try {
+      return Boolean(video && video.mediaKeys);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Tells whether a `<video>` uses EME DRM (`mediaKeys` attached or `'encrypted'` observed on its current source).
+   * @param {Element} video
+   * @returns {boolean}
+   */
+  function isDrmProtectedVideo(video) {
     if (!video) {
       return false;
+    }
+    if (hasMediaKeys(video)) {
+      seenDrmVideos.add(video);
+      return true;
+    }
+    if (!encryptedVideoSrcs.has(video)) {
+      return false;
+    }
+    const recordedSrc = encryptedVideoSrcs.get(video);
+    const currentSrc = video.currentSrc || video.src || '';
+    if (currentSrc && recordedSrc !== SITE_OVERLAY_CONFIG.ENCRYPTED_EMPTY_SRC && currentSrc !== recordedSrc) {
+      encryptedVideoSrcs.delete(video);
+      return false;
+    }
+    seenDrmVideos.add(video);
+    return true;
+  }
+
+  /**
+   * Tells whether an element currently has a non-empty layout rectangle.
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function hasNonEmptyBox(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  }
+
+  /**
+   * Checks the geometric eligibility of a `<video>` independently of DRM state.
+   * A zero-size (`0x0` / `display: none`) video is ineligible unless it is the active Picture-in-Picture element.
+   * @param {Element} video
+   * @returns {boolean}
+   */
+  function isEligibleVideoSize(video) {
+    if (!video) {
+      return false;
+    }
+    if (typeof document !== 'undefined' && document.pictureInPictureElement === video) {
+      return true;
     }
     const minWidth = activeAdapter && activeAdapter.isGeneric
       ? SITE_OVERLAY_CONFIG.GENERIC_MIN_VIDEO_WIDTH_PX
@@ -294,7 +371,10 @@
       : SITE_OVERLAY_CONFIG.MIN_VIDEO_HEIGHT_PX;
     if (typeof video.getBoundingClientRect === 'function') {
       const rect = video.getBoundingClientRect();
-      if (rect && rect.width > 0 && rect.height > 0) {
+      if (rect && typeof rect.width === 'number' && typeof rect.height === 'number') {
+        if (rect.width <= 0 || rect.height <= 0) {
+          return false;
+        }
         return rect.width >= minWidth && rect.height >= minHeight;
       }
     }
@@ -302,6 +382,10 @@
       return video.videoWidth >= minWidth && video.videoHeight >= minHeight;
     }
     return true;
+  }
+
+  function isEligibleVideo(video) {
+    return isEligibleVideoSize(video) && !isDrmProtectedVideo(video);
   }
 
   function countAnimatedImages(container) {
@@ -340,9 +424,143 @@
   const fallbackEntries = new Map();
   // Number of those videos per host, so that asking about a host costs the same whatever their number
   const fallbackHostCounts = new Map();
+  // Dedicated adapter containers whose CSS position is static: buttons stay out of flow without mutating host position
+  const staticHostEntries = new Map();
+  // Reference-counted ResizeObserver targets, shared across fallback placements, static hosts, and pending 0x0 videos
+  const observedCounts = new Map();
+  const pendingVideos = new Set();
+
   const resizeObserver = typeof ResizeObserver === 'function'
-    ? new ResizeObserver(() => positionFallbackEntries())
+    ? new ResizeObserver(() => handleObservedResize())
     : null;
+
+  function observeResize(target) {
+    if (!resizeObserver || !target) {
+      return;
+    }
+    const count = observedCounts.get(target) || 0;
+    if (count === 0) {
+      resizeObserver.observe(target);
+    }
+    observedCounts.set(target, count + 1);
+  }
+
+  function unobserveResize(target) {
+    if (!resizeObserver || !target) {
+      return;
+    }
+    const count = observedCounts.get(target) || 0;
+    if (count <= 1) {
+      observedCounts.delete(target);
+      resizeObserver.unobserve(target);
+    } else {
+      observedCounts.set(target, count - 1);
+    }
+  }
+
+  function trackPendingVideo(video) {
+    if (!resizeObserver || !video || pendingVideos.has(video)) {
+      return;
+    }
+    pendingVideos.add(video);
+    observeResize(video);
+  }
+
+  function untrackPendingVideo(video) {
+    if (!pendingVideos.delete(video)) {
+      return;
+    }
+    unobserveResize(video);
+  }
+
+  function hasReadyPendingVideo() {
+    for (const video of Array.from(pendingVideos)) {
+      if (video.isConnected === false || isDrmProtectedVideo(video)) {
+        untrackPendingVideo(video);
+        continue;
+      }
+      if (hasNonEmptyBox(video)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function handleObservedResize() {
+    if (pendingVideos.size > 0 && hasReadyPendingVideo()) {
+      runPendingAttach();
+      return;
+    }
+    positionTrackedEntries();
+  }
+
+  let scrollListenerBound = false;
+  let scrollFrameId = null;
+  let scrollFrameUsesRaf = false;
+
+  function needsScrollTracking() {
+    if (staticHostEntries.size > 0) {
+      return true;
+    }
+    for (const entry of fallbackEntries.values()) {
+      if (entry.isStaticHost) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function cancelPendingScrollFrame() {
+    if (scrollFrameId === null) {
+      return;
+    }
+    if (scrollFrameUsesRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollFrameId);
+    } else {
+      clearTimeout(scrollFrameId);
+    }
+    scrollFrameId = null;
+  }
+
+  function onAnyScroll() {
+    if (!isEnabled || scrollFrameId !== null) {
+      return;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      scrollFrameUsesRaf = true;
+      scrollFrameId = requestAnimationFrame(() => {
+        scrollFrameId = null;
+        if (isEnabled) {
+          positionTrackedEntries();
+        }
+      });
+    } else {
+      scrollFrameUsesRaf = false;
+      scrollFrameId = setTimeout(() => {
+        scrollFrameId = null;
+        if (isEnabled) {
+          positionTrackedEntries();
+        }
+      }, SITE_OVERLAY_CONFIG.SCROLL_FALLBACK_FRAME_MS);
+    }
+  }
+
+  function syncScrollListener() {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const want = isEnabled && needsScrollTracking();
+    if (want && !scrollListenerBound) {
+      scrollListenerBound = true;
+      window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });
+    } else if (!want && scrollListenerBound) {
+      scrollListenerBound = false;
+      cancelPendingScrollFrame();
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('scroll', onAnyScroll, { capture: true });
+      }
+    }
+  }
 
   function isFallbackHost(host) {
     return fallbackHostCounts.has(host);
@@ -381,24 +599,83 @@
   }
 
   /**
-   * Computes how far the video's top right corner lies inside the host's padding box.
-   * @param {Element} video
-   * @param {Element} host
-   * @returns {{ top: number, right: number } | null} null when the plain corner placement applies
+   * Checks whether an intermediate scrolling/clipping ancestor between a static host and the button's
+   * containing block currently clips the top-right control corner out of view.
+   * @param {Element} target
+   * @param {{ top: number, left: number, width: number, height: number }} inner
+   * @param {Element | null} containingParent
+   * @returns {boolean}
    */
-  function computeFallbackOffsets(video, host) {
-    if (typeof video.getBoundingClientRect !== 'function' || typeof host.getBoundingClientRect !== 'function') {
-      return null;
+  function isClippedByIntermediateScroller(target, inner, containingParent) {
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+      return false;
     }
-    const inner = video.getBoundingClientRect();
+    const cornerTop = (inner.top || 0) + SITE_OVERLAY_CONFIG.BASE_OFFSET_TOP_PX;
+    const cornerBottom = (inner.top || 0) + SITE_OVERLAY_CONFIG.CORNER_CLIP_BOTTOM_PX;
+    const cornerRight = (inner.left || 0) + (inner.width || 0) - SITE_OVERLAY_CONFIG.BASE_WRAP_RIGHT_PX;
+    const cornerLeft = (inner.left || 0) + (inner.width || 0) - SITE_OVERLAY_CONFIG.CORNER_CLIP_LEFT_INSET_PX;
+
+    for (let anc = target ? target.parentElement : null; anc && anc !== containingParent; anc = anc.parentElement) {
+      if (anc === document.body || anc === document.documentElement) {
+        break;
+      }
+      let style;
+      try {
+        style = window.getComputedStyle(anc);
+      } catch {
+        continue;
+      }
+      if (!style) {
+        continue;
+      }
+      const clipsX = Boolean(style.overflowX && style.overflowX !== 'visible');
+      const clipsY = Boolean(style.overflowY && style.overflowY !== 'visible');
+      if (!clipsX && !clipsY) {
+        continue;
+      }
+      if (typeof anc.getBoundingClientRect !== 'function') {
+        continue;
+      }
+      const ancRect = anc.getBoundingClientRect();
+      if (!ancRect || ancRect.width <= 0 || ancRect.height <= 0) {
+        continue;
+      }
+      const ancLeft = ancRect.left || 0;
+      const ancTop = ancRect.top || 0;
+      const ancRight = ancLeft + ancRect.width;
+      const ancBottom = ancTop + ancRect.height;
+      if (
+        (clipsY && (cornerTop < ancTop || cornerBottom > ancBottom))
+        || (clipsX && (cornerRight > ancRight || cornerLeft < ancLeft))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Fallback box arithmetic when the environment has no CSS layout engine (unit tests) so `qualityWrap`
+   * exposes no viewport `top`/`left`.
+   * @param {{ top?: number, left?: number, width: number, height: number }} inner
+   * @param {Element} host
+   * @param {boolean} hostIsStatic
+   * @returns {{ skip: boolean, offsets: { top: number, right: number } | null, clipped: boolean }}
+   */
+  function computeHostBoxOffsets(inner, host, hostIsStatic) {
+    if (typeof host.getBoundingClientRect !== 'function') {
+      return { skip: false, offsets: null, clipped: false };
+    }
     const outer = host.getBoundingClientRect();
-    if (inner.width < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_WIDTH_PX
-      || inner.height < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_HEIGHT_PX) {
-      return null;
+    if (!hostIsStatic && (
+      inner.width < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_WIDTH_PX
+      || inner.height < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_HEIGHT_PX
+    )) {
+      return { skip: false, offsets: null, clipped: false };
     }
     const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
-    if (outer.width - inner.width <= tolerance && outer.height - inner.height <= tolerance) {
-      return null;
+    if (!hostIsStatic && outer.width - inner.width <= tolerance && outer.height - inner.height <= tolerance) {
+      return { skip: false, offsets: null, clipped: false };
     }
     const borderLeft = host.clientLeft || 0;
     const borderRight = host.offsetWidth > 0 ? host.offsetWidth - host.clientWidth - borderLeft : 0;
@@ -406,29 +683,136 @@
     const scrolls = host !== document.body && host !== document.documentElement;
     const scrollTop = scrolls ? host.scrollTop || 0 : 0;
     const scrollLeft = scrolls ? host.scrollLeft || 0 : 0;
-    return {
-      top: Math.round((inner.top || 0) - (outer.top || 0) - (host.clientTop || 0) + scrollTop),
-      right: Math.round((outer.left || 0) + outer.width - (inner.left || 0) - inner.width - borderRight - scrollLeft)
-    };
+    const top = Math.round((inner.top || 0) - (outer.top || 0) - (host.clientTop || 0) + scrollTop);
+    const right = Math.round((outer.left || 0) + outer.width - (inner.left || 0) - inner.width - borderRight - scrollLeft);
+    if (hostIsStatic && top === 0 && right === 0) {
+      return { skip: false, offsets: null, clipped: false };
+    }
+    return { skip: false, offsets: { top, right }, clipped: false };
   }
 
-  function positionFallbackEntries() {
-    // Every rectangle is read before the first style write, so the page lays out once, not once per video.
-    const placements = Array.from(fallbackEntries, ([video, { host, btn, qualityWrap }]) => ({
-      nodes: [btn, qualityWrap],
-      offsets: computeFallbackOffsets(video, host)
-    }));
-    for (const { nodes, offsets } of placements) {
-      for (const node of nodes) {
-        if (!node.style) {
-          continue;
+  /**
+   * Computes how far the target's top-right corner lies inside the real CSS containing block of the
+   * out-of-flow controls, without ever mutating the page host's `position`.
+   * @param {Element} target
+   * @param {object} entry
+   * @returns {{ skip: boolean, offsets: { top: number, right: number } | null, clipped: boolean }}
+   */
+  function computeEntryPlacement(target, entry) {
+    if (!target || typeof target.getBoundingClientRect !== 'function') {
+      return { skip: false, offsets: null, clipped: false };
+    }
+    const inner = target.getBoundingClientRect();
+    const wrapRect = typeof entry.qualityWrap.getBoundingClientRect === 'function'
+      ? entry.qualityWrap.getBoundingClientRect()
+      : null;
+    const hasWrapCoords = Boolean(wrapRect && typeof wrapRect.top === 'number' && typeof wrapRect.left === 'number');
+    if (!hasWrapCoords) {
+      return computeHostBoxOffsets(inner, entry.host, entry.isStaticHost);
+    }
+    if (wrapRect.width <= 0 || wrapRect.height <= 0 || inner.width <= 0 || inner.height <= 0) {
+      // Hidden under display: none: keep the last offsets until layout returns.
+      return { skip: true, offsets: null, clipped: false };
+    }
+    if (!entry.isStaticHost && (
+      inner.width < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_WIDTH_PX
+      || inner.height < SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_HEIGHT_PX
+    )) {
+      return { skip: false, offsets: null, clipped: false };
+    }
+    const cbTop = wrapRect.top - (SITE_OVERLAY_CONFIG.BASE_OFFSET_TOP_PX + entry.appliedTop);
+    const cbRight = wrapRect.left + wrapRect.width + (SITE_OVERLAY_CONFIG.BASE_WRAP_RIGHT_PX + entry.appliedRight);
+    const top = Math.round((inner.top || 0) - cbTop);
+    const right = Math.round(cbRight - ((inner.left || 0) + inner.width));
+    const tolerance = SITE_OVERLAY_CONFIG.FALLBACK_SIZE_TOLERANCE_PX;
+
+    if (!entry.isStaticHost && typeof entry.host.getBoundingClientRect === 'function') {
+      const outer = entry.host.getBoundingClientRect();
+      if (
+        outer.width - inner.width <= tolerance
+        && outer.height - inner.height <= tolerance
+        && Math.abs(top) <= tolerance
+        && Math.abs(right) <= tolerance
+      ) {
+        return { skip: false, offsets: null, clipped: false };
+      }
+    } else if (entry.isStaticHost && top === 0 && right === 0) {
+      const clippedAtOrigin = isClippedByIntermediateScroller(target, inner, entry.qualityWrap.offsetParent || null);
+      return { skip: false, offsets: null, clipped: clippedAtOrigin };
+    }
+
+    const clipped = entry.isStaticHost
+      && isClippedByIntermediateScroller(target, inner, entry.qualityWrap.offsetParent || null);
+    return { skip: false, offsets: { top, right }, clipped };
+  }
+
+  function resolveStaticHostTarget(entry) {
+    const { host, mediaEl, isAnimatedImage } = entry;
+    if (typeof host.getBoundingClientRect === 'function') {
+      const rect = host.getBoundingClientRect();
+      if (
+        rect
+        && rect.width >= SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_WIDTH_PX
+        && rect.height >= SITE_OVERLAY_CONFIG.MIN_BUTTON_VIDEO_HEIGHT_PX
+      ) {
+        return host;
+      }
+    }
+    return resolveClickedMedia(host, mediaEl, isAnimatedImage);
+  }
+
+  function syncContainingParentObservation(entry) {
+    const nextParent = entry.isStaticHost
+      ? (entry.qualityWrap.offsetParent || (typeof document !== 'undefined' ? document.documentElement : null) || null)
+      : null;
+    if (nextParent !== entry.observedParent) {
+      unobserveResize(entry.observedParent);
+      observeResize(nextParent);
+      entry.observedParent = nextParent;
+    }
+  }
+
+  function releaseEntryObservations(entry, observedVideo = null) {
+    if (observedVideo) {
+      unobserveResize(observedVideo);
+    }
+    unobserveResize(entry.host);
+    unobserveResize(entry.observedParent);
+    entry.observedParent = null;
+  }
+
+  function positionTrackedEntries() {
+    // Refresh containing-block ResizeObserver targets and read every rectangle before writing any style.
+    const placements = [];
+    for (const [video, entry] of fallbackEntries) {
+      syncContainingParentObservation(entry);
+      placements.push({ entry, result: computeEntryPlacement(video, entry) });
+    }
+    for (const [, entry] of staticHostEntries) {
+      syncContainingParentObservation(entry);
+      const target = resolveStaticHostTarget(entry);
+      placements.push({ entry, result: computeEntryPlacement(target, entry) });
+    }
+
+    for (const { entry, result } of placements) {
+      if (result.skip) {
+        continue;
+      }
+      const { offsets, clipped } = result;
+      entry.appliedTop = offsets ? offsets.top : 0;
+      entry.appliedRight = offsets ? offsets.right : 0;
+      for (const node of [entry.btn, entry.qualityWrap]) {
+        if (node.style) {
+          if (offsets) {
+            node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY, `${offsets.top}px`);
+            node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY, `${offsets.right}px`);
+          } else {
+            node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY);
+            node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY);
+          }
         }
-        if (offsets) {
-          node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY, `${offsets.top}px`);
-          node.style.setProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY, `${offsets.right}px`);
-        } else {
-          node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_TOP_PROPERTY);
-          node.style.removeProperty(SITE_OVERLAY_CONFIG.OFFSET_RIGHT_PROPERTY);
+        if (node.classList && typeof node.classList.toggle === 'function') {
+          node.classList.toggle(SITE_OVERLAY_CONFIG.CLIPPED_CLASS, Boolean(clipped));
         }
       }
     }
@@ -436,15 +820,21 @@
 
   function unmarkHost(host) {
     host.removeAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR);
-    host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS, SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
+    host.classList.remove(SITE_OVERLAY_CONFIG.HOST_CLASS);
   }
 
   /**
-   * Drops the buttons of fallback videos that left their host (removed or replaced by the page).
+   * Drops buttons whose media left its host, whose static adapter host left the document, or whose video enabled DRM.
    */
-  function pruneFallbackEntries() {
-    for (const [video, { host, btn, qualityWrap }] of fallbackEntries) {
-      if (video.isConnected !== false && video.parentElement === host) {
+  function pruneTrackedEntries() {
+    for (const video of Array.from(pendingVideos)) {
+      if (video.isConnected === false || isDrmProtectedVideo(video)) {
+        untrackPendingVideo(video);
+      }
+    }
+    for (const [video, entry] of fallbackEntries) {
+      const { host, btn, qualityWrap, closeMenu } = entry;
+      if (video.isConnected !== false && video.parentElement === host && !isDrmProtectedVideo(video)) {
         continue;
       }
       fallbackEntries.delete(video);
@@ -454,14 +844,20 @@
       } else {
         fallbackHostCounts.delete(host);
       }
+      closeMenu();
       downloads.drop(btn);
       btn.remove();
       qualityWrap.remove();
-      resizeObserver?.unobserve(video);
+      releaseEntryObservations(entry, video);
       if (!isFallbackHost(host)) {
-        resizeObserver?.unobserve(host);
         unmarkHost(host);
       }
+    }
+    for (const [host, entry] of Array.from(staticHostEntries)) {
+      if (host.isConnected !== false) {
+        continue;
+      }
+      detachOwnedHost(host, ownedHosts.get(host) || entry);
     }
   }
 
@@ -582,11 +978,29 @@
 
   /**
    * @param {Element} ad
-   * @returns {boolean} whether the ad is laid over a content video, which then carries the button
+   * @returns {boolean} whether the ad is laid over a content video (DRM or clear), so the ad itself gets no button
    */
   function isAdOverContent(ad) {
     return isAdVideo(ad) && Array.from(document.querySelectorAll('video'))
-      .some((video) => !isAdVideo(video) && isEligibleVideo(video) && occupiesSameBox(ad, video));
+      .some((video) => !isAdVideo(video) && isEligibleVideoSize(video) && occupiesSameBox(ad, video));
+  }
+
+  /**
+   * Tells whether a dedicated video container currently holds at least one DRM-protected video and no
+   * clear non-ad video: its overlay button can serve nothing downloadable and must be detached.
+   * @param {Element} host
+   * @returns {boolean}
+   */
+  function hostHasOnlyDrmVideos(host) {
+    if (!host || typeof host.querySelectorAll !== 'function') {
+      return false;
+    }
+    const ownVideos = Array.from(host.querySelectorAll('video'))
+      .filter((video) => resolveOverlayHost(video, false).host === host);
+    if (!ownVideos.some(isDrmProtectedVideo)) {
+      return false;
+    }
+    return ownVideos.filter((video) => !isAdVideo(video) && isEligibleVideo(video)).length === 0;
   }
 
   /**
@@ -618,6 +1032,20 @@
   // page can copy or remove.
   let ownedHosts = new WeakMap();
 
+  function detachOwnedHost(host, placement) {
+    ownedHosts.delete(host);
+    const staticEntry = staticHostEntries.get(host);
+    if (staticEntry) {
+      staticHostEntries.delete(host);
+      releaseEntryObservations(staticEntry);
+    }
+    placement.closeMenu();
+    downloads.drop(placement.btn);
+    placement.btn.remove();
+    placement.qualityWrap.remove();
+    unmarkHost(host);
+  }
+
   /**
    * Puts back the nodes of a placement that the page removed from its host.
    * @param {Element} host
@@ -648,9 +1076,6 @@
   function markHost(host) {
     host.setAttribute(SITE_OVERLAY_CONFIG.BUTTON_ATTR, 'true');
     host.classList.add(SITE_OVERLAY_CONFIG.HOST_CLASS);
-    if (needsHostPositioning(host)) {
-      host.classList.add(SITE_OVERLAY_CONFIG.HOST_POSITIONED_CLASS);
-    }
   }
 
   /**
@@ -680,20 +1105,62 @@
     unmarkHost(host);
   }
 
+  /**
+   * Watches a `<video>` once for EME DRM transitions (`'encrypted'`, late `setMediaKeys()` on metadata/play,
+   * and SPA reuse via `'emptied'`).
+   * @param {Element} video
+   */
+  function watchVideoDrmState(video) {
+    if (!video || typeof video.addEventListener !== 'function' || drmListenersBound.has(video)) {
+      return;
+    }
+    drmListenersBound.add(video);
+    const recheckDrm = () => {
+      if (!isEnabled) {
+        return;
+      }
+      if (isDrmProtectedVideo(video)) {
+        runPendingAttach();
+      } else if (seenDrmVideos.delete(video)) {
+        scheduleAttach();
+      }
+    };
+    video.addEventListener('encrypted', () => {
+      encryptedVideoSrcs.set(video, video.currentSrc || video.src || SITE_OVERLAY_CONFIG.ENCRYPTED_EMPTY_SRC);
+      seenDrmVideos.add(video);
+      recheckDrm();
+    });
+    video.addEventListener('loadedmetadata', recheckDrm);
+    video.addEventListener('play', recheckDrm);
+    video.addEventListener('emptied', () => {
+      encryptedVideoSrcs.delete(video);
+      if (!isDrmProtectedVideo(video) && seenDrmVideos.delete(video) && isEnabled) {
+        scheduleAttach();
+      }
+    });
+  }
+
   let isEnabled = true;
 
   function attachButtons() {
     if (!isEnabled) {
       return;
     }
-    pruneFallbackEntries();
+    pruneTrackedEntries();
     for (const { el: mediaEl, isAnimatedImage } of collectOverlayMediaTargets()) {
+      if (!isAnimatedImage) {
+        watchVideoDrmState(mediaEl);
+      }
       const { host, isFallback } = resolveOverlayHost(mediaEl, isAnimatedImage);
-      if (!host) {
+      if (!host || host.isConnected === false || mediaEl.isConnected === false) {
         continue;
       }
       const owned = ownedHosts.get(host);
       if (owned) {
+        if (!owned.isAnimatedImage && hostHasOnlyDrmVideos(host)) {
+          detachOwnedHost(host, owned);
+          continue;
+        }
         maintainPlacement(host, owned);
         continue;
       }
@@ -712,7 +1179,28 @@
       } else if (isFallbackHost(host)) {
         continue;
       }
-      if (isAnimatedImage ? !isEligibleAnimatedImage(mediaEl) : !isEligibleVideo(mediaEl) || isAdOverContent(mediaEl)) {
+      if (!isAnimatedImage) {
+        if (isDrmProtectedVideo(mediaEl)) {
+          untrackPendingVideo(mediaEl);
+          continue;
+        }
+        if (
+          (typeof document === 'undefined' || document.pictureInPictureElement !== mediaEl)
+          && typeof mediaEl.getBoundingClientRect === 'function'
+        ) {
+          const rect = mediaEl.getBoundingClientRect();
+          if (rect && typeof rect.width === 'number' && typeof rect.height === 'number' && (rect.width <= 0 || rect.height <= 0)) {
+            trackPendingVideo(mediaEl);
+            continue;
+          }
+        }
+        untrackPendingVideo(mediaEl);
+      }
+      if (
+        isAnimatedImage
+          ? !isEligibleAnimatedImage(mediaEl)
+          : !isEligibleVideo(mediaEl) || isAdOverContent(mediaEl) || (!isFallback && hostHasOnlyDrmVideos(host))
+      ) {
         continue;
       }
       markHost(host);
@@ -836,6 +1324,11 @@
       menu.className = SITE_OVERLAY_CONFIG.QUALITY_MENU_CLASS;
       menu.setAttribute('role', 'menu');
 
+      let closeMenu = () => {
+        qualityWrap.classList.remove('mh-is-open');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+      };
+
       const animatedPresets = [
         { key: 'overlay_gif_original', qualityPreference: '', audioOnly: false, animatedPreset: '' },
         { key: 'overlay_preset_gif', qualityPreference: '', audioOnly: false, animatedPreset: 'gif' },
@@ -868,8 +1361,7 @@
           }
           event.preventDefault();
           event.stopPropagation();
-          qualityWrap.classList.remove('mh-is-open');
-          toggleBtn.setAttribute('aria-expanded', 'false');
+          closeMenu();
           return triggerDownload({
             qualityPreference: preset.qualityPreference,
             audioOnly: preset.audioOnly,
@@ -879,10 +1371,6 @@
         menu.appendChild(optionBtn);
       }
 
-      let closeMenu = () => {
-        qualityWrap.classList.remove('mh-is-open');
-        toggleBtn.setAttribute('aria-expanded', 'false');
-      };
       if (OVERLAY_COMMON && typeof OVERLAY_COMMON.bindQualityMenu === 'function') {
         const binding = OVERLAY_COMMON.bindQualityMenu({
           qualityWrap,
@@ -906,16 +1394,44 @@
 
       qualityWrap.append(toggleBtn, menu);
       host.append(btn, qualityWrap);
+      const hostIsStatic = isStaticHost(host);
       if (isFallback) {
-        fallbackEntries.set(mediaEl, { host, btn, qualityWrap, closeMenu });
+        const entry = {
+          host,
+          btn,
+          qualityWrap,
+          closeMenu,
+          isStaticHost: hostIsStatic,
+          appliedTop: 0,
+          appliedRight: 0,
+          observedParent: null
+        };
+        fallbackEntries.set(mediaEl, entry);
         fallbackHostCounts.set(host, (fallbackHostCounts.get(host) || 0) + 1);
-        resizeObserver?.observe(mediaEl);
-        resizeObserver?.observe(host);
+        observeResize(mediaEl);
+        observeResize(host);
       } else {
-        ownedHosts.set(host, { btn, qualityWrap, closeMenu });
+        ownedHosts.set(host, { btn, qualityWrap, closeMenu, isAnimatedImage });
+        if (hostIsStatic) {
+          const entry = {
+            host,
+            mediaEl,
+            isAnimatedImage,
+            btn,
+            qualityWrap,
+            closeMenu,
+            isStaticHost: true,
+            appliedTop: 0,
+            appliedRight: 0,
+            observedParent: null
+          };
+          staticHostEntries.set(host, entry);
+          observeResize(host);
+        }
       }
     }
-    positionFallbackEntries();
+    positionTrackedEntries();
+    syncScrollListener();
   }
 
   let debounceTimer = null;
@@ -931,6 +1447,18 @@
   function runPendingAttach() {
     cancelPendingAttach();
     attachButtons();
+    syncScrollListener();
+  }
+
+  function scheduleAttach() {
+    if (!isEnabled) {
+      return;
+    }
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MS);
+    if (maxWaitTimer === null) {
+      maxWaitTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MAX_WAIT_MS);
+    }
   }
 
   let observedBody = null;
@@ -949,11 +1477,7 @@
       runPendingAttach();
       return;
     }
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MS);
-    if (maxWaitTimer === null) {
-      maxWaitTimer = setTimeout(runPendingAttach, SITE_OVERLAY_CONFIG.DEBOUNCE_MAX_WAIT_MS);
-    }
+    scheduleAttach();
   });
 
   function enableOverlay() {
@@ -973,9 +1497,13 @@
     cancelPendingAttach();
     observer.disconnect();
     observedBody = null;
+    syncScrollListener();
+    observedCounts.clear();
+    pendingVideos.clear();
     resizeObserver?.disconnect();
     fallbackEntries.clear();
     fallbackHostCounts.clear();
+    staticHostEntries.clear();
     ownedHosts = new WeakMap();
     downloads.clear();
     if (OVERLAY_COMMON && typeof OVERLAY_COMMON.closeAllMenus === 'function') {
