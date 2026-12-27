@@ -16,6 +16,7 @@
 
 .mh-x-download-btn {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 5px;
   margin-left: 8px;
@@ -64,7 +65,9 @@
 }
 
 :fullscreen .mh-x-download-btn,
-:-webkit-full-screen .mh-x-download-btn {
+:-webkit-full-screen .mh-x-download-btn,
+:fullscreen .mh-x-quality-wrap,
+:-webkit-full-screen .mh-x-quality-wrap {
   opacity: 0;
   pointer-events: none;
 }
@@ -72,7 +75,13 @@
 :fullscreen article[data-testid="tweet"]:hover .mh-x-download-btn,
 :-webkit-full-screen article[data-testid="tweet"]:hover .mh-x-download-btn,
 :fullscreen .mh-x-download-btn:focus-visible,
-:-webkit-full-screen .mh-x-download-btn:focus-visible {
+:-webkit-full-screen .mh-x-download-btn:focus-visible,
+:fullscreen article[data-testid="tweet"]:hover .mh-x-quality-wrap,
+:-webkit-full-screen article[data-testid="tweet"]:hover .mh-x-quality-wrap,
+:fullscreen .mh-x-quality-wrap.mh-is-open,
+:-webkit-full-screen .mh-x-quality-wrap.mh-is-open,
+:fullscreen .mh-x-quality-wrap:focus-within,
+:-webkit-full-screen .mh-x-quality-wrap:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
@@ -80,6 +89,7 @@
 .mh-x-quality-wrap {
   position: relative;
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   margin-left: 4px;
 }

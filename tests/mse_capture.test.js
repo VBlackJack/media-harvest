@@ -21,6 +21,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 import { LIMITS } from '../src/config/constants.js';
+import { buildIsoBox } from '../src/shared/fmp4_muxer.js';
+import { buildEbmlElement } from '../src/shared/webm_muxer.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const HOOK_CODE = fs.readFileSync(path.join(ROOT, 'src/content/mse_hook.js'), 'utf8');
@@ -1860,4 +1862,214 @@ test('mse_bridge answers a failed export once even when EXPORT_DONE arrives afte
   await sleep(ACK_SETTLE_MS);
   assert.equal(blobMessages(harness, 'abort').length, 1);
   assert.equal(blobMessages(harness, 'finalize').length, 0);
+});
+
+/* ------------------------------------------------------------ DRM init detection */
+
+function drmU16(value) {
+  const out = new Uint8Array(2);
+  new DataView(out.buffer).setUint16(0, value, false);
+  return out;
+}
+
+function drmU32(value) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, value, false);
+  return out;
+}
+
+function drmAscii(text) {
+  return new Uint8Array([...text].map((ch) => ch.charCodeAt(0)));
+}
+
+function drmFullBox(type, version, flags, fields) {
+  const hdr = new Uint8Array([version, (flags >> 16) & 0xff, (flags >> 8) & 0xff, flags & 0xff]);
+  return buildIsoBox(type, [hdr, ...fields]);
+}
+
+function buildRealFmp4InitParts({
+  handler = 'vide',
+  entryType = handler === 'vide' ? 'avc1' : 'mp4a',
+  withSinf = false,
+  withPssh = false,
+  audioVersion = 0
+} = {}) {
+  const ftyp = buildIsoBox('ftyp', [drmAscii('isom'), drmU32(0), drmAscii('isomiso6')]);
+  const mvhd = drmFullBox('mvhd', 0, 0, [drmU32(0), drmU32(0), drmU32(1000), drmU32(0), new Uint8Array(80)]);
+  const tkhd = drmFullBox('tkhd', 0, 3, [drmU32(0), drmU32(0), drmU32(1), drmU32(0), drmU32(0), new Uint8Array(60)]);
+  const mdhd = drmFullBox('mdhd', 0, 0, [drmU32(0), drmU32(0), drmU32(1000), drmU32(0), drmU32(0)]);
+  const hdlr = drmFullBox('hdlr', 0, 0, [drmU32(0), drmAscii(handler), new Uint8Array(13)]);
+  let entryHeader;
+  if (handler === 'vide') {
+    entryHeader = new Uint8Array(78);
+  } else {
+    const extraBytes = audioVersion === 2 ? 54 : (audioVersion === 1 ? 34 : 18);
+    entryHeader = new Uint8Array(8 + 2 + extraBytes);
+    entryHeader.set(drmU16(audioVersion), 8);
+  }
+  const children = withSinf ? [buildIsoBox('sinf', [buildIsoBox('frma', [drmAscii('avc1')])])] : [];
+  const sampleEntry = buildIsoBox(entryType, [entryHeader, ...children]);
+  const stsd = drmFullBox('stsd', 0, 0, [drmU32(1), sampleEntry]);
+  const trak = buildIsoBox('trak', [
+    tkhd,
+    buildIsoBox('mdia', [mdhd, hdlr, buildIsoBox('minf', [buildIsoBox('stbl', [stsd])])])
+  ]);
+  const moovChildren = [mvhd, trak];
+  if (withPssh) {
+    moovChildren.push(drmFullBox('pssh', 0, 0, [new Uint8Array(16), drmU32(0)]));
+  }
+  const moov = buildIsoBox('moov', moovChildren);
+  return { ftyp, moov };
+}
+
+function concatParts(parts) {
+  const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const part of parts) {
+    out.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  return out;
+}
+
+function buildWebmInit({ encrypted = false, compressed = false, markerBytes = false } = {}) {
+  const ebml = buildEbmlElement(0x1a45dfa3, [new Uint8Array([0x42, 0x86, 0x81, 0x01])]);
+  const infoPayload = markerBytes
+    // Embed raw 0x50 0x35 ('P5') and 0x6d 0x80 inside Info/MuxingApp to prove no byte-scan false positive.
+    ? buildEbmlElement(0x4d80, [new Uint8Array([0x50, 0x35, 0x6d, 0x80, 0x41])])
+    : buildEbmlElement(0x2ad7b1, [new Uint8Array([0x0f, 0x42, 0x40])]);
+  const info = buildEbmlElement(0x1549a966, [infoPayload]);
+  const trackFields = [
+    buildEbmlElement(0xd7, [new Uint8Array([0x01])]),
+    buildEbmlElement(0x83, [new Uint8Array([0x01])])
+  ];
+  if (markerBytes) {
+    // CodecPrivate carrying raw 0x50 0x35 bytes.
+    trackFields.push(buildEbmlElement(0x63a2, [new Uint8Array([0x00, 0x50, 0x35, 0xff])]));
+  }
+  if (encrypted || compressed) {
+    const encodingInner = encrypted
+      ? buildEbmlElement(0x5035, [buildEbmlElement(0x47e1, [new Uint8Array([0x05])])])
+      : buildEbmlElement(0x5034, [buildEbmlElement(0x4254, [new Uint8Array([0x03])])]);
+    const contentEncoding = buildEbmlElement(0x6240, [encodingInner]);
+    trackFields.push(buildEbmlElement(0x6d80, [contentEncoding]));
+  }
+  const trackEntry = buildEbmlElement(0xae, trackFields);
+  const tracks = buildEbmlElement(0x1654ae6b, [trackEntry]);
+  // Segment with 8-byte unknown/streaming size VINT (0x01ffffffffffffff), as real MSE WebM streams emit.
+  const segmentHeader = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+  return concatParts([ebml, segmentHeader, info, tracks]);
+}
+
+test('mse_hook ignores ISO BMFF DRM tracks (encv, enca, pssh, visual and audio v0/v1/v2 sinf), drops partial captures, and resumes on a clear init', async () => {
+  const drmFixtures = [
+    ['encv', buildRealFmp4InitParts({ handler: 'vide', entryType: 'encv' })],
+    ['enca', buildRealFmp4InitParts({ handler: 'soun', entryType: 'enca' })],
+    ['pssh', buildRealFmp4InitParts({ handler: 'vide', entryType: 'avc1', withPssh: true })],
+    ['visual sinf', buildRealFmp4InitParts({ handler: 'vide', entryType: 'avc1', withSinf: true })],
+    ['audio v0 sinf', buildRealFmp4InitParts({ handler: 'soun', entryType: 'mp4a', withSinf: true, audioVersion: 0 })],
+    ['audio v1 sinf', buildRealFmp4InitParts({ handler: 'soun', entryType: 'mp4a', withSinf: true, audioVersion: 1 })],
+    ['audio v2 sinf', buildRealFmp4InitParts({ handler: 'soun', entryType: 'mp4a', withSinf: true, audioVersion: 2 })]
+  ];
+
+  for (const [label, parts] of drmFixtures) {
+    const harness = createMseHarness({ hookCodeTransform: singleStreamTransform });
+    // First open a clear stream: the DRM stream must neither announce itself nor evict the clear one.
+    const clear = openSource(harness);
+    const clearParts = buildRealFmp4InitParts({ handler: 'vide', entryType: 'avc1' });
+    clear.videoSb.appendBuffer(concatParts([clearParts.ftyp, clearParts.moov]));
+    clear.videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x22));
+    await sleep(CAPTURE_SETTLE_MS);
+    const clearStreamId = latestStream(harness).mseId;
+
+    const drm = openSource(harness, {
+      video: parts === drmFixtures[1][1] ? '' : VIDEO_MIME,
+      audio: parts === drmFixtures[1][1] ? AUDIO_MIME : ''
+    });
+    const sb = drm.videoSb || drm.audioSb;
+    sb.appendBuffer(concatParts([parts.ftyp, parts.moov]));
+    sb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x33));
+    await sleep(CAPTURE_SETTLE_MS);
+
+    assert.equal(countOwnStreams(harness), 1, label);
+    const exportedClear = await exportBytes(harness, clearStreamId);
+    assert.equal(exportedClear.result.ok, true, label);
+  }
+
+  // Clear audio announced first, then encrypted video init arrives: announced stream is removed, and a later clear period recovers.
+  const mixed = createMseHarness();
+  const { videoSb, audioSb } = openSource(mixed, { video: VIDEO_MIME, audio: AUDIO_MIME });
+  const clearAudio = buildRealFmp4InitParts({ handler: 'soun', entryType: 'mp4a' });
+  audioSb.appendBuffer(concatParts([clearAudio.ftyp, clearAudio.moov]));
+  audioSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x10));
+  await sleep(CAPTURE_SETTLE_MS);
+  const partialId = latestStream(mixed).mseId;
+
+  const drmVideo = buildRealFmp4InitParts({ handler: 'vide', entryType: 'encv' });
+  videoSb.appendBuffer(concatParts([drmVideo.ftyp, drmVideo.moov]));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x11));
+  await sleep(REMOVAL_FLUSH_WAIT_MS);
+  assert.equal(removalMessages(mixed).some((m) => m.mseIds.includes(partialId)), true);
+
+  // Transition to a clear period on both tracks (audio init arriving BEFORE video init): both tracks are captured.
+  const clearVideo = buildRealFmp4InitParts({ handler: 'vide', entryType: 'avc1' });
+  audioSb.appendBuffer(concatParts([clearAudio.ftyp, clearAudio.moov]));
+  videoSb.appendBuffer(concatParts([clearVideo.ftyp, clearVideo.moov]));
+  videoSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x44));
+  audioSb.appendBuffer(mediaFragment(FRAGMENT_BYTES, 0x45));
+  await sleep(CAPTURE_SETTLE_MS);
+  const recovered = latestStream(mixed);
+  assert.notEqual(recovered.mseId, partialId);
+  const exported = await exportBytes(mixed, recovered.mseId);
+  assert.equal(exported.result.ok, true);
+  assert.equal(exported.video.length, clearVideo.ftyp.byteLength + clearVideo.moov.byteLength + FRAGMENT_BYTES);
+  assert.equal(exported.audio.length, clearAudio.ftyp.byteLength + clearAudio.moov.byteLength + FRAGMENT_BYTES);
+});
+
+test('mse_hook detects DRM across split ftyp and moov appends and skips copying encrypted media fragments', async () => {
+  const harness = createMseHarness();
+  const { videoSb } = openSource(harness);
+  const { ftyp, moov } = buildRealFmp4InitParts({ handler: 'vide', entryType: 'avc1', withSinf: true });
+  const moovHalf = Math.floor(moov.byteLength / 2);
+
+  videoSb.appendBuffer(ftyp);
+  videoSb.appendBuffer(moov.slice(0, moovHalf));
+  videoSb.appendBuffer(moov.slice(moovHalf));
+
+  // Wrap ArrayBuffer.prototype.slice on a fragment buffer: encrypted media fragments must not even be sliced/copied.
+  const encryptedFragment = mediaFragment(FRAGMENT_BYTES, 0x99);
+  let sliceCalls = 0;
+  encryptedFragment.buffer.slice = () => {
+    sliceCalls += 1;
+    throw new Error('encrypted fragment should not be copied');
+  };
+  videoSb.appendBuffer(encryptedFragment);
+  await sleep(CAPTURE_SETTLE_MS);
+
+  assert.equal(sliceCalls, 0);
+  assert.equal(countOwnStreams(harness), 0);
+});
+
+test('mse_hook ignores WebM ContentEncryption tracks without false positives on ContentCompression or raw 0x5035 bytes', async () => {
+  const webmCluster = concatParts([new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x84]), new Uint8Array(FRAGMENT_BYTES).fill(0x55)]);
+
+  const drmHarness = createMseHarness();
+  const drmSource = openSource(drmHarness, { video: WEBM_MIME });
+  drmSource.videoSb.appendBuffer(buildWebmInit({ encrypted: true }));
+  drmSource.videoSb.appendBuffer(webmCluster);
+  await sleep(CAPTURE_SETTLE_MS);
+  assert.equal(drmHarness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED').length, 0);
+
+  const clearHarness = createMseHarness();
+  const clearSource = openSource(clearHarness, { video: WEBM_MIME });
+  const clearInit = buildWebmInit({ encrypted: false, compressed: true, markerBytes: true });
+  clearSource.videoSb.appendBuffer(clearInit);
+  clearSource.videoSb.appendBuffer(webmCluster);
+  await sleep(CAPTURE_SETTLE_MS);
+  const updates = clearHarness.runtimeMessages.filter((m) => m.type === 'MSE_STREAM_UPDATED');
+  assert.ok(updates.length >= 1);
+  const exported = await exportBytes(clearHarness, updates.at(-1).stream.mseId);
+  assert.equal(exported.result.ok, true);
+  assert.equal(exported.video.length, clearInit.byteLength + webmCluster.byteLength);
 });

@@ -14,20 +14,26 @@
  * limitations under the License.
  */
 
-.mh-site-overlay-host-positioned {
-  position: relative;
-}
-
 .mh-site-download-btn {
-  position: absolute;
-  /* The offsets are set only when the button sits in a parent larger than its video */
-  top: calc(10px + var(--mh-overlay-top, 0px));
-  right: calc(40px + var(--mh-overlay-right, 0px));
-  z-index: 2147483000;
-  display: inline-flex;
+  position: absolute !important;
+  /* The offsets are set when the button's containing block differs from its target box */
+  top: calc(10px + var(--mh-overlay-top, 0px)) !important;
+  right: calc(40px + var(--mh-overlay-right, 0px)) !important;
+  bottom: auto !important;
+  left: auto !important;
+  z-index: 2147483000 !important;
+  display: inline-flex !important;
   align-items: center;
   gap: 5px;
-  padding: 5px 11px;
+  width: max-content !important;
+  height: auto !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 5px 11px !important;
+  box-sizing: border-box !important;
   border: 1px solid rgba(56, 189, 248, 0.55);
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.86);
@@ -37,9 +43,15 @@
   font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
+  pointer-events: auto !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(4px);
-  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+  transition-property: opacity, background-color, color !important;
+  transition-duration: 0.15s;
+  transition-timing-function: ease;
 }
 
 .mh-site-overlay-host:hover .mh-site-download-btn,
@@ -83,25 +95,46 @@
 :fullscreen .mh-site-download-btn,
 :-webkit-full-screen .mh-site-download-btn {
   opacity: 0;
-  pointer-events: none;
+  pointer-events: none !important;
 }
 
-:fullscreen .mh-site-overlay-host:hover .mh-site-download-btn,
-:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-download-btn,
-:fullscreen .mh-site-download-btn:focus-visible,
-:-webkit-full-screen .mh-site-download-btn:focus-visible,
-:fullscreen .mh-site-quality-wrap.mh-is-open,
-:-webkit-full-screen .mh-site-quality-wrap.mh-is-open {
+:fullscreen .mh-site-overlay-host:hover .mh-site-download-btn:not(.mh-is-clipped),
+:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-download-btn:not(.mh-is-clipped),
+:fullscreen.mh-site-overlay-host:hover .mh-site-download-btn:not(.mh-is-clipped),
+:-webkit-full-screen.mh-site-overlay-host:hover .mh-site-download-btn:not(.mh-is-clipped),
+:fullscreen .mh-site-download-btn:focus-visible:not(.mh-is-clipped),
+:-webkit-full-screen .mh-site-download-btn:focus-visible:not(.mh-is-clipped) {
   opacity: 1;
-  pointer-events: auto;
+  pointer-events: auto !important;
 }
 
 .mh-site-quality-wrap {
-  position: absolute;
-  top: calc(10px + var(--mh-overlay-top, 0px));
-  right: calc(10px + var(--mh-overlay-right, 0px));
-  z-index: 2147483000;
-  transition: opacity 0.15s ease;
+  position: absolute !important;
+  top: calc(10px + var(--mh-overlay-top, 0px)) !important;
+  right: calc(10px + var(--mh-overlay-right, 0px)) !important;
+  bottom: auto !important;
+  left: auto !important;
+  z-index: 2147483000 !important;
+  display: block !important;
+  width: 26px !important;
+  height: 26px !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  box-sizing: border-box !important;
+  background: transparent !important;
+  line-height: 0 !important;
+  pointer-events: none !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+  transition-property: opacity !important;
+  transition-duration: 0.15s;
+  transition-timing-function: ease;
 }
 
 .mh-site-overlay-host:hover .mh-site-quality-wrap,
@@ -111,17 +144,27 @@
 }
 
 .mh-site-quality-toggle {
-  display: inline-flex;
+  display: inline-flex !important;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
+  width: 26px !important;
+  height: 26px !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  box-sizing: border-box !important;
   border: 1px solid rgba(56, 189, 248, 0.55);
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.86);
   color: #38bdf8;
   cursor: pointer;
+  pointer-events: auto !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(4px);
 }
@@ -137,26 +180,41 @@
 }
 
 .mh-site-quality-menu {
-  display: none;
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  min-width: 155px;
-  padding: 4px;
+  display: none !important;
+  position: absolute !important;
+  top: calc(100% + 6px) !important;
+  right: 0 !important;
+  bottom: auto !important;
+  left: auto !important;
+  width: max-content !important;
+  height: auto !important;
+  min-width: 155px !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 4px !important;
+  box-sizing: border-box !important;
   border: 1px solid rgba(56, 189, 248, 0.45);
   border-radius: 8px;
   background: rgba(15, 23, 42, 0.96);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
   flex-direction: column;
   gap: 2px;
+  line-height: 1.2;
+  pointer-events: none !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
 }
 
 .mh-site-quality-wrap.mh-is-open .mh-site-quality-menu {
-  display: flex;
+  display: flex !important;
+  pointer-events: auto !important;
 }
 
 .mh-site-quality-option {
   width: 100%;
+  margin: 0;
   padding: 6px 8px;
   border: 0;
   border-radius: 5px;
@@ -164,6 +222,7 @@
   color: #e2e8f0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 12px;
+  line-height: 1.2;
   text-align: left;
   cursor: pointer;
 }
@@ -176,13 +235,43 @@
 :fullscreen .mh-site-quality-wrap,
 :-webkit-full-screen .mh-site-quality-wrap {
   opacity: 0;
-  pointer-events: none;
 }
 
-:fullscreen .mh-site-overlay-host:hover .mh-site-quality-wrap,
-:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap,
-:fullscreen .mh-site-quality-wrap:focus-within,
-:-webkit-full-screen .mh-site-quality-wrap:focus-within {
+:fullscreen .mh-site-quality-toggle,
+:-webkit-full-screen .mh-site-quality-toggle,
+:fullscreen .mh-site-quality-wrap.mh-is-open .mh-site-quality-menu,
+:-webkit-full-screen .mh-site-quality-wrap.mh-is-open .mh-site-quality-menu {
+  pointer-events: none !important;
+}
+
+:fullscreen .mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped),
+:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped),
+:fullscreen.mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped),
+:-webkit-full-screen.mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped),
+:fullscreen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped),
+:-webkit-full-screen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped),
+:fullscreen .mh-site-quality-wrap:focus-within:not(.mh-is-clipped),
+:-webkit-full-screen .mh-site-quality-wrap:focus-within:not(.mh-is-clipped) {
   opacity: 1;
-  pointer-events: auto;
+}
+
+:fullscreen .mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped) .mh-site-quality-toggle,
+:-webkit-full-screen .mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped) .mh-site-quality-toggle,
+:fullscreen.mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped) .mh-site-quality-toggle,
+:-webkit-full-screen.mh-site-overlay-host:hover .mh-site-quality-wrap:not(.mh-is-clipped) .mh-site-quality-toggle,
+:fullscreen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped) .mh-site-quality-toggle,
+:-webkit-full-screen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped) .mh-site-quality-toggle,
+:fullscreen .mh-site-quality-wrap:focus-within:not(.mh-is-clipped) .mh-site-quality-toggle,
+:-webkit-full-screen .mh-site-quality-wrap:focus-within:not(.mh-is-clipped) .mh-site-quality-toggle,
+:fullscreen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped) .mh-site-quality-menu,
+:-webkit-full-screen .mh-site-quality-wrap.mh-is-open:not(.mh-is-clipped) .mh-site-quality-menu {
+  pointer-events: auto !important;
+}
+
+.mh-site-download-btn.mh-is-clipped,
+.mh-site-quality-wrap.mh-is-clipped,
+.mh-site-quality-wrap.mh-is-clipped .mh-site-quality-toggle,
+.mh-site-quality-wrap.mh-is-clipped .mh-site-quality-menu {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }

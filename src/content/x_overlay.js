@@ -413,6 +413,10 @@
         { key: 'overlay_preset_whatsapp', qualityPreference: '', audioOnly: false, animatedPreset: 'whatsapp_sticker' },
         { key: 'overlay_preset_signal', qualityPreference: '', audioOnly: false, animatedPreset: 'signal_sticker' }
       ];
+      let closeMenu = () => {
+        qualityWrap.classList.remove('mh-is-open');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+      };
       for (const preset of presets) {
         const optionBtn = document.createElement('button');
         optionBtn.type = 'button';
@@ -430,8 +434,7 @@
           }
           event.preventDefault();
           event.stopPropagation();
-          qualityWrap.classList.remove('mh-is-open');
-          toggleBtn.setAttribute('aria-expanded', 'false');
+          closeMenu();
           return triggerDownload({
             qualityPreference: preset.qualityPreference,
             audioOnly: preset.audioOnly,
@@ -442,12 +445,13 @@
       }
 
       if (OVERLAY_COMMON && typeof OVERLAY_COMMON.bindQualityMenu === 'function') {
-        OVERLAY_COMMON.bindQualityMenu({
+        const binding = OVERLAY_COMMON.bindQualityMenu({
           qualityWrap,
           toggleBtn,
           menu,
           openClass: 'mh-is-open'
         });
+        closeMenu = () => binding.close(false);
       } else {
         toggleBtn.setAttribute('aria-haspopup', 'menu');
         toggleBtn.addEventListener('click', (event) => {
